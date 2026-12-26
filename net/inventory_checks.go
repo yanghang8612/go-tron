@@ -6,6 +6,7 @@ import (
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -15,6 +16,7 @@ const (
 	blockInvLimit             = 10 * inventoryWindowSeconds
 	trxFetchWindowSeconds     = 10
 	trxBroadcastWindowSeconds = 60
+	maxWireInventoryIDs       = transactionInvLimit
 )
 
 type inventoryBucket struct {
@@ -107,8 +109,24 @@ func (l *peerInventoryLimits) allow(kind corepb.Inventory_InventoryType, count i
 }
 
 func decodeInventory(payload []byte) (*corepb.Inventory, error) {
+	// Zero-allocation wire pre-scan caps group nesting depth and repeated ID
+	// entries before proto.Unmarshal allocates slices for crafted frames.
+	idCount := 0
+	for rest := payload; len(rest) > 0; {
+		num, wt, fieldLen, err := precheckWireField(rest, 1)
+		if err != nil {
+			return nil, err
+		}
+		if num == 2 && wt == protowire.BytesType {
+			idCount++
+			if idCount > maxWireInventoryIDs {
+				return nil, fmt.Errorf("inventory ID count exceeds max %d", maxWireInventoryIDs)
+			}
+		}
+		rest = rest[fieldLen:]
+	}
 	var inventory corepb.Inventory
-	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &inventory); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 100}).Unmarshal(payload, &inventory); err != nil {
 		return nil, err
 	}
 	if inventory.Type != corepb.Inventory_BLOCK && inventory.Type != corepb.Inventory_TRX {

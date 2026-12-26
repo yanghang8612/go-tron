@@ -242,7 +242,7 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 				// Only freeze complete aligned 65,536-block epochs that are both
 				// below durable StageFinish/solidified AND completely settled out
 				// of bc.buffer so unflushed hot rows are never skipped.
-				nextEpochEnd := ((nextColdFrom / CallTraceColdStepBlocks) + 1)*CallTraceColdStepBlocks - 1
+				nextEpochEnd := ((nextColdFrom/CallTraceColdStepBlocks)+1)*CallTraceColdStepBlocks - 1
 				var builtRefs []snapshots.SegmentRef
 				for nextEpochEnd <= durableFinish && nextColdFrom <= nextEpochEnd {
 					if bc.buffer == nil || !bc.buffer.HistoryPrefixSettled(nextEpochEnd) {
@@ -370,7 +370,7 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 			}
 
 			// Reclaim verified cold-covered hot epochs in O(1) via DeleteRange.
-			if _, cTo, cHas, err := snapshotMgr.CallTraceColdCoverage(); err == nil && cHas {
+			if cFrom, cTo, cHas, err := snapshotMgr.CallTraceColdCoverage(); err == nil && cHas {
 				hasCold = true
 				coldTo = cTo
 				pruneThrough := coldTo
@@ -378,7 +378,7 @@ func CallTraceMaintenancePassWithOptions(ctx context.Context, bc *BlockChain, sn
 					pruneThrough = durableFinish
 				}
 				if pruneThrough > 0 && bc.buffer != nil && bc.buffer.HistoryPrefixSettled(pruneThrough) {
-					dropped, err := rawdb.PruneHotCallTraceEpochs(bc.db, pruneThrough)
+					dropped, err := rawdb.PruneHotCallTraceEpochsFrom(bc.db, cFrom, pruneThrough)
 					if err != nil {
 						return stats, err
 					}
@@ -459,11 +459,13 @@ type CallTraceLifecycle struct {
 	syncActive  func() bool
 	maxEpochs   int
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wake   chan struct{}
-	done   chan struct{}
-	once   sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wake    chan struct{}
+	done    chan struct{}
+	mu      sync.Mutex
+	started bool
+	closed  bool
 }
 
 func NewCallTraceLifecycle(bc *BlockChain, snapshotDir string, snapshotMgr *snapshots.Manager, interval time.Duration) *CallTraceLifecycle {
@@ -492,12 +494,20 @@ func NewCallTraceLifecycleWithOptions(bc *BlockChain, snapshotDir string, snapsh
 }
 
 func (l *CallTraceLifecycle) Start() error {
-	if l == nil || l.bc == nil || !l.bc.CallTracesEnabled() {
-		if l != nil {
-			close(l.done)
-		}
+	if l == nil {
 		return nil
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.started || l.closed {
+		return nil
+	}
+	if l.bc == nil || !l.bc.CallTracesEnabled() {
+		l.closed = true
+		close(l.done)
+		return nil
+	}
+	l.started = true
 	go l.loop()
 	callTraceLog.Info("CallTraces index lifecycle started", "interval", gtronlog.Duration(l.interval))
 	return nil
@@ -507,8 +517,17 @@ func (l *CallTraceLifecycle) Stop() error {
 	if l == nil {
 		return nil
 	}
-	l.once.Do(l.cancel)
-	<-l.done
+	l.mu.Lock()
+	wasStarted := l.started
+	if !l.started && !l.closed {
+		l.closed = true
+		close(l.done)
+	}
+	l.mu.Unlock()
+	l.cancel()
+	if wasStarted {
+		<-l.done
+	}
 	return nil
 }
 

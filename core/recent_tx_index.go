@@ -415,10 +415,18 @@ const recentPermUpdateWindowBlocks uint64 = 2048
 // java-tron Manager.ownerAddressSet (Manager.java:1600-1602, 1736-1738,
 // 1404-1414) so BuildBlockWithOptions forces envelope re-verification on any
 // stale TxPool transactions from those owners instead of packing invalid txs.
+type permUpdatedOwnerEntry struct {
+	blockNum uint64
+	seq      uint64
+}
+
 type permUpdatedOwnerSet struct {
-	hasAny  atomic.Bool
-	mu      sync.RWMutex
-	byOwner map[tcommon.Address]uint64
+	hasAny        atomic.Bool
+	hasRecent     atomic.Bool
+	mu            sync.RWMutex
+	seq           uint64
+	byOwner       map[tcommon.Address]permUpdatedOwnerEntry
+	recentByOwner map[tcommon.Address]permUpdatedOwnerEntry
 }
 
 func isPermissionMutatingContract(ct corepb.Transaction_Contract_ContractType) bool {
@@ -439,7 +447,7 @@ func (s *permUpdatedOwnerSet) RecordBlock(blockNum uint64, txs []*types.Transact
 			owners = append(owners, tcommon.BytesToAddress(ownerBytes))
 		}
 	}
-	needSweep := (blockNum&0x3FF) == 0 && s.hasAny.Load()
+	needSweep := (blockNum&0x3FF) == 0 && (s.hasAny.Load() || s.hasRecent.Load())
 	if len(owners) == 0 && !needSweep {
 		return
 	}
@@ -447,22 +455,34 @@ func (s *permUpdatedOwnerSet) RecordBlock(blockNum uint64, txs []*types.Transact
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(owners) > 0 {
+		s.seq++
 		if s.byOwner == nil {
-			s.byOwner = make(map[tcommon.Address]uint64, len(owners))
+			s.byOwner = make(map[tcommon.Address]permUpdatedOwnerEntry, len(owners))
 		}
+		if s.recentByOwner == nil {
+			s.recentByOwner = make(map[tcommon.Address]permUpdatedOwnerEntry, len(owners))
+		}
+		entry := permUpdatedOwnerEntry{blockNum: blockNum, seq: s.seq}
 		for _, owner := range owners {
-			s.byOwner[owner] = blockNum
+			s.byOwner[owner] = entry
+			s.recentByOwner[owner] = entry
 		}
 	}
 	if needSweep && blockNum > recentPermUpdateWindowBlocks {
 		cutoff := blockNum - recentPermUpdateWindowBlocks
-		for owner, num := range s.byOwner {
-			if num < cutoff {
+		for owner, entry := range s.byOwner {
+			if entry.blockNum < cutoff {
 				delete(s.byOwner, owner)
+			}
+		}
+		for owner, entry := range s.recentByOwner {
+			if entry.blockNum < cutoff {
+				delete(s.recentByOwner, owner)
 			}
 		}
 	}
 	s.hasAny.Store(len(s.byOwner) > 0)
+	s.hasRecent.Store(len(s.recentByOwner) > 0)
 }
 
 func (s *permUpdatedOwnerSet) RecordDroppedBlocks(lcaNum uint64, blocks []*types.Block) {
@@ -474,6 +494,34 @@ func (s *permUpdatedOwnerSet) RecordDroppedBlocks(lcaNum uint64, blocks []*types
 			s.RecordBlock(lcaNum, b.Transactions())
 		}
 	}
+}
+
+func (s *permUpdatedOwnerSet) CurrentToken() uint64 {
+	if s == nil {
+		return 1
+	}
+	s.mu.RLock()
+	token := s.seq + 1
+	s.mu.RUnlock()
+	return token
+}
+
+func (s *permUpdatedOwnerSet) HasForTx(owner tcommon.Address, tx *types.Transaction) bool {
+	if s == nil {
+		return false
+	}
+	token := tx.ValidatedPermToken()
+	if token > 0 {
+		if !s.hasAny.Load() && !s.hasRecent.Load() {
+			return false
+		}
+		s.mu.RLock()
+		_, inActive := s.byOwner[owner]
+		recent, inRecent := s.recentByOwner[owner]
+		s.mu.RUnlock()
+		return inActive || (inRecent && recent.seq >= token)
+	}
+	return s.Has(owner)
 }
 
 func (s *permUpdatedOwnerSet) Has(owner tcommon.Address) bool {
@@ -491,27 +539,34 @@ func (s *permUpdatedOwnerSet) HasAny() bool {
 }
 
 // PruneToPool removes any tracked owner that no longer has pending transactions
-// in pool, matching java-tron Manager.java:1404-1414.
+// in pool, matching java-tron Manager.java:1404-1414. Sequence-fenced so any
+// owner recorded concurrently while pool.Pending() is scanned survives intact.
 func (s *permUpdatedOwnerSet) PruneToPool(pool *txpool.TxPool) {
 	if s == nil || !s.hasAny.Load() || pool == nil {
 		return
 	}
+	s.mu.RLock()
+	snapshotSeq := s.seq
+	s.mu.RUnlock()
+
 	pending := pool.Pending()
-	if len(pending) == 0 {
-		s.Reset()
-		return
-	}
-	keep := make(map[tcommon.Address]struct{}, len(pending))
-	for _, tx := range pending {
-		if tx == nil {
-			continue
-		}
-		if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {
-			keep[tcommon.BytesToAddress(ownerBytes)] = struct{}{}
+	var keep map[tcommon.Address]struct{}
+	if len(pending) > 0 {
+		keep = make(map[tcommon.Address]struct{}, len(pending))
+		for _, tx := range pending {
+			if tx == nil {
+				continue
+			}
+			if ownerBytes, _, err := tx.ContractOwnerAddress(); err == nil && len(ownerBytes) > 0 {
+				keep[tcommon.BytesToAddress(ownerBytes)] = struct{}{}
+			}
 		}
 	}
 	s.mu.Lock()
-	for owner := range s.byOwner {
+	for owner, entry := range s.byOwner {
+		if entry.seq > snapshotSeq {
+			continue
+		}
 		if _, ok := keep[owner]; !ok {
 			delete(s.byOwner, owner)
 		}
@@ -526,7 +581,9 @@ func (s *permUpdatedOwnerSet) Reset() {
 	}
 	s.mu.Lock()
 	s.byOwner = nil
+	s.recentByOwner = nil
 	s.hasAny.Store(false)
+	s.hasRecent.Store(false)
 	s.mu.Unlock()
 }
 
@@ -538,6 +595,16 @@ func (bc *BlockChain) HasPermissionUpdatedOwner(owner tcommon.Address) bool {
 		return false
 	}
 	return bc.permUpdatedOwners.Has(owner)
+}
+
+// HasPermissionUpdatedOwnerForTx extends HasPermissionUpdatedOwner with
+// per-transaction validation-sequence fencing so permission updates landing
+// between ValidateTransaction and TxPool.Add are never lost across PruneToPool.
+func (bc *BlockChain) HasPermissionUpdatedOwnerForTx(owner tcommon.Address, tx *types.Transaction) bool {
+	if bc == nil {
+		return false
+	}
+	return bc.permUpdatedOwners.HasForTx(owner, tx)
 }
 
 // PrunePermissionUpdatedOwners drops tracked permission-updated owners that no

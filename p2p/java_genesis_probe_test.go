@@ -5,6 +5,7 @@ package p2p
 
 import (
 	"encoding/hex"
+	"net"
 	"testing"
 	"time"
 
@@ -23,7 +24,7 @@ import (
 //
 // One-shot diagnostic. Asserts only that we received the data.
 func TestProbeJavaTronGenesis(t *testing.T) {
-	conn := dialAndHandshake(t)
+	conn, localEP := dialAndHandshakeWithEndpoint(t)
 	defer conn.Close()
 
 	peerHello, err := readAppHello(conn)
@@ -37,7 +38,7 @@ func TestProbeJavaTronGenesis(t *testing.T) {
 	t.Logf("    %s", hex.EncodeToString(peerHello.GetGenesisBlockId().GetHash()))
 
 	// Send our matching Hello, claiming we are at genesis so peer initiates sync.
-	hello := buildReplyHello(peerHello, true)
+	hello := buildReplyHello(localEP, peerHello, true)
 	helloBytes, _ := proto.Marshal(hello)
 	if err := sendWrapped(conn, MsgHello, helloBytes); err != nil {
 		t.Fatalf("send Hello: %v", err)
@@ -60,13 +61,32 @@ func TestProbeJavaTronGenesis(t *testing.T) {
 		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
 		body, err := ReadFrameBody(conn)
 		if err != nil {
-			continue
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			t.Fatalf("read frame failed: %v", err)
 		}
 		code, payload, err := UnwrapPostHandshake(body)
 		if err != nil {
-			continue
+			t.Fatalf("unwrap post-handshake frame failed: %v", err)
 		}
 		switch code {
+		case MsgLibp2pKeepAlivePing:
+			_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, payload)
+		case MsgPing:
+			_ = sendWrapped(conn, MsgPong, payload)
+		case MsgDisconnect:
+			var dm corepb.DisconnectMessage
+			if err := proto.Unmarshal(payload, &dm); err != nil {
+				t.Fatalf("peer sent malformed app Disconnect: %v", err)
+			}
+			t.Fatalf("peer rejected session with app Disconnect: reason=%s", dm.Reason)
+		case MsgLibp2pDisconnect:
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				t.Fatalf("peer sent malformed libp2p Disconnect: %v", err)
+			}
+			t.Fatalf("peer closed session with libp2p Disconnect: reason=%s", dm.GetReason())
 		case MsgChainInventory:
 			var ci corepb.ChainInventory
 			if err := proto.Unmarshal(payload, &ci); err != nil || len(ci.Ids) == 0 {
@@ -97,8 +117,7 @@ func TestProbeJavaTronGenesis(t *testing.T) {
 		case MsgBlock:
 			var blk corepb.Block
 			if err := proto.Unmarshal(payload, &blk); err != nil {
-				t.Errorf("decode BLOCK: %v", err)
-				continue
+				t.Fatalf("decode BLOCK: %v", err)
 			}
 			h := blk.GetBlockHeader()
 			r := h.GetRawData()

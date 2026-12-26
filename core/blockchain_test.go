@@ -946,6 +946,71 @@ func TestBlockChainInsertBlock_TryRemoveThePowerOfTheGr(t *testing.T) {
 	}
 }
 
+func TestBlockChain_StrictGenesisWitnessesAndMissingWitnessFailClosed(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+
+	gr1 := testCoreAddr(10)
+	gr2 := testCoreAddr(11)
+	const interval = int64(21_600_000)
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: gr1, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: gr1, VoteCount: 100_000_000, URL: "http://gr1"},
+		},
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval":  interval,
+			"next_maintenance_time":      interval,
+			"remove_the_power_of_the_gr": 1,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Corrupt GenesisWitnesses row with trailing garbage: NewBlockChain must fail closed.
+	raw, err := diskdb.Get([]byte("GenesisWitnesses"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := diskdb.Put([]byte("GenesisWitnesses"), append(append([]byte(nil), raw...), 0xff)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewBlockChain(diskdb, sdb, params.MainnetChainConfig); err == nil {
+		t.Fatal("expected NewBlockChain to reject corrupt GenesisWitnesses row")
+	}
+
+	// 2. Write a syntactically valid GenesisWitnesses list referencing gr2 (which
+	// has no witness capsule in state): maintenance must fail closed without
+	// latching remove_the_power_of_the_gr = -1.
+	rawdb.WriteGenesisWitnesses(diskdb, []rawdb.GenesisWitness{
+		{Address: gr1, VoteCount: 100_000_000},
+		{Address: gr2, VoteCount: 100_000_000},
+	})
+	bc, err := NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	if err := bc.InsertBlock(buildTestBlock(bc, gr1, interval/2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.InsertBlock(buildTestBlock(bc, gr1, interval)); err == nil {
+		t.Fatal("expected maintenance block to fail when a genesis witness capsule is missing")
+	}
+	if got := bc.CurrentBlock().Number(); got != 1 {
+		t.Fatalf("head advanced on failed maintenance block: got %d, want 1", got)
+	}
+	if got := loadDPAtRoot(t, bc.BufferedDB(), bc.StateDB(), bc.HeadStateRoot()).RemoveThePowerOfTheGr(); got != 1 {
+		t.Fatalf("remove_the_power_of_the_gr latched to %d after failed maintenance, want 1", got)
+	}
+}
+
 func buildTestBlock(bc *BlockChain, witnessAddr tcommon.Address, timestamp int64) *types.Block {
 	parent := bc.CurrentBlock()
 	return types.NewBlockFromPB(&corepb.Block{

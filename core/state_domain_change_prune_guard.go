@@ -247,5 +247,7 @@ func (bc *BlockChain) withStateDomainChangePruneGuard(ctx context.Context, throu
 		return false, err
 	}
 	observation.admitted.Inc(1)
+	exitPrune := rawdb.EnterHotHistoryPrune()
+	defer exitPrune()
 	return true, work()
 }

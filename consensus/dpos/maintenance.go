@@ -1,6 +1,8 @@
 package dpos
 
 import (
+	"fmt"
+
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus"
 	"github.com/tronprotocol/go-tron/params"
@@ -14,8 +16,10 @@ import (
 //
 // The M1.5 new-reward path (VI accumulation + cycle rollover) is handled
 // separately by core.applyRewardMaintenance after this call returns.
-func DoMaintenance(chain consensus.ChainHeaderWriter, blockTime int64, allWitnesses []WitnessVote) {
-	tryRemoveThePowerOfTheGr(chain, allWitnesses)
+func DoMaintenance(chain consensus.ChainHeaderWriter, blockTime int64, allWitnesses []WitnessVote) error {
+	if err := tryRemoveThePowerOfTheGr(chain, allWitnesses); err != nil {
+		return err
+	}
 
 	sorted := SortWitnessesByVotes(allWitnesses)
 
@@ -25,10 +29,11 @@ func DoMaintenance(chain consensus.ChainHeaderWriter, blockTime int64, allWitnes
 
 	nextMaint := CalcNextMaintenanceTime(blockTime, chain.NextMaintenanceTime(), chain.MaintenanceTimeInterval())
 	chain.SetNextMaintenanceTime(nextMaint)
+	return nil
 }
 
-func TryRemoveThePowerOfTheGr(chain consensus.ChainHeaderWriter, allWitnesses []WitnessVote) {
-	tryRemoveThePowerOfTheGr(chain, allWitnesses)
+func TryRemoveThePowerOfTheGr(chain consensus.ChainHeaderWriter, allWitnesses []WitnessVote) error {
+	return tryRemoveThePowerOfTheGr(chain, allWitnesses)
 }
 
 func DistributeLegacyStandby(chain consensus.ChainHeaderWriter, sorted []WitnessVote) {
@@ -45,15 +50,17 @@ func DistributeLegacyStandby(chain consensus.ChainHeaderWriter, sorted []Witness
 // in-memory `allWitnesses` slice — the latter so SelectActiveWitnesses and
 // distributeLegacyStandby downstream see the stripped totals, matching
 // java-tron's `tryRemove → countVote → updateWitness` ordering.
-func tryRemoveThePowerOfTheGr(chain consensus.ChainHeaderWriter, allWitnesses []WitnessVote) {
+func tryRemoveThePowerOfTheGr(chain consensus.ChainHeaderWriter, allWitnesses []WitnessVote) error {
 	if chain.RemoveThePowerOfTheGr() != 1 {
-		return
+		return nil
 	}
-	for _, gw := range chain.GenesisWitnesses() {
-		w := chain.GetWitness(gw.Address)
-		if w == nil {
-			continue
+	genesisWitnesses := chain.GenesisWitnesses()
+	for _, gw := range genesisWitnesses {
+		if chain.GetWitness(gw.Address) == nil {
+			return fmt.Errorf("dpos: missing genesis witness %s during tryRemoveThePowerOfTheGr", gw.Address.Hex())
 		}
+	}
+	for _, gw := range genesisWitnesses {
 		chain.AddWitnessVoteCount(gw.Address, -gw.VoteCount)
 		for i := range allWitnesses {
 			if allWitnesses[i].Address == gw.Address {
@@ -63,6 +70,7 @@ func tryRemoveThePowerOfTheGr(chain consensus.ChainHeaderWriter, allWitnesses []
 		}
 	}
 	chain.SetRemoveThePowerOfTheGr(-1)
+	return nil
 }
 
 // distributeLegacyStandby mirrors java-tron's IncentiveManager.reward:

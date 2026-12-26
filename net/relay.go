@@ -661,7 +661,7 @@ func (r *RelayService) BroadcastBlock(block *types.Block) {
 	r.handler.mu.RLock()
 	var dest []*peerState
 	for _, ps := range r.handler.peers {
-		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked || ps.needSyncFromUs {
+		if ps == nil || ps.peer == nil || ps.connState != peerStateHandshaked || ps.needSyncFromUs || ps.peerSawUsBehind {
 			continue
 		}
 		if relayMode {

@@ -142,7 +142,11 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 		}
 	}
 
-	if err := VerifyBlockSignature(block, expectedSigner, dp); err != nil {
+	nilePQ1Active := false
+	if r, ok := chain.(interface{ IsNilePQ1Active() bool }); ok {
+		nilePQ1Active = r.IsNilePQ1Active()
+	}
+	if err := VerifyBlockSignatureOnNetwork(block, expectedSigner, nilePQ1Active, dp); err != nil {
 		return err
 	}
 
@@ -188,6 +192,14 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 // (legacy ECDSA or PQ when enabled) against expectedSigner. Matches java-tron
 // BlockCapsule.validateSignature.
 func VerifyBlockSignature(block *types.Block, expectedSigner common.Address, dp *state.DynamicProperties) error {
+	return VerifyBlockSignatureOnNetwork(block, expectedSigner, false, dp)
+}
+
+// VerifyBlockSignatureOnNetwork extends VerifyBlockSignature with Nile PQ1 wire
+// schema awareness: once Nile VERSION_4_8_2_PQ1 (wire version 37) has activated,
+// BlockHeader.pq_auth_sig is a recognized field, so hybrid ECDSA + pq_auth_sig
+// headers and disabled-scheme PQ headers are rejected even when AllowPQSignatures() is false.
+func VerifyBlockSignatureOnNetwork(block *types.Block, expectedSigner common.Address, nilePQ1Active bool, dp *state.DynamicProperties) error {
 	if block == nil || block.Proto() == nil || block.Proto().GetBlockHeader() == nil || block.Proto().GetBlockHeader().GetRawData() == nil {
 		return ErrInvalidSignature
 	}
@@ -198,16 +210,17 @@ func VerifyBlockSignature(block *types.Block, expectedSigner common.Address, dp 
 	// SHA256(BlockHeader.raw) digest used by legacy ECDSA.
 	header := block.Proto().GetBlockHeader()
 	hasLegacy := len(header.GetWitnessSignature()) != 0
-	// Before either PQ proposal activates, the new protobuf field number is
-	// still an unknown field under legacy java-tron semantics. Ignore it so an
-	// empty historical tag cannot turn a valid ECDSA header into a hybrid one.
-	hasPQ := dp != nil && dp.AllowPQSignatures() && header.GetPqAuthSig() != nil
+	// Before PQ1 wire schema activation (or on Mainnet where tag 3 is unknown),
+	// ignore unknown field data so an empty historical tag cannot turn a valid
+	// ECDSA header into a hybrid one. Once Nile PQ1 activates, pq_auth_sig is a
+	// known schema field and hybrid headers are rejected unconditionally.
+	hasPQ := (nilePQ1Active || (dp != nil && dp.AllowPQSignatures())) && header.GetPqAuthSig() != nil
 	if hasLegacy == hasPQ {
 		return ErrInvalidSignature
 	}
 	if hasPQ {
 		auth := header.GetPqAuthSig()
-		if !pqSchemeAllowed(auth.GetScheme(), dp) {
+		if dp == nil || !pqSchemeAllowed(auth.GetScheme(), dp) {
 			return ErrInvalidSignature
 		}
 		data, err := proto.Marshal(header.GetRawData())

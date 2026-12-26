@@ -78,6 +78,7 @@ type rootEdgeTracker struct {
 type Client struct {
 	treeURLs        []string
 	configuredRoots map[string]struct{}
+	enableIPv4      bool
 	enableIPv6      bool
 	resolver        TXTResolver
 	onNodes         func([]string)
@@ -127,6 +128,7 @@ func NewClient(treeURLs []string, enableIPv6 bool, onNodes func([]string)) *Clie
 	return &Client{
 		treeURLs:           urls,
 		configuredRoots:    configuredRoots,
+		enableIPv4:         true,
 		enableIPv6:         enableIPv6,
 		resolver:           netTXTResolver{r: net.DefaultResolver},
 		onNodes:            onNodes,
@@ -143,6 +145,19 @@ func NewClient(treeURLs []string, enableIPv6 bool, onNodes func([]string)) *Clie
 		cancel:             cancel,
 		quit:               make(chan struct{}),
 	}
+}
+
+// SetEnableIPv4 configures whether local IPv4 dialing is available when
+// selecting addresses from DNS leaf nodes (default true). Setting enableIPv4 to
+// false on IPv6-only hosts selects IPv6 on dual-stack DNS records and filters
+// out IPv4-only records, matching java-tron DnsManager / Node.java.
+func (c *Client) SetEnableIPv4(enable bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.enableIPv4 = enable
+	c.mu.Unlock()
 }
 
 // Start launches the periodic DNS sync loop if at least one tree URL is configured.
@@ -817,7 +832,7 @@ func (c *Client) syncOnce() {
 				continue
 			}
 			for _, n := range res.nodes {
-				addr := n.Addr(c.enableIPv6)
+				addr := n.AddrForFamilies(c.enableIPv4, c.enableIPv6)
 				if addr == "" {
 					continue
 				}
@@ -965,8 +980,11 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 			edges.resolvedEdges[canonKey] = uniqueChildCanonKeys(cachedLinks)
 		}
 		*provenance = append(*provenance, treeSeqRef{canonKey: canonKey, domain: link.Domain, seq: root.Seq})
+		c.mu.Lock()
+		enableIPv4, enableIPv6 := c.enableIPv4, c.enableIPv6
+		c.mu.Unlock()
 		for _, n := range cachedNodes {
-			addr := n.Addr(c.enableIPv6)
+			addr := n.AddrForFamilies(enableIPv4, enableIPv6)
 			if addr == "" {
 				continue
 			}
@@ -1093,8 +1111,11 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		}
 	}
 	*provenance = append(*provenance, treeSeqRef{canonKey: canonKey, domain: link.Domain, seq: root.Seq})
+	c.mu.Lock()
+	enableIPv4, enableIPv6 := c.enableIPv4, c.enableIPv6
+	c.mu.Unlock()
 	for _, n := range publishNodes {
-		addr := n.Addr(c.enableIPv6)
+		addr := n.AddrForFamilies(enableIPv4, enableIPv6)
 		if addr == "" {
 			continue
 		}

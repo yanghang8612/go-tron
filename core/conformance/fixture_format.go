@@ -72,6 +72,8 @@ type AllowlistEntry struct {
 type FixtureMeta struct {
 	Schema          int      `json:"schema"`
 	Scenario        string   `json:"scenario"`
+	Network         string   `json:"network,omitempty"`
+	GenesisHash     string   `json:"genesisHash,omitempty"`
 	JavaTronVersion string   `json:"javaTron.version"`
 	JarSha256       string   `json:"javaTron.jarSha256"`
 	CapturedAt      string   `json:"capturedAt"`

@@ -20,14 +20,17 @@ import (
 
 // ReplayConfig configures a single ReplayRange call.
 type ReplayConfig struct {
-	RangeName       string
-	SeedPath        string
-	BlocksPath      string
-	OraclePath      string
-	AllowlistPath   string
-	GenesisTime     int64        // ms; forwarded to ProcessBlock
-	GenesisHash     tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
-	ActiveWitnesses []tcommon.Address
+	RangeName           string
+	SeedPath            string
+	BlocksPath          string
+	OraclePath          string
+	AllowlistPath       string
+	StartBlock          uint64       // optional; when > 0, enforces exact first block and contiguous range
+	EndBlock            uint64       // optional; when > 0, enforces exact terminal block (rejects truncated streams)
+	GenesisTime         int64        // ms; forwarded to ProcessBlock
+	GenesisHash         tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
+	ActiveWitnesses     []tcommon.Address
+	AdvanceBlockContext bool // when true, update LatestBlockHeaderNumber/Timestamp/Hash per block across multi-block ranges
 }
 
 // ReplayRange drives ProcessBlock over every block in BlocksPath, compares
@@ -62,6 +65,10 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 	}
 
 	rep := &Report{RangeName: cfg.RangeName, Passed: true}
+	var (
+		haveBlock    bool
+		lastBlockNum uint64
+	)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -75,6 +82,15 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read block: %w", err)
 		}
+		if !haveBlock {
+			if cfg.StartBlock > 0 && blk.Number() != cfg.StartBlock {
+				return nil, fmt.Errorf("first block number mismatch: blocks.bin has %d, fixture startBlock is %d", blk.Number(), cfg.StartBlock)
+			}
+			haveBlock = true
+		} else if blk.Number() != lastBlockNum+1 {
+			return nil, fmt.Errorf("non-consecutive block height in blocks.bin: got %d after %d", blk.Number(), lastBlockNum)
+		}
+		lastBlockNum = blk.Number()
 
 		ent, err := oracle.Next()
 		if err == io.EOF {
@@ -104,6 +120,12 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 			rep.FirstFailure = div
 			rep.BlockResults = append(rep.BlockResults, BlockResult{BlockNum: blk.Number(), Passed: false, Divergence: div})
 			return rep, nil
+		}
+
+		if cfg.AdvanceBlockContext {
+			dp.SetLatestBlockHeaderNumber(int64(blk.Number()))
+			dp.SetLatestBlockHeaderTimestamp(blk.Timestamp())
+			dp.SetLatestBlockHeaderHash(blk.Hash())
 		}
 
 		gotB := DigestB(sdb, db, closure, dp)
@@ -166,6 +188,14 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 		}
 		return nil, fmt.Errorf("blocks stream ended early: unread oracle entry at block %d", extra.BlockNum)
 	}
+	if cfg.EndBlock > 0 {
+		if !haveBlock {
+			return nil, fmt.Errorf("blocks stream is empty; expected [%d, %d]", cfg.StartBlock, cfg.EndBlock)
+		}
+		if lastBlockNum != cfg.EndBlock {
+			return nil, fmt.Errorf("blocks stream truncated at %d before fixture endBlock %d", lastBlockNum, cfg.EndBlock)
+		}
+	}
 	if len(rep.BlockResults) == 0 {
 		return nil, fmt.Errorf("empty conformance range: zero blocks replayed")
 	}
@@ -201,10 +231,15 @@ func openBlocksReader(path string) (*blockReader, error) {
 	return &blockReader{f: f, buf: bufio.NewReader(f)}, nil
 }
 
+const maxConformanceBlockBytes = 64 << 20
+
 func (r *blockReader) Next() (*types.Block, error) {
 	n, err := binary.ReadUvarint(r.buf)
 	if err != nil {
 		return nil, err
+	}
+	if n > maxConformanceBlockBytes {
+		return nil, fmt.Errorf("conformance block length %d exceeds limit %d", n, maxConformanceBlockBytes)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r.buf, buf); err != nil {

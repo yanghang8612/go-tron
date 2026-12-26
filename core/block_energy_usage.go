@@ -32,8 +32,8 @@ func accumulateBlockEnergyUsage(dp *state.DynamicProperties, forkStats forks.For
 	accumulateBlockEnergyUsageValues(dp, forkStats, prevBlockTime, result.EnergyUsageTotal, result.EnergyUsed, result.OriginEnergyUsage, forkPassCache)
 }
 
-func accumulateBlockEnergyUsageValues(dp *state.DynamicProperties, forkStats forks.ForkStatsReader, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage int64, forkPassCache *forks.VersionPassCache) {
-	delta := blockEnergyUsageDelta(dp, forkStats, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage, forkPassCache)
+func accumulateBlockEnergyUsageValues(dp *state.DynamicProperties, forkStats forks.ForkStatsReader, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage int64, forkPassCache *forks.VersionPassCache, nile ...bool) {
+	delta := blockEnergyUsageDelta(dp, forkStats, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage, forkPassCache, nile...)
 	if delta <= 0 {
 		return
 	}
@@ -42,12 +42,12 @@ func accumulateBlockEnergyUsageValues(dp *state.DynamicProperties, forkStats for
 
 // blockEnergyUsageDelta computes the transaction-boundary block energy usage
 // increment according to the active TRON adaptive-energy fork rules.
-func blockEnergyUsageDelta(dp *state.DynamicProperties, forkStats forks.ForkStatsReader, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage int64, forkPassCache *forks.VersionPassCache) int64 {
+func blockEnergyUsageDelta(dp *state.DynamicProperties, forkStats forks.ForkStatsReader, prevBlockTime, energyUsageTotal, energyUsed, originEnergyUsage int64, forkPassCache *forks.VersionPassCache, nile ...bool) int64 {
 	if dp == nil || !dp.AllowAdaptiveEnergy() || energyUsageTotal <= 0 {
 		return 0
 	}
 	delta := energyUsed + originEnergyUsage
-	if forkPassCache.Pass(forkStats, blockEnergyUsageForkVersion, prevBlockTime, dp.MaintenanceTimeInterval()) {
+	if forkPassCache.Pass(forkStats, blockEnergyUsageForkVersion, prevBlockTime, dp.MaintenanceTimeInterval(), nile...) {
 		delta = energyUsageTotal
 	}
 	if delta <= 0 {

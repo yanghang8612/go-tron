@@ -295,3 +295,31 @@ func BenchmarkNET51_HandleChainInventory2000(b *testing.B) {
 		b.StartTimer()
 	}
 }
+
+func TestDecodeChainInventoryAndSyncSummaryReject245KiBStartGroupFlood(t *testing.T) {
+	// Craft a <245 KiB wire payload containing one unknown StartGroup/EndGroup
+	// pair (which routes ChainInventory to decodeChainInventoryGenerated) plus
+	// 5,000 2-byte empty field-1 submessages (10 KiB << (2000+1)*128 = 256 KiB).
+	var crafted []byte
+	crafted = protowire.AppendTag(crafted, 100, protowire.StartGroupType)
+	crafted = protowire.AppendTag(crafted, 1, protowire.VarintType)
+	crafted = protowire.AppendVarint(crafted, 1)
+	crafted = protowire.AppendTag(crafted, 100, protowire.EndGroupType)
+	for i := 0; i < 5000; i++ {
+		crafted = protowire.AppendTag(crafted, 1, protowire.BytesType)
+		crafted = protowire.AppendBytes(crafted, nil)
+	}
+	if len(crafted) >= (maxChainInventorySize+1)*128 {
+		t.Fatalf("crafted payload too large (%d bytes) to exercise sub-byte-cap bypass", len(crafted))
+	}
+	if ids, _, ok := decodeChainInventory(crafted); ok || ids != nil {
+		t.Fatalf("decodeChainInventory accepted %d-ID StartGroup payload: ok=%v len=%d", 5000, ok, len(ids))
+	}
+
+	bc := makeTestChain(t)
+	ss := NewSyncService(bc, nil)
+	defer ss.Stop()
+	if err := ss.HandleSyncBlockChain(nil, crafted); err == nil {
+		t.Fatal("HandleSyncBlockChain accepted 5,000-ID sub-256KiB BlockInventory flood")
+	}
+}

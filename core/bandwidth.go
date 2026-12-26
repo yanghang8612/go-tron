@@ -124,9 +124,6 @@ func availableAccountNet(acct *types.Account, dp *state.DynamicProperties) int64
 func availableAccountNetForFrozen(frozen int64, dp *state.DynamicProperties) int64 {
 
 	totalWeight := dp.TotalNetWeight()
-	if totalWeight <= 0 {
-		return 0
-	}
 	totalLimit := dp.TotalNetLimit()
 	harden := dp.AllowHardenResourceCalculation()
 
@@ -134,9 +131,15 @@ func availableAccountNetForFrozen(frozen int64, dp *state.DynamicProperties) int
 	// is set (proposal #70 on mainnet); otherwise fall back to V1 integer math
 	// which rejects sub-TRX balances.
 	if dp.UnfreezeDelayDays() > 0 {
+		if totalWeight == 0 {
+			return 0
+		}
 		return calculateGlobalResourceLimitV2(frozen, totalLimit, totalWeight, harden)
 	}
 	if frozen < trxPrecision {
+		return 0
+	}
+	if (dp.AllowNewReward() && totalWeight <= 0) || totalWeight == 0 {
 		return 0
 	}
 	return calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight, harden)
@@ -219,7 +222,7 @@ func consumeBandwidthWithResourceTime(statedb *state.StateDB, dynProps *state.Dy
 	return consumeBandwidthWithResourceTimeAndSizes(statedb, dynProps, tx, prevBlockTime, resourceTime, measureTransactionWireSizes(tx))
 }
 
-func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime, resourceTime int64, sizes transactionWireSizes) (BandwidthResult, error) {
+func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime, resourceTime int64, sizes transactionWireSizes, opts ...bandwidthConsumeOptions) (BandwidthResult, error) {
 	if tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract {
 		return BandwidthResult{}, nil
 	}
@@ -227,17 +230,24 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 	if sender == (tcommon.Address{}) {
 		return BandwidthResult{}, fmt.Errorf("cannot determine sender")
 	}
+	if !statedb.AccountExists(sender) {
+		return BandwidthResult{}, fmt.Errorf("account [%s] does not exist", sender.String())
+	}
+	var opt bandwidthConsumeOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 
 	txSize := txBandwidthSizeFromWireSizes(tx, dynProps.AllowCreationOfContracts(), sizes)
 
 	if contractCreatesNewAccount(statedb, tx) {
-		if dynProps.ConsensusLogicOptimization() {
+		if opt.unmined || dynProps.ConsensusLogicOptimization() {
 			// java subtracts signature payload reservations before applying
 			// max_create_account_tx_size: 65 bytes per ECDSA signature and the
 			// scheme-specific maximum embedded PQAuthSig wire size.
 			pb := tx.Proto()
 			createSize := int64(sizes.withoutRet - 65*len(pb.GetSignature()))
-			if dynProps.AllowPQSignatures() {
+			if opt.nilePQ1Active || dynProps.AllowPQSignatures() {
 				for _, auth := range pb.GetPqAuthSig() {
 					wireSize, ok := pq.AuthSigWireSizeUpperBound(auth.GetScheme())
 					if !ok {
@@ -289,15 +299,25 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 		}
 	}
 
-	// Burn TRX
+	// Burn TRX. Mirror java-tron ResourceProcessor.consumeFee -> Commons.adjustBalance:
+	// when fee == 0 (governance TRANSACTION_FEE == 0), Commons.adjustBalance returns early
+	// without calling accountStore.put, so latest_operation_time and AccountStateRoot are
+	// untouched.
 	cost := txSize * dynProps.TransactionFee()
-	if err := statedb.SubBalance(sender, cost); err != nil {
-		return BandwidthResult{}, fmt.Errorf("insufficient balance to pay bandwidth: need %d sun", cost)
+	if cost != 0 {
+		if err := statedb.SubBalance(sender, cost); err != nil {
+			return BandwidthResult{}, fmt.Errorf("insufficient balance to pay bandwidth: need %d sun", cost)
+		}
+		statedb.SetLatestOperationTime(sender, prevBlockTime)
+		routeBandwidthFee(statedb, dynProps, cost)
+		dynProps.AddTotalTransactionCost(cost)
 	}
-	statedb.SetLatestOperationTime(sender, prevBlockTime)
-	routeBandwidthFee(statedb, dynProps, cost)
-	dynProps.AddTotalTransactionCost(cost)
 	return BandwidthResult{NetFee: cost, NetFeeForBandwidth: true}, nil
+}
+
+type bandwidthConsumeOptions struct {
+	unmined       bool
+	nilePQ1Active bool
 }
 
 func routeBandwidthFee(statedb *state.StateDB, dynProps *state.DynamicProperties, fee int64) {
@@ -513,16 +533,18 @@ func consumeBandwidthForCreateNewAccount(statedb *state.StateDB, dynProps *state
 	}
 
 	fee := dynProps.CreateAccountFee()
-	if err := statedb.SubBalance(sender, fee); err != nil {
-		return BandwidthResult{}, fmt.Errorf("insufficient balance for create_account_fee: need %d sun", fee)
+	if fee != 0 {
+		if err := statedb.SubBalance(sender, fee); err != nil {
+			return BandwidthResult{}, fmt.Errorf("insufficient balance for create_account_fee: need %d sun", fee)
+		}
+		statedb.SetLatestOperationTime(sender, prevBlockTime)
+		if dynProps.AllowBlackHoleOptimization() {
+			dynProps.AddBurnTrx(fee)
+		} else {
+			statedb.AddSettlementBalance(statedb.BlackholeAddress(), fee)
+		}
+		dynProps.AddTotalCreateAccountCost(fee)
 	}
-	statedb.SetLatestOperationTime(sender, prevBlockTime)
-	if dynProps.AllowBlackHoleOptimization() {
-		dynProps.AddBurnTrx(fee)
-	} else {
-		statedb.AddSettlementBalance(statedb.BlackholeAddress(), fee)
-	}
-	dynProps.AddTotalCreateAccountCost(fee)
 	return BandwidthResult{NetFee: fee}, nil
 }
 

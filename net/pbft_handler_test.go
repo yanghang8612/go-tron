@@ -44,7 +44,7 @@ func makePbftHandlerForTest(t *testing.T) (*PbftHandler, *core.BlockChain) {
 	bc.SetDynPropsCacheForTest(dp)
 
 	h := NewPbftHandler(bc, bc.DB(), nil, nil)
-	h.Start() //nolint:errcheck
+	h.Start()                      //nolint:errcheck
 	t.Cleanup(func() { h.Stop() }) //nolint:errcheck
 	return h, bc
 }
@@ -264,7 +264,7 @@ func TestPbftPrevEpochSRAccepted(t *testing.T) {
 	// Historical epoch (0 < epoch < next_maintenance_time) accepts previous-epoch SR.
 	prevPayload, _ := makePbftPayloadAndAddr(t, key, 5000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL)
 	h.HandlePbftMsg(nil, prevPayload)
-	prevDK := pbftDedupKey(5000, corepb.PBFTMessage_SRL, addr, corepb.PBFTMessage_COMMIT, []byte("srl_data"))
+	prevDK := pbftDedupKeyWithEpoch(5000, 5000, corepb.PBFTMessage_SRL, addr, corepb.PBFTMessage_COMMIT, []byte("srl_data"))
 	h.mu.Lock()
 	_, inDedupPrev := h.dedup[prevDK]
 	h.mu.Unlock()
@@ -1146,5 +1146,66 @@ func TestPbftHandlerAuditHardening(t *testing.T) {
 	ds.mu.Unlock()
 	if !verifiedKeptSync || syncCount != 1+pbftCommitUnverifiedMaxSize+70 {
 		t.Fatalf("active-sync future-epoch cache: len=%d verifiedKept=%v, want %d and true", syncCount, verifiedKeptSync, 1+pbftCommitUnverifiedMaxSize+70)
+	}
+}
+
+func TestPbftRejectsMismatchedProposalEpochVotes(t *testing.T) {
+	bc := makeTestChain(t)
+	srKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srAddr := crypto.PubkeyToAddress(&srKey.PublicKey)
+	bc.SetActiveWitnessesForTest([]tcommon.Address{srAddr})
+	dp := bc.DynProps()
+	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", 100_000)
+	dp.Set("maintenance_time_interval", 21_600)
+	bc.SetDynPropsCacheForTest(dp)
+
+	h := NewPbftHandler(bc, bc.DB(), nil, nil)
+	h.SetAgreeNodeCount(1)
+
+	blk := insertCanonicalStubBlocks(t, bc, 4)
+	h.OnBlockAppliedWithEpoch(blk, 100_000, false)
+	id := blk.ID()
+
+	signVote := func(msgType corepb.PBFTMessage_MsgType, epoch int64) []byte {
+		raw := &corepb.PBFTMessage_Raw{
+			MsgType:  msgType,
+			DataType: corepb.PBFTMessage_BLOCK,
+			ViewN:    int64(blk.Number()),
+			Epoch:    epoch,
+			Data:     id.Hash[:],
+		}
+		rawBytes, err := proto.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(rawBytes)
+		sig, err := crypto.Sign(digest[:], srKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := proto.Marshal(&corepb.PBFTMessage{RawData: raw, Signature: sig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+
+	// Forged-epoch PREPARE/COMMIT (epoch=78_400 != proposal epoch=100_000) must
+	// be rejected without burning pareVoteMap[sk] or persisting BlockSignData.
+	h.HandlePbftMsg(nil, signVote(corepb.PBFTMessage_PREPARE, 78_400))
+	h.HandlePbftMsg(nil, signVote(corepb.PBFTMessage_COMMIT, 78_400))
+	if got := rawdb.ReadBlockSignData(bc.DB(), int64(blk.Number())); got != nil {
+		t.Fatalf("mismatched-epoch vote persisted BlockSignData: %+v", got)
+	}
+
+	// Honest-epoch PREPARE/COMMIT from the same SR must still be accepted and persist!
+	h.HandlePbftMsg(nil, signVote(corepb.PBFTMessage_PREPARE, 100_000))
+	h.HandlePbftMsg(nil, signVote(corepb.PBFTMessage_COMMIT, 100_000))
+	if got := rawdb.ReadLatestPbftBlockNum(bc.DB()); got != int64(blk.Number()) {
+		t.Fatalf("honest-epoch quorum failed after mismatched-epoch attempt: got=%d want=%d", got, blk.Number())
 	}
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -30,6 +31,22 @@ func (StateRootAdapter) ValidateJavaAccountStateRoot(blockRoot, computedRoot tco
 	}
 	if blockRoot != computedRoot {
 		return fmt.Errorf("state root mismatch: block=%x computed=%x", blockRoot, computedRoot)
+	}
+	return nil
+}
+
+// ValidateJavaAccountStateRootBytes mirrors java-tron AccountStateCallBack.executePushFinish:
+// validation is skipped ONLY when rawBlockRoot is empty (len == 0). Any populated root
+// (including 32 zero bytes or non-32-byte slices) must equal the 32-byte computedRoot.
+func (StateRootAdapter) ValidateJavaAccountStateRootBytes(rawBlockRoot []byte, computedRoot tcommon.Hash) error {
+	if len(rawBlockRoot) == 0 {
+		return nil
+	}
+	if len(rawBlockRoot) != tcommon.HashLength {
+		return fmt.Errorf("state root length mismatch: blockLen=%d want=%d", len(rawBlockRoot), tcommon.HashLength)
+	}
+	if !bytes.Equal(rawBlockRoot, computedRoot[:]) {
+		return fmt.Errorf("state root mismatch: block=%x computed=%x", rawBlockRoot, computedRoot)
 	}
 	return nil
 }

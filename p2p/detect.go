@@ -424,10 +424,10 @@ func (d *NodeDetector) ConnectablePeers(limit int) []string {
 	d.mu.Unlock()
 
 	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].rtt != cands[j].rtt {
-			return cands[i].rtt < cands[j].rtt
+		if cands[i].remain != cands[j].remain {
+			return cands[i].remain > cands[j].remain
 		}
-		return cands[i].remain > cands[j].remain
+		return cands[i].rtt < cands[j].rtt
 	})
 	if limit > 0 && len(cands) > limit {
 		cands = cands[:limit]

@@ -815,6 +815,24 @@ func TestServerLocalEndpointIPv6AndDefaultExternalIP(t *testing.T) {
 	if len(v6EP.Address) != 0 || string(v6EP.AddressIpv6) != "2001:db8::1" {
 		t.Fatalf("IPv6 endpoint mismatch: v4=%q v6=%q", v6EP.Address, v6EP.AddressIpv6)
 	}
+
+	// CLI-style IPv6-only configuration (EnableIPv6=true, ExternalIP="", ExternalIPv6="2001:db8::2")
+	// must NOT fabricate ExternalIP="127.0.0.1" and must configure DNS for IPv6-only selection.
+	v6OnlyCfg := ServerConfig{
+		ListenAddr:   ":0",
+		EnableIPv6:   true,
+		ExternalIPv6: "2001:db8::2",
+		DNSTreeURLs:  []string{"tree://APFGGTFOBVE2ZNAB3CSMNNX6RRK3ODIRLP2AA5U4YFAA6MSYZUYTQ@nile.trondisco.net"},
+		Port:         18888,
+	}
+	v6OnlySrv := NewServer(v6OnlyCfg, &testHandler{})
+	v6OnlyEP := v6OnlySrv.LocalEndpoint()
+	if len(v6OnlyEP.Address) != 0 || string(v6OnlyEP.AddressIpv6) != "2001:db8::2" {
+		t.Fatalf("ExternalIPv6-only endpoint fabricated v4=%q v6=%q", v6OnlyEP.Address, v6OnlyEP.AddressIpv6)
+	}
+	if serverHasLocalIPv4(v6OnlySrv.config) {
+		t.Fatal("expected serverHasLocalIPv4 == false for ExternalIPv6-only ServerConfig")
+	}
 }
 
 func TestServerAcceptLoopNonBlockingOnSlowHandshake(t *testing.T) {

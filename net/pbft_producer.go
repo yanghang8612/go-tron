@@ -332,9 +332,11 @@ func (p *PbftProducer) localSRKeys(epoch int64) ([]*ecdsa.PrivateKey, []tcommon.
 
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	keys := make([]*ecdsa.PrivateKey, 0, len(p.srKeys))
-	addrs := make([]tcommon.Address, 0, len(p.srAddrs))
-	for i, addr := range p.srAddrs {
+	n := min(len(p.srAddrs), len(p.srKeys))
+	keys := make([]*ecdsa.PrivateKey, 0, n)
+	addrs := make([]tcommon.Address, 0, n)
+	for i := 0; i < n; i++ {
+		addr := p.srAddrs[i]
 		if _, ok := inSet[addr]; ok {
 			keys = append(keys, p.srKeys[i])
 			addrs = append(addrs, addr)
@@ -439,10 +441,14 @@ func (p *PbftProducer) emitPrepareForSlot(parent *corepb.PBFTMessage_Raw, no str
 //
 // Java parallel: PbftMessageHandle.onPrepare's loop at line 173.
 func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
-	p.emitCommitForSlot(parent, "", 0)
+	var dataHash [32]byte
+	if parent != nil {
+		dataHash = sha256.Sum256(parent.GetData())
+	}
+	p.emitCommitForSlot(parent, "", 0, dataHash)
 }
 
-func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64) {
+func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64, dataHash [32]byte) {
 	if p == nil || parent == nil {
 		return
 	}
@@ -454,7 +460,7 @@ func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no stri
 		p.mu.RLock()
 		h := p.handler
 		p.mu.RUnlock()
-		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, [32]byte{}, false) {
+		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, true) {
 			return
 		}
 		payload, err := p.BuildCommitMsgWith(parent, k)
@@ -462,7 +468,7 @@ func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no stri
 			pbftLog.Warn("PBFT COMMIT build failed", "err", err)
 			continue
 		}
-		p.dispatchForSlot(payload, no, slotGen, [32]byte{}, false)
+		p.dispatchForSlot(payload, no, slotGen, dataHash, true)
 	}
 }
 

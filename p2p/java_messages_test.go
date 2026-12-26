@@ -84,7 +84,7 @@ func TestUDPFindNodeReturnsNeighbors(t *testing.T) {
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf := make([]byte, 2048)
+	buf := make([]byte, 4096)
 	if _, _, err := conn.ReadFromUDP(buf); err != nil {
 		t.Fatalf("read pong: %v", err)
 	}
@@ -125,6 +125,17 @@ func TestUDPFindNodeReturnsNeighbors(t *testing.T) {
 // dialAndHandshake dials the java-tron node, completes the libp2p HANDSHAKE_HELLO
 // exchange, and returns the live conn. Caller closes.
 func dialAndHandshake(t *testing.T) net.Conn {
+	t.Helper()
+	conn, _ := dialAndHandshakeWithEndpoint(t)
+	return conn
+}
+
+// dialAndHandshakeWithEndpoint dials the java-tron node, completes the libp2p
+// HANDSHAKE_HELLO exchange, and returns both the live conn and a defensive copy
+// of the local Endpoint advertised in transport Hello so application-layer
+// Hello messages reuse the exact same 64-byte NodeId (required by java-tron
+// v4.8.3 HandshakeService).
+func dialAndHandshakeWithEndpoint(t *testing.T) (net.Conn, *corepb.Endpoint) {
 	t.Helper()
 	addr, networkID := getJavaTronAddr(t)
 
@@ -168,7 +179,7 @@ func dialAndHandshake(t *testing.T) net.Conn {
 		t.Fatalf("peer rejected us with code=%d", peerHello.Code)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return conn
+	return conn, proto.Clone(localEP).(*corepb.Endpoint)
 }
 
 // ── One-shot comprehensive message test ───────────────────────────────────────
@@ -179,16 +190,17 @@ func dialAndHandshake(t *testing.T) net.Conn {
 // unconditionally calls banNode with DEFAULT_BAN_TIME).
 //
 // Assertions:
-//   1. Libp2p HANDSHAKE_HELLO — exchange completed by dialAndHandshake above
-//   2. App-layer P2P_HELLO (0x20) received from peer within 3s of handshake
-//   3. Libp2p KEEP_ALIVE_PING — peer responds with PONG to our inbound PING
-//   4. App-layer SYNC_BLOCK_CHAIN (0x08) and BLOCK_INVENTORY (0x12) observed
-//      (java-tron immediately starts sync after handshake)
-//   5. Libp2p DISCONNECT — we send one, peer closes TCP
+//  1. Libp2p HANDSHAKE_HELLO — exchange completed by dialAndHandshake above
+//  2. App-layer P2P_HELLO (0x20) received from peer within 3s of handshake
+//  3. Libp2p KEEP_ALIVE_PING — peer responds with PONG to our inbound PING
+//  4. App-layer SYNC_BLOCK_CHAIN (0x08) and BLOCK_INVENTORY (0x12) observed
+//     (java-tron immediately starts sync after handshake)
+//  5. Libp2p DISCONNECT — we send one, peer closes TCP
 //
 // Run:
-//   JAVA_TRON_ADDR=127.0.0.1:18888 JAVA_TRON_NETWORK=0 \
-//     go test -tags=integration ./p2p/ -run TestP2PMessageCompleteness -v
+//
+//	JAVA_TRON_ADDR=127.0.0.1:18888 JAVA_TRON_NETWORK=0 \
+//	  go test -tags=integration ./p2p/ -run TestP2PMessageCompleteness -v
 func TestP2PMessageCompleteness(t *testing.T) {
 	conn := dialAndHandshake(t)
 	defer conn.Close()
@@ -317,6 +329,8 @@ func codeName(c byte) string {
 		return "libp2p.KEEP_ALIVE_PONG"
 	case javaTronTRX:
 		return "app.TRX"
+	case MsgTrxs:
+		return "app.TRXS"
 	case javaTronBlock:
 		return "app.BLOCK"
 	case javaTronInventory:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"strings"
@@ -44,6 +45,7 @@ const (
 
 type pbftCompletedSlot struct {
 	dataHash [32]byte
+	epoch    int64
 	at       time.Time
 }
 
@@ -79,9 +81,8 @@ func newPbftMsgLRU(maxSize int) *pbftMsgLRU {
 }
 
 func (c *pbftMsgLRU) put(m pbftCachedMsg) {
-	if elem, ok := c.bySMKey[m.smKey]; ok {
-		elem.Value = m
-		c.order.MoveToBack(elem)
+	if _, ok := c.bySMKey[m.smKey]; ok {
+		// Retain first-seen variant per smKey, matching java-tron PbftMsgCache.
 		return
 	}
 	for c.order.Len() >= c.maxSize {
@@ -184,6 +185,7 @@ type PbftHandler struct {
 
 	// State machine (protected by smMu):
 	preVotes           map[string][]byte            // key = no (viewN_dataType) → data hash/payload
+	preEpochs          map[string]int64             // key = no (viewN_dataType) → active proposal epoch
 	pareVoteMap        map[string]struct{}          // key = smKey (viewN_dataType_srAddrHex)
 	commitVoteMap      map[string]struct{}          // key = smKey
 	agreePare          map[string]int               // key = dataKey
@@ -391,6 +393,7 @@ func NewPbftHandler(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.
 		dedupSlotVariants: make(map[string]int),
 		rawDedup:          make(map[[32]byte]time.Time),
 		preVotes:          make(map[string][]byte),
+		preEpochs:         make(map[string]int64),
 		pareVoteMap:       make(map[string]struct{}),
 		commitVoteMap:     make(map[string]struct{}),
 		agreePare:         make(map[string]int),
@@ -401,10 +404,10 @@ func NewPbftHandler(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p.
 		timeOuts:          make(map[string]time.Time),
 		srlRetried:        make(map[string]bool),
 		doneMsg:           make(map[string]struct{}),
-		slotGen:         make(map[string]uint64),
-		persistingSlots: make(map[string]uint64),
-		completedSlots:  make(map[string]pbftCompletedSlot),
-		quit:            make(chan struct{}),
+		slotGen:           make(map[string]uint64),
+		persistingSlots:   make(map[string]uint64),
+		completedSlots:    make(map[string]pbftCompletedSlot),
+		quit:              make(chan struct{}),
 	}
 	h.agreeCount.Store(pbftAgreeCount)
 	return h
@@ -503,7 +506,7 @@ func (h *PbftHandler) gcDedup() {
 	h.mu.Lock()
 	for k, expiry := range h.dedup {
 		if now.After(expiry) {
-			delete(h.dedup, k)
+			h.deleteDedupEntryLocked(k)
 		}
 	}
 	if len(h.dedup) == 0 {
@@ -570,13 +573,34 @@ func (h *PbftHandler) gcSMTimeout() {
 	}
 }
 
+func pbftSlotVariantKeyFromDedupKey(dk string) string {
+	if idx := strings.LastIndexByte(dk, '_'); idx > 0 {
+		return dk[:idx]
+	}
+	return ""
+}
+
+func (h *PbftHandler) deleteDedupEntryLocked(dk string) {
+	if _, existed := h.dedup[dk]; !existed {
+		return
+	}
+	delete(h.dedup, dk)
+	if vk := pbftSlotVariantKeyFromDedupKey(dk); vk != "" {
+		if cnt := h.dedupSlotVariants[vk]; cnt <= 1 {
+			delete(h.dedupSlotVariants, vk)
+		} else {
+			h.dedupSlotVariants[vk] = cnt - 1
+		}
+	}
+}
+
 func (h *PbftHandler) evictDedupLocked(now time.Time) {
 	if len(h.dedup) < pbftDedupMaxSize {
 		return
 	}
 	for k, expiry := range h.dedup {
 		if now.After(expiry) {
-			delete(h.dedup, k)
+			h.deleteDedupEntryLocked(k)
 		}
 	}
 	if len(h.dedup) < pbftDedupMaxSize {
@@ -591,7 +615,7 @@ func (h *PbftHandler) evictDedupLocked(now time.Time) {
 		}
 	}
 	if oldestKey != "" {
-		delete(h.dedup, oldestKey)
+		h.deleteDedupEntryLocked(oldestKey)
 	}
 }
 
@@ -744,7 +768,21 @@ func (h *PbftHandler) isSRMemberForEpoch(addr tcommon.Address, epoch int64) bool
 // pbftDedupKey includes msgType and a payload data digest: one (SR, slot, msgType, data)
 // is only processed once while switchFork replacement votes remain distinct.
 func pbftDedupKey(viewN int64, dt corepb.PBFTMessage_DataType, srAddr tcommon.Address, msgType corepb.PBFTMessage_MsgType, data []byte) string {
-	d := sha256.Sum256(data)
+	return pbftDedupKeyWithEpoch(viewN, 0, dt, srAddr, msgType, data)
+}
+
+func pbftDedupKeyWithEpoch(viewN, epoch int64, dt corepb.PBFTMessage_DataType, srAddr tcommon.Address, msgType corepb.PBFTMessage_MsgType, data []byte) string {
+	var d [32]byte
+	if epoch == 0 {
+		d = sha256.Sum256(data)
+	} else {
+		var eb [8]byte
+		binary.BigEndian.PutUint64(eb[:], uint64(epoch))
+		dig := sha256.New()
+		_, _ = dig.Write(eb[:])
+		_, _ = dig.Write(data)
+		copy(d[:], dig.Sum(nil))
+	}
 	return fmt.Sprintf("%d_%v_%x_%v_%x", viewN, dt, srAddr, msgType, d[:8])
 }
 
@@ -761,6 +799,14 @@ func pbftSlotVariantKey(viewN int64, dt corepb.PBFTMessage_DataType, srAddr tcom
 // aggregate identically to java-tron).
 func pbftDataKey(viewN, _ int64, dt corepb.PBFTMessage_DataType, data []byte) string {
 	return fmt.Sprintf("%d_%v_%x", viewN, dt, data)
+}
+
+func pbftVoteDataKey(viewN, epoch int64, dt corepb.PBFTMessage_DataType, data []byte) string {
+	dk := pbftDataKey(viewN, epoch, dt, data)
+	if epoch == 0 {
+		return dk
+	}
+	return fmt.Sprintf("%s_%d", dk, epoch)
 }
 
 // smKey identifies an (SR, slot) pair across phase maps (no msgType).
@@ -811,7 +857,7 @@ func (h *PbftHandler) handleSelfPbftMsgForSlot(payload []byte, expectedNo string
 	if err != nil {
 		return
 	}
-	dk := pbftDedupKey(raw.GetViewN(), raw.GetDataType(), srAddr, raw.GetMsgType(), raw.GetData())
+	dk := pbftDedupKeyWithEpoch(raw.GetViewN(), raw.GetEpoch(), raw.GetDataType(), srAddr, raw.GetMsgType(), raw.GetData())
 	if hook := h.testBeforeSelfDedup.Load(); hook != nil && *hook != nil {
 		(*hook)(pbftNo(raw.GetViewN(), raw.GetDataType()))
 	}
@@ -834,7 +880,13 @@ func (h *PbftHandler) recordSelfDedupLocked(dk string, now time.Time) {
 	}
 	// Leaf lock order: h.smMu (already held) -> h.mu (leaf).
 	h.mu.Lock()
-	h.evictDedupLocked(now)
+	_, existed := h.dedup[dk]
+	if !existed {
+		h.evictDedupLocked(now)
+		if vk := pbftSlotVariantKeyFromDedupKey(dk); vk != "" {
+			h.dedupSlotVariants[vk]++
+		}
+	}
 	h.dedup[dk] = now.Add(pbftDedupTTL)
 	h.mu.Unlock()
 }
@@ -896,7 +948,7 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 
 	viewN := raw.GetViewN()
 	if dt == corepb.PBFTMessage_BLOCK {
-		if viewN < 0 || len(raw.GetData()) != tcommon.HashLength {
+		if viewN < 0 || raw.GetEpoch() < 0 || len(raw.GetData()) != tcommon.HashLength {
 			h.recordRawDedup(payloadHash, now)
 			return
 		}
@@ -972,7 +1024,7 @@ func (h *PbftHandler) HandlePbftMsg(peer *p2p.Peer, payload []byte) {
 
 	// Global dedup check (includes msgType and payload data digest, with per-SR
 	// per-slot variant cap to block equivocation relay flooding).
-	dk := pbftDedupKey(viewN, dt, srAddr, msgType, raw.GetData())
+	dk := pbftDedupKeyWithEpoch(viewN, raw.GetEpoch(), dt, srAddr, msgType, raw.GetData())
 	vk := pbftSlotVariantKey(viewN, dt, srAddr, msgType)
 	now = time.Now()
 	h.mu.Lock()
@@ -1019,7 +1071,23 @@ func (h *PbftHandler) openSlotGenNoLock(no string) uint64 {
 	return h.nextSlotGen
 }
 
-func (h *PbftHandler) isSlotCompletedNoLock(no string, data []byte, now time.Time) bool {
+func pbftEpochMatchesProposal(dt corepb.PBFTMessage_DataType, preEpoch int64, hasEpoch bool, msgEpoch int64) bool {
+	if !hasEpoch {
+		return true
+	}
+	if dt == corepb.PBFTMessage_SRL {
+		return preEpoch == msgEpoch
+	}
+	// For BLOCK messages, epoch == 0 is the proto3 omitted/default form (counted
+	// in its own epoch=0 pbftVoteDataKey bucket); any explicit non-zero epoch
+	// must match the active local PREPREPARE proposal epoch.
+	if preEpoch > 0 && msgEpoch > 0 {
+		return preEpoch == msgEpoch
+	}
+	return true
+}
+
+func (h *PbftHandler) isSlotCompletedNoLock(no string, dt corepb.PBFTMessage_DataType, data []byte, epoch int64, now time.Time) bool {
 	done, ok := h.completedSlots[no]
 	if !ok {
 		return false
@@ -1028,10 +1096,10 @@ func (h *PbftHandler) isSlotCompletedNoLock(no string, data []byte, now time.Tim
 		delete(h.completedSlots, no)
 		return false
 	}
-	return done.dataHash == sha256.Sum256(data)
+	return done.dataHash == sha256.Sum256(data) && pbftEpochMatchesProposal(dt, done.epoch, true, epoch)
 }
 
-func (h *PbftHandler) markCompletedNoLock(no string, data []byte, now time.Time) {
+func (h *PbftHandler) markCompletedNoLock(no string, data []byte, epoch int64, now time.Time) {
 	if h.completedSlots == nil {
 		h.completedSlots = make(map[string]pbftCompletedSlot)
 	}
@@ -1059,6 +1127,7 @@ func (h *PbftHandler) markCompletedNoLock(no string, data []byte, now time.Time)
 	}
 	h.completedSlots[no] = pbftCompletedSlot{
 		dataHash: sha256.Sum256(data),
+		epoch:    epoch,
 		at:       now,
 	}
 }
@@ -1101,23 +1170,28 @@ func (h *PbftHandler) onPrePrepareWithDedup(raw *corepb.PBFTMessage_Raw, rawByte
 
 	now := time.Now()
 	if prevData, ok := h.preVotes[no]; ok {
-		if bytes.Equal(prevData, raw.GetData()) {
+		prevEpoch, hasEpoch := h.preEpochs[no]
+		if bytes.Equal(prevData, raw.GetData()) && (!hasEpoch || prevEpoch == raw.GetEpoch()) {
 			h.smMu.Unlock()
 			stripe.Unlock()
-			return // already seen PREPREPARE with same data for this slot
+			return // already seen PREPREPARE with same (data, epoch) for this slot
 		}
 		// Fork switch on the same slot: reset state before recording the new branch.
 		delete(h.completedSlots, no)
 		h.removeNoLock(no)
 	} else if done, completed := h.completedSlots[no]; completed {
-		if now.Sub(done.at) <= pbftSMTimeout && done.dataHash == dataHash {
+		if now.Sub(done.at) <= pbftSMTimeout && done.dataHash == dataHash && done.epoch == raw.GetEpoch() {
 			h.smMu.Unlock()
 			stripe.Unlock()
 			return
 		}
 		delete(h.completedSlots, no)
 	}
+	if h.preEpochs == nil {
+		h.preEpochs = make(map[string]int64)
+	}
 	h.preVotes[no] = append([]byte(nil), raw.GetData()...)
+	h.preEpochs[no] = raw.GetEpoch()
 	h.timeOuts[no] = now
 	h.recordSelfDedupLocked(selfDedupKey, now)
 	gen := h.openSlotGenNoLock(no)
@@ -1156,7 +1230,7 @@ func (h *PbftHandler) onPrepareForSlotWithDedup(raw *corepb.PBFTMessage_Raw, raw
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
 	sk := smKey(viewN, dt, srAddr)
-	dk := pbftDataKey(viewN, epoch, dt, raw.GetData())
+	dk := pbftVoteDataKey(viewN, epoch, dt, raw.GetData())
 
 	h.smMu.Lock()
 
@@ -1175,16 +1249,26 @@ func (h *PbftHandler) onPrepareForSlotWithDedup(raw *corepb.PBFTMessage_Raw, raw
 	}
 
 	now := time.Now()
-	if _, ok := h.preVotes[no]; !ok {
+	preData, ok := h.preVotes[no]
+	if !ok {
 		// Drop late post-quorum PREPAREs for an already committed proposal in O(1)
 		// without polluting pareMsgCache.
-		if h.isSlotCompletedNoLock(no, raw.GetData(), now) {
+		if h.isSlotCompletedNoLock(no, dt, raw.GetData(), epoch, now) {
 			h.smMu.Unlock()
 			return
 		}
 		// PREPREPARE hasn't arrived yet; cache this PREPARE (smKey LRU: max 1 per SR per slot).
 		h.pareMsgCache.put(pbftCachedMsg{no: no, smKey: sk, raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
 		h.recordSelfDedupLocked(selfDedupKey, now)
+		h.smMu.Unlock()
+		return
+	}
+	if !bytes.Equal(preData, raw.GetData()) {
+		h.smMu.Unlock()
+		return
+	}
+	preEpoch, hasEpoch := h.preEpochs[no]
+	if !pbftEpochMatchesProposal(dt, preEpoch, hasEpoch, epoch) {
 		h.smMu.Unlock()
 		return
 	}
@@ -1196,6 +1280,7 @@ func (h *PbftHandler) onPrepareForSlotWithDedup(raw *corepb.PBFTMessage_Raw, raw
 	h.recordSlotSMKeyLocked(no, sk)
 	h.recordSelfDedupLocked(selfDedupKey, now)
 	gen := h.slotGen[no]
+	proposalHash := sha256.Sum256(preData)
 	replayedCommits := h.checkCommitMsgCacheNoLock(sk)
 
 	// Track whether this PREPARE pushed us over the agreement threshold,
@@ -1225,9 +1310,16 @@ func (h *PbftHandler) onPrepareForSlotWithDedup(raw *corepb.PBFTMessage_Raw, raw
 	}
 
 	// SR-side: on quorum-of-PREPARE, emit COMMIT for every local SR. Mirrors
-	// java-tron PbftMessageHandle.onPrepare's loop at line 173.
+	// java-tron PbftMessageHandle.onPrepare's loop at line 173, always signing
+	// our local PREPREPARE's authoritative proposal epoch when present.
 	if emitCommit && h.producer != nil {
-		h.producer.emitCommitForSlot(raw, no, gen)
+		commitParent := raw
+		if hasEpoch && preEpoch > 0 && raw.GetEpoch() != preEpoch {
+			cloned := proto.Clone(raw).(*corepb.PBFTMessage_Raw)
+			cloned.Epoch = preEpoch
+			commitParent = cloned
+		}
+		h.producer.emitCommitForSlot(commitParent, no, gen, proposalHash)
 	}
 }
 
@@ -1245,7 +1337,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
 	sk := smKey(viewN, dt, srAddr)
-	dk := pbftDataKey(viewN, epoch, dt, raw.GetData())
+	dk := pbftVoteDataKey(viewN, epoch, dt, raw.GetData())
 
 	h.smMu.Lock()
 
@@ -1258,13 +1350,21 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 	if _, ok := h.pareVoteMap[sk]; !ok {
 		// Drop late 20th..27th SR COMMITs for an already committed proposal in O(1)
 		// without polluting commitMsgCache.
-		if h.isSlotCompletedNoLock(no, raw.GetData(), now) {
+		if h.isSlotCompletedNoLock(no, dt, raw.GetData(), epoch, now) {
 			h.smMu.Unlock()
 			return
 		}
 		// PREPARE from this SR hasn't arrived yet; cache this COMMIT (smKey LRU: max 1 per SR per slot).
 		h.commitMsgCache.put(pbftCachedMsg{no: no, smKey: sk, raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
 		h.recordSelfDedupLocked(selfDedupKey, now)
+		h.smMu.Unlock()
+		return
+	}
+	if preData, hasPre := h.preVotes[no]; !hasPre || !bytes.Equal(preData, raw.GetData()) {
+		h.smMu.Unlock()
+		return
+	}
+	if preEpoch, hasEpoch := h.preEpochs[no]; !pbftEpochMatchesProposal(dt, preEpoch, hasEpoch, epoch) {
 		h.smMu.Unlock()
 		return
 	}
@@ -1330,6 +1430,18 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 			stripe.Unlock()
 			return
 		}
+		preEpoch, hasPreEpoch := h.preEpochs[no]
+		if preData, hasPre := h.preVotes[no]; !hasPre || !bytes.Equal(preData, raw.GetData()) || !pbftEpochMatchesProposal(dt, preEpoch, hasPreEpoch, epoch) {
+			if h.persistingSlots[no] == curGen {
+				delete(h.persistingSlots, no)
+			}
+			if h.persistRetryNeeded[no] == curGen {
+				delete(h.persistRetryNeeded, no)
+			}
+			h.smMu.Unlock()
+			stripe.Unlock()
+			return
+		}
 		if h.sync != nil && (h.sync.IsSyncing() || h.sync.IsPaused()) {
 			// Match java-tron PbftMessageHandle.java:210-216,265-284: discard
 			// active voting state for this slot when rejecting persistence during
@@ -1373,7 +1485,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 		}
 		switch outcome {
 		case pbftPersistSuccess:
-			h.markCompletedNoLock(no, raw.GetData(), time.Now())
+			h.markCompletedNoLock(no, raw.GetData(), epoch, time.Now())
 			h.removeNoLock(no)
 		case pbftPersistObsolete:
 			h.removeNoLock(no)
@@ -1412,6 +1524,7 @@ func (h *PbftHandler) recordSlotDataKeyLocked(no, dk string) {
 // removeNoLock cleans all state for the given slot in O(k) time (caller holds smMu).
 func (h *PbftHandler) removeNoLock(no string) {
 	delete(h.preVotes, no)
+	delete(h.preEpochs, no)
 	delete(h.timeOuts, no)
 	delete(h.doneMsg, no)
 	delete(h.slotGen, no)

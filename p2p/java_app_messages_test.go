@@ -6,6 +6,7 @@ package p2p
 import (
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -17,19 +18,20 @@ import (
 // TestAppLayerMessageFlow exercises the java-tron application-layer protocol
 // on top of a single live connection. It:
 //
-//   1. Completes libp2p handshake (via dialAndHandshake)
-//   2. Reads peer's app-layer P2P_HELLO (0x20) and proto-decodes it
-//   3. Responds with a matching HelloMessage (echoing peer's genesis) so peer
-//      keeps the connection alive
-//   4. Reads further frames for ~10 seconds, proto-decoding each by type
-//   5. Verifies SYNC_BLOCK_CHAIN / BLOCK_INVENTORY / BLOCK / TRX / INVENTORY
-//      payloads parse as their expected proto types (where observed)
-//   6. Sends an app-layer P2P_PING (0x22) and expects a P2P_PONG (0x23)
-//   7. Sends a FETCH_INV_DATA for peer's head block and checks response
+//  1. Completes libp2p handshake (via dialAndHandshakeWithEndpoint)
+//  2. Reads peer's app-layer P2P_HELLO (0x20) and proto-decodes it
+//  3. Responds with a matching HelloMessage (echoing peer's genesis) so peer
+//     keeps the connection alive
+//  4. Reads further frames for ~10 seconds, proto-decoding each by type
+//  5. Verifies SYNC_BLOCK_CHAIN / BLOCK_INVENTORY / BLOCK / TRXS / INVENTORY
+//     payloads parse as their expected proto types (where observed)
+//  6. Sends a libp2p KEEP_ALIVE_PING (0xFF) and expects KEEP_ALIVE_PONG (0xFE)
+//     (java-tron TronMessageFactory rejects legacy app-layer 0x22 with NO_SUCH_MESSAGE)
+//  7. Sends a FETCH_INV_DATA for peer's advertised block and checks response
 //
 // Requires:  JAVA_TRON_ADDR=127.0.0.1:18888 JAVA_TRON_NETWORK=0
 func TestAppLayerMessageFlow(t *testing.T) {
-	conn := dialAndHandshake(t)
+	conn, localEP := dialAndHandshakeWithEndpoint(t)
 	defer conn.Close()
 
 	// ── Step 1: read app-layer P2P_HELLO from peer ────────────────────────
@@ -47,7 +49,7 @@ func TestAppLayerMessageFlow(t *testing.T) {
 
 	// ── Step 2: reply with matching app-layer Hello, claiming we're behind so
 	// peer initiates sync and sends us SYNC_BLOCK_CHAIN / BLOCK_INVENTORY ────
-	ourHello := buildReplyHello(peerHello, /*claimBehind=*/ true)
+	ourHello := buildReplyHello(localEP, peerHello /*claimBehind=*/, true)
 	ourHelloBytes, err := proto.Marshal(ourHello)
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +77,13 @@ func TestAppLayerMessageFlow(t *testing.T) {
 
 	// ── Step 3: drain and categorize messages for ~10 s ───────────────────
 	stats := newFlowStats()
-	deadline := time.Now().Add(10 * time.Second)
+	flowDuration := 10 * time.Second
+	if rawDur := os.Getenv("JAVA_TRON_FLOW_DURATION"); rawDur != "" {
+		if d, err := time.ParseDuration(rawDur); err == nil && d > 0 {
+			flowDuration = d
+		}
+	}
+	deadline := time.Now().Add(flowDuration)
 	sentPing := false
 	sawPong := false
 	var pingPayload []byte
@@ -85,22 +93,22 @@ func TestAppLayerMessageFlow(t *testing.T) {
 		body, err := ReadFrameBody(conn)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				// opportunistic ping while idle
+				// Opportunistic libp2p keepalive ping while idle (java-tron
+				// TronMessageFactory does not implement 0x22 P2P_PING and
+				// disconnects with NO_SUCH_MESSAGE if 0x22 is sent).
 				if !sentPing {
 					pingPayload = encodeKeepAlive()
-					if sendErr := sendWrapped(conn, MsgPing, pingPayload); sendErr == nil {
+					if sendErr := sendWrapped(conn, MsgLibp2pKeepAlivePing, pingPayload); sendErr == nil {
 						sentPing = true
 					}
 				}
 				continue
 			}
-			t.Logf("stream ended: %v", err)
-			break
+			t.Fatalf("unexpected stream close during app-layer flow: %v", err)
 		}
 		code, payload, err := UnwrapPostHandshake(body)
 		if err != nil {
-			t.Logf("unwrap failed: %v", err)
-			continue
+			t.Fatalf("unwrap post-handshake frame failed: %v", err)
 		}
 		stats.record(code, payload)
 
@@ -108,18 +116,36 @@ func TestAppLayerMessageFlow(t *testing.T) {
 		switch code {
 		case MsgLibp2pKeepAlivePing:
 			_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, payload)
+		case MsgLibp2pKeepAlivePong:
+			if sentPing {
+				sawPong = true
+			}
 		case MsgPing:
 			_ = sendWrapped(conn, MsgPong, payload)
 		case MsgPong:
 			if sentPing {
 				sawPong = true
 			}
+		case MsgDisconnect:
+			var dm corepb.DisconnectMessage
+			if err := proto.Unmarshal(payload, &dm); err != nil {
+				t.Fatalf("peer sent malformed app Disconnect: %v", err)
+			}
+			t.Fatalf("peer rejected session with app Disconnect: reason=%s", dm.Reason)
+		case MsgLibp2pDisconnect:
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				t.Fatalf("peer sent malformed libp2p Disconnect: %v", err)
+			}
+			t.Fatalf("peer closed session with libp2p Disconnect: reason=%s", dm.GetReason())
 		case MsgSyncBlockChain, MsgChainInventory:
 			validateChainInventory(t, code, payload, stats)
 		case MsgInventory:
 			validateInventory(t, payload, stats)
 		case MsgBlock:
 			validateBlock(t, payload, stats)
+		case MsgTrxs:
+			validateTransactions(t, payload, stats)
 		case MsgTx:
 			validateTransaction(t, payload, stats)
 		}
@@ -177,14 +203,14 @@ func TestAppLayerMessageFlow(t *testing.T) {
 	// - Either SYNC_BLOCK_CHAIN/CHAIN_INVENTORY exchanged, OR
 	// - INVENTORY received (peer advertising new blocks/txs)
 	appSeen := stats.count[MsgSyncBlockChain] + stats.count[MsgChainInventory] +
-		stats.count[MsgInventory] + stats.count[MsgBlock] + stats.count[MsgTx] +
-		stats.count[0x12] // BLOCK_INVENTORY
+		stats.count[MsgInventory] + stats.count[MsgBlock] + stats.count[MsgTrxs] +
+		stats.count[MsgTx] + stats.count[0x12] // BLOCK_INVENTORY
 	if appSeen == 0 {
 		t.Errorf("no application-layer messages observed beyond HELLO")
 	}
 
 	if sentPing && !sawPong {
-		t.Logf("note: app-layer P2P_PING not answered with PONG (saw other traffic though)")
+		t.Errorf("libp2p KEEP_ALIVE_PING was not answered with KEEP_ALIVE_PONG")
 	}
 }
 
@@ -211,19 +237,39 @@ func readAppHello(conn net.Conn) (*corepb.HelloMessage, error) {
 			}
 			return &msg, nil
 		}
+		if code == MsgDisconnect {
+			var dm corepb.DisconnectMessage
+			if err := proto.Unmarshal(payload, &dm); err != nil {
+				return nil, fmt.Errorf("peer sent malformed app Disconnect before HELLO: %w", err)
+			}
+			return nil, fmt.Errorf("peer disconnected before app HELLO: reason=%s", dm.Reason)
+		}
+		if code == MsgLibp2pDisconnect {
+			dm, err := ParseDisconnect(payload)
+			if err != nil {
+				return nil, fmt.Errorf("peer sent malformed libp2p Disconnect before HELLO: %w", err)
+			}
+			return nil, fmt.Errorf("peer sent libp2p Disconnect before app HELLO: reason=%s", dm.GetReason())
+		}
 		// otherwise keep draining (keepalives, sync frames, etc.)
 	}
 	return nil, fmt.Errorf("no app-layer HELLO within 5s")
 }
 
-// buildReplyHello constructs a HelloMessage matching the peer's genesis.
-// If claimBehind is true, we advertise that our head is at genesis — causing
-// peer to initiate a block-sync flow (SYNC_BLOCK_CHAIN / BLOCK_INVENTORY).
-func buildReplyHello(peerHello *corepb.HelloMessage, claimBehind bool) *corepb.HelloMessage {
-	from := &corepb.Endpoint{
-		Address: []byte("127.0.0.1"),
-		Port:    18889,
-		NodeId:  discover.GenerateNodeID(),
+// buildReplyHello constructs a HelloMessage matching the peer's genesis and
+// reusing our transport handshake Endpoint so java-tron v4.8.3 does not reject
+// the session with UNEXPECTED_IDENTITY. If claimBehind is true, we advertise
+// that our head is at genesis — causing peer to initiate a block-sync flow.
+func buildReplyHello(localEP *corepb.Endpoint, peerHello *corepb.HelloMessage, claimBehind bool) *corepb.HelloMessage {
+	var from *corepb.Endpoint
+	if localEP != nil {
+		from = proto.Clone(localEP).(*corepb.Endpoint)
+	} else {
+		from = &corepb.Endpoint{
+			Address: []byte("127.0.0.1"),
+			Port:    18889,
+			NodeId:  discover.GenerateNodeID(),
+		}
 	}
 	head := peerHello.HeadBlockId
 	solid := peerHello.SolidBlockId
@@ -288,6 +334,15 @@ func validateBlock(t *testing.T, payload []byte, s *flowStats) {
 	}
 	s.decoded[MsgBlock] = fmt.Sprintf("num=%d txs=%d",
 		blk.BlockHeader.GetRawData().GetNumber(), len(blk.Transactions))
+}
+
+func validateTransactions(t *testing.T, payload []byte, s *flowStats) {
+	var txs corepb.Transactions
+	if err := proto.Unmarshal(payload, &txs); err != nil {
+		t.Errorf("TRXS: proto decode failed: %v", err)
+		return
+	}
+	s.decoded[MsgTrxs] = fmt.Sprintf("txs=%d", len(txs.GetTransactions()))
 }
 
 func validateTransaction(t *testing.T, payload []byte, s *flowStats) {

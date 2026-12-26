@@ -30,11 +30,11 @@ const (
 )
 
 type commitCacheEntry struct {
-	result       *corepb.PBFTCommitResult
-	raw          *corepb.PBFTMessage_Raw
-	added        time.Time
-	verified     bool
-	futureEpoch  bool // epoch > local next_maintenance_time at ingress; deferred to ProcessOnBlock
+	result      *corepb.PBFTCommitResult
+	raw         *corepb.PBFTMessage_Raw
+	added       time.Time
+	verified    bool
+	futureEpoch bool // epoch > local next_maintenance_time at ingress; deferred to ProcessOnBlock
 }
 
 // PbftDataSyncHandler processes PBFT_COMMIT_MSG (0x14) messages: cache pre-
@@ -259,7 +259,7 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 	var key int64
 	switch dt {
 	case corepb.PBFTMessage_BLOCK:
-		if viewN < 0 || len(raw.GetData()) != tcommon.HashLength {
+		if viewN < 0 || raw.GetEpoch() < 0 || len(raw.GetData()) != tcommon.HashLength {
 			h.recordRawDedup(payloadHash, now)
 			return
 		}
@@ -291,12 +291,16 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 	if h.chain != nil {
 		currentEpoch = h.chain.BufferedDPInt64("next_maintenance_time")
 	}
-	isSyncFutureEpoch := currentEpoch > 0 && raw.GetEpoch() > currentEpoch && h.isSyncing()
+	isFutureEpoch := currentEpoch > 0 && raw.GetEpoch() > currentEpoch
+	isSyncFutureEpoch := isFutureEpoch && h.isSyncing()
 	verified := false
 	if !isSyncFutureEpoch {
 		verified = h.validPbftSign(result.GetData(), sigs, pbftWitnessSignersForEpoch(h.chain, h.db, raw.GetEpoch()))
 	}
 	h.recordRawDedup(payloadHash, now)
+	if currentEpoch > 0 && !isFutureEpoch && !verified {
+		return
+	}
 
 	h.mu.Lock()
 	targetMap := h.blockCache
@@ -310,7 +314,7 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
 		existing = nil
 		exists = false
 	}
-	if exists && existing.verified && !verified {
+	if exists && !verified {
 		h.mu.Unlock()
 		return
 	}
@@ -415,7 +419,11 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 		if bytes.Equal(blockEntry.raw.GetData(), id.Hash[:]) {
 			witnesses := pbftWitnessSignersForEpoch(h.chain, h.db, blockEntry.raw.GetEpoch())
 			sigs := blockEntry.result.GetSignature()
-			if h.validPbftSign(blockEntry.result.GetData(), sigs, witnesses) {
+			sigValid := h.validPbftSign(blockEntry.result.GetData(), sigs, witnesses)
+			if !sigValid && h.chain != nil {
+				sigValid = h.validPbftSign(blockEntry.result.GetData(), sigs, h.chain.ActiveWitnesses())
+			}
+			if sigValid {
 				existing := rawdb.ReadBlockSignData(h.db, blockNum)
 				if !pbftBlockSignDataMatches(existing, blockNum, id.Hash) {
 					// Match java-tron PbftDataSyncHandler.processPBFTCommitMessage
@@ -441,7 +449,11 @@ func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
 		srlEntry.raw.GetEpoch() == srlEpoch {
 		witnesses := pbftWitnessSignersForEpoch(h.chain, h.db, srlEpoch)
 		sigs := srlEntry.result.GetSignature()
-		if h.validPbftSign(srlEntry.result.GetData(), sigs, witnesses) {
+		sigValid := h.validPbftSign(srlEntry.result.GetData(), sigs, witnesses)
+		if !sigValid && h.chain != nil {
+			sigValid = h.validPbftSign(srlEntry.result.GetData(), sigs, h.chain.ActiveWitnesses())
+		}
+		if sigValid {
 			if rawdb.ReadSrSignData(h.db, srlEpoch) == nil {
 				if err := rawdb.WriteSrSignData(h.db, srlEpoch, srlEntry.result); err != nil {
 					pbftLog.Warn("PBFT sync commit persist failed", "type", "SRL", "epoch", srlEpoch, "err", err)

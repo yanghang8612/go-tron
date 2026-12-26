@@ -136,8 +136,27 @@ func decodeChainInventoryLimit(payload []byte, maxIDs int) ([]decodedChainInvent
 }
 
 func decodeChainInventoryGenerated(payload []byte, maxIDs int) ([]decodedChainInventoryID, int64, bool) {
+	// Zero-allocation wire pre-scan caps group nesting depth and repeated
+	// field-1 (Ids) entries before proto.Unmarshal materializes heap structs.
+	// A pure byte-length threshold is insufficient because 2-byte empty
+	// submessage entries (0x0a 0x00) plus a single StartGroup tag can pack
+	// >125,000 entries inside 250 KiB.
+	idCount := 0
+	for rest := payload; len(rest) > 0; {
+		num, wt, fieldLen, err := precheckWireField(rest, 1)
+		if err != nil {
+			return nil, 0, false
+		}
+		if maxIDs > 0 && num == 1 && wt == protowire.BytesType {
+			idCount++
+			if idCount > maxIDs {
+				return nil, 0, false
+			}
+		}
+		rest = rest[fieldLen:]
+	}
 	var inventory corepb.ChainInventory
-	if err := proto.Unmarshal(payload, &inventory); err != nil {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true, RecursionLimit: 100}).Unmarshal(payload, &inventory); err != nil {
 		return nil, 0, false
 	}
 	if maxIDs > 0 && len(inventory.Ids) > maxIDs {

@@ -400,6 +400,15 @@ func (b *TronBackend) SolidifiedBlockNumStrict() (uint64, error) {
 	return uint64(n), nil
 }
 
+// ReorgEpoch returns the chain's monotonic fork-switch / offline-rewind counter
+// so multi-step unpinned RPC reads can detect A->B->A reorgs without tearing.
+func (b *TronBackend) ReorgEpoch() uint64 {
+	if b == nil || b.chain == nil {
+		return 0
+	}
+	return b.chain.reorgEpoch.Load()
+}
+
 func (b *TronBackend) LatestPbftBlockNum() (int64, error) {
 	if b == nil || b.chain == nil || b.chain.DB() == nil {
 		return -1, fmt.Errorf("latest pbft block number: nil database")
@@ -1836,12 +1845,13 @@ func resolveTVMForkFlagsStrict(statedb *state.StateDB, dp *state.DynamicProperti
 	reader := &strictForkStatsReader{statedb: statedb}
 	ts := dp.LatestBlockHeaderTimestamp()
 	interval := dp.MaintenanceTimeInterval()
+	nile := stakeGuardVersion == forks.Version4822(true)
 	flags := historicalTVMForkFlags{
 		valid:             true,
-		multiSigCheckV2:   forks.PassVersionFromStore(reader, 27, ts, interval),
-		cpuTimeGuard:      forks.PassVersionFromStore(reader, 35, ts, interval),
-		stakeV2TimeGuard:  forks.PassVersionFromStore(reader, stakeGuardVersion, ts, interval),
-		storageAliasCheck: forks.PassVersionFromStore(reader, stakeGuardVersion+1, ts, interval),
+		multiSigCheckV2:   forks.PassVersionFromStore(reader, 27, ts, interval, nile),
+		cpuTimeGuard:      forks.PassVersionFromStore(reader, 35, ts, interval, nile),
+		stakeV2TimeGuard:  forks.PassVersionFromStore(reader, stakeGuardVersion, ts, interval, nile),
+		storageAliasCheck: forks.PassVersionFromStore(reader, stakeGuardVersion+1, ts, interval, nile),
 	}
 	if reader.firstErr != nil {
 		return historicalTVMForkFlags{}, reader.firstErr
@@ -2611,6 +2621,9 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 		}
 	}
 	cfg.Deadline = deadline
+	if ctx != nil {
+		cfg.CancelCh = ctx.Done()
+	}
 	cfg.IsConstantCall = true
 	// Opt-in opcode trace for sync-stall diagnosis (GTRON_TVM_TRACE=<file>):
 	// install a FileLogger tracer when the env var is set; nil/zero overhead
@@ -2670,12 +2683,15 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 		}
 	}
 
-	evm := vm.NewTVM(statedbCopy, dp, execOwner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, cfg)
+	evm := vm.NewTVM(statedbCopy, dp, execOwner, block.Number(), block.Timestamp(), block.WitnessAddress(), 1, cfg)
 	defer vm.ReleaseTVM(evm)
 	if fileTracer != nil && captureRevertLogs {
 		inlineLogTracer.evm = evm
 	}
 	evm.GenesisHash = b.chain.effectiveGenesisHash()
+	evm.SetBlackholeAddress(statedbCopy.BlackholeAddress())
+	evm.HeadSlot = HeadSlot(dp.LatestBlockHeaderTimestamp(), b.chain.GenesisTimestamp())
+	evm.HasHeadSlot = true
 	evm.SetRootTransactionID(simTxHash)
 	// BLOCKHASH/CHAINID need chain data; route through the ancient-aware
 	// lookup (pinned to the archive session when present) wrapped in a sticky
@@ -2780,9 +2796,12 @@ func (b *TronBackend) executeConstantCallPrepared(ctx context.Context, statedbCo
 			replayCfg.Deadline = deadline
 			var logTracer constantRevertLogTracer
 			replayCfg.Tracer = &logTracer
-			replayEVM := vm.NewTVM(replayState, replayDP, execOwner, block.Number(), block.Timestamp(), tcommon.Address{}, 1, replayCfg)
+			replayEVM := vm.NewTVM(replayState, replayDP, execOwner, block.Number(), block.Timestamp(), block.WitnessAddress(), 1, replayCfg)
 			logTracer.evm = replayEVM
 			replayEVM.GenesisHash = b.chain.effectiveGenesisHash()
+			replayEVM.SetBlackholeAddress(replayState.BlackholeAddress())
+			replayEVM.HeadSlot = HeadSlot(replayDP.LatestBlockHeaderTimestamp(), b.chain.GenesisTimestamp())
+			replayEVM.HasHeadSlot = true
 			replayEVM.SetRootTransactionID(simTxHash)
 			replayVMKV := newStickyErrVMKV(session.vmKV(b.chain))
 			replayEVM.SetDB(replayVMKV)
@@ -3534,8 +3553,11 @@ func (b *TronBackend) traceCallWithTracerContext(ctx context.Context, from, to *
 	}
 	tvmCfg.ShareLegacyStorage = dp.LatestBlockHeaderNumber() < b.chain.Config().EnergyLimitForkBlockNum()
 	tvmCfg.Tracer = tracer
-	if deadline, ok := ctx.Deadline(); ok {
-		tvmCfg.TraceDeadline = deadline
+	if ctx != nil {
+		tvmCfg.CancelCh = ctx.Done()
+		if deadline, ok := ctx.Deadline(); ok {
+			tvmCfg.TraceDeadline = deadline
+		}
 	}
 
 	if cfg != nil && len(cfg.StateOverrides) > 0 {
@@ -3546,7 +3568,7 @@ func (b *TronBackend) traceCallWithTracerContext(ctx context.Context, from, to *
 
 	callBlockNum := block.Number()
 	callBlockTime := block.Timestamp()
-	var callCoinbase tcommon.Address
+	callCoinbase := block.WitnessAddress()
 	if cfg != nil && cfg.BlockOverrides != nil {
 		tvmBlockOv, err := applyTraceBlockOverrides(cfg.BlockOverrides, dp, &callBlockNum, &callBlockTime, &callCoinbase)
 		if err != nil {
@@ -3568,6 +3590,9 @@ func (b *TronBackend) traceCallWithTracerContext(ctx context.Context, from, to *
 	evm := vm.NewTVM(statedbCopy, dp, owner, callBlockNum, callBlockTime, callCoinbase, 1, tvmCfg)
 	defer vm.ReleaseTVM(evm)
 	evm.GenesisHash = b.chain.effectiveGenesisHash()
+	evm.SetBlackholeAddress(statedbCopy.BlackholeAddress())
+	evm.HeadSlot = HeadSlot(dp.LatestBlockHeaderTimestamp(), b.chain.GenesisTimestamp())
+	evm.HasHeadSlot = true
 	traceVMKV := newStickyErrVMKV(tvmDB)
 	evm.SetDB(traceVMKV)
 
@@ -3687,6 +3712,195 @@ func (b *TronBackend) TraceCallMultiContext(ctx context.Context, from, to *tcomm
 		}
 	}
 	return ret, traceRes, prestateDiff, nil
+}
+
+// TraceCallManyContext executes a sequence of trace_callMany simulations
+// sequentially against one shared StateDB + DynamicProperties snapshot at
+// blockNumber so call i+1 observes state mutations committed by calls 0..i.
+func (b *TronBackend) TraceCallManyContext(ctx context.Context, items []jsonrpc.TraceCallManyItem, blockNumber *uint64) ([]jsonrpc.TraceCallManyResult, error) {
+	if len(items) == 0 {
+		return []jsonrpc.TraceCallManyResult{}, nil
+	}
+	ctx, cancel, err := withTraceTimeout(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+
+	firstOwner := tcommon.Address{}
+	if items[0].From != nil {
+		firstOwner = *items[0].From
+	}
+	stakeGuardVersion := forks.Version4822(b.chain.effectiveGenesisHash() == params.NileGenesisHash)
+	var forkFlags historicalTVMForkFlags
+	var tvmDB vmKVStore
+	var traceSession *archiveStateSession
+	var subContracts []tcommon.Address
+	seenTargets := make(map[tcommon.Address]struct{}, len(items))
+	for i := range items {
+		target := items[i].To
+		if i > 0 {
+			if _, seen := seenTargets[target]; !seen {
+				seenTargets[target] = struct{}{}
+				subContracts = append(subContracts, target)
+			}
+		} else {
+			seenTargets[target] = struct{}{}
+		}
+		if blockNumber != nil {
+			for _, sub := range b.contractCallGraph.get(target) {
+				if _, seen := seenTargets[sub]; !seen {
+					seenTargets[sub] = struct{}{}
+					subContracts = append(subContracts, sub)
+				}
+			}
+		}
+	}
+
+	statedbCopy, dp, block, release, err := b.traceStateContextContext(ctx, blockNumber, traceStateOptions{
+		useTVMContext:     true,
+		owner:             firstOwner,
+		contractAddr:      items[0].To,
+		subContracts:      subContracts,
+		stakeGuardVersion: stakeGuardVersion,
+		forkFlagsOut:      &forkFlags,
+		vmKVOut:           &tvmDB,
+		sessionOut:        &traceSession,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	baseCfg := vm.NewTVMConfig(block.Number(), dp)
+	if forkFlags.valid {
+		baseCfg.MultiSigCheckV2 = forkFlags.multiSigCheckV2
+		baseCfg.CpuTimeGuard = forkFlags.cpuTimeGuard
+		baseCfg.StakeV2TimeGuard = forkFlags.stakeV2TimeGuard
+		baseCfg.StorageAliasCheck = forkFlags.storageAliasCheck
+	} else {
+		resolvedFlags, forkErr := resolveTVMForkFlagsStrict(statedbCopy, dp, stakeGuardVersion)
+		if forkErr != nil {
+			return nil, wrapContractInfraError(forkErr)
+		}
+		baseCfg.MultiSigCheckV2 = resolvedFlags.multiSigCheckV2
+		baseCfg.CpuTimeGuard = resolvedFlags.cpuTimeGuard
+		baseCfg.StakeV2TimeGuard = resolvedFlags.stakeV2TimeGuard
+		baseCfg.StorageAliasCheck = resolvedFlags.storageAliasCheck
+	}
+	baseCfg.ShareLegacyStorage = dp.LatestBlockHeaderNumber() < b.chain.Config().EnergyLimitForkBlockNum()
+	if ctx != nil {
+		baseCfg.CancelCh = ctx.Done()
+		if deadline, ok := ctx.Deadline(); ok {
+			baseCfg.TraceDeadline = deadline
+		}
+	}
+
+	traceBaseKV, traceBaseCold, traceCutoff, srcErr := b.resolveStrictStateCodeSources(block.Number(), traceSession)
+	if srcErr != nil {
+		return nil, srcErr
+	}
+	traceCodeReader, traceColdCode := attachStrictStateCodeReaders(statedbCopy, traceBaseKV, traceBaseCold, traceCutoff)
+
+	results := make([]jsonrpc.TraceCallManyResult, 0, len(items))
+	for _, item := range items {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var (
+			flatTracer     tracers.Tracer
+			prestateTracer tracers.Tracer
+			children       []vm.Tracer
+		)
+		if item.WantTrace {
+			name := "flatCallTracer"
+			flatTracer, err = tracers.New(&tracers.TraceConfig{
+				Tracer:       &name,
+				TracerConfig: json.RawMessage(`{"convertParityErrors":true}`),
+			})
+			if err != nil {
+				return nil, err
+			}
+			children = append(children, flatTracer)
+		}
+		if item.WantStateDiff {
+			name := "prestateTracer"
+			prestateTracer, err = tracers.New(&tracers.TraceConfig{
+				Tracer:       &name,
+				TracerConfig: json.RawMessage(`{"diffMode":true}`),
+			})
+			if err != nil {
+				return nil, err
+			}
+			children = append(children, prestateTracer)
+		}
+		var combined vm.Tracer
+		switch len(children) {
+		case 0:
+			combined = nil
+		case 1:
+			combined = children[0]
+		default:
+			combined = &multiCallTracer{children: children}
+		}
+
+		owner := tcommon.Address{}
+		if item.From != nil {
+			owner = *item.From
+		}
+		tvmCfg := baseCfg
+		tvmCfg.Tracer = combined
+
+		evm := vm.NewTVM(statedbCopy, dp, owner, block.Number(), block.Timestamp(), block.WitnessAddress(), 1, tvmCfg)
+		evm.GenesisHash = b.chain.effectiveGenesisHash()
+		evm.SetBlackholeAddress(statedbCopy.BlackholeAddress())
+		evm.HeadSlot = HeadSlot(dp.LatestBlockHeaderTimestamp(), b.chain.GenesisTimestamp())
+		evm.HasHeadSlot = true
+		traceVMKV := newStickyErrVMKV(tvmDB)
+		evm.SetDB(traceVMKV)
+
+		ret, _, vmErr := evm.Call(owner, item.To, item.Data, traceEnergyCap, item.Value)
+		vm.ReleaseTVM(evm)
+		if errors.Is(vmErr, vm.ErrTraceTimeout) {
+			return nil, vm.ErrTraceTimeout
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if dbErr := traceVMKV.Err(); dbErr != nil {
+			return nil, wrapContractInfraError(dbErr)
+		}
+		if codeErr := traceCodeReader.Check(traceColdCode); codeErr != nil {
+			return nil, wrapContractInfraError(codeErr)
+		}
+		if dpErr := dp.LazyError(); dpErr != nil {
+			return nil, wrapContractInfraError(dpErr)
+		}
+		if stateErr := statedbCopy.Error(); stateErr != nil {
+			return nil, wrapContractInfraError(stateErr)
+		}
+
+		var outItem jsonrpc.TraceCallManyResult
+		outItem.Output = ret
+		if flatTracer != nil {
+			outItem.TraceRes, err = flatTracer.GetResult()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if prestateTracer != nil {
+			outItem.PrestateDiff, err = prestateTracer.GetResult()
+			if err != nil {
+				return nil, err
+			}
+		}
+		// Finalize transaction state between sequential calls so transient
+		// EIP-1153 storage resets while committed SSTORE/balance/code changes
+		// persist into the next call's pre-state.
+		statedbCopy.FinalizeTransaction()
+		results = append(results, outItem)
+	}
+	return results, nil
 }
 
 type traceStateOptions struct {
@@ -4326,6 +4540,14 @@ func (b *TronBackend) traceResolvedTransactionContext(ctx context.Context, hash 
 		}
 		return nil, gerr
 	}
+	if perr != nil {
+		// StructLogger.GetResult() never returns an error even if replay aborted
+		// before the target tx entered TVM execution; surface perr unless the
+		// target VM frame actually ran and captured its execution stream.
+		if sl, ok := tracer.(*tracers.StructLogger); !ok || !sl.Captured() {
+			return nil, fmt.Errorf("trace replay aborted before target tx: %w", perr)
+		}
+	}
 	return res, nil
 }
 
@@ -4452,6 +4674,12 @@ func (b *TronBackend) TraceBlockContext(ctx context.Context, block *types.Block,
 			item.Error = err.Error()
 			if replayErr != nil {
 				item.Error = fmt.Sprintf("trace replay tx %d: %v", i, replayErr)
+			}
+		} else if replayErr != nil && (i+1 == len(txs) || !selected[i+1]) {
+			if sl, ok := txTracers[i].(*tracers.StructLogger); ok && !sl.Captured() {
+				item.Error = fmt.Sprintf("trace replay tx %d: %v", i, replayErr)
+			} else {
+				item.Result = result
 			}
 		} else {
 			item.Result = result
@@ -4953,6 +5181,16 @@ func (b *TronBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 	if end-start > 100 {
 		end = start + 100
 	}
+	var headLimit uint64
+	if head := b.chain.CurrentBlock(); head != nil {
+		headLimit = head.Number() + 1
+	}
+	if start >= headLimit {
+		return nil, nil
+	}
+	if end > headLimit {
+		end = headLimit
+	}
 	if err := b.checkBlockRangeNotExpired(start, end-1); err != nil {
 		return nil, err
 	}
@@ -4971,14 +5209,12 @@ func (b *TronBackend) GetBlocksByRange(start, end uint64) ([]*types.Block, error
 }
 
 func (b *TronBackend) BuildTransferTransaction(owner, to tcommon.Address, amount int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	tc := &contractpb.TransferContract{
 		OwnerAddress: owner[:],
 		ToAddress:    to[:],
 		Amount:       amount,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_TransferContract, tc, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_TransferContract, tc, 0)
 }
 
 func parseContractABIJSON(abiJSON string) (*contractpb.SmartContract_ABI, error) {
@@ -5155,8 +5391,7 @@ func (b *TronBackend) BuildDeployContractTransactionWithOptions(owner tcommon.Ad
 		CallTokenValue: opts.CallTokenValue,
 		TokenId:        opts.TokenID,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_CreateSmartContract, csc, opts.FeeLimit)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_CreateSmartContract, csc, opts.FeeLimit)
 }
 
 func (b *TronBackend) BuildTriggerContractTransaction(owner, contract tcommon.Address, data []byte,
@@ -6048,6 +6283,7 @@ var accountResourceDynamicPropertyKeys = []string{
 	"total_energy_weight",
 	"total_tron_power_weight",
 	"unfreeze_delay_days",
+	"allow_new_reward",
 	"allow_harden_resource_calculation",
 	"allow_cancel_all_unfreeze_v2",
 	"allow_same_token_name",
@@ -6065,6 +6301,7 @@ var accountNetDynamicPropertyKeys = []string{
 	"total_net_limit",
 	"total_net_weight",
 	"unfreeze_delay_days",
+	"allow_new_reward",
 	"allow_harden_resource_calculation",
 	"allow_cancel_all_unfreeze_v2",
 	"allow_same_token_name",
@@ -6806,29 +7043,24 @@ func (b *TronBackend) NextMaintenanceTimeAt(blockNum uint64) (int64, error) {
 }
 
 func (b *TronBackend) BuildFreezeBalanceV2Transaction(owner tcommon.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.FreezeBalanceV2Contract{
 		OwnerAddress:  owner[:],
 		FrozenBalance: amount,
 		Resource:      resource,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_FreezeBalanceV2Contract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_FreezeBalanceV2Contract, c, 0)
 }
 
 func (b *TronBackend) BuildUnfreezeBalanceV2Transaction(owner tcommon.Address, amount int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.UnfreezeBalanceV2Contract{
 		OwnerAddress:    owner[:],
 		UnfreezeBalance: amount,
 		Resource:        resource,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_UnfreezeBalanceV2Contract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_UnfreezeBalanceV2Contract, c, 0)
 }
 
 func (b *TronBackend) BuildDelegateResourceTransaction(owner, receiver tcommon.Address, balance int64, resource corepb.ResourceCode, lock bool, lockPeriod int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.DelegateResourceContract{
 		OwnerAddress:    owner[:],
 		ReceiverAddress: receiver[:],
@@ -6837,38 +7069,30 @@ func (b *TronBackend) BuildDelegateResourceTransaction(owner, receiver tcommon.A
 		Lock:            lock,
 		LockPeriod:      lockPeriod,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_DelegateResourceContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_DelegateResourceContract, c, 0)
 }
 
 func (b *TronBackend) BuildUnDelegateResourceTransaction(owner, receiver tcommon.Address, balance int64, resource corepb.ResourceCode) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.UnDelegateResourceContract{
 		OwnerAddress:    owner[:],
 		ReceiverAddress: receiver[:],
 		Balance:         balance,
 		Resource:        resource,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_UnDelegateResourceContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_UnDelegateResourceContract, c, 0)
 }
 
 func (b *TronBackend) BuildCancelAllUnfreezeV2Transaction(owner tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.CancelAllUnfreezeV2Contract{OwnerAddress: owner[:]}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_CancelAllUnfreezeV2Contract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_CancelAllUnfreezeV2Contract, c, 0)
 }
 
 func (b *TronBackend) BuildWithdrawExpireUnfreezeTransaction(owner tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.WithdrawExpireUnfreezeContract{OwnerAddress: owner[:]}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_WithdrawExpireUnfreezeContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_WithdrawExpireUnfreezeContract, c, 0)
 }
 
 func (b *TronBackend) BuildVoteWitnessTransaction(owner tcommon.Address, votes map[tcommon.Address]int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	vs := make([]*contractpb.VoteWitnessContract_Vote, 0, len(votes))
 	for addr, count := range votes {
 		a := addr
@@ -6877,43 +7101,39 @@ func (b *TronBackend) BuildVoteWitnessTransaction(owner tcommon.Address, votes m
 			VoteCount:   count,
 		})
 	}
+	sort.Slice(vs, func(i, j int) bool {
+		return bytes.Compare(vs[i].VoteAddress, vs[j].VoteAddress) < 0
+	})
 	c := &contractpb.VoteWitnessContract{
 		OwnerAddress: owner[:],
 		Votes:        vs,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_VoteWitnessContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_VoteWitnessContract, c, 0)
 }
 
 func (b *TronBackend) BuildProposalCreateTransaction(owner tcommon.Address, params map[int64]int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.ProposalCreateContract{
 		OwnerAddress: owner[:],
 		Parameters:   params,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_ProposalCreateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_ProposalCreateContract, c, 0)
 }
 
 func (b *TronBackend) BuildProposalApproveTransaction(owner tcommon.Address, proposalID int64, approve bool) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.ProposalApproveContract{
 		OwnerAddress:  owner[:],
 		ProposalId:    proposalID,
 		IsAddApproval: approve,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_ProposalApproveContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_ProposalApproveContract, c, 0)
 }
 
 func (b *TronBackend) BuildProposalDeleteTransaction(owner tcommon.Address, proposalID int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.ProposalDeleteContract{
 		OwnerAddress: owner[:],
 		ProposalId:   proposalID,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_ProposalDeleteContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_ProposalDeleteContract, c, 0)
 }
 
 func (b *TronBackend) ListProposals() ([]*tronapi.ProposalInfo, error) {
@@ -8169,6 +8389,20 @@ func (b *TronBackend) GetTransactionListFromPending() ([]*corepb.Transaction, er
 	return result, nil
 }
 
+// GetPendingTransactionIDs returns canonical 64-hex transaction IDs from the
+// pending pool without cloning full Transaction protobuf trees.
+func (b *TronBackend) GetPendingTransactionIDs() ([]string, error) {
+	txs := b.pool.Pending()
+	ids := make([]string, 0, len(txs))
+	for _, tx := range txs {
+		if tx == nil {
+			continue
+		}
+		ids = append(ids, types.CanonicalJavaTransactionHash(tx).Hex())
+	}
+	return ids, nil
+}
+
 func (b *TronBackend) ListNodes() ([]*tronapi.PeerInfo, error) {
 	if b.peersFunc == nil {
 		return []*tronapi.PeerInfo{}, nil
@@ -8329,6 +8563,92 @@ func (b *TronBackend) GetAssetIssueListAt(blockNum uint64) ([]*contractpb.AssetI
 
 func (b *TronBackend) GetAssetIssueListAtContext(ctx context.Context, blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
 	return b.listAssetsAtContext(ctx, blockNum)
+}
+
+func (b *TronBackend) GetAssetIssueListByNameContext(ctx context.Context, name []byte) ([]*contractpb.AssetIssueContract, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	session, err := b.openPinnedHeadSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+	sysKV, err := b.openStateInSession(session.headRoot, session)
+	if err != nil {
+		return nil, fmt.Errorf("open head state: %w", err)
+	}
+	dp, blockTs, err := b.loadAssetRecoveryContextAtHead(session, sysKV)
+	if err != nil {
+		return nil, fmt.Errorf("load asset dynamic properties at head: %w", err)
+	}
+	var assets []*contractpb.AssetIssueContract
+	if !dp.AllowSameTokenName() {
+		asset, ok, err := sysKV.ReadAssetIssueByNameStrict(name)
+		if err != nil {
+			return nil, fmt.Errorf("read legacy asset issue by name at head: %w", err)
+		}
+		if ok && asset != nil {
+			assets = []*contractpb.AssetIssueContract{asset}
+		}
+	} else {
+		assets, err = sysKV.ListAssetsV2ByNameStrict(firstAssetTokenID, dp.TokenIdNum(), name)
+		if err != nil {
+			return nil, fmt.Errorf("read asset issue v2 list by name at head: %w", err)
+		}
+	}
+	return recoverAssetIssueSlicePublicNet(assets, blockTs, b.chain.GenesisTimestamp(), dp), nil
+}
+
+func (b *TronBackend) GetAssetIssueListByNameAtContext(ctx context.Context, name []byte, blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+
+	dynProps, err := b.dynamicPropertiesAtKeys(session.reader, blockNum, assetDynamicPropertyKeys)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct asset dynamic properties at block %d: %w", blockNum, err)
+	}
+	var assets []*contractpb.AssetIssueContract
+	if !dynProps.AllowSameTokenName() {
+		asset, err := session.reader.AssetIssueByNameAt(name, blockNum)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read legacy asset issue by name at block %d: %w", blockNum, err)
+		}
+		if asset != nil {
+			assets = []*contractpb.AssetIssueContract{asset}
+		}
+	} else {
+		assets, err = session.reader.ListAssetsV2ByNameAt(firstAssetTokenID, dynProps.TokenIdNum(), name, blockNum)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read asset issue v2 list by name at block %d: %w", blockNum, err)
+		}
+	}
+	hasPublicUsage := false
+	for _, asset := range assets {
+		if asset != nil && asset.PublicFreeAssetNetUsage > 0 {
+			hasPublicUsage = true
+			break
+		}
+	}
+	if !hasPublicUsage {
+		return assets, nil
+	}
+	block, err := session.blockHeaderByNumber(b, blockNum)
+	if err != nil {
+		return nil, fmt.Errorf("load block header %d: %w", blockNum, err)
+	}
+	return recoverAssetIssueSlicePublicNet(assets, block.Timestamp(), b.chain.GenesisTimestamp(), dynProps), nil
 }
 
 const maxJavaPaginationLimit = 1000 // java-tron ASSET_ISSUE/PROPOSAL/EXCHANGE/WITNESS_COUNT_LIMIT_MAX
@@ -8650,6 +8970,16 @@ func (b *TronBackend) GetAssetIssueByAccountAt(addr tcommon.Address, blockNum ui
 	return recoverAssetIssuePublicNetClone(asset, block.Timestamp(), b.chain.GenesisTimestamp(), dynProps), nil
 }
 
+func sanitizeMarketOrderForAPI(o *corepb.MarketOrder) *corepb.MarketOrder {
+	if o == nil {
+		return nil
+	}
+	cloned := proto.Clone(o).(*corepb.MarketOrder)
+	cloned.Prev = nil
+	cloned.Next = nil
+	return cloned
+}
+
 func (b *TronBackend) GetMarketOrderByID(orderID []byte) (*corepb.MarketOrder, error) {
 	session, sysKV, err := b.openPinnedHeadState()
 	if err != nil {
@@ -8663,11 +8993,15 @@ func (b *TronBackend) GetMarketOrderByID(orderID []byte) (*corepb.MarketOrder, e
 	if stateErr := sysKV.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read market order at head: %w", stateErr)
 	}
-	return order, nil
+	return sanitizeMarketOrderForAPI(order), nil
 }
 
 func (b *TronBackend) GetMarketOrderByIDAt(orderID []byte, blockNum uint64) (*corepb.MarketOrder, error) {
-	session, err := b.archiveStateAt(blockNum)
+	return b.GetMarketOrderByIDAtContext(context.Background(), orderID, blockNum)
+}
+
+func (b *TronBackend) GetMarketOrderByIDAtContext(ctx context.Context, orderID []byte, blockNum uint64) (*corepb.MarketOrder, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -8677,7 +9011,7 @@ func (b *TronBackend) GetMarketOrderByIDAt(orderID []byte, blockNum uint64) (*co
 	if err != nil {
 		return nil, fmt.Errorf("read market order at block %d: %w", blockNum, err)
 	}
-	return order, nil
+	return sanitizeMarketOrderForAPI(order), nil
 }
 
 func (b *TronBackend) GetMarketOrdersByAccount(addr tcommon.Address) ([]*corepb.MarketOrder, error) {
@@ -8695,6 +9029,9 @@ func (b *TronBackend) GetMarketOrdersByAccount(addr tcommon.Address) ([]*corepb.
 	}
 	var orders []*corepb.MarketOrder
 	for _, id := range mao.Orders {
+		if len(orders) >= maxJavaPaginationLimit {
+			break
+		}
 		o, _, err := sysKV.ReadMarketOrderStrict(id)
 		if err != nil {
 			return nil, fmt.Errorf("read market order %x at head: %w", id, err)
@@ -8703,14 +9040,18 @@ func (b *TronBackend) GetMarketOrdersByAccount(addr tcommon.Address) ([]*corepb.
 			return nil, fmt.Errorf("read market order %x at head: %w", id, stateErr)
 		}
 		if o != nil {
-			orders = append(orders, o)
+			orders = append(orders, sanitizeMarketOrderForAPI(o))
 		}
 	}
 	return orders, nil
 }
 
 func (b *TronBackend) GetMarketOrdersByAccountAt(addr tcommon.Address, blockNum uint64) ([]*corepb.MarketOrder, error) {
-	session, err := b.archiveStateAt(blockNum)
+	return b.GetMarketOrdersByAccountAtContext(context.Background(), addr, blockNum)
+}
+
+func (b *TronBackend) GetMarketOrdersByAccountAtContext(ctx context.Context, addr tcommon.Address, blockNum uint64) ([]*corepb.MarketOrder, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -8720,9 +9061,16 @@ func (b *TronBackend) GetMarketOrdersByAccountAt(addr tcommon.Address, blockNum 
 	if err != nil {
 		return nil, fmt.Errorf("read market account order at block %d: %w", blockNum, err)
 	}
-	orders, badID, err := session.reader.MarketOrdersAt(mao.Orders, blockNum)
+	ids := mao.Orders
+	if len(ids) > maxJavaPaginationLimit {
+		ids = ids[:maxJavaPaginationLimit]
+	}
+	orders, badID, err := session.reader.MarketOrdersAt(ids, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("read market order %x at block %d: %w", badID, blockNum, err)
+	}
+	for i := range orders {
+		orders[i] = sanitizeMarketOrderForAPI(orders[i])
 	}
 	return orders, nil
 }
@@ -8744,7 +9092,11 @@ func (b *TronBackend) GetMarketPriceByPair(sellTokenID, buyTokenID []byte) (*cor
 }
 
 func (b *TronBackend) GetMarketPriceByPairAt(sellTokenID, buyTokenID []byte, blockNum uint64) (*corepb.MarketPriceList, error) {
-	session, err := b.archiveStateAt(blockNum)
+	return b.GetMarketPriceByPairAtContext(context.Background(), sellTokenID, buyTokenID, blockNum)
+}
+
+func (b *TronBackend) GetMarketPriceByPairAtContext(ctx context.Context, sellTokenID, buyTokenID []byte, blockNum uint64) (*corepb.MarketPriceList, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -8805,7 +9157,11 @@ func (b *TronBackend) GetMarketOrderListByPair(sellTokenID, buyTokenID []byte) (
 }
 
 func (b *TronBackend) GetMarketOrderListByPairAt(sellTokenID, buyTokenID []byte, blockNum uint64) ([]*corepb.MarketOrder, error) {
-	session, err := b.archiveStateAt(blockNum)
+	return b.GetMarketOrderListByPairAtContext(context.Background(), sellTokenID, buyTokenID, blockNum)
+}
+
+func (b *TronBackend) GetMarketOrderListByPairAtContext(ctx context.Context, sellTokenID, buyTokenID []byte, blockNum uint64) ([]*corepb.MarketOrder, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -8863,7 +9219,11 @@ func (b *TronBackend) GetMarketPairList() (*corepb.MarketOrderPairList, error) {
 }
 
 func (b *TronBackend) GetMarketPairListAt(blockNum uint64) (*corepb.MarketOrderPairList, error) {
-	session, err := b.archiveStateAt(blockNum)
+	return b.GetMarketPairListAtContext(context.Background(), blockNum)
+}
+
+func (b *TronBackend) GetMarketPairListAtContext(ctx context.Context, blockNum uint64) (*corepb.MarketOrderPairList, error) {
+	session, err := b.archiveStateAt(blockNum, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -8903,6 +9263,9 @@ func marketOrdersFromPairPriceList(
 			continue
 		}
 		for orderID := book.GetHead(); len(orderID) != 0; {
+			if len(orders) >= maxJavaPaginationLimit {
+				return orders, nil
+			}
 			key := string(orderID)
 			if _, ok := seen[key]; ok {
 				break
@@ -8918,8 +9281,9 @@ func marketOrdersFromPairPriceList(
 				}
 				break
 			}
-			orders = append(orders, order)
-			orderID = order.GetNext()
+			nextID := order.GetNext()
+			orders = append(orders, sanitizeMarketOrderForAPI(order))
+			orderID = nextID
 		}
 	}
 	return orders, nil
@@ -9415,39 +9779,31 @@ func (b *TronBackend) ListExchangesPaginatedAtContext(ctx context.Context, offse
 // ── M5.1 PR-1: Account / Permission ─────────────────────────────────────
 
 func (b *TronBackend) BuildCreateAccountTransaction(owner, account tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.AccountCreateContract{
 		OwnerAddress:   owner[:],
 		AccountAddress: account[:],
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_AccountCreateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_AccountCreateContract, c, 0)
 }
 
 func (b *TronBackend) BuildUpdateAccountTransaction(owner tcommon.Address, name []byte) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.AccountUpdateContract{
 		OwnerAddress: owner[:],
 		AccountName:  name,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_AccountUpdateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_AccountUpdateContract, c, 0)
 }
 
 func (b *TronBackend) BuildSetAccountIdTransaction(owner tcommon.Address, accountID []byte) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.SetAccountIdContract{
 		OwnerAddress: owner[:],
 		AccountId:    accountID,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_SetAccountIdContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_SetAccountIdContract, c, 0)
 }
 
 func (b *TronBackend) BuildAccountPermissionUpdateTransaction(c *contractpb.AccountPermissionUpdateContract) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_AccountPermissionUpdateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_AccountPermissionUpdateContract, c, 0)
 }
 
 func (b *TronBackend) GetAccountById(accountID []byte) (*types.Account, error) {
@@ -9668,15 +10024,48 @@ func (b *TronBackend) BuildContractTransaction(contractType corepb.Transaction_C
 	if b == nil || b.chain == nil {
 		return nil, errors.New("build contract transaction: nil backend")
 	}
-	if err := ValidateTxCloseExchange(contractType, b.chain.DynProps()); err != nil {
-		return nil, wrapContractValidateError(err)
-	}
 	current := b.chain.CurrentBlock()
 	if current == nil {
 		return nil, errors.New("build contract transaction: no current block")
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
+	if err := ValidateTxCloseExchange(contractType, b.chain.DynProps()); err != nil {
+		return nil, wrapContractValidateError(err)
+	}
+	// Mirror java-tron Wallet.setTransaction (default trx.reference.block = "solid"):
+	// stamp TAPOS ref_block_bytes/ref_block_hash from the latest solidified block
+	// when available while deriving expiration from the live head block timestamp.
+	refBlock := current
+	if solidNum, err := b.SolidifiedBlockNumStrict(); err == nil && solidNum < current.Number() {
+		if sb, sbErr := b.GetBlockByNumber(solidNum); sbErr == nil && sb != nil {
+			refBlock = sb
+		}
+	}
+	txPB, err := tronapi.BuildTransaction(refBlock.Number(), refBlock.Hash().Bytes(), current.Timestamp(),
 		contractType, contract, feeLimit)
+	if err != nil {
+		return nil, err
+	}
+	switch contractType {
+	case corepb.Transaction_Contract_TriggerSmartContract:
+		// Wallet.createTransactionCapsule skips actuator.validate() for TriggerSmartContract.
+	case corepb.Transaction_Contract_CreateSmartContract:
+		var percent int64
+		if csc, ok := contract.(*contractpb.CreateSmartContract); ok {
+			percent = csc.GetNewContract().GetConsumeUserResourcePercent()
+		}
+		if percent < 0 || percent > 100 {
+			return nil, wrapContractValidateError(errors.New("percent must be >= 0 and <= 100"))
+		}
+	default:
+		if valErr := b.validateTransactionInternal(types.NewTransactionFromPB(txPB), true); valErr != nil {
+			var infraErr *tronapi.ContractInfraError
+			if errors.As(valErr, &infraErr) {
+				return nil, valErr
+			}
+			return nil, wrapContractValidateError(valErr)
+		}
+	}
+	return txPB, nil
 }
 
 func (b *TronBackend) GetProposalByID(id int64) (*tronapi.ProposalInfo, error) {
@@ -9743,68 +10132,55 @@ func (b *TronBackend) ValidateAddress(addr string) (bool, string) {
 // ── M5.1 PR-2: Transaction builders ─────────────────────────────────────
 
 func (b *TronBackend) BuildTransferAssetTransaction(owner, to tcommon.Address, assetName []byte, amount int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.TransferAssetContract{
 		AssetName:    assetName,
 		OwnerAddress: owner[:],
 		ToAddress:    to[:],
 		Amount:       amount,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_TransferAssetContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_TransferAssetContract, c, 0)
 }
 
 func (b *TronBackend) BuildParticipateAssetIssueTransaction(owner, to tcommon.Address, assetName []byte, amount int64) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.ParticipateAssetIssueContract{
 		OwnerAddress: owner[:],
 		ToAddress:    to[:],
 		AssetName:    assetName,
 		Amount:       amount,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_ParticipateAssetIssueContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_ParticipateAssetIssueContract, c, 0)
 }
 
 func (b *TronBackend) BuildCreateWitnessTransaction(owner tcommon.Address, url []byte) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.WitnessCreateContract{
 		OwnerAddress: owner[:],
 		Url:          url,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_WitnessCreateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_WitnessCreateContract, c, 0)
 }
 
 func (b *TronBackend) BuildUpdateWitnessTransaction(owner tcommon.Address, url []byte) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.WitnessUpdateContract{
 		OwnerAddress: owner[:],
 		UpdateUrl:    url,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_WitnessUpdateContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_WitnessUpdateContract, c, 0)
 }
 
 func (b *TronBackend) BuildWithdrawBalanceTransaction(owner tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.WithdrawBalanceContract{OwnerAddress: owner[:]}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_WithdrawBalanceContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_WithdrawBalanceContract, c, 0)
 }
 
 func (b *TronBackend) BuildUpdateBrokerageTransaction(owner tcommon.Address, brokerage int32) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.UpdateBrokerageContract{
 		OwnerAddress: owner[:],
 		Brokerage:    brokerage,
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_UpdateBrokerageContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_UpdateBrokerageContract, c, 0)
 }
 
 func (b *TronBackend) BuildFreezeBalanceV1Transaction(owner tcommon.Address, amount, duration int64, resource corepb.ResourceCode, receiver tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.FreezeBalanceContract{
 		OwnerAddress:    owner[:],
 		FrozenBalance:   amount,
@@ -9812,19 +10188,16 @@ func (b *TronBackend) BuildFreezeBalanceV1Transaction(owner tcommon.Address, amo
 		Resource:        resource,
 		ReceiverAddress: receiver[:],
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_FreezeBalanceContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_FreezeBalanceContract, c, 0)
 }
 
 func (b *TronBackend) BuildUnfreezeBalanceV1Transaction(owner tcommon.Address, resource corepb.ResourceCode, receiver tcommon.Address) (*corepb.Transaction, error) {
-	current := b.chain.CurrentBlock()
 	c := &contractpb.UnfreezeBalanceContract{
 		OwnerAddress:    owner[:],
 		Resource:        resource,
 		ReceiverAddress: receiver[:],
 	}
-	return tronapi.BuildTransaction(current.Number(), current.Hash().Bytes(), current.Timestamp(),
-		corepb.Transaction_Contract_UnfreezeBalanceContract, c, 0)
+	return b.BuildContractTransaction(corepb.Transaction_Contract_UnfreezeBalanceContract, c, 0)
 }
 
 // ── JSON-RPC Backend implementation (Phase 11) ────────────────────────────
@@ -10526,6 +10899,12 @@ func (b *TronBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceReque
 			if err != nil {
 				return nil, err
 			}
+			if curBlock, curErr := b.GetBlockByNumber(block.Number()); curErr != nil || curBlock == nil || curBlock.Hash() != block.Hash() {
+				if curErr != nil {
+					return nil, curErr
+				}
+				return nil, fmt.Errorf("block %d (%s) is no longer canonical", block.Number(), block.Hash().Hex())
+			}
 			return &contractpb.AccountBalanceResponse{
 				Balance:         bal,
 				BlockIdentifier: requestedID,
@@ -10550,6 +10929,12 @@ func (b *TronBackend) GetAccountBalanceTrace(req *contractpb.AccountBalanceReque
 			return nil, fmt.Errorf("read account trace block %d: %w", traceBlock, err)
 		}
 		responseID = blockBalanceIdentifier(traceBlockObj)
+	}
+	if curBlock, curErr := b.GetBlockByNumber(block.Number()); curErr != nil || curBlock == nil || curBlock.Hash() != block.Hash() {
+		if curErr != nil {
+			return nil, curErr
+		}
+		return nil, fmt.Errorf("block %d (%s) is no longer canonical", block.Number(), block.Hash().Hex())
 	}
 	return &contractpb.AccountBalanceResponse{
 		Balance:         balance,
@@ -12580,7 +12965,15 @@ func (b *TronBackend) GetLogsContext(ctx context.Context, filter jsonrpc.LogFilt
 		fromBlock = block.Number()
 		toBlock = block.Number()
 	} else {
-		current := b.chain.CurrentBlock().Number()
+		if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
+			return nil, err
+		}
+		head := b.chain.CurrentBlock()
+		b.chain.archiveSnapshotMu.RUnlock()
+		if head == nil {
+			return []*jsonrpc.RPCLog{}, nil
+		}
+		current := head.Number()
 		fromBlock = 0
 		if filter.FromBlock != nil {
 			fromBlock = *filter.FromBlock
@@ -12711,13 +13104,20 @@ func (b *TronBackend) scanHotLogsRangeContext(ctx context.Context, fromBlock, to
 		reorgEpochBefore := b.chain.reorgEpoch.Load()
 		solidReorgEpochBefore := b.chain.solidifiedReorgEpoch.Load()
 		var solidified uint64
+		attemptTo := toBlock
 		if head := b.chain.CurrentBlock(); head != nil {
 			solidified = b.fastSolidifiedBlockNum(head.Number())
+			if filter.BlockHash == nil && attemptTo > head.Number() {
+				attemptTo = head.Number()
+			}
 		}
 		b.chain.archiveSnapshotMu.RUnlock()
+		if attemptTo < fromBlock {
+			return []*jsonrpc.RPCLog{}, nil
+		}
 		bloomMatcher := newSectionBloomLogMatcher(b.chain.chaindb, filter)
-		blockNums := make([]uint64, 0, toBlock-fromBlock+1)
-		for num := fromBlock; num <= toBlock; num++ {
+		blockNums := make([]uint64, 0, attemptTo-fromBlock+1)
+		for num := fromBlock; num <= attemptTo; num++ {
 			if (num-fromBlock)&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -13636,6 +14036,9 @@ func rpcLogTopics(rawTopics [][]byte) []string {
 // filter.Topics[i] == nil means any value is accepted at position i.
 // filter.Topics[i] with multiple hashes means OR match.
 func matchTopics(filterTopics [][]tcommon.Hash, logTopics [][]byte) bool {
+	if len(logTopics) < len(filterTopics) {
+		return false
+	}
 	for i, required := range filterTopics {
 		if len(required) == 0 {
 			continue // nil / empty = any
@@ -13782,10 +14185,13 @@ func (m *sectionBloomLogMatcher) read(section, bitIndex uint64) sectionBloomCach
 // Returns nil if valid, nil for unsupported contract types (to allow broadcast),
 // or a human-readable error describing the validation failure.
 func (b *TronBackend) ValidateTransaction(tx *types.Transaction) error {
+	return b.validateTransactionInternal(tx, false)
+}
+
+func (b *TronBackend) validateTransactionInternal(tx *types.Transaction, isCreate bool) error {
 	act, err := actuator.CreateActuator(tx)
 	if err != nil {
-		// Unsupported contract type — skip validation, allow broadcast.
-		return nil
+		return err
 	}
 	if tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract && !zksnark.Available() {
 		return fmt.Errorf("shielded merkle tree backend unavailable: %w", zksnark.ErrPedersenUnimplemented)
@@ -13865,6 +14271,7 @@ func (b *TronBackend) ValidateTransaction(tx *types.Transaction) error {
 		HasEnergyLimitForkBlockNum: true,
 		DB:                         valVMKV,
 		ActiveWitnesses:            activeSet,
+		IsTransactionCreate:        isCreate,
 	}
 
 	valErr := act.Validate(ctx)

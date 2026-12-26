@@ -1,7 +1,9 @@
 package txpool
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +42,7 @@ var (
 
 type poolEntry struct {
 	tx               *types.Transaction
+	seq              uint64
 	addedAt          time.Time
 	sizeBytes        int
 	admittedHeadGen  uint64
@@ -93,6 +96,7 @@ func WithCanonicalHeadTimeFunc(fn func() int64) Option {
 type TxPool struct {
 	mu                  sync.RWMutex
 	pending             map[tcommon.Hash]poolEntry
+	nextSeq             uint64
 	recentMinedA        map[tcommon.Hash]struct{}
 	recentMinedB        map[tcommon.Hash]struct{}
 	maxSize             int
@@ -233,8 +237,10 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		return ErrPoolFull
 	}
 
+	pool.nextSeq++
 	pool.pending[hash] = poolEntry{
 		tx:               tx,
+		seq:              pool.nextSeq,
 		addedAt:          now,
 		sizeBytes:        txSize,
 		admittedHeadGen:  pool.headGen,
@@ -331,13 +337,21 @@ func (pool *TxPool) IsKnown(hash tcommon.Hash) bool {
 	return pool.isRecentlyMinedLocked(hash)
 }
 
-// Pending returns all pending transactions as a slice.
+// Pending returns all pending transactions in deterministic FIFO admission
+// order, matching java-tron Manager.pendingTransactions (LinkedBlockingQueue).
 func (pool *TxPool) Pending() []*types.Transaction {
 	pool.mu.RLock()
-	defer pool.mu.RUnlock()
-	txs := make([]*types.Transaction, 0, len(pool.pending))
+	entries := make([]poolEntry, 0, len(pool.pending))
 	for _, entry := range pool.pending {
-		txs = append(txs, entry.tx)
+		entries = append(entries, entry)
+	}
+	pool.mu.RUnlock()
+	slices.SortFunc(entries, func(a, b poolEntry) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	txs := make([]*types.Transaction, len(entries))
+	for i := range entries {
+		txs[i] = entries[i].tx
 	}
 	return txs
 }
@@ -516,29 +530,41 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 		return 0
 	}
 
-	// Remove dropped-only hashes from recentMinedA/B so both immediate rePush
-	// and future P2P/RPC re-broadcasts are accepted.
-	pool.mu.Lock()
-	for _, tx := range candidates {
-		h := tx.Hash()
-		delete(pool.recentMinedA, h)
-		delete(pool.recentMinedB, h)
-	}
-	pool.mu.Unlock()
-
 	reAdded := 0
 	for _, tx := range candidates {
 		clean := stripTransactionRet(tx)
+		h := tx.Hash()
 		if validateFn != nil {
 			if err := validateFn(clean); err != nil {
+				// Keep recentMined intact when validateFn confirms the candidate
+				// was already re-mined on the canonical chain; otherwise clear
+				// recentMined so future P2P/RPC re-broadcasts are accepted.
+				if !isDuplicateValidationErr(err) {
+					pool.mu.Lock()
+					delete(pool.recentMinedA, h)
+					delete(pool.recentMinedB, h)
+					pool.mu.Unlock()
+				}
 				continue
 			}
 		}
+		pool.mu.Lock()
+		delete(pool.recentMinedA, h)
+		delete(pool.recentMinedB, h)
+		pool.mu.Unlock()
 		if err := pool.Add(clean); err == nil {
 			reAdded++
 		}
 	}
 	return reAdded
+}
+
+func isDuplicateValidationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return msg == "duplicate transaction" || len(msg) >= len("duplicate transaction") && msg[:len("duplicate transaction")] == "duplicate transaction"
 }
 
 func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parentHash tcommon.Hash, blockTimeMs int64) {

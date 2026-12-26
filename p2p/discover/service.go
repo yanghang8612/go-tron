@@ -96,6 +96,7 @@ type pendingPing struct {
 	sentAt      time.Time
 	ip          net.IP
 	port        int
+	expectedID  []byte
 	inboundBond bool
 	activeSends int  // concurrent SendPing calls sharing this pending entry
 	succeeded   bool // true once at least one SendPing completed without local error
@@ -170,12 +171,42 @@ func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enabl
 	return svc, nil
 }
 
-// SetEnableIPv6 toggles whether dual-stack neighbours and peers prefer IPv6 addresses.
+// SetEnableIPv6 toggles whether IPv6-only neighbours and peers are dialed when
+// no IPv4 endpoint is available.
 func (s *Service) SetEnableIPv6(enabled bool) {
 	if s == nil {
 		return
 	}
 	s.enableIPv6.Store(enabled)
+}
+
+func (s *Service) hasLocalIPv4() bool {
+	if s == nil {
+		return false
+	}
+	s.epMu.RLock()
+	hasV4 := s.localEP != nil && len(s.localEP.Address) > 0
+	s.epMu.RUnlock()
+	return hasV4
+}
+
+func (s *Service) preferTargetIP(n *Node, enableIPv6 bool) net.IP {
+	if n == nil {
+		return nil
+	}
+	if s.hasLocalIPv4() {
+		return n.PreferIP(enableIPv6)
+	}
+	if !enableIPv6 {
+		return nil
+	}
+	if n.IPv6 != nil && !n.IPv6.IsUnspecified() {
+		return n.IPv6
+	}
+	if n.IP != nil && !n.IP.IsUnspecified() && n.IP.To4() == nil {
+		return n.IP
+	}
+	return nil
 }
 
 func (s *Service) localEndpoint() *discoverpb.Endpoint {
@@ -253,16 +284,23 @@ func (s *Service) AddBootstrap(addrs []string) {
 	s.lifecycleMu.Unlock()
 
 	var toPing []*net.UDPAddr
+	enableIPv6 := s.enableIPv6.Load()
+	hasV4 := s.hasLocalIPv4()
 	udpNet := "udp"
-	if !s.enableIPv6.Load() {
+	if !enableIPv6 {
 		udpNet = "udp4"
+	} else if !hasV4 {
+		udpNet = "udp6"
 	}
 	for _, addr := range addrs {
-		if !s.enableIPv6.Load() && isIPv6HostPort(addr) {
+		if !enableIPv6 && isIPv6HostPort(addr) {
 			continue
 		}
 		udpAddr, err := net.ResolveUDPAddr(udpNet, addr)
 		if err != nil || udpAddr.IP == nil || udpAddr.Port <= 0 || udpAddr.Port > 65535 {
+			continue
+		}
+		if !hasV4 && udpAddr.IP.To4() != nil {
 			continue
 		}
 		key := addrKey(udpAddr.IP, udpAddr.Port)
@@ -595,12 +633,17 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			return
 		}
 
-		// Require a matching pending outbound ping to block unsolicited table poisoning.
+		// Require a matching pending outbound ping (and matching expected NodeID
+		// when pinging a known node identity) to block spoofed Pong poisoning.
 		key := addrKey(from.IP, from.Port)
 		s.pendingPingsMu.Lock()
 		pp, solicited := s.pendingPings[key]
 		var sentAt time.Time
 		if solicited {
+			if len(pp.expectedID) == NodeIDLen && !bytes.Equal(sender.ID, pp.expectedID) {
+				s.pendingPingsMu.Unlock()
+				return
+			}
 			sentAt = pp.sentAt
 			delete(s.pendingPings, key)
 			delete(s.pendingReplacements, key)
@@ -634,8 +677,9 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			return
 		}
 		// Require a prior bidirectional Ping/Pong bond before reflecting Neighbours
-		// replies so spoofed UDP packets cannot use us as a reflection amplifier.
-		if !s.isBonded(from.IP, from.Port) {
+		// replies so spoofed UDP packets cannot use us as a reflection amplifier,
+		// and enforce per-source UDP rate limits even on bonded peers.
+		if !s.isBonded(from.IP, from.Port) || !s.allowInboundLimit(from.IP, false) {
 			return
 		}
 		closest := s.table.Closest(fn.TargetId, BucketSize)
@@ -669,7 +713,7 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 			if !ValidNode(n) || bytes.Equal(n.ID, s.localID) {
 				continue
 			}
-			targetIP := n.PreferIP(enableIPv6)
+			targetIP := s.preferTargetIP(n, enableIPv6)
 			if targetIP == nil || targetIP.IsUnspecified() {
 				continue
 			}
@@ -732,7 +776,7 @@ func (s *Service) pingAll() {
 			default:
 			}
 			n := entries[(start+i)%len(entries)]
-			targetIP := n.PreferIP(enableIPv6)
+			targetIP := s.preferTargetIP(n, enableIPv6)
 			if targetIP == nil || targetIP.IsUnspecified() {
 				continue
 			}
@@ -774,7 +818,7 @@ func (s *Service) lookup(target []byte) {
 	localEP := s.localEndpoint()
 	nodes := s.table.Closest(target, kademliaAlpha)
 	for _, n := range nodes {
-		targetIP := n.PreferIP(enableIPv6)
+		targetIP := s.preferTargetIP(n, enableIPv6)
 		if targetIP == nil || targetIP.IsUnspecified() {
 			continue
 		}
@@ -899,6 +943,16 @@ func (s *Service) allowInboundLimitAt(ip net.IP, now time.Time, isPong bool) boo
 	return s.allowInboundLimitLocked(ip, now, isPong)
 }
 
+func pingLimiterScopeKey(ip net.IP) string {
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	if len(ip) == net.IPv6len && !ip.IsLoopback() {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return ip.String()
+}
+
 func (s *Service) allowInboundLimitLocked(ip net.IP, now time.Time, isPong bool) bool {
 	var global *pingRateBucket
 	var perIP map[string]*pingRateBucket
@@ -928,7 +982,7 @@ func (s *Service) allowInboundLimitLocked(ip net.IP, now time.Time, isPong bool)
 		return false
 	}
 
-	ipKey := ip.String()
+	ipKey := pingLimiterScopeKey(ip)
 	ipB := perIP[ipKey]
 	if ipB == nil {
 		if len(perIP) >= maxInboundPingIPLimiters {
@@ -1014,6 +1068,10 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 		s.pendingReplacements[key] = replacement
 		insertedRepl = true
 	}
+	var expectedID []byte
+	if remoteEP != nil && len(remoteEP.NodeId) == NodeIDLen {
+		expectedID = append([]byte(nil), remoteEP.NodeId...)
+	}
 	if !pingExists {
 		// Preserve the original sentAt for an already-pending ping so repeated
 		// pings cannot defer dead-node eviction or block bucket replacement.
@@ -1021,6 +1079,7 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 			sentAt:      now,
 			ip:          target.IP,
 			port:        target.Port,
+			expectedID:  expectedID,
 			inboundBond: inboundBond,
 			activeSends: 1,
 		}
@@ -1079,7 +1138,7 @@ func (s *Service) addOrProbeBucket(candidate *Node) {
 	if added || oldest == nil {
 		return
 	}
-	targetIP := oldest.PreferIP(s.enableIPv6.Load())
+	targetIP := s.preferTargetIP(oldest, s.enableIPv6.Load())
 	if targetIP == nil || targetIP.IsUnspecified() {
 		return
 	}

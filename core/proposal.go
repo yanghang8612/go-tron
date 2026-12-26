@@ -157,7 +157,7 @@ func isGuardedParam(id int64) bool {
 // interdependent parameters (e.g. #19 + #21, #21 + #33, #19 + #33), and avoids
 // staging intermediate unscaled values before derived setters run.
 func applyProposalParameters(db kvReadWriter, p *rawdb.Proposal, dynProps *state.DynamicProperties, fc *forks.ForkController, forkCheckTime int64, statedb *state.StateDB, nileMarketDisable bool) {
-	for _, paramID := range sortedKeys(p.Parameters) {
+	for _, paramID := range orderedProposalKeys(p) {
 		value := p.Parameters[paramID]
 		name := paramIDToName(paramID)
 		switch paramID {
@@ -320,6 +320,31 @@ func applyProposalParameters(db kvReadWriter, p *rawdb.Proposal, dynProps *state
 			dynProps.Set(name, value)
 		}
 	}
+}
+
+func orderedProposalKeys(p *rawdb.Proposal) []int64 {
+	if p == nil || len(p.Parameters) == 0 {
+		return nil
+	}
+	if len(p.ParameterOrder) == len(p.Parameters) {
+		seen := make(map[int64]struct{}, len(p.ParameterOrder))
+		valid := true
+		for _, k := range p.ParameterOrder {
+			if _, ok := p.Parameters[k]; !ok {
+				valid = false
+				break
+			}
+			if _, dup := seen[k]; dup {
+				valid = false
+				break
+			}
+			seen[k] = struct{}{}
+		}
+		if valid {
+			return p.ParameterOrder
+		}
+	}
+	return sortedKeys(p.Parameters)
 }
 
 func sortedKeys(m map[int64]int64) []int64 {

@@ -19,6 +19,7 @@ import (
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -1150,5 +1151,85 @@ func TestReplayRange_ForwardsNileGenesisHash(t *testing.T) {
 				t.Fatalf("%s expected divergence on %s, got %+v", tc.name, wantField, rep.FirstFailure.FieldDiffs)
 			}
 		})
+	}
+}
+
+func TestReplayRange_RejectsTruncatedEndBlockAndExposesAllowanceInDigestC(t *testing.T) {
+	dir := t.TempDir()
+	witness := buildRangeFixture(t, dir, 1000)
+
+	// 1. Fixture has blocks [100, 101]; demanding EndBlock=102 must fail closed on truncation.
+	_, err := ReplayRange(context.Background(), ReplayConfig{
+		RangeName:       "test-truncated",
+		SeedPath:        filepath.Join(dir, "seed.json"),
+		BlocksPath:      filepath.Join(dir, "blocks.bin"),
+		OraclePath:      filepath.Join(dir, "oracle.ndjson"),
+		AllowlistPath:   filepath.Join(dir, "divergence-allowlist.json"),
+		StartBlock:      100,
+		EndBlock:        102,
+		ActiveWitnesses: []tcommon.Address{witness},
+	})
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncated stream error for EndBlock=102, got %v", err)
+	}
+
+	// 2. Allowlisting balance MUST NOT mask a simultaneous Allowance divergence in DigestB/DigestC.
+	seedPath := filepath.Join(dir, "seed.json")
+	rawSeed, err := os.ReadFile(seedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seed Seed
+	if err := json.Unmarshal(rawSeed, &seed); err != nil {
+		t.Fatal(err)
+	}
+	seed.Accounts[0].Balance = 50_000
+	accPB := &corepb.Account{
+		Address:   witness.Bytes(),
+		Balance:   50_000,
+		Allowance: 777_000,
+	}
+	rawPB, err := proto.Marshal(accPB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, _ := json.Marshal(rawPB)
+	seed.Accounts[0].Raw = rawJSON
+	writeJSON(t, seedPath, seed)
+
+	allowPath := filepath.Join(dir, "allow-balance-only.json")
+	witnessHex := hex.EncodeToString(witness[:])
+	writeJSON(t, allowPath, []AllowlistEntry{{
+		BlockNum:      100,
+		Field:         "account:" + witnessHex + ":balance",
+		Reason:        "test allowlisted balance",
+		TrackingIssue: "TEST-1",
+	}})
+
+	rep, err := ReplayRange(context.Background(), ReplayConfig{
+		RangeName:       "test-unmasked-allowance",
+		SeedPath:        seedPath,
+		BlocksPath:      filepath.Join(dir, "blocks.bin"),
+		OraclePath:      filepath.Join(dir, "oracle.ndjson"),
+		AllowlistPath:   allowPath,
+		StartBlock:      100,
+		EndBlock:        101,
+		ActiveWitnesses: []tcommon.Address{witness},
+	})
+	if err != nil {
+		t.Fatalf("ReplayRange: %v", err)
+	}
+	if rep.Passed {
+		t.Fatal("allowlisted balance diff masked non-allowlisted Allowance divergence!")
+	}
+	foundAllowance := false
+	for _, d := range rep.FirstFailure.FieldDiffs {
+		if d.Field == "account:"+witnessHex+":allowance" {
+			foundAllowance = true
+			break
+		}
+	}
+	if !foundAllowance {
+		t.Fatalf("expected allowance diff in FirstFailure, got %+v", rep.FirstFailure.FieldDiffs)
 	}
 }

@@ -184,6 +184,15 @@ func TestValidateTxEnvelope_IgnoresPrePQEmptyFieldSix(t *testing.T) {
 	if err := ValidateTxEnvelope(tx, statedb, true, dp); !errors.Is(err, ErrTooManySignatures) {
 		t.Fatalf("active PQ field: got %v, want %v", err, ErrTooManySignatures)
 	}
+
+	// EXEC-HIGH-10: On Nile after VERSION_4_8_2_PQ1 activates, even when both
+	// PQ scheme proposals are disabled (0), a non-empty pq_auth_sig must be
+	// rejected with ErrPQSignatureNotAllowed rather than silently ignored.
+	dp.SetAllowFnDsa512(false)
+	dp.SetAllowMlDsa44(false)
+	if err := ValidateTxEnvelopeOnNetwork(tx, statedb, true, true, dp); !errors.Is(err, ErrPQSignatureNotAllowed) {
+		t.Fatalf("Nile PQ1 disabled schemes with pq_auth_sig: got %v, want %v", err, ErrPQSignatureNotAllowed)
+	}
 }
 
 // TestValidateTxEnvelope_ShieldedRejectsTransparentSignature pins java

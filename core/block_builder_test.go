@@ -207,6 +207,48 @@ func TestInsertBlock_RejectsMismatchedJavaAccountStateRoot(t *testing.T) {
 	}
 }
 
+func TestInsertBlock_RejectsExplicitZeroAndNon32ByteJavaAccountStateRoot(t *testing.T) {
+	// Regression for CC-02: Java AccountStateCallBack skips validation only when
+	// account_state_root.isEmpty() (len == 0). Explicit 32 zero bytes or 33-byte
+	// 0x00||validRoot must fail consensus validation.
+	t.Run("explicit_32_zero_bytes", func(t *testing.T) {
+		bc, witnessAddr := newLatestModeAccountRootChain(t)
+		pool := txpool.New()
+		if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+			t.Fatalf("pool.Add: %v", err)
+		}
+		result, err := BuildBlock(bc, pool, witnessAddr, 3000)
+		if err != nil {
+			t.Fatalf("BuildBlock: %v", err)
+		}
+		block := result.Block
+		block.Proto().BlockHeader.RawData.AccountStateRoot = make([]byte, 32)
+		block.ResetHash()
+		if err := bc.InsertBlock(block); err == nil || !strings.Contains(err.Error(), "state root mismatch") {
+			t.Fatalf("InsertBlock(32 zero bytes) = %v, want state root mismatch", err)
+		}
+	})
+
+	t.Run("oversized_33_byte_prefixed_valid_root", func(t *testing.T) {
+		bc, witnessAddr := newLatestModeAccountRootChain(t)
+		pool := txpool.New()
+		if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+			t.Fatalf("pool.Add: %v", err)
+		}
+		result, err := BuildBlock(bc, pool, witnessAddr, 3000)
+		if err != nil {
+			t.Fatalf("BuildBlock: %v", err)
+		}
+		block := result.Block
+		validRoot := block.AccountStateRoot()
+		block.Proto().BlockHeader.RawData.AccountStateRoot = append([]byte{0x00}, validRoot.Bytes()...)
+		block.ResetHash()
+		if err := bc.InsertBlock(block); err == nil || !strings.Contains(err.Error(), "state root length mismatch") {
+			t.Fatalf("InsertBlock(33-byte root) = %v, want state root length mismatch", err)
+		}
+	})
+}
+
 func TestInsertBlock_IgnoresHeaderAccountStateRootBeforeProposal25(t *testing.T) {
 	bc, witnessAddr := newLatestModeAccountRootChainWithProposal25(t, false)
 

@@ -396,9 +396,14 @@ func TestConsensusCompat_SwitchForkFailureRestoresOldBranch(t *testing.T) {
 			if kh := bc.khaosDB.Head(); kh == nil || kh.Hash() != b2A.Hash() {
 				t.Fatalf("KhaosDB head after failed switchFork = %v, want b2A (%x)", kh, b2A.Hash())
 			}
-			// Failed branch blocks must be purged from KhaosDB and excess body cleared.
-			if bc.HasBlockInKhaosDB(b1B.Hash()) || bc.HasBlockInKhaosDB(b2B.Hash()) || bc.HasBlockInKhaosDB(b3BInvalid.Hash()) {
-				t.Fatal("failed new-branch blocks leaked in KhaosDB")
+			// Invalid tail block must be purged from KhaosDB while validated prefix
+			// blocks b1B and b2B remain available in KhaosDB (matching java-tron
+			// Manager.switchFork lines 1322, 1335-1337), and excess body cleared.
+			if bc.HasBlockInKhaosDB(b3BInvalid.Hash()) {
+				t.Fatal("failed invalid new-branch block b3BInvalid leaked in KhaosDB")
+			}
+			if !bc.HasBlockInKhaosDB(b1B.Hash()) || !bc.HasBlockInKhaosDB(b2B.Hash()) {
+				t.Fatal("validated new-branch prefix blocks b1B/b2B unexpectedly evicted from KhaosDB")
 			}
 			if bc.GetBlockByNumber(3) != nil {
 				t.Fatal("phantom block 3 persisted after failed switchFork")

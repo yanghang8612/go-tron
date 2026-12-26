@@ -33,8 +33,8 @@ func (bc *BlockChain) materializeForkLCA(target *types.Block) error {
 	if target.Number() == 0 {
 		root = rawdb.ReadGenesisStateRoot(bc.db)
 	}
-	savedKhaos := bc.khaosDB
-	defer func() { bc.khaosDB = savedKhaos }()
+	savedKhaos := bc.khaosDB.snapshot()
+	defer bc.khaosDB.restore(savedKhaos)
 	if bc.config != nil && bc.config.HistoryEnabled && bc.canIncrementalUnwind(target.Number(), bc.CurrentBlock().Number()) {
 		return bc.incrementalUnwindTo(target, bc.CurrentBlock().Number(), nil, func(string, uint64) {})
 	}

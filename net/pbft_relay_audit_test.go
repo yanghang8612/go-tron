@@ -1154,7 +1154,7 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		hGuard.testBeforePersist = nil
 		genAfterGuard := hGuard.slotGen[slotNo]
 		_, stillHasPre := hGuard.preVotes[slotNo]
-		completedAfterGuard := hGuard.isSlotCompletedNoLock(slotNo, srlData, time.Now())
+		completedAfterGuard := hGuard.isSlotCompletedNoLock(slotNo, corepb.PBFTMessage_SRL, srlData, tc.epoch, time.Now())
 		hGuard.smMu.Unlock()
 		if got := rawdb.ReadSrSignData(fdb, tc.epoch); got != nil {
 			t.Fatalf("NET-27 %s: persisted SrSignData despite active sync/pause guard: %+v", tc.name, got)
@@ -1460,8 +1460,8 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		t.Fatalf("superseded already-queued self-dispatch emitted %d message(s), want 0", outAfter-outBefore)
 	}
 	rig3.h.mu.Lock()
-	prepDK := pbftDedupKey(prepMsg13.GetRawData().GetViewN(), prepMsg13.GetRawData().GetDataType(), sr0Addr, prepMsg13.GetRawData().GetMsgType(), prepMsg13.GetRawData().GetData())
-	commitDK := pbftDedupKey(commitMsg13.GetRawData().GetViewN(), commitMsg13.GetRawData().GetDataType(), sr0Addr, commitMsg13.GetRawData().GetMsgType(), commitMsg13.GetRawData().GetData())
+	prepDK := pbftDedupKeyWithEpoch(prepMsg13.GetRawData().GetViewN(), prepMsg13.GetRawData().GetEpoch(), prepMsg13.GetRawData().GetDataType(), sr0Addr, prepMsg13.GetRawData().GetMsgType(), prepMsg13.GetRawData().GetData())
+	commitDK := pbftDedupKeyWithEpoch(commitMsg13.GetRawData().GetViewN(), commitMsg13.GetRawData().GetEpoch(), commitMsg13.GetRawData().GetDataType(), sr0Addr, commitMsg13.GetRawData().GetMsgType(), commitMsg13.GetRawData().GetData())
 	_, prepDedupSet := rig3.h.dedup[prepDK]
 	_, commitDedupSet := rig3.h.dedup[commitDK]
 	rig3.h.mu.Unlock()

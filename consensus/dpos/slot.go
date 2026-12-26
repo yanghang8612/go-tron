@@ -33,9 +33,16 @@ func SlotForTime(timestamp, headTimestamp, genesisTime int64, isMaintenance bool
 }
 
 func WitnessIndex(absoluteSlot int64, witnessCount int) int {
-	if witnessCount <= 0 {
+	if witnessCount <= 0 || params.SingleRepeat <= 0 {
 		return 0
 	}
-	idx := absoluteSlot % int64(witnessCount*params.SingleRepeat)
-	return int(idx / params.SingleRepeat)
+	mod := int64(witnessCount) * int64(params.SingleRepeat)
+	if mod <= 0 {
+		return 0
+	}
+	idx := absoluteSlot % mod
+	if idx < 0 {
+		idx += mod
+	}
+	return int(idx / int64(params.SingleRepeat))
 }

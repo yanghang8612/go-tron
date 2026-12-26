@@ -100,6 +100,8 @@ type commitJob struct {
 	wasMaintenance    bool
 	maintOldWitnesses []tcommon.Address
 	maintNewWitnesses []tcommon.Address
+	hasPendingPrev    bool
+	pendingPrev       []tcommon.Address
 	pbftBlockEpoch    int64
 	pbftMaintEpoch    int64
 	isForkSwitch      bool
@@ -200,6 +202,7 @@ func (bc *BlockChain) startCommitWorker() {
 //
 // Callers hold chainmu.
 func (bc *BlockChain) commitAsync(
+	published *bool,
 	block *types.Block,
 	blockData []byte,
 	plan *canonicalBlockExecution,
@@ -210,6 +213,8 @@ func (bc *BlockChain) commitAsync(
 	wasMaintenanceBlock bool,
 	maintOldWitnesses []tcommon.Address,
 	maintNewWitnesses []tcommon.Address,
+	hasPendingPrev bool,
+	pendingPrevWitnesses []tcommon.Address,
 	pbftBlockEpoch int64,
 	pbftMaintEpoch int64,
 	rewardAcctAddrs []tcommon.Address,
@@ -283,6 +288,8 @@ func (bc *BlockChain) commitAsync(
 		wasMaintenance:    wasMaintenanceBlock,
 		maintOldWitnesses: maintOldWitnesses,
 		maintNewWitnesses: maintNewWitnesses,
+		hasPendingPrev:    hasPendingPrev,
+		pendingPrev:       pendingPrevWitnesses,
 		pbftBlockEpoch:    pbftBlockEpoch,
 		pbftMaintEpoch:    pbftMaintEpoch,
 		isForkSwitch:      plan.isForkSwitch,
@@ -310,6 +317,9 @@ func (bc *BlockChain) commitAsync(
 	plan.txInfoBatchHandedOff = true
 	capturedHandedOff = true
 	historyHandedOff = true
+	if published != nil {
+		*published = true
+	}
 	bc.enqueueCommit(job)
 
 	// 6. Flush the scope's latest-domain rows + drop solidified buffer layers,
@@ -338,10 +348,14 @@ func (bc *BlockChain) commitAsync(
 		}
 		if cutoff > 0 {
 			if err := plan.FlushLatestUpTo(cutoff); err != nil {
-				return err
+				failure := fmt.Errorf("async committed block %d storage flush failed: %w", block.Number(), err)
+				bc.flushErr.CompareAndSwap(nil, &failure)
+				return failure
 			}
 			if err := bc.postFlush(cutoff); err != nil {
-				return err
+				failure := fmt.Errorf("async committed block %d flush scheduling failed: %w", block.Number(), err)
+				bc.flushErr.CompareAndSwap(nil, &failure)
+				return failure
 			}
 		}
 	}
@@ -440,6 +454,13 @@ func (bc *BlockChain) runCommitJob(job *commitJob) {
 
 func (bc *BlockChain) discardCommitJob(job *commitJob) {
 	defer bc.commitPending.done()
+	if job != nil && job.block != nil {
+		bc.pendingTxIndex.RemoveBlock(job.block.Number())
+	}
+	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
+		bc.khaosDB.SetCanonicalHead(cur)
+		bc.khaosDB.SetHead(cur)
+	}
 	job.txInfoBatchPool.release(job.txInfoBatch)
 	job.captured.Release()
 	if job.deferredHistory != nil && job.deferredHistory.release != nil {
@@ -456,6 +477,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		defer job.deferredHistory.release()
 	}
 	if errPtr := bc.commitErr.Load(); errPtr != nil {
+		if job != nil && job.block != nil {
+			bc.pendingTxIndex.RemoveBlock(job.block.Number())
+		}
 		bc.buffer.DiscardInflight(job.layer)
 		return
 	}
@@ -608,6 +632,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		return
 	}
 	// Publish the new head, then the DP snapshot, in that order.
+	if job.hasPendingPrev {
+		bc.previousActiveWitnesses.Store(job.pendingPrev)
+	}
 	bc.currentBlock.Store(job.block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 	bc.storeReusableDynPropsCache(job.dynProps)
@@ -644,6 +671,13 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 // the foreground's error path drains the worker and rewinds.
 func (bc *BlockChain) failCommit(job *commitJob, err error) {
 	bc.commitErr.CompareAndSwap(nil, &err)
+	if job != nil && job.block != nil {
+		bc.pendingTxIndex.RemoveBlock(job.block.Number())
+	}
+	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
+		bc.khaosDB.SetCanonicalHead(cur)
+		bc.khaosDB.SetHead(cur)
+	}
 	bc.buffer.DiscardInflight(job.layer)
 	log.Error("Async commit failed", "number", job.block.Number(), "hash", job.block.Hash(), "err", err)
 }

@@ -80,6 +80,10 @@ func (n *Node) Start() error {
 					log.Warn("Component rollback stop failed", "component", fmt.Sprintf("%T", started[i]), "err", stopErr)
 				}
 			}
+			n.state = nodeStopped
+			n.stopOnce.Do(func() {
+				close(n.stop)
+			})
 			return err
 		}
 		started = append(started, lc)
@@ -88,15 +92,16 @@ func (n *Node) Start() error {
 	return nil
 }
 
-func (n *Node) Stop() {
+func (n *Node) Stop() error {
 	n.lock.Lock()
 	defer n.lock.Unlock()
 
 	if n.state == nodeStopped {
-		return
+		return nil
 	}
 	wasRunning := n.state == nodeRunning
 	n.state = nodeStopped
+	var stopErr error
 	if wasRunning {
 		for i := len(n.lifecycles) - 1; i >= 0; i-- {
 			lc := n.lifecycles[i]
@@ -104,6 +109,7 @@ func (n *Node) Stop() {
 			err := lc.Stop()
 			elapsed := time.Since(started)
 			if err != nil {
+				stopErr = errors.Join(stopErr, fmt.Errorf("stop %T: %w", lc, err))
 				log.Warn("Component stop failed", "component", fmt.Sprintf("%T", lc), "err", err, "elapsed", gtronlog.Duration(elapsed))
 			} else if elapsed >= slowComponentStopThreshold {
 				log.Info("Component stopped", "component", fmt.Sprintf("%T", lc), "elapsed", gtronlog.Duration(elapsed))
@@ -113,6 +119,7 @@ func (n *Node) Stop() {
 	n.stopOnce.Do(func() {
 		close(n.stop)
 	})
+	return stopErr
 }
 
 func (n *Node) Wait() {

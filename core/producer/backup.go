@@ -32,7 +32,7 @@ const (
 	BackupAuthKeepAliveMsgType  byte = 0x06
 	backupMaxPacketSize              = 2048
 	backupAuthHeaderSize             = 1 + 8 + sha256.Size
-	backupAuthTimestampWindowMs      = int64(30_000)
+	backupAuthTimestampWindowMs      = int64(15_000)
 	backupWarnLogInterval            = time.Minute
 
 	DefaultBackupPriority          int32         = 8
@@ -83,16 +83,17 @@ type BackupConfig struct {
 	Members           []string
 	ListenAddr        string       // optional UDP bind override (default ":<Port>")
 	LocalIP           string       // optional local IP override for equal-priority tie-breaker
-	AuthKey          []byte       // optional shared secret for HMAC-SHA256 authenticated keep-alives (Zellic 3.4)
-	EnableIPv6       bool         // when false, wildcard binds use udp4
-	RequireLiveBlock bool         // mirror java-tron TronNetDelegate.java:289-293: stay SLAVER and suppress election until a live block (<3s old) arrives while synced
-	NowFunc          func() int64 // optional millisecond clock override for tests
+	AuthKey           []byte       // optional shared secret for HMAC-SHA256 authenticated keep-alives (Zellic 3.4)
+	EnableIPv6        bool         // when false, wildcard binds use udp4
+	RequireLiveBlock  bool         // mirror java-tron TronNetDelegate.java:289-293: stay SLAVER and suppress election until a live block (<3s old) arrives while synced
+	NowFunc           func() int64 // optional millisecond clock override for tests
 }
 
 type backupMember struct {
 	raw          string
 	host         string
 	ip           string
+	allIPs       []string
 	port         int
 	explicitPort bool
 	isDomain     bool
@@ -206,10 +207,10 @@ type BackupManager struct {
 	dnsRefreshPeriod  time.Duration
 	listenAddr        string
 	localIP           string
-	authKey          []byte
-	enableIPv6       bool
-	requireLiveBlock bool
-	nowMsFn          func() int64
+	authKey           []byte
+	enableIPv6        bool
+	requireLiveBlock  bool
+	nowMsFn           func() int64
 
 	badPacketWarnDrops atomic.Uint64
 	lastBadWarnNanos   atomic.Int64
@@ -221,18 +222,18 @@ type BackupManager struct {
 	status           BackupStatus
 	waitingLiveBlock bool
 	onStatusChange   func(BackupStatus)
-	lastKeepAliveMs int64
-	conn            *net.UDPConn
-	localPort       int
-	started         bool
-	stopped         bool
-	dispatchRunning bool
-	quit            chan struct{}
-	stopCtx         context.Context
-	stopCancel      context.CancelFunc
-	stopDone        chan struct{}
-	workersWG       sync.WaitGroup
-	dispatchWG      sync.WaitGroup
+	lastKeepAliveMs  int64
+	conn             *net.UDPConn
+	localPort        int
+	started          bool
+	stopped          bool
+	dispatchRunning  bool
+	quit             chan struct{}
+	stopCtx          context.Context
+	stopCancel       context.CancelFunc
+	stopDone         chan struct{}
+	workersWG        sync.WaitGroup
+	dispatchWG       sync.WaitGroup
 
 	statusMu            sync.Mutex
 	statusCond          *sync.Cond
@@ -820,7 +821,16 @@ func (bm *BackupManager) NotifyLiveBlock(blockTimestampMs int64, syncing bool) {
 func (bm *BackupManager) isMemberLocked(peerIP string, peerPort int) bool {
 	loopback := isLoopbackIP(peerIP)
 	for _, m := range bm.members {
-		if m.ip == "" || m.ip != peerIP {
+		matchedIP := m.ip != "" && m.ip == peerIP
+		if !matchedIP {
+			for _, candidate := range m.allIPs {
+				if candidate == peerIP {
+					matchedIP = true
+					break
+				}
+			}
+		}
+		if !matchedIP {
 			continue
 		}
 		// Match java-tron BackupManager.java:186 over NAT where UDP source
@@ -1030,7 +1040,7 @@ func (bm *BackupManager) refreshMemberIPs(ctx context.Context) {
 			continue
 		}
 		lookupCtx, cancel := context.WithTimeout(ctx, timeout)
-		newIP, err := resolveHostIPContext(lookupCtx, m.host, lookupFn)
+		newIP, allIPs, err := resolveHostAllIPsContext(lookupCtx, m.host, lookupFn)
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -1039,13 +1049,13 @@ func (bm *BackupManager) refreshMemberIPs(ctx context.Context) {
 			log.Warn("Backup DNS refresh failed; keeping previous IP", "domain", m.host, "ip", m.ip, "err", err)
 			continue
 		}
-		if newIP == m.ip {
-			continue
-		}
 		bm.mu.Lock()
 		if i < len(bm.members) && bm.members[i].raw == m.raw {
-			log.Info("Backup member IP refreshed", "domain", m.host, "oldIP", m.ip, "newIP", newIP)
+			if newIP != m.ip {
+				log.Info("Backup member IP refreshed", "domain", m.host, "oldIP", m.ip, "newIP", newIP)
+			}
 			bm.members[i].ip = newIP
+			bm.members[i].allIPs = allIPs
 		}
 		bm.mu.Unlock()
 	}
@@ -1081,7 +1091,9 @@ func parseBackupMember(raw string, defaultPort int) (backupMember, error) {
 		}, nil
 	}
 
-	resolved, err := resolveHostIP(host)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultBackupDNSLookupTimeout)
+	resolved, allIPs, err := resolveHostAllIPsContext(ctx, host, nil)
+	cancel()
 	if err != nil {
 		// Mirror java-tron BackupManager.java:124-128: tolerate transient DNS
 		// failures at startup and retain the domain entry so dnsRefreshLoop can
@@ -1101,6 +1113,7 @@ func parseBackupMember(raw string, defaultPort int) (backupMember, error) {
 		raw:          raw,
 		host:         host,
 		ip:           resolved,
+		allIPs:       allIPs,
 		port:         port,
 		explicitPort: explicitPort,
 		isDomain:     true,
@@ -1114,19 +1127,38 @@ func resolveHostIP(host string) (string, error) {
 }
 
 func resolveHostIPContext(ctx context.Context, host string, lookupFn func(context.Context, string) ([]net.IPAddr, error)) (string, error) {
+	primary, _, err := resolveHostAllIPsContext(ctx, host, lookupFn)
+	return primary, err
+}
+
+func resolveHostAllIPsContext(ctx context.Context, host string, lookupFn func(context.Context, string) ([]net.IPAddr, error)) (string, []string, error) {
 	if lookupFn == nil {
 		lookupFn = net.DefaultResolver.LookupIPAddr
 	}
 	ips, err := lookupFn(ctx, host)
 	if err != nil || len(ips) == 0 {
-		return "", fmt.Errorf("lookup %q: %w", host, err)
+		return "", nil, fmt.Errorf("lookup %q: %w", host, err)
 	}
+	all := make([]string, 0, len(ips))
+	primary := ""
 	for _, ipAddr := range ips {
+		if ipAddr.IP == nil {
+			continue
+		}
 		if v4 := ipAddr.IP.To4(); v4 != nil {
-			return v4.String(), nil
+			s := v4.String()
+			if primary == "" {
+				primary = s
+			}
+			all = append(all, s)
+		} else {
+			all = append(all, ipAddr.IP.String())
 		}
 	}
-	return ips[0].IP.String(), nil
+	if primary == "" && len(all) > 0 {
+		primary = all[0]
+	}
+	return primary, all, nil
 }
 
 func detectLocalIP() string {

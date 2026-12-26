@@ -683,6 +683,9 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 				return fmt.Errorf("backup demoted from MASTER")
 			}
 			now := p.nowMs()
+			if deadlineMs > 0 && now > deadlineMs {
+				return fmt.Errorf("production slot deadline %d expired (now %d)", deadlineMs, now)
+			}
 			if p.isDupWitness(now) {
 				return fmt.Errorf("paused by duplicate witness detection")
 			}
@@ -708,6 +711,9 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 			return nil
 		},
 	}, func(block *types.Block) error {
+		if p.backup != nil && !p.backup.IsMaster() {
+			return fmt.Errorf("backup demoted from MASTER before sign")
+		}
 		if err := core.SignBlock(block, miner.Key); err != nil {
 			return err
 		}
@@ -721,7 +727,7 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 		return nil
 	})
 	if err != nil {
-		if recordedSelf {
+		if recordedSelf && !broadcasted {
 			p.stateMu.Lock()
 			p.lastSelfBlockID = prevSelfID
 			p.stateMu.Unlock()

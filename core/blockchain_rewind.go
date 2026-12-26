@@ -275,6 +275,18 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if err := preflightRestartSyncAncientBounds(bc.LowestBlockNum(), ancient, height); err != nil {
 		return fmt.Errorf("restart sync: %w", err)
 	}
+	var v2Cov uint64
+	if ancient != nil {
+		if v2, ok := ancient.(interface{ V2Coverage() uint64 }); ok {
+			v2Cov = v2.V2Coverage()
+		}
+	}
+	targetMaxTxNum, hasTargetMaxTxNum := bc.resolveRewindTargetTxNum(height)
+	if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+		if err := snapMgr.PreflightRewindManifestWithTxNum(height, v2Cov, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
+			return fmt.Errorf("restart sync: %w", err)
+		}
+	}
 	target, err := readRestartSyncBlock(bc.chaindb, height, fmt.Sprintf("canonical block %d not found", height))
 	if err != nil {
 		return fmt.Errorf("restart sync: %w", err)
@@ -306,11 +318,17 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	// Fast incremental path: skip reset+replay when changesets cover the full
 	// (height, materializedHead] window.
 	if !pendingReset && bc.canIncrementalUnwind(height, materializedHead) {
+		if err := bc.rewindColdSnapshotsToWithTxNum(height, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
+			return fmt.Errorf("restart sync: pre-unwind cold snapshots to %d: %w", height, err)
+		}
 		if err := bc.incrementalUnwindTo(target, materializedHead, ancient, emit); err != nil {
 			return fmt.Errorf("restart sync: incremental unwind to %d: %w", height, err)
 		}
 		if err := syncKeyValueStore(bc.db); err != nil {
 			return fmt.Errorf("restart sync: sync rewind completion: %w", err)
+		}
+		if err := bc.rewindColdSnapshotsTo(height); err != nil {
+			return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
 		}
 		emit("done", height)
 		return nil
@@ -328,6 +346,15 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	blockDigest, err := preflightRestartSyncBlocks(bc.chaindb, height, target.Hash())
 	if err != nil {
 		return fmt.Errorf("restart sync: preflight stored blocks: %w", err)
+	}
+	scratchGenesisDB := rawdb.NewMemoryDatabase()
+	preGenesisBlock, _, _, preGenesisErr := genesisBlockAndStateRoot(genesis, state.NewDatabase(rawdb.WrapKeyValueStore(scratchGenesisDB)))
+	_ = scratchGenesisDB.Close()
+	if preGenesisErr != nil {
+		return fmt.Errorf("restart sync: rebuild genesis state: %w", preGenesisErr)
+	}
+	if bc.genesisBlock != nil && preGenesisBlock.Hash() != bc.genesisBlock.Hash() {
+		return errors.New("restart sync: genesis hash mismatch after rebuild")
 	}
 	if manager != nil {
 		if pendingReset {
@@ -466,6 +493,9 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	}
 	if err := syncKeyValueStore(bc.db); err != nil {
 		return fmt.Errorf("restart sync: sync rewind completion: %w", err)
+	}
+	if err := bc.rewindColdSnapshotsTo(height); err != nil {
+		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
 	}
 	if manager != nil {
 		for fromBucket := uint64(0); fromBucket <= height/rawdb.StateHistoryChunkBucketBlocks; {
@@ -658,8 +688,11 @@ func (bc *BlockChain) canIncrementalUnwind(height, currentHead uint64) bool {
 	// for height+1 is present the changeset window is intact. For non-genesis
 	// rewind targets, also require height's own StateTxRange so unwinding sets
 	// the exact target HEAD.TxNum and leaves HEAD's cut intact for startup.
-	_, ok, err := rawdb.ReadStateTxRange(bc.db, height+1)
+	nextRange, ok, err := rawdb.ReadStateTxRange(bc.db, height+1)
 	if err != nil || !ok {
+		return false
+	}
+	if prunedTx, hasPrune, pruneErr := rawdb.ReadStageProgress(bc.db, rawdb.StageSnapshotHotPrune); pruneErr != nil || (hasPrune && nextRange.EndTxNum <= prunedTx) {
 		return false
 	}
 	if height > 0 {
@@ -711,10 +744,66 @@ func (bc *BlockChain) walkUnwindStates(height, currentHead uint64, visit func(ui
 	}
 }
 
+func (bc *BlockChain) rewindSnapshotManager() *snapshots.Manager {
+	if bc == nil {
+		return nil
+	}
+	if mgr, ok := bc.stateCodeColdHistory.(*snapshots.Manager); ok && mgr != nil {
+		return mgr
+	}
+	if bc.chaindb != nil {
+		if mgr, ok := bc.chaindb.CallTraceColdReader().(*snapshots.Manager); ok && mgr != nil {
+			return mgr
+		}
+	}
+	return nil
+}
+
+func (bc *BlockChain) resolveRewindTargetTxNum(height uint64) (uint64, bool) {
+	if bc == nil {
+		return 0, false
+	}
+	if height == 0 {
+		return 0, true
+	}
+	if head, ok, err := rawdb.ReadStateCommitmentHead(bc.db); err == nil && ok && head.BlockNum == height {
+		return head.TxNum, true
+	}
+	if txRow, ok, err := rawdb.ReadStateTxRange(bc.db, height); err == nil && ok {
+		return txRow.EndTxNum, true
+	}
+	if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+		if coldRow, ok, err := snapMgr.StateTxRangeForBlockContext(context.Background(), height); err == nil && ok && coldRow != nil {
+			return coldRow.EndTxNum, true
+		}
+	}
+	return 0, false
+}
+
+func (bc *BlockChain) rewindColdSnapshotsToWithTxNum(height, maxTxNum uint64, hasMaxTxNum bool) error {
+	snapMgr := bc.rewindSnapshotManager()
+	if snapMgr == nil {
+		return nil
+	}
+	if !hasMaxTxNum {
+		maxTxNum, hasMaxTxNum = bc.resolveRewindTargetTxNum(height)
+	}
+	return snapMgr.RewindManifestAbove(height, maxTxNum, hasMaxTxNum)
+}
+
+func (bc *BlockChain) rewindColdSnapshotsTo(height uint64) error {
+	maxTxNum, hasMaxTxNum := bc.resolveRewindTargetTxNum(height)
+	return bc.rewindColdSnapshotsToWithTxNum(height, maxTxNum, hasMaxTxNum)
+}
+
 func (bc *BlockChain) canIncrementalUnwindCycleRewards(height, currentHead uint64) bool {
 	var cycle int64
 	return bc.walkUnwindStates(height, currentHead, func(n uint64, _ *types.Block, db *state.StateDB, view *blockbuffer.Buffer) error {
-		observed := state.LoadDynamicProperties(view, db).CurrentCycleNumber()
+		dp := state.LoadDynamicProperties(view, db)
+		if err := db.Error(); err != nil {
+			return err
+		}
+		observed := dp.CurrentCycleNumber()
 		if n == currentHead {
 			cycle = observed
 		}
@@ -921,9 +1010,6 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return err
 	}
 	rawdb.WriteTotalTransactionCount(transition, total-totalRemoved)
-	if err = rawdb.ClampLatestPbftBlockNum(bc.db, transition, int64(height)); err != nil {
-		return err
-	}
 	rewoundState, err := state.New(expectedRoot, bc.stateDB)
 	if err != nil {
 		return err
@@ -933,10 +1019,18 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	if _, err = rawdb.DeleteSrSignDataAbove(bc.db, transition, rewoundDP.NextMaintenanceTime()); err != nil {
 		return err
 	}
+	solidifiedAtRewind := bc.solidifiedBlockAtRewindHeight(rewoundState, rewoundDP, height)
+	pbftCeiling := int64(height)
+	if solidifiedAtRewind < pbftCeiling {
+		pbftCeiling = solidifiedAtRewind
+	}
+	if err = rawdb.ClampLatestPbftBlockNum(bc.db, transition, pbftCeiling); err != nil {
+		return err
+	}
 	rewoundDP.SetLatestBlockHeaderNumber(int64(height))
 	rewoundDP.SetLatestBlockHeaderTimestamp(target.Timestamp())
 	rewoundDP.SetLatestBlockHeaderHash(target.Hash())
-	rewoundDP.SetLatestSolidifiedBlockNum(bc.solidifiedBlockAtRewindHeight(rewoundState, rewoundDP, height))
+	rewoundDP.SetLatestSolidifiedBlockNum(solidifiedAtRewind)
 	rewoundDP.Flush(transition)
 	if err = rewoundState.Error(); err != nil {
 		return err
@@ -970,15 +1064,15 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 	}
 	var (
-		needDeleteCallTracePostings bool
-		callTraceRewindEpoch        uint64
+		needDeleteCallTracePostings = currentHead > height
+		callTraceRewindEpoch        = rawdb.CallTracePostingEpoch(height)
 	)
+	epochStart := callTraceRewindEpoch * rawdb.CallTracePostingEpochBlocks
 	if ctRow, present, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex); err != nil {
 		return err
-	} else if present && (ctRow.BlockNum > height || (ctRow.BlockNum == height && ctRow.HasBlockHash && ctRow.BlockHash != target.Hash())) {
+	} else if present && (ctRow.BlockNum > height || (needDeleteCallTracePostings && ctRow.BlockNum >= epochStart) || (ctRow.BlockNum == height && ctRow.HasBlockHash && ctRow.BlockHash != target.Hash())) {
 		needDeleteCallTracePostings = true
-		callTraceRewindEpoch = rawdb.CallTracePostingEpoch(height)
-		if callTraceRewindEpoch == 0 || (hasHotCallTrace && hotCallTraceMeta.FromBlock > callTraceRewindEpoch*rawdb.CallTracePostingEpochBlocks-1) {
+		if callTraceRewindEpoch == 0 || (hasHotCallTrace && hotCallTraceMeta.FromBlock > epochStart-1) {
 			if err = rawdb.DeleteStageProgress(transition, rawdb.StageCallTraceIndex); err != nil {
 				return err
 			}
@@ -1055,6 +1149,9 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	published = true
 	if err = transition.Flush(bc.db); err != nil {
 		return fmt.Errorf("atomic inverse source/HEAD publication: %w", err)
+	}
+	if err = syncKeyValueStore(bc.db); err != nil {
+		return fmt.Errorf("sync inverse source/HEAD publication: %w", err)
 	}
 
 	published = true
@@ -1157,6 +1254,9 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	}
 	if err := batch.Write(); err != nil {
 		return fmt.Errorf("write flat-delete batch: %w", err)
+	}
+	if err := syncKeyValueStore(bc.db); err != nil {
+		return fmt.Errorf("sync flat-delete batch before history cleanup: %w", err)
 	}
 
 	// 6. Truncate any packed/singleton posting frames referencing orphan blocks
@@ -1358,8 +1458,12 @@ func solidifiedBlockFromRootedWitnessState(statedb *state.StateDB) int64 {
 }
 
 func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Hash) error {
+	genesisWitnesses, _, err := rawdb.ReadGenesisWitnessesStrict(bc.db)
+	if err != nil {
+		return fmt.Errorf("read genesis witnesses on reset: %w", err)
+	}
 	bc.genesisWitnesses = bc.genesisWitnesses[:0]
-	for _, gw := range rawdb.ReadGenesisWitnesses(bc.db) {
+	for _, gw := range genesisWitnesses {
 		bc.genesisWitnesses = append(bc.genesisWitnesses, consensus.GenesisWitnessInfo{
 			Address:   gw.Address,
 			VoteCount: gw.VoteCount,
@@ -1374,9 +1478,7 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.permUpdatedOwners.Reset()
 	bc.archiveHead.Store(head)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
-	bc.khaosDB = NewKhaosDB()
-	bc.khaosDB.Start(head)
-	bc.khaosDB.SetCanonicalHead(head)
+	bc.khaosDB.ResetTo(head)
 	bc.activeWitnesses.Store([]tcommon.Address(nil))
 	bc.previousActiveWitnesses.Store([]tcommon.Address(nil))
 	bc.reloadActiveWitnesses(root)
@@ -1385,6 +1487,9 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 		return fmt.Errorf("reload cycle reward pending accumulator: %w", err)
 	}
 	bc.fc = forks.NewForkController(bc.buffer, bc.effectiveGenesisHash() == params.NileGenesisHash)
+	if bc.config != nil {
+		bc.fc.SetEnergyLimitForkBlockNum(bc.config.EnergyLimitForkBlockNum())
+	}
 	bc.invalidateStandbyPayCache()
 	bc.clearSystemAccountCache()
 	bc.clearRewardAccountCache()

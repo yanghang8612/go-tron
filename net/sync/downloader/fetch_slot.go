@@ -3,6 +3,7 @@ package downloader
 import (
 	"time"
 
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
@@ -176,8 +177,21 @@ func PlanFetchSlot(in FetchSlotInput) FetchSlotPlan {
 // PlanFetchSlot. Callers transfer ownership of in.Batch instead of cloning it
 // and omit the unused RequestedHashes and diagnostic Steps slices.
 func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
+	batch := in.Batch
+	if len(batch) > 1 {
+		seen := make(map[tcommon.Hash]struct{}, len(batch))
+		dedup := batch[:0]
+		for _, bid := range batch {
+			if _, dup := seen[bid.Hash]; dup {
+				continue
+			}
+			seen[bid.Hash] = struct{}{}
+			dedup = append(dedup, bid)
+		}
+		batch = dedup
+	}
 	action := PlanReadyPeerFetch(ReadyPeerFetchInput{
-		BatchLen:     len(in.Batch),
+		BatchLen:     len(batch),
 		FetchWait:    in.FetchWait,
 		Done:         in.Done,
 		InventoryTip: in.InventoryTip,
@@ -185,13 +199,13 @@ func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
 	})
 	plan := FetchSlotPlan{
 		Action: action.Action,
-		Batch:  in.Batch,
+		Batch:  batch,
 		Wait:   action.Wait,
 	}
 	if action.Action != PeerFetchSend {
 		return plan
 	}
-	plan.Request = NewFetchRequestStateOwned(in.Batch)
+	plan.Request = NewFetchRequestStateOwned(batch)
 	if in.MinInterval > 0 {
 		plan.NextFetchAt = in.Now.Add(in.MinInterval)
 	}

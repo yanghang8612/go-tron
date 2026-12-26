@@ -80,6 +80,34 @@ type applyTransactionScratch struct {
 	multiSigByAddressReady bool
 }
 
+type stickyErrBufferedKV struct {
+	actuator.BufferedKVStore
+	firstErr error
+}
+
+func (s *stickyErrBufferedKV) record(err error) {
+	if err == nil || s.firstErr != nil {
+		return
+	}
+	s.firstErr = err
+}
+
+func (s *stickyErrBufferedKV) Has(key []byte) (bool, error) {
+	ok, err := s.BufferedKVStore.Has(key)
+	s.record(err)
+	return ok, err
+}
+
+func (s *stickyErrBufferedKV) Get(key []byte) ([]byte, error) {
+	val, err := s.BufferedKVStore.Get(key)
+	if err != nil {
+		if _, hasErr := s.BufferedKVStore.Has(key); hasErr != nil {
+			s.record(hasErr)
+		}
+	}
+	return val, err
+}
+
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {
 	return applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, hasHeadSlot, headSlot, blockTime, blockNum, db, activeWitnesses, energyLimitForkBlockNum, genesisHash, coinbase, validate, validateEnvelope, trustTransactionRet, forkPassCache, tracer, nil, nil, nil)
 }
@@ -99,9 +127,17 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 			panic(recovered)
 		}
 	}()
+	var stickyDB *stickyErrBufferedKV
+	if db != nil {
+		stickyDB = &stickyErrBufferedKV{BufferedKVStore: db}
+		db = stickyDB
+	}
 	stateFailure := func(stage string) error {
 		if stateErr := statedb.Error(); stateErr != nil {
 			return fmt.Errorf("%s: rooted state access failed: %w", stage, stateErr)
+		}
+		if stickyDB != nil && stickyDB.firstErr != nil {
+			return fmt.Errorf("%s: chain storage access failed: %w", stage, stickyDB.firstErr)
 		}
 		return nil
 	}
@@ -114,6 +150,16 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if forkPassCache == nil {
 		forkPassCache = forks.NewVersionPassCache()
 	}
+	if genesisHash == (tcommon.Hash{}) && db != nil {
+		if chainDB, ok := db.(*rawdb.ChainDB); ok {
+			if h, found := rawdb.ReadBlockHash(chainDB, 0); found {
+				genesisHash = h
+			}
+		} else if h, found, _ := rawdb.ReadHotGenesisBlockHash(db); found {
+			genesisHash = h
+		}
+	}
+	isNile := genesisHash == params.NileGenesisHash
 
 	// Block-apply reject for ExchangeTransactionContract once VERSION_4_8_0_1
 	// activates. Mirrors java-tron Manager.processBlock's per-tx
@@ -126,11 +172,11 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	// gate. java-tron evaluates the gate against the previous block timestamp.
 	if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract && !dynProps.AllowHardenExchangeCalculation() {
 		var exchangeRejected bool
-		if genesisHash == params.NileGenesisHash {
+		if isNile {
 			// Nile wire v34 is VERSION_4_8_0_1 at a 70% quorum.
-			exchangeRejected = forks.PassVersionFromStore(statedb, 34, prevBlockTime, dynProps.MaintenanceTimeInterval(), true)
+			exchangeRejected = forkPassCache.Pass(statedb, 34, prevBlockTime, dynProps.MaintenanceTimeInterval(), true)
 		} else {
-			exchangeRejected = forkPassCache.Pass(statedb, 33, prevBlockTime, dynProps.MaintenanceTimeInterval())
+			exchangeRejected = forkPassCache.Pass(statedb, 33, prevBlockTime, dynProps.MaintenanceTimeInterval(), false)
 		}
 		if exchangeRejected {
 			return nil, ErrExchangeRejected
@@ -226,6 +272,8 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		}
 	}
 
+	nilePQ1Active := isNile && forkPassCache.Pass(statedb, 37, prevBlockTime, dynProps.MaintenanceTimeInterval(), true)
+
 	if validateEnvelope {
 		// VERSION_4_7_1 (value 27): java-tron swapped the multi-sig dedup
 		// key from raw signature bytes to recovered address. We mirror by
@@ -233,14 +281,14 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		var multiSigByAddress bool
 		if scratch != nil && scratch.enableBlockTemplates {
 			if !scratch.multiSigByAddressReady {
-				scratch.multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval())
+				scratch.multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
 				scratch.multiSigByAddressReady = true
 			}
 			multiSigByAddress = scratch.multiSigByAddress
 		} else {
-			multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval())
+			multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
 		}
-		if err := ValidateTxEnvelope(tx, statedb, multiSigByAddress, dynProps); err != nil {
+		if err := ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, nilePQ1Active, dynProps); err != nil {
 			return nil, fmt.Errorf("validate envelope: %w", err)
 		}
 		// TAPOS read goes through the same buffered db that landed
@@ -261,7 +309,10 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	}
 	revertOnOverflow = revertTx
 
-	bwResult, err := consumeBandwidthWithResourceTimeAndSizes(statedb, dynProps, tx, prevBlockTime, ctx.ResourceTime(), wireSizes)
+	bwResult, err := consumeBandwidthWithResourceTimeAndSizes(statedb, dynProps, tx, prevBlockTime, ctx.ResourceTime(), wireSizes, bandwidthConsumeOptions{
+		unmined:       !trustTransactionRet,
+		nilePQ1Active: nilePQ1Active,
+	})
 	if stateErr := stateFailure("bandwidth"); stateErr != nil {
 		revertTx()
 		return nil, stateErr
@@ -1229,6 +1280,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		// post-transaction view on any mutation, preserving the same result.
 		payStandbyWitnessWithSetAndSink(db, statedb, dynProps, standbyPaySet, options.cycleRewards, options.oldRewardVICache)
 		payTransactionFeeReward(db, statedb, dynProps, witnessAddr)
+		if err := statedb.Error(); err != nil {
+			return nil, tcommon.Hash{}, fmt.Errorf("post-transaction reward state error: %w", err)
+		}
 		if options.timing != nil {
 			options.timing.Rewards = time.Since(phaseStart)
 		}

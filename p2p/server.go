@@ -152,13 +152,13 @@ type Discovery interface {
 
 // ServerConfig holds P2P server configuration.
 type ServerConfig struct {
-	ListenAddr     string    // "host:port" to listen on
-	MaxPeers       int       // max peers allowed
-	SeedNodes            []string  // explicit peers to dial (CLI --seednode)
-	ActiveNodes          []string  // persistent outbound peers (like java-tron node.active)
-	PassiveNodes         []string  // trusted inbound peers/IPs (like java-tron node.passive)
-	TrustIPs             []string  // trusted IPs bypassing ban, per-IP limits, and outbound reserve
-	BootstrapNodes       []string  // built-in fallback peers fed into Discovery.AddBootstrap (e.g. params.MainnetBootstrapNodes)
+	ListenAddr              string        // "host:port" to listen on
+	MaxPeers                int           // max peers allowed
+	SeedNodes               []string      // explicit peers to dial (CLI --seednode)
+	ActiveNodes             []string      // persistent outbound peers (like java-tron node.active)
+	PassiveNodes            []string      // trusted inbound peers/IPs (like java-tron node.passive)
+	TrustIPs                []string      // trusted IPs bypassing ban, per-IP limits, and outbound reserve
+	BootstrapNodes          []string      // built-in fallback peers fed into Discovery.AddBootstrap (e.g. params.MainnetBootstrapNodes)
 	Discovery               Discovery     // optional; nil = no discovery
 	MinActiveConnections    int           // reserved outbound slots out of MaxPeers (0 = no reservation)
 	MaxOutboundPeers        int           // max automatic outbound peers out of MaxPeers (0 = unlimited up to MaxPeers)
@@ -199,40 +199,40 @@ type ServerConfig struct {
 
 // Server manages TCP connections to peers.
 type Server struct {
-	config        ServerConfig
-	handler       Handler
-	listener      net.Listener
-	peers         map[string]*Peer
-	peerNodeIDs   map[string]string // remote libp2p node ID hex -> peer ID
-	mu            sync.RWMutex
-	state         serverState
-	quit          chan struct{}
-	stopDone      chan struct{}
-	ctx           context.Context
-	cancel        context.CancelFunc
-	subsysMu      sync.Mutex     // serializes sub-component Start vs Stop
-	startWG       sync.WaitGroup // tracks Start bind-to-publish window so Stop never returns before ln closes
-	afterListen   func(net.Listener) // optional test hook invoked after Listen before publishing s.listener
-	wg            sync.WaitGroup
-	connWG        sync.WaitGroup // connection setup and OnPeerConnected; admission guarded by mu
-	peerWG        sync.WaitGroup // admitted peers through full exit including OnPeerDisconnected
-	dialMu        sync.Mutex
-	dialStopped   bool
-	dialQueue     []dialTask
-	dialPending   map[string]struct{}
-	dialWorkers   int
-	dialWG        sync.WaitGroup
-	inboundSem        chan struct{} // bounds concurrent ordinary inbound handshakes
-	trustedInboundSem chan struct{} // dedicated pending handshake reserve for trusted IPs
-	rejectWriteSem    chan struct{} // bounds write-only pre-handshake rejection goroutines
-	writeBudget       *writeBudget  // shared per-peer and global pending outbound write budget
-	maintainCh        chan struct{} // signals the maintain loop to reconnect now
-	maintainMu    sync.Mutex     // serializes reconnect rounds and candidate rotation
-	maintainPos   int            // next peerCandidates index considered by maintainPeers
-	dialLimiter   *dialLimiter   // per-addr outbound dial throttle; nil ⇒ disabled
-	peerCacheMu   sync.Mutex
-	cachedPeers   []string // most recently successful first; bounded by maxPersistedPeers
-	dnsPeers      []string
+	config              ServerConfig
+	handler             Handler
+	listener            net.Listener
+	peers               map[string]*Peer
+	peerNodeIDs         map[string]string // remote libp2p node ID hex -> peer ID
+	mu                  sync.RWMutex
+	state               serverState
+	quit                chan struct{}
+	stopDone            chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	subsysMu            sync.Mutex         // serializes sub-component Start vs Stop
+	startWG             sync.WaitGroup     // tracks Start bind-to-publish window so Stop never returns before ln closes
+	afterListen         func(net.Listener) // optional test hook invoked after Listen before publishing s.listener
+	wg                  sync.WaitGroup
+	connWG              sync.WaitGroup // connection setup and OnPeerConnected; admission guarded by mu
+	peerWG              sync.WaitGroup // admitted peers through full exit including OnPeerDisconnected
+	dialMu              sync.Mutex
+	dialStopped         bool
+	dialQueue           []dialTask
+	dialPending         map[string]struct{}
+	dialWorkers         int
+	dialWG              sync.WaitGroup
+	inboundSem          chan struct{} // bounds concurrent ordinary inbound handshakes
+	trustedInboundSem   chan struct{} // dedicated pending handshake reserve for trusted IPs
+	rejectWriteSem      chan struct{} // bounds write-only pre-handshake rejection goroutines
+	writeBudget         *writeBudget  // shared per-peer and global pending outbound write budget
+	maintainCh          chan struct{} // signals the maintain loop to reconnect now
+	maintainMu          sync.Mutex    // serializes reconnect rounds and candidate rotation
+	maintainPos         int           // next peerCandidates index considered by maintainPeers
+	dialLimiter         *dialLimiter  // per-addr outbound dial throttle; nil ⇒ disabled
+	peerCacheMu         sync.Mutex
+	cachedPeers         []string // most recently successful first; bounded by maxPersistedPeers
+	dnsPeers            []string
 	rejectedPeers       map[string]time.Time
 	bannedNodes         map[string]time.Time
 	inboundHandshakes   map[string]int
@@ -274,7 +274,9 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 	if config.Version == 0 {
 		config.Version = Libp2pProtocolVersion
 	}
-	if strings.TrimSpace(config.ExternalIP) == "" {
+	if strings.TrimSpace(config.ExternalIP) == "" &&
+		strings.TrimSpace(config.ExternalIPv6) == "" &&
+		!(config.EnableIPv6 && isSpecificIPv6HostPort(config.ListenAddr)) {
 		config.ExternalIP = "127.0.0.1"
 	}
 	if config.MaxConnectionsWithSameIP <= 0 {
@@ -348,6 +350,7 @@ func NewServer(config ServerConfig, handler Handler) *Server {
 	}
 	if len(config.DNSTreeURLs) > 0 {
 		srv.dnsClient = dns.NewClient(config.DNSTreeURLs, config.EnableIPv6, srv.onDNSNodes)
+		srv.dnsClient.SetEnableIPv4(serverHasLocalIPv4(config))
 	}
 	return srv
 }
@@ -414,6 +417,29 @@ func isIPv6HostPort(addr string) bool {
 		return false
 	}
 	return parsed.Is6() && !parsed.Is4In6()
+}
+
+func isSpecificIPv6HostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || host == "" {
+		return false
+	}
+	parsed, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	if err != nil {
+		return false
+	}
+	return parsed.Is6() && !parsed.Is4In6() && !parsed.IsUnspecified()
+}
+
+func serverHasLocalIPv4(config ServerConfig) bool {
+	if config.EnableIPv6 && isSpecificIPv6HostPort(config.ListenAddr) {
+		return false
+	}
+	ep := buildDualStackEndpoint(config.ExternalIP, config.ExternalIPv6, config.Port, config.NodeID)
+	if len(ep.Address) > 0 {
+		return true
+	}
+	return len(ep.AddressIpv6) == 0
 }
 
 func (s *Server) isStopped() bool {

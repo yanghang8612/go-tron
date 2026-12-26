@@ -455,3 +455,29 @@ func TestVerifyHeader_RespectsDynamicMaintenanceSkipSlots(t *testing.T) {
 		t.Fatalf("expected ts=15000 with skip=3 to pass, got %v", err)
 	}
 }
+
+func TestVerifyBlockSignatureOnNetwork_RejectsHybridPQHeaderOnNilePostPQ1(t *testing.T) {
+	k0, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w0 := crypto.PubkeyToAddress(&k0.PublicKey)
+	dp := state.NewDynamicProperties() // AllowPQSignatures() == false
+	parent := buildBlock(1, 3000, [32]byte{})
+
+	pureECDSA := signedHeaderBlock(t, 2, 6000, parent.Hash(), w0, k0)
+	if err := VerifyBlockSignatureOnNetwork(pureECDSA, w0, true, dp); err != nil {
+		t.Fatalf("pure ECDSA block rejected on Nile post-PQ1: %v", err)
+	}
+
+	hybridPB := proto.Clone(pureECDSA.Proto()).(*corepb.Block)
+	hybridPB.BlockHeader.PqAuthSig = &corepb.PQAuthSig{Signature: []byte{0x01}}
+	hybridBlock := types.NewBlockFromPB(hybridPB)
+	if err := VerifyBlockSignatureOnNetwork(hybridBlock, w0, true, dp); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("hybrid ECDSA+PqAuthSig block on Nile post-PQ1 err = %v, want ErrInvalidSignature", err)
+	}
+	// On Mainnet / pre-PQ1 (nilePQ1Active == false), PqAuthSig field is ignored when PQ signatures are disabled.
+	if err := VerifyBlockSignatureOnNetwork(hybridBlock, w0, false, dp); err != nil {
+		t.Fatalf("pre-PQ1 block with unknown PqAuthSig field err = %v, want nil", err)
+	}
+}

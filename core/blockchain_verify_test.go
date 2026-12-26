@@ -442,7 +442,7 @@ func TestVerifyHeader_DelegatedWitnessPermissionSignature(t *testing.T) {
 	verify := func(st *state.StateDB, multiSign bool, b *types.Block) error {
 		dp := bc.DynProps().Copy()
 		dp.SetAllowMultiSign(multiSign)
-		reader := headerParentChainReader{bc, bc.CurrentBlock(), st}
+		reader := headerParentChainReader{ChainReader: bc, parent: bc.CurrentBlock(), state: st}
 		return bc.engine.VerifyHeaderWithDynProps(reader, b, dp)
 	}
 

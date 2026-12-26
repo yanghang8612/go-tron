@@ -66,22 +66,27 @@ type DNSNode struct {
 	Port int
 }
 
-// Addr formats the node as host:port (preferring IPv6 when enableIPv6 is true).
-// When enableIPv6 is false, IPv4-only nodes are returned and IPv6-only nodes
-// yield "".
+// Addr formats the node as host:port when local IPv4 is available, preferring
+// IPv4 whenever present and falling back to IPv6 when enableIPv6 is true
+// (matching java-tron Node.getPreferInetSocketAddress). When enableIPv6 is
+// false, IPv6-only nodes yield "".
 func (n DNSNode) Addr(enableIPv6 bool) string {
+	return n.AddrForFamilies(true, enableIPv6)
+}
+
+// AddrForFamilies formats the node as host:port for the locally enabled address
+// families, preferring IPv4 whenever both local IPv4 (enableIPv4) and n.IPv4
+// are present, and otherwise selecting IPv6 when both enableIPv6 and n.IPv6 are
+// present (matching java-tron Node.getPreferInetSocketAddress & DnsManager).
+func (n DNSNode) AddrForFamilies(enableIPv4, enableIPv6 bool) string {
 	if n.Port <= 0 || n.Port > 65535 {
 		return ""
 	}
 	var host string
-	if enableIPv6 {
-		if n.IPv6 != "" {
-			host = n.IPv6
-		} else {
-			host = n.IPv4
-		}
-	} else {
+	if enableIPv4 && n.IPv4 != "" {
 		host = n.IPv4
+	} else if enableIPv6 && n.IPv6 != "" {
+		host = n.IPv6
 	}
 	if host == "" {
 		return ""

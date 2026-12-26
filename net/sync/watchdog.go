@@ -94,9 +94,10 @@ type Watchdog struct {
 	// mu guards Start/Stop's mutation of quit/done. Without it, Stop()
 	// then Start() from another goroutine (or Lifecycle fan-out reorders)
 	// would race on these pointer fields under -race.
-	mu   sync.Mutex
-	quit chan struct{}
-	done chan struct{}
+	mu       sync.Mutex
+	quit     chan struct{}
+	done     chan struct{}
+	stopping bool
 }
 
 // NewWatchdog constructs a Watchdog wired against the production
@@ -117,12 +118,23 @@ func NewWatchdog(chain ChainStatus, peers PeerSource, pause PauseStatus, starter
 // without an intervening Stop is a no-op on the second call.
 func (w *Watchdog) Start() {
 	w.mu.Lock()
-	if w.quit != nil {
+	if w.quit != nil && !w.stopping {
 		w.mu.Unlock()
 		return
 	}
+	prevDone := w.done
+	if prevDone != nil {
+		w.mu.Unlock()
+		<-prevDone
+		w.mu.Lock()
+		if w.quit != nil && !w.stopping {
+			w.mu.Unlock()
+			return
+		}
+	}
 	w.quit = make(chan struct{})
 	w.done = make(chan struct{})
+	w.stopping = false
 	quit, done := w.quit, w.done
 	w.mu.Unlock()
 	go w.loop(quit, done)
@@ -133,19 +145,20 @@ func (w *Watchdog) Start() {
 func (w *Watchdog) Stop() {
 	w.mu.Lock()
 	quit, done := w.quit, w.done
-	if quit == nil {
+	if quit == nil && done == nil {
 		w.mu.Unlock()
 		return
 	}
-	w.quit, w.done = nil, nil
+	firstStop := !w.stopping && quit != nil
+	w.stopping = true
+	w.quit = nil
 	w.mu.Unlock()
-	select {
-	case <-quit:
-		// already closed by a concurrent Stop; fall through to wait.
-	default:
+	if firstStop {
 		close(quit)
 	}
-	<-done
+	if done != nil {
+		<-done
+	}
 }
 
 func (w *Watchdog) loop(quit, done chan struct{}) {

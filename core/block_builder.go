@@ -80,6 +80,12 @@ func BuildBlockWithOptions(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcom
 	if bc.closed.Load() {
 		return nil, ErrBlockChainClosed
 	}
+	if p := bc.commitErr.Load(); p != nil {
+		return nil, fmt.Errorf("canonical commit previously failed: %w", *p)
+	}
+	if p := bc.flushErr.Load(); p != nil {
+		return nil, fmt.Errorf("canonical flush previously failed: %w", *p)
+	}
 	if bc.asyncCommit {
 		bc.WaitForCommitSettled()
 		if errPtr := bc.commitErr.Load(); errPtr != nil {
@@ -103,6 +109,12 @@ func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Addr
 	defer bc.chainmu.Unlock()
 	if bc.closed.Load() {
 		return nil, ErrBlockChainClosed
+	}
+	if p := bc.commitErr.Load(); p != nil {
+		return nil, fmt.Errorf("canonical commit previously failed: %w", *p)
+	}
+	if p := bc.flushErr.Load(); p != nil {
+		return nil, fmt.Errorf("canonical flush previously failed: %w", *p)
 	}
 	if bc.asyncCommit {
 		bc.WaitForCommitSettled()
@@ -334,17 +346,22 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		if hasPQSignature && pqTxCount >= 1000 {
 			continue
 		}
-		if hasOwner && bc.HasPermissionUpdatedOwner(ownerAddr) {
+		if hasOwner && bc.HasPermissionUpdatedOwnerForTx(ownerAddr, tx) {
 			// Match java-tron Manager.generateBlock (lines 1736-1738): an owner
-			// whose permissions changed in a prior block or reorg must have its
-			// remaining TxPool transactions re-verified against current permissions
-			// so stale signatures are evicted instead of producing an invalid block.
-			multiSigByAddress := forks.PassVersionFromStore(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), bc.effectiveGenesisHash() == params.NileGenesisHash)
-			if err := ValidateTxEnvelope(tx, statedb, multiSigByAddress, dynProps); err != nil {
+			// whose permissions changed in a prior block or reorg (including while
+			// this transaction was in flight between ValidateTransaction and
+			// TxPool.Add across a PruneToPool sweep) must have its remaining TxPool
+			// transactions re-verified against current permissions so stale
+			// signatures are evicted instead of producing an invalid block.
+			isNile := bc.effectiveGenesisHash() == params.NileGenesisHash
+			nilePQ1Active := isNile && forks.PassVersionFromStore(statedb, 37, prevBlockTime, dynProps.MaintenanceTimeInterval(), true)
+			multiSigByAddress := forks.PassVersionFromStore(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
+			if err := ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, nilePQ1Active, dynProps); err != nil {
 				log.Debug("Evicting tx invalidated by prior permission update", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
 				failedTxIDs = append(failedTxIDs, txHash)
 				continue
 			}
+			tx.SetValidatedPermToken(bc.permUpdatedOwners.CurrentToken())
 		} else if dynProps.AllowStrictEcdsaValidation() && len(tx.Proto().GetSignature()) > 0 {
 			// Match java-tron Manager.invalidateTransactionVerificationCache (#7001):
 			// transactions admitted to TxPool before Proposal 100 activated must
@@ -372,6 +389,9 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		result, err := applyTransaction(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, timestamp, blockNum,
 			bc.vmKV(buildBuf), bc.ActiveWitnesses(), bc.config.EnergyLimitForkBlockNum(), bc.effectiveGenesisHash(),
 			witnessAddr, true, false, false, nil, nil)
+		if dbErr := statedb.Error(); dbErr != nil {
+			return nil, fmt.Errorf("statedb error during block build: %w", dbErr)
+		}
 		if err != nil {
 			log.Debug("Skipping tx in build", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
 			failedTxIDs = append(failedTxIDs, txHash)

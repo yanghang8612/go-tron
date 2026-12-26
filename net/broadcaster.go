@@ -64,6 +64,7 @@ type BroadcastService struct {
 	nowFunc           func() time.Time
 
 	dispatchMu sync.RWMutex
+	flushMu    sync.Mutex
 	stopped    atomic.Bool
 	wg         sync.WaitGroup
 	quit       chan struct{}
@@ -364,6 +365,18 @@ func (bs *BroadcastService) GetCachedBlock(hash tcommon.Hash) *types.Block {
 	return entry.block
 }
 
+// EvictCachedBlock removes an invalid pre-broadcast block from blockCache so
+// failed post-prebroadcast validation never serves a BAD_BLOCK to peers.
+func (bs *BroadcastService) EvictCachedBlock(hash tcommon.Hash) {
+	if bs == nil {
+		return
+	}
+	bs.mu.Lock()
+	delete(bs.blockCache, hash)
+	bs.trimBlockCacheOrderLocked()
+	bs.mu.Unlock()
+}
+
 // BroadcastTx queues a transaction for the next spread flush (satisfies TxBroadcaster).
 // The inventory key is `tx.Hash()` (= SHA-256 of RawData = txID), matching
 // java-tron's `TransactionMessage.getMessageId()` override which returns
@@ -473,6 +486,8 @@ func (bs *BroadcastService) spreadLoop() {
 }
 
 func (bs *BroadcastService) flush() {
+	bs.flushMu.Lock()
+	defer bs.flushMu.Unlock()
 	bs.mu.Lock()
 	if len(bs.toSpreadBlocks) == 0 && len(bs.toSpreadTxs) == 0 {
 		bs.mu.Unlock()

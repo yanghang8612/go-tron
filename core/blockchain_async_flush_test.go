@@ -448,3 +448,77 @@ func TestAsyncFlush_RunFlushCutoffPreservesExistingError(t *testing.T) {
 		t.Fatal("Close should surface previously recorded error")
 	}
 }
+
+type failFlushBatchDB struct {
+	ethdb.Database
+	failWrite atomic.Bool
+}
+
+type failFlushBatch struct {
+	ethdb.Batch
+	db *failFlushBatchDB
+}
+
+func (f *failFlushBatchDB) NewBatch() ethdb.Batch {
+	return &failFlushBatch{Batch: f.Database.NewBatch(), db: f}
+}
+
+func (f *failFlushBatchDB) NewBatchWithSize(size int) ethdb.Batch {
+	return &failFlushBatch{Batch: f.Database.NewBatchWithSize(size), db: f}
+}
+
+func (b *failFlushBatch) Write() error {
+	if b.db.failWrite.Load() {
+		return errors.New("injected post-enqueue disk flush failure")
+	}
+	return b.Batch.Write()
+}
+
+// TestAsyncCommit_PostEnqueueFlushFailureKeepsCanonicalKhaosHead verifies that
+// when commitAsync has already enqueued and promoted block N as CurrentBlock()
+// on the async worker, a subsequent synchronous plan.FlushLatestUpTo failure
+// settles the worker cleanly without deleting the committed head from KhaosDB
+// or double-discarding the already committed blockbuffer layer.
+func TestAsyncCommit_PostEnqueueFlushFailureKeepsCanonicalKhaosHead(t *testing.T) {
+	witnessAddr := testInsertAddr(1)
+	rawMem := ethrawdb.NewMemoryDatabase()
+	faultDB := &failFlushBatchDB{Database: rawMem}
+	bc := newAsyncFlushChainOn(t, faultDB, witnessAddr)
+	defer func() { _ = bc.Close() }()
+
+	// Block 1 commits normally so async commit pipeline is warm.
+	b1 := buildTestBlock(bc, witnessAddr, 3000)
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatalf("InsertBlock(b1): %v", err)
+	}
+	bc.WaitForCommitSettled()
+	bc.WaitForFlushSettled()
+
+	// Force synchronous flush fallback (flushQueue == nil) while keeping asyncCommit
+	// enabled, then fail batch writes right when FlushLatestUpTo runs after enqueue!
+	close(bc.flushQueue)
+	bc.flushWorkerWg.Wait()
+	bc.flushQueue = nil
+
+	b2 := buildTestBlock(bc, witnessAddr, 6000)
+	faultDB.failWrite.Store(true)
+	err := bc.InsertBlock(b2)
+	faultDB.failWrite.Store(false)
+	if err == nil {
+		t.Fatal("expected post-enqueue flush failure from InsertBlock(b2)")
+	}
+	bc.WaitForCommitSettled()
+
+	// If the async worker promoted b2 to CurrentBlock before FlushLatestUpTo failed,
+	// KhaosDB MUST retain b2 as its canonical head (no CurrentBlock vs KhaosDB split-brain).
+	cur := bc.CurrentBlock()
+	if cur == nil {
+		t.Fatal("CurrentBlock() is nil")
+	}
+	if khaosHead := bc.khaosDB.Head(); khaosHead == nil || khaosHead.Hash() != cur.Hash() {
+		t.Fatalf("KhaosDB head (%v) diverged from CurrentBlock (%d %x)", khaosHead, cur.Number(), cur.Hash())
+	}
+	if bc.khaosDB.GetBlock(cur.Hash()) == nil {
+		t.Fatalf("CurrentBlock %d (%x) was erroneously deleted from KhaosDB on post-enqueue flush error", cur.Number(), cur.Hash())
+	}
+}

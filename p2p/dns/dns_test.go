@@ -170,8 +170,8 @@ func TestSyncTreeMultiLevelLinkedAndSecurityRejects(t *testing.T) {
 	if len(nodes) != 2 {
 		t.Fatalf("SyncTree got %d nodes, want 2: %+v", len(nodes), nodes)
 	}
-	if nodes[0].Addr(false) != "198.51.100.1:18888" || nodes[1].Addr(true) != "[2001:db8::2]:18889" {
-		t.Fatalf("unexpected addresses: %q, %q", nodes[0].Addr(false), nodes[1].Addr(true))
+	if nodes[0].Addr(false) != "198.51.100.1:18888" || nodes[1].Addr(true) != "198.51.100.2:18889" || nodes[1].IPv6 != "2001:db8::2" {
+		t.Fatalf("unexpected addresses: %q, %q (ipv6=%q)", nodes[0].Addr(false), nodes[1].Addr(true), nodes[1].IPv6)
 	}
 
 	// Verify tampered signature is rejected.
@@ -3938,5 +3938,77 @@ func TestDNSClientWatermarkStrictInLockBoundOnInsertAndContraction(t *testing.T)
 	}
 	if !hasNew || newWM.seq != 50 {
 		t.Fatalf("brand-new-at-cap missing or wrong seq: has=%v seq=%d, want (true, 50)", hasNew, newWM.seq)
+	}
+}
+
+func TestDNSNodeAddrDualStackPrefersIPv4(t *testing.T) {
+	dual := DNSNode{IPv4: "198.51.100.1", IPv6: "2001:db8::1", Port: 18888}
+	if got := dual.Addr(false); got != "198.51.100.1:18888" {
+		t.Fatalf("dual.Addr(false) = %q, want 198.51.100.1:18888", got)
+	}
+	if got := dual.Addr(true); got != "198.51.100.1:18888" {
+		t.Fatalf("dual.Addr(true) = %q, want 198.51.100.1:18888 (IPv4 preferred)", got)
+	}
+
+	v6Only := DNSNode{IPv6: "2001:db8::2", Port: 18888}
+	if got := v6Only.Addr(false); got != "" {
+		t.Fatalf("v6Only.Addr(false) = %q, want empty", got)
+	}
+	if got := v6Only.Addr(true); got != "[2001:db8::2]:18888" {
+		t.Fatalf("v6Only.Addr(true) = %q, want [2001:db8::2]:18888", got)
+	}
+
+	v4Only := DNSNode{IPv4: "198.51.100.3", Port: 18888}
+	if got := v4Only.Addr(true); got != "198.51.100.3:18888" {
+		t.Fatalf("v4Only.Addr(true) = %q, want 198.51.100.3:18888", got)
+	}
+	if got := (DNSNode{IPv4: "198.51.100.3", Port: 0}).Addr(true); got != "" {
+		t.Fatalf("zero-port Addr(true) = %q, want empty", got)
+	}
+
+	// IPv6-only local host (enableIPv4=false, enableIPv6=true) selects IPv6 on
+	// dual-stack peers and drops IPv4-only peers matching Node.java & DnsManager.java.
+	if got := dual.AddrForFamilies(false, true); got != "[2001:db8::1]:18888" {
+		t.Fatalf("dual.AddrForFamilies(false, true) = %q, want [2001:db8::1]:18888", got)
+	}
+	if got := v4Only.AddrForFamilies(false, true); got != "" {
+		t.Fatalf("v4Only.AddrForFamilies(false, true) = %q, want empty", got)
+	}
+	if got := v6Only.AddrForFamilies(false, true); got != "[2001:db8::2]:18888" {
+		t.Fatalf("v6Only.AddrForFamilies(false, true) = %q, want [2001:db8::2]:18888", got)
+	}
+
+	// Verify Client.SetEnableIPv4(false) routes syncOnce and SyncTree through IPv6-only selection.
+	priv, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := "v6only.trondisco.test"
+	url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&priv.PublicKey)) + "@" + domain
+	nodesRec := makeNodesRecord(t,
+		&corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{Address: []byte("198.51.100.2"), AddressIpv6: []byte("2001:db8::2"), Port: 18889, NodeId: make([]byte, 64)},
+		&corepb.Endpoint{AddressIpv6: []byte("2001:db8::3"), Port: 18890, NodeId: make([]byte, 64)},
+	)
+	nodesHash := EntryHash(nodesRec)
+	emptyHash := EntryHash(BranchPrefix)
+	res := mockTXTResolver{
+		domain:                   {makeSignedRootRecord(t, priv, nodesHash, emptyHash, 1)},
+		nodesHash + "." + domain: {nodesRec},
+		emptyHash + "." + domain: {BranchPrefix},
+	}
+	var delivered []string
+	c := NewClient([]string{url}, true, func(addrs []string) {
+		delivered = append([]string(nil), addrs...)
+	})
+	c.SetEnableIPv4(false)
+	c.resolver = res
+	c.syncOnce()
+	if len(delivered) != 2 || delivered[0] != "[2001:db8::2]:18889" || delivered[1] != "[2001:db8::3]:18890" {
+		t.Fatalf("IPv6-only Client syncOnce delivered = %v, want [[2001:db8::2]:18889 [2001:db8::3]:18890]", delivered)
+	}
+	synced, err := c.SyncTree(context.Background(), url)
+	if err != nil || len(synced) != 2 {
+		t.Fatalf("IPv6-only Client SyncTree = (%v, %v), want 2 nodes", synced, err)
 	}
 }

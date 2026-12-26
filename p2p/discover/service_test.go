@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -487,4 +488,129 @@ func TestDiscoverHardeningSecurityAndLifecycle(t *testing.T) {
 	if n == nil || n.IP == nil || n.IP.IsUnspecified() || !n.IP.Equal(net.ParseIP("2001:db8::42")) {
 		t.Fatalf("0.0.0.0 + IPv6 EndpointToNode failed: %+v", n)
 	}
+}
+
+func TestNodePreferIPDualStackParity(t *testing.T) {
+	peerID := bytes.Repeat([]byte{0x42}, NodeIDLen)
+
+	dual := EndpointToNode(&discoverpb.Endpoint{
+		NodeId:      peerID,
+		Address:     []byte("198.51.100.10"),
+		AddressIpv6: []byte("2001:db8::10"),
+		Port:        18888,
+	})
+	if got := dual.PreferIP(false); !got.Equal(net.IPv4(198, 51, 100, 10)) {
+		t.Fatalf("dual.PreferIP(false) = %v, want 198.51.100.10", got)
+	}
+	if got := dual.PreferIP(true); !got.Equal(net.IPv4(198, 51, 100, 10)) {
+		t.Fatalf("dual.PreferIP(true) = %v, want 198.51.100.10 (IPv4 preferred)", got)
+	}
+
+	v6Only := EndpointToNode(&discoverpb.Endpoint{
+		NodeId:      peerID,
+		AddressIpv6: []byte("2001:db8::20"),
+		Port:        18888,
+	})
+	if got := v6Only.PreferIP(false); got != nil {
+		t.Fatalf("v6Only.PreferIP(false) = %v, want nil", got)
+	}
+	if got := v6Only.PreferIP(true); !got.Equal(net.ParseIP("2001:db8::20")) {
+		t.Fatalf("v6Only.PreferIP(true) = %v, want 2001:db8::20", got)
+	}
+
+	// On an IPv6-only local Service (no local IPv4 advertised), preferTargetIP
+	// falls back to IPv6 for dual-stack peers matching java-tron NodeTest.ipV6CompatibleTest.
+	v6Svc := &Service{
+		localEP: &discoverpb.Endpoint{
+			NodeId:      peerID,
+			AddressIpv6: []byte("2001:db8::1"),
+			Port:        18888,
+		},
+	}
+	if got := v6Svc.preferTargetIP(dual, true); !got.Equal(net.ParseIP("2001:db8::10")) {
+		t.Fatalf("IPv6-only local Service preferTargetIP(dual, true) = %v, want 2001:db8::10", got)
+	}
+	if got := v6Svc.preferTargetIP(EndpointToNode(&discoverpb.Endpoint{
+		NodeId:  peerID,
+		Address: []byte("198.51.100.30"),
+		Port:    18888,
+	}), true); got != nil {
+		t.Fatalf("IPv6-only local Service preferTargetIP(v4Only, true) = %v, want nil", got)
+	}
+}
+
+func TestDiscoverSetExternalIPTransitionsAndIPv6OnlyBootstrapRace(t *testing.T) {
+	svc, err := NewServiceWithIPv6("127.0.0.1:0", GenerateNodeID(), 11111, true, nil)
+	if err != nil {
+		t.Fatalf("NewServiceWithIPv6: %v", err)
+	}
+	defer svc.Stop()
+	svc.sendPingFn = func(target *net.UDPAddr, localEP, remoteEP *discoverpb.Endpoint, networkID int32) error {
+		return nil
+	}
+
+	dual := EndpointToNode(&discoverpb.Endpoint{
+		NodeId:      bytes.Repeat([]byte{0x99}, NodeIDLen),
+		Address:     []byte("198.51.100.10"),
+		AddressIpv6: []byte("2001:db8::10"),
+		Port:        18888,
+	})
+
+	// Switch to IPv6-only: clears localEP.Address, filters IPv4 bootstrap seeds,
+	// and selects IPv6 on dual-stack targets.
+	svc.SetExternalIP("2001:db8::1")
+	if svc.hasLocalIPv4() {
+		t.Fatal("expected hasLocalIPv4() == false after SetExternalIP(IPv6)")
+	}
+	if got := svc.preferTargetIP(dual, true); !got.Equal(net.ParseIP("2001:db8::10")) {
+		t.Fatalf("preferTargetIP after IPv6 transition = %v, want 2001:db8::10", got)
+	}
+	svc.AddBootstrap([]string{"198.51.100.99:18888", "[2001:db8::99]:18888"})
+	svc.seedsMu.Lock()
+	seedCount := len(svc.seeds)
+	var firstSeedIP net.IP
+	if seedCount > 0 {
+		firstSeedIP = svc.seeds[0].IP
+	}
+	svc.seedsMu.Unlock()
+	if seedCount != 1 || !firstSeedIP.Equal(net.ParseIP("2001:db8::99")) {
+		t.Fatalf("IPv6-only AddBootstrap retained seeds = %d (first=%v), want 1 ([2001:db8::99])", seedCount, firstSeedIP)
+	}
+
+	// Switch back to dual-stack (IPv4 + IPv6): preferTargetIP must return IPv4 again.
+	svc.SetExternalIP("203.0.113.1")
+	svc.SetExternalIPv6("2001:db8::1")
+	if !svc.hasLocalIPv4() {
+		t.Fatal("expected hasLocalIPv4() == true after SetExternalIP(IPv4)")
+	}
+	if got := svc.preferTargetIP(dual, true); !got.Equal(net.IPv4(198, 51, 100, 10)) {
+		t.Fatalf("preferTargetIP after IPv4 transition = %v, want 198.51.100.10", got)
+	}
+
+	// Concurrent SetExternalIP / SetExternalIPv6 transitions racing preferTargetIP & localEndpoint.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if i%2 == 0 {
+				svc.SetExternalIP("2001:db8::1")
+			} else {
+				svc.SetExternalIP("203.0.113.1")
+				svc.SetExternalIPv6("2001:db8::1")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			ip := svc.preferTargetIP(dual, true)
+			if !ip.Equal(net.IPv4(198, 51, 100, 10)) && !ip.Equal(net.ParseIP("2001:db8::10")) {
+				t.Errorf("unexpected concurrent preferTargetIP = %v", ip)
+				return
+			}
+			_ = svc.localEndpoint()
+		}
+	}()
+	wg.Wait()
 }

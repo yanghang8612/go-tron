@@ -48,7 +48,45 @@ func ApplyBlockStatistics(
 			isMaintenance, skipSlots)
 	}
 
-	for i := int64(1); i < slot; i++ {
+	missedCount := slot - 1
+	startSlot := int64(1)
+	if nWitnesses := int64(len(activeWitnesses)); missedCount > state.BlockFilledSlotsNumber && nWitnesses > 0 {
+		// Fold complete rotation cycles above the 128-slot filled-slots window in
+		// O(|activeWitnesses|) time so pathological future timestamps cannot spin
+		// O(slot) iterations while TotalMissed and BlockFilledSlotsIndex remain
+		// bit-identical to slot-by-slot evaluation.
+		fullCycles := (missedCount - state.BlockFilledSlotsNumber) / nWitnesses
+		if fullCycles > 0 {
+			cycleCounts := make(map[common.Address]int64, len(activeWitnesses))
+			var cycleOrder []common.Address
+			for j := int64(1); j <= nWitnesses; j++ {
+				missed := GetScheduledWitness(j, previousHeadTimestamp, genesisTimestamp,
+					activeWitnesses, isMaintenance, skipSlots)
+				if missed == (common.Address{}) {
+					continue
+				}
+				if _, seen := cycleCounts[missed]; !seen {
+					cycleOrder = append(cycleOrder, missed)
+				}
+				cycleCounts[missed]++
+			}
+			skippedSlots := fullCycles * nWitnesses
+			for _, addr := range cycleOrder {
+				m := loadOrInitWitness(witnesses, addr)
+				m.SetTotalMissed(m.TotalMissed() + fullCycles*cycleCounts[addr])
+				_ = witnesses.SetWitnessCapsule(m)
+			}
+			idx := dp.BlockFilledSlotsIndex()
+			if idx < 0 || idx >= state.BlockFilledSlotsNumber {
+				idx = 0
+			}
+			nextIdx := (idx + (skippedSlots % state.BlockFilledSlotsNumber)) % state.BlockFilledSlotsNumber
+			dp.Set("block_filled_slots_index", nextIdx)
+			startSlot += skippedSlots
+		}
+	}
+
+	for i := startSlot; i < slot; i++ {
 		missed := GetScheduledWitness(i, previousHeadTimestamp, genesisTimestamp,
 			activeWitnesses, isMaintenance, skipSlots)
 		if missed == (common.Address{}) {
@@ -65,7 +103,7 @@ func ApplyBlockStatistics(
 
 func loadOrInitWitness(witnesses WitnessStore, addr common.Address) *types.Witness {
 	if w := witnesses.GetWitness(addr); w != nil {
-		return w
+		return w.Copy()
 	}
 	return types.NewWitness(addr, "")
 }

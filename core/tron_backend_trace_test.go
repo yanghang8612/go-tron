@@ -26,6 +26,7 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
 	"github.com/tronprotocol/go-tron/vm/tracers"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // newTraceBackend builds a minimal chain whose head state holds a contract that
@@ -1652,5 +1653,150 @@ func TestTraceTransaction_AsOfTxNum_AncientExternalLogsPinnedView(t *testing.T) 
 	frames, ok := res.([]tracers.FlatCallFrame)
 	if !ok || len(frames) != 1 || frames[0].Result == nil || frames[0].Result.Output != "0x0000000000000000000000000000000000000000000000000000000000000002" {
 		t.Fatalf("empty pinned manager fallback output = %#v", res)
+	}
+}
+
+func TestTraceCallManyChainsStateAcrossSequentialCalls(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(diskdb)
+	owner := testProcessorAddr(1)
+	contractAddr := testProcessorAddr(0x88)
+	// Bytecode: old = SLOAD(0); new = CALLDATALOAD(0); SSTORE(0, new); MSTORE(0, old); RETURN(0, 32)
+	code := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD), // [old]
+		byte(vm.PUSH1), 0x00, byte(vm.CALLDATALOAD), // [old, new]
+		byte(vm.PUSH1), 0x00, byte(vm.SSTORE), // [old]
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: owner, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: owner, VoteCount: 1000, URL: "http://w"},
+		},
+		DynamicProperties: map[string]int64{"allow_creation_of_contracts": 1},
+	}
+	_, genesisHash, err := SetupGenesisBlock(diskdb, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := rawdb.ReadGenesisStateRoot(diskdb)
+	statedb, err := state.New(root, sdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedb.CreateAccount(contractAddr, corepb.AccountType_Contract)
+	statedb.SetContract(contractAddr, &contractpb.SmartContract{
+		OriginAddress:   owner.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
+	})
+	statedb.SetCode(contractAddr, code)
+	newRoot, err := commitGenesisFixture(t, diskdb, statedb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteGenesisStateRoot(diskdb, newRoot)
+	rawdb.WriteBlockStateRoot(diskdb, genesisHash, newRoot)
+	bc, err := NewBlockChain(diskdb, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	b := NewTronBackend(bc, txpool.New())
+
+	var arg1, arg2 [32]byte
+	arg1[31] = 0x42
+	arg2[31] = 0x99
+	res, err := b.TraceCallManyContext(context.Background(), []jsonrpc.TraceCallManyItem{
+		{From: &owner, To: contractAddr, Data: arg1[:], WantTrace: true, WantStateDiff: true},
+		{From: &owner, To: contractAddr, Data: arg2[:], WantTrace: true, WantStateDiff: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("TraceCallManyContext: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("len(res) = %d, want 2", len(res))
+	}
+	// Call 0 read initial 0x00 and wrote 0x42; Call 1 MUST observe 0x42!
+	if hex.EncodeToString(res[0].Output) != strings.Repeat("0", 64) {
+		t.Fatalf("call 0 output = %x, want 0x00..00", res[0].Output)
+	}
+	wantCall1 := strings.Repeat("0", 62) + "42"
+	if hex.EncodeToString(res[1].Output) != wantCall1 {
+		t.Fatalf("call 1 output = %x, want %s (state was not chained across trace_callMany!)", res[1].Output, wantCall1)
+	}
+}
+
+func TestStructLoggerTraceTransactionSurfacesPreTargetReplayAbort(t *testing.T) {
+	b, owner, contractAddr := newTraceBackend(t)
+	defer b.chain.Close()
+
+	// Build a 2-tx block where tx0 is a bogus transfer draining more than owner's balance
+	// (inserted without execution so historical replay aborts at tx0 before tx1 ever runs!).
+	badTransferAny, err := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner.Bytes(),
+		ToAddress:    testProcessorAddr(2).Bytes(),
+		Amount:       999_999_999_999,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 1000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: badTransferAny,
+			}},
+		},
+	}
+	trigAny, err := anypb.New(&contractpb.TriggerSmartContract{
+		OwnerAddress:    owner.Bytes(),
+		ContractAddress: contractAddr.Bytes(),
+		Data:            []byte{0x01},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetTx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp: 1001,
+			FeeLimit:  100_000_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TriggerSmartContract,
+				Parameter: trigAny,
+			}},
+		},
+	}
+	parent := b.chain.CurrentBlock()
+	blk := types.NewBlockFromPB(&corepb.Block{
+		Transactions: []*corepb.Transaction{badTx, targetTx},
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         int64(parent.Number() + 1),
+				Timestamp:      3000,
+				ParentHash:     parent.Hash().Bytes(),
+				WitnessAddress: owner.Bytes(),
+			},
+		},
+	})
+	// Persist block directly so TraceResolvedTransactionContext replays from parent post-state.
+	if err := rawdb.WriteBlock(b.chain.db, blk); err != nil {
+		t.Fatal(err)
+	}
+
+	targetHash := types.CanonicalJavaTransactionHash(blk.Transactions()[1])
+	// Default StructLogger (cfg = &tracers.TraceConfig{}) MUST return an error, NOT empty structLogs!
+	if res, err := b.TraceResolvedTransactionContext(context.Background(), targetHash, blk, 1, &tracers.TraceConfig{}); err == nil {
+		t.Fatalf("expected StructLogger replay abort before target tx to return error, got result: %#v", res)
+	}
+	if blockRes, err := b.TraceBlockContext(context.Background(), blk, &tracers.TraceConfig{}); err != nil {
+		t.Fatalf("TraceBlockContext err: %v", err)
+	} else if len(blockRes) != 2 || blockRes[0].Error == "" || blockRes[1].Error == "" {
+		t.Fatalf("expected both aborted StructLogger block trace items to report Error, got %+v", blockRes)
 	}
 }

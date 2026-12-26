@@ -78,14 +78,16 @@ func (m *mockChainHeaderWriter) SetRemoveThePowerOfTheGr(v int64) {
 func TestDoMaintenance_DistributesAllowance(t *testing.T) {
 	chain := newMockChainHeaderWriter()
 	chain.nextMaintenanceTime = 1700000000000 // current maintenance time
-	blockTime := int64(1700010000000)          // block during maintenance window
+	blockTime := int64(1700010000000)         // block during maintenance window
 	witnesses := []WitnessVote{
 		{Address: common.BytesToAddress([]byte{0x41, 1}), Votes: 300},
 		{Address: common.BytesToAddress([]byte{0x41, 2}), Votes: 200},
 		{Address: common.BytesToAddress([]byte{0x41, 3}), Votes: 100},
 	}
 
-	DoMaintenance(chain, blockTime, witnesses)
+	if err := DoMaintenance(chain, blockTime, witnesses); err != nil {
+		t.Fatalf("DoMaintenance: %v", err)
+	}
 
 	// Pro-rata distribution: eachVotePay = totalPay / voteSum; pay = votes * eachVotePay.
 	// voteSum = 600, totalPay = 115_200_000_000 → eachVotePay = 192_000_000.
@@ -204,7 +206,9 @@ func TestTryRemoveThePowerOfTheGr_StripsGenesisInitialVotes(t *testing.T) {
 		{Address: grAddr, Votes: 150_000_000},
 		{Address: srAddr, Votes: 200_000_000},
 	}
-	tryRemoveThePowerOfTheGr(chain, allWitnesses)
+	if err := tryRemoveThePowerOfTheGr(chain, allWitnesses); err != nil {
+		t.Fatalf("tryRemoveThePowerOfTheGr: %v", err)
+	}
 
 	if got := chain.witnesses[grAddr].VoteCount(); got != 50_000_000 {
 		t.Errorf("GR voteCount: got %d, want 50_000_000", got)
@@ -223,7 +227,9 @@ func TestTryRemoveThePowerOfTheGr_StripsGenesisInitialVotes(t *testing.T) {
 	}
 
 	// Second call must be a no-op.
-	tryRemoveThePowerOfTheGr(chain, allWitnesses)
+	if err := tryRemoveThePowerOfTheGr(chain, allWitnesses); err != nil {
+		t.Fatalf("tryRemoveThePowerOfTheGr: %v", err)
+	}
 	if got := chain.witnesses[grAddr].VoteCount(); got != 50_000_000 {
 		t.Errorf("GR voteCount after no-op: got %d, want 50_000_000", got)
 	}
@@ -244,12 +250,44 @@ func TestTryRemoveThePowerOfTheGr_FlagNotOneIsNoOp(t *testing.T) {
 
 	for _, flag := range []int64{0, -1, 2} {
 		chain.removeThePowerOfTheGr = flag
-		tryRemoveThePowerOfTheGr(chain, nil)
+		if err := tryRemoveThePowerOfTheGr(chain, nil); err != nil {
+			t.Fatalf("flag=%d: tryRemoveThePowerOfTheGr: %v", flag, err)
+		}
 		if got := chain.witnesses[grAddr].VoteCount(); got != 150_000_000 {
 			t.Errorf("flag=%d: GR vote count mutated unexpectedly: got %d", flag, got)
 		}
 		if chain.removeThePowerOfTheGr != flag {
 			t.Errorf("flag=%d: flag mutated to %d", flag, chain.removeThePowerOfTheGr)
 		}
+	}
+}
+
+func TestTryRemoveThePowerOfTheGr_MissingGenesisWitnessFailsClosed(t *testing.T) {
+	chain := newMockChainHeaderWriter()
+	gr1 := common.BytesToAddress([]byte{0x41, 1})
+	gr2 := common.BytesToAddress([]byte{0x41, 2})
+
+	w1 := types.NewWitness(gr1, "gr1")
+	w1.SetVoteCount(150_000_000)
+	chain.witnesses[gr1] = w1
+	// gr2 is intentionally absent from chain.witnesses.
+	chain.genesisWitnesses = []consensus.GenesisWitnessInfo{
+		{Address: gr1, VoteCount: 100_000_000},
+		{Address: gr2, VoteCount: 100_000_000},
+	}
+	chain.removeThePowerOfTheGr = 1
+	allWitnesses := []WitnessVote{{Address: gr1, Votes: 150_000_000}}
+
+	if err := TryRemoveThePowerOfTheGr(chain, allWitnesses); err == nil {
+		t.Fatal("expected error when a genesis witness capsule is missing")
+	}
+	if got := chain.witnesses[gr1].VoteCount(); got != 150_000_000 {
+		t.Fatalf("gr1 vote count partially mutated before failure: got %d, want 150_000_000", got)
+	}
+	if allWitnesses[0].Votes != 150_000_000 {
+		t.Fatalf("in-memory gr1 votes mutated before failure: got %d, want 150_000_000", allWitnesses[0].Votes)
+	}
+	if chain.removeThePowerOfTheGr != 1 {
+		t.Fatalf("removeThePowerOfTheGr latched to %d on failure, want 1", chain.removeThePowerOfTheGr)
 	}
 }

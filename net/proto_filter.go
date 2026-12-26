@@ -23,6 +23,8 @@ const (
 	maxTrxFetchPerPeer    = 1000
 	blockWitnessSigLength = 65
 	maxProtoNestingDepth  = 100
+	maxAuthsPerWireTx     = 64
+	maxAuthsPerTrxsBatch  = 1000
 )
 
 // precheckGroupDepth ensures raw protobuf wire framing does not exceed
@@ -72,14 +74,18 @@ func precheckWireField(b []byte, depth int) (protowire.Number, protowire.Type, i
 	return num, typ, n + m, nil
 }
 
-// txRawHasAuths inspects raw Transaction wire bytes for any TransactionRaw.auths
+// txWireAuthsCount inspects raw Transaction wire bytes for any TransactionRaw.auths
 // field (field 9) BEFORE proto.Unmarshal materializes heap objects (Zellic 3.7 / #7064).
-func txWireHasAuths(txBytes []byte) (bool, error) {
+// Counts every auths occurrence so excessive floods fail closed before unmarshal
+// while normal v4.8.2.4 transactions carrying <= maxAuthsPerWireTx entries can
+// be skipped per-transaction without disconnecting honest peers.
+func txWireAuthsCount(txBytes []byte) (int, error) {
 	b := txBytes
+	count := 0
 	for len(b) > 0 {
 		num, typ, n, err := precheckWireField(b, 0)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		fieldBytes := b[:n]
 		b = b[n:]
@@ -87,22 +93,30 @@ func txWireHasAuths(txBytes []byte) (bool, error) {
 			_, _, tagLen := protowire.ConsumeTag(fieldBytes)
 			rawBytes, m := protowire.ConsumeBytes(fieldBytes[tagLen:])
 			if m < 0 {
-				return false, protowire.ParseError(m)
+				return 0, protowire.ParseError(m)
 			}
 			rb := rawBytes
 			for len(rb) > 0 {
 				rNum, rTyp, rn, rErr := precheckWireField(rb, 1)
 				if rErr != nil {
-					return false, rErr
+					return 0, rErr
 				}
 				if rNum == 9 && rTyp == protowire.BytesType {
-					return true, nil
+					count++
+					if count > maxAuthsPerWireTx {
+						return count, fmt.Errorf("transaction auths count exceeds max %d", maxAuthsPerWireTx)
+					}
 				}
 				rb = rb[rn:]
 			}
 		}
 	}
-	return false, nil
+	return count, nil
+}
+
+func txWireHasAuths(txBytes []byte) (bool, error) {
+	n, err := txWireAuthsCount(txBytes)
+	return n > 0, err
 }
 
 // precheckBlockRaw enforces BlockMessage.precheck limits (size <= maxAdvBlockSize,
@@ -136,6 +150,7 @@ func precheckBlockRaw(payload []byte) error {
 func precheckTrxsRaw(payload []byte) error {
 	b := payload
 	txCount := 0
+	totalAuths := 0
 	for len(b) > 0 {
 		num, typ, n, err := precheckWireField(b, 0)
 		if err != nil {
@@ -153,17 +168,23 @@ func precheckTrxsRaw(payload []byte) error {
 			if m < 0 {
 				return protowire.ParseError(m)
 			}
-			hasAuths, err := txWireHasAuths(txBytes)
+			authsCount, err := txWireAuthsCount(txBytes)
 			if err != nil {
 				return err
 			}
-			if hasAuths {
-				return core.ErrTransactionHasAuths
+			if authsCount > 0 {
+				totalAuths += authsCount
+				if totalAuths > maxAuthsPerTrxsBatch {
+					return fmt.Errorf("batch auths count exceeds max %d", maxAuthsPerTrxsBatch)
+				}
 			}
 		}
 	}
 	if txCount == 0 {
 		return fmt.Errorf("empty transactions message")
+	}
+	if totalAuths > 0 {
+		return core.ErrTransactionHasAuths
 	}
 	return nil
 }
@@ -269,8 +290,6 @@ func newContractProtoMessage(ct corepb.Transaction_Contract_ContractType) proto.
 		return &contractpb.TransferContract{}
 	case corepb.Transaction_Contract_TransferAssetContract:
 		return &contractpb.TransferAssetContract{}
-	case corepb.Transaction_Contract_VoteAssetContract:
-		return &contractpb.VoteAssetContract{}
 	case corepb.Transaction_Contract_VoteWitnessContract:
 		return &contractpb.VoteWitnessContract{}
 	case corepb.Transaction_Contract_WitnessCreateContract:
@@ -364,7 +383,7 @@ func validateContractProto(tx *corepb.Transaction) error {
 	if !contract.Parameter.MessageIs(msg) {
 		return fmt.Errorf("proto filter: parameter type %q does not match contract type %v", contract.Parameter.GetTypeUrl(), contract.Type)
 	}
-	if err := proto.Unmarshal(contract.Parameter.Value, msg); err != nil {
+	if err := (proto.UnmarshalOptions{RecursionLimit: 100}).Unmarshal(contract.Parameter.Value, msg); err != nil {
 		return fmt.Errorf("proto filter: invalid %v parameter: %w", contract.Type, err)
 	}
 	if messageHasUnknownFields(msg.ProtoReflect()) {

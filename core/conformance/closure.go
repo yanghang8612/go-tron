@@ -50,7 +50,7 @@ func ComputeClosure(blocks []*types.Block, extras []tcommon.Address) (addrs []tc
 			if c == nil {
 				continue
 			}
-			if err := extractContractAddrs(c, add, unhandled); err != nil {
+			if err := extractTxContractAddrs(tx, c, add, unhandled); err != nil {
 				return nil, nil, fmt.Errorf("block %d: %w", blk.Number(), err)
 			}
 		}
@@ -73,6 +73,15 @@ func ComputeClosure(blocks []*types.Block, extras []tcommon.Address) (addrs []tc
 
 // extractContractAddrs pulls every known address field out of one Contract.
 func extractContractAddrs(
+	c *corepb.Transaction_Contract,
+	add func([]byte),
+	unhandled map[corepb.Transaction_Contract_ContractType]int,
+) error {
+	return extractTxContractAddrs(nil, c, add, unhandled)
+}
+
+func extractTxContractAddrs(
+	tx *types.Transaction,
 	c *corepb.Transaction_Contract,
 	add func([]byte),
 	unhandled map[corepb.Transaction_Contract_ContractType]int,
@@ -108,9 +117,21 @@ func extractContractAddrs(
 			return err
 		}
 		add(m.OwnerAddress)
-		// The new contract's address is deterministic from (owner, nonce)
-		// but not yet determinable here; operator extends closure after
-		// first replay pass if needed.
+		if m.NewContract != nil {
+			add(m.NewContract.OriginAddress)
+			add(m.NewContract.ContractAddress)
+		}
+		if tx != nil && len(m.OwnerAddress) == tcommon.AddressLength {
+			txHash := tx.Hash()
+			input := make([]byte, 0, len(txHash)+len(m.OwnerAddress))
+			input = append(input, txHash[:]...)
+			input = append(input, m.OwnerAddress...)
+			h := tcommon.Keccak256(input)
+			var derived tcommon.Address
+			derived[0] = m.OwnerAddress[0]
+			copy(derived[1:], h[12:])
+			add(derived[:])
+		}
 
 	case corepb.Transaction_Contract_VoteWitnessContract:
 		var m contractpb.VoteWitnessContract

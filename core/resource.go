@@ -19,16 +19,19 @@ func availableAccountEnergy(acct *types.Account, dp *state.DynamicProperties) in
 	frozen := frozenForEnergy(acct)
 
 	totalWeight := dp.TotalEnergyWeight()
-	if totalWeight <= 0 {
-		return 0
-	}
 	totalLimit := dp.TotalEnergyCurrentLimit()
 	harden := dp.AllowHardenResourceCalculation()
 
 	if dp.UnfreezeDelayDays() > 0 {
+		if totalWeight == 0 {
+			return 0
+		}
 		return calculateGlobalResourceLimitV2(frozen, totalLimit, totalWeight, harden)
 	}
 	if frozen < trxPrecision {
+		return 0
+	}
+	if (dp.AllowNewReward() && totalWeight <= 0) || totalWeight == 0 {
 		return 0
 	}
 	return calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight, harden)

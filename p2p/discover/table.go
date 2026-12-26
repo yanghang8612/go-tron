@@ -12,9 +12,31 @@ import (
 )
 
 const (
-	BucketSize = 16  // k in Kademlia
-	NumBuckets = 512 // one per bit of 64-byte key space
+	BucketSize     = 16  // k in Kademlia
+	NumBuckets     = 512 // one per bit of 64-byte key space
+	maxBucketPerIP = 2   // non-loopback Sybil IP / IPv6 /64 cap per bucket
+	maxTablePerIP  = 16  // non-loopback Sybil IP / IPv6 /64 cap across routing table
 )
+
+func nodeIPScopeKey(n *Node) string {
+	if n == nil {
+		return ""
+	}
+	ip := n.IP
+	if ip == nil {
+		ip = n.IPv6
+	}
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	if len(ip) == net.IPv6len {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return ip.String()
+}
 
 // bucket holds up to BucketSize nodes at a given log-distance from local.
 type bucket struct {
@@ -65,6 +87,37 @@ func bucketIndex(localID, id []byte) int {
 	return d
 }
 
+func (t *Table) exceedsIPCapLocked(idx int, n *Node) bool {
+	scope := nodeIPScopeKey(n)
+	if scope == "" {
+		return false
+	}
+	bucketCnt := 0
+	for _, e := range t.buckets[idx].entries {
+		if string(e.ID) == string(n.ID) {
+			return false
+		}
+		if nodeIPScopeKey(e) == scope {
+			bucketCnt++
+			if bucketCnt >= maxBucketPerIP {
+				return true
+			}
+		}
+	}
+	totalCnt := 0
+	for _, b := range t.buckets {
+		for _, e := range b.entries {
+			if nodeIPScopeKey(e) == scope {
+				totalCnt++
+				if totalCnt >= maxTablePerIP {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Add inserts a node into the appropriate bucket.
 // Nodes with the same ID as localID are ignored.
 func (t *Table) Add(n *Node) {
@@ -74,6 +127,9 @@ func (t *Table) Add(n *Node) {
 	idx := bucketIndex(t.localID, n.ID)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.exceedsIPCapLocked(idx, n) {
+		return
+	}
 	t.buckets[idx].add(n)
 }
 
@@ -95,6 +151,9 @@ func (t *Table) AddOrCheck(n *Node) (evictCandidate *Node, added bool) {
 			b.entries = append([]*Node{n}, b.entries...)
 			return nil, true
 		}
+	}
+	if t.exceedsIPCapLocked(idx, n) {
+		return nil, false
 	}
 	if len(b.entries) < BucketSize {
 		b.entries = append([]*Node{n}, b.entries...)

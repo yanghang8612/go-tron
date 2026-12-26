@@ -122,6 +122,120 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 				}
 				entry["frozenV2"] = frozen
 			}
+			if len(pb.UnfrozenV2) > 0 {
+				unfrozen := make([]map[string]int64, 0, len(pb.UnfrozenV2))
+				for _, u := range pb.UnfrozenV2 {
+					unfrozen = append(unfrozen, map[string]int64{
+						"type":               int64(u.Type),
+						"unfreezeAmount":     u.UnfreezeAmount,
+						"unfreezeExpireTime": u.UnfreezeExpireTime,
+					})
+				}
+				entry["unfrozenV2"] = unfrozen
+			}
+			if pb.Allowance != 0 {
+				entry["allowance"] = pb.Allowance
+			}
+			if pb.LatestWithdrawTime != 0 {
+				entry["latestWithdrawTime"] = pb.LatestWithdrawTime
+			}
+			if pb.NetUsage != 0 {
+				entry["netUsage"] = pb.NetUsage
+			}
+			if pb.FreeNetUsage != 0 {
+				entry["freeNetUsage"] = pb.FreeNetUsage
+			}
+			if pb.LatestOprationTime != 0 {
+				entry["latestOperationTime"] = pb.LatestOprationTime
+			}
+			if pb.LatestConsumeTime != 0 {
+				entry["latestConsumeTime"] = pb.LatestConsumeTime
+			}
+			if pb.LatestConsumeFreeTime != 0 {
+				entry["latestConsumeFreeTime"] = pb.LatestConsumeFreeTime
+			}
+			if pb.AcquiredDelegatedFrozenBalanceForBandwidth != 0 {
+				entry["acquiredDelegatedFrozenForBandwidth"] = pb.AcquiredDelegatedFrozenBalanceForBandwidth
+			}
+			if pb.DelegatedFrozenBalanceForBandwidth != 0 {
+				entry["delegatedFrozenForBandwidth"] = pb.DelegatedFrozenBalanceForBandwidth
+			}
+			if pb.AcquiredDelegatedFrozenV2BalanceForBandwidth != 0 {
+				entry["acquiredDelegatedFrozenV2ForBandwidth"] = pb.AcquiredDelegatedFrozenV2BalanceForBandwidth
+			}
+			if pb.DelegatedFrozenV2BalanceForBandwidth != 0 {
+				entry["delegatedFrozenV2ForBandwidth"] = pb.DelegatedFrozenV2BalanceForBandwidth
+			}
+			if pb.OldTronPower != 0 {
+				entry["oldTronPower"] = pb.OldTronPower
+			}
+			if pb.TronPower != nil && pb.TronPower.FrozenBalance != 0 {
+				entry["tronPower"] = pb.TronPower.FrozenBalance
+			}
+			if pb.IsCommittee {
+				entry["isCommittee"] = true
+			}
+			if pb.AssetOptimized {
+				entry["assetOptimized"] = true
+			}
+			if len(pb.AccountId) > 0 {
+				entry["accountId"] = hex.EncodeToString(pb.AccountId)
+			}
+			if len(pb.AssetIssuedName) > 0 {
+				entry["assetIssuedName"] = hex.EncodeToString(pb.AssetIssuedName)
+			}
+			if len(pb.AssetIssued_ID) > 0 {
+				entry["assetIssuedID"] = hex.EncodeToString(pb.AssetIssued_ID)
+			}
+			if len(pb.Asset) > 0 {
+				entry["asset"] = pb.Asset
+			}
+			if len(pb.AssetV2) > 0 {
+				entry["assetV2"] = pb.AssetV2
+			}
+			if len(pb.FreeAssetNetUsage) > 0 {
+				entry["freeAssetNetUsage"] = pb.FreeAssetNetUsage
+			}
+			if len(pb.FreeAssetNetUsageV2) > 0 {
+				entry["freeAssetNetUsageV2"] = pb.FreeAssetNetUsageV2
+			}
+			if len(pb.LatestAssetOperationTime) > 0 {
+				entry["latestAssetOperationTime"] = pb.LatestAssetOperationTime
+			}
+			if len(pb.LatestAssetOperationTimeV2) > 0 {
+				entry["latestAssetOperationTimeV2"] = pb.LatestAssetOperationTimeV2
+			}
+			if len(pb.Votes) > 0 {
+				votes := make(map[string]int64, len(pb.Votes))
+				for _, v := range pb.Votes {
+					votes[hex.EncodeToString(v.VoteAddress)] = v.VoteCount
+				}
+				entry["votes"] = votes
+			}
+			if pb.AccountResource != nil {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.AccountResource); err == nil && len(b) > 0 {
+					entry["accountResourceHex"] = hex.EncodeToString(b)
+				}
+			}
+			if pb.OwnerPermission != nil {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.OwnerPermission); err == nil && len(b) > 0 {
+					entry["ownerPermissionHex"] = hex.EncodeToString(b)
+				}
+			}
+			if pb.WitnessPermission != nil {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.WitnessPermission); err == nil && len(b) > 0 {
+					entry["witnessPermissionHex"] = hex.EncodeToString(b)
+				}
+			}
+			if len(pb.ActivePermission) > 0 {
+				perms := make([]string, 0, len(pb.ActivePermission))
+				for _, p := range pb.ActivePermission {
+					if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(p); err == nil {
+						perms = append(perms, hex.EncodeToString(b))
+					}
+				}
+				entry["activePermissionHex"] = perms
+			}
 		}
 		if code := sdb.GetCode(a); len(code) > 0 {
 			entry["codeHash"] = hex.EncodeToString(sdb.GetCodeHash(a).Bytes())

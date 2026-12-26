@@ -492,3 +492,95 @@ func TestSyncBlockChainRateLimitAlwaysEnforcedAndCanonicalFetchGuard(t *testing.
 		t.Fatal("non-canonical sync fetch polluted syncBlockCacheA (#6966)")
 	}
 }
+
+func TestDeepReview_AdvTrxSolicitationAuthsCapAndChainInventoryGuards(t *testing.T) {
+	// 1. HIGH-09: hasAnyAdvTrxRequest must NOT return true when only BLOCK adv requests exist.
+	ps := &peerState{}
+	now := time.Now()
+	var blkHash, txHash tcommon.Hash
+	blkHash[31] = 0x11
+	txHash[31] = 0x22
+	ps.recordAdvRequestForType(corepb.Inventory_BLOCK, blkHash, now)
+	if ps.hasAnyAdvTrxRequest() {
+		t.Fatal("hasAnyAdvTrxRequest returned true when only Inventory_BLOCK was solicited")
+	}
+	ps.recordAdvRequestForType(corepb.Inventory_TRX, txHash, now)
+	if !ps.hasAnyAdvTrxRequest() {
+		t.Fatal("hasAnyAdvTrxRequest returned false after soliciting Inventory_TRX")
+	}
+
+	// 2. HIGH-11: precheckTrxsRaw rejects >64 auths entries per tx with DoS error
+	// rather than allowing unbounded scanning as core.ErrTransactionHasAuths.
+	floodTx := makeValidTransferPB(7, bytes.Repeat([]byte{0x01}, 65))
+	floodTx.RawData.Auths = make([]*corepb.Authority, maxAuthsPerWireTx+1)
+	for i := range floodTx.RawData.Auths {
+		floodTx.RawData.Auths[i] = &corepb.Authority{}
+	}
+	floodPayload, err := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{floodTx}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := precheckTrxsRaw(floodPayload); err == nil || errors.Is(err, core.ErrTransactionHasAuths) {
+		t.Fatalf("precheckTrxsRaw(>64 auths) = %v, want hard DoS error (not ErrTransactionHasAuths)", err)
+	}
+
+	// 3. HIGH-08: HandleChainInventory disconnects with BAD_PROTOCOL when unsolicited
+	// or when maxInvNum + remainNum > headNum + maxAdvBlockLag + 1.
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	defer h.Stop()
+	syncSvc := NewSyncService(bc, h)
+	h.SetSyncService(syncSvc)
+
+	genHash := bc.CurrentBlock().Hash()
+	// 3a. Unsolicited ChainInventory drops cleanly without poisoning peerSawUsBehind
+	// or remoteSyncTip (preserving late in-flight tolerance across session teardown).
+	c1, c2 := stdnet.Pipe()
+	defer c2.Close()
+	unsolicitedPeer := p2p.NewPeer(c1, "unsolicited-chain-inv:1", false, h)
+	unsolicitedPeer.Start()
+	defer unsolicitedPeer.Stop()
+	unsolicitedPS := &peerState{peer: unsolicitedPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Lock()
+	h.peers[unsolicitedPeer.ID()] = unsolicitedPS
+	h.mu.Unlock()
+	unsolicitedMultiPayload, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids: []*corepb.ChainInventory_BlockId{
+			{Hash: genHash[:], Number: 0},
+			{Hash: tcommon.Hash{1}.Bytes(), Number: 1},
+		},
+		RemainNum: 0,
+	})
+	syncSvc.HandleChainInventory(unsolicitedPeer, unsolicitedMultiPayload)
+	h.mu.RLock()
+	sawBehind := unsolicitedPS.peerSawUsBehind
+	h.mu.RUnlock()
+	if sawBehind {
+		t.Fatal("unsolicited ChainInventory poisoned peerSawUsBehind")
+	}
+
+	// 3b. Solicited ChainInventory with RemainNum exceeding maxTarget -> BAD_PROTOCOL.
+	c3, c4 := stdnet.Pipe()
+	defer c4.Close()
+	overflowPeer := p2p.NewPeer(c3, "overflow-remain-inv:2", false, h)
+	overflowPeer.Start()
+	defer overflowPeer.Stop()
+	h.mu.Lock()
+	h.peers[overflowPeer.ID()] = &peerState{peer: overflowPeer, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+	h.mu.Unlock()
+	syncSvc.mu.Lock()
+	if syncSvc.pendingChainProbes == nil {
+		syncSvc.pendingChainProbes = make(map[*p2p.Peer]pendingChainProbe)
+	}
+	syncSvc.pendingChainProbes[overflowPeer] = pendingChainProbe{count: 1}
+	syncSvc.mu.Unlock()
+	maxTarget := syncSvc.maxPlausibleSyncTarget(time.Now())
+	overflowPayload, _ := proto.Marshal(&corepb.ChainInventory{
+		Ids:       []*corepb.ChainInventory_BlockId{{Hash: genHash[:], Number: 0}},
+		RemainNum: int64(maxTarget) + 100,
+	})
+	syncSvc.HandleChainInventory(overflowPeer, overflowPayload)
+	if got := readDisconnectReason(t, c4); got != corepb.ReasonCode_BAD_PROTOCOL {
+		t.Fatalf("excessive RemainNum ChainInventory disconnect = %v, want BAD_PROTOCOL", got)
+	}
+}

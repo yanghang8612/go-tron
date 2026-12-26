@@ -668,7 +668,8 @@ func TestConsumeBandwidth_CreateNewAccount_ZeroBandwidthRate(t *testing.T) {
 }
 
 // When staked bandwidth cannot cover creation and create_account_fee is zero,
-// Java still executes the fee path and refreshes latest_operation_time.
+// Java Commons.adjustBalance(amount=0) returns early without calling
+// accountStore.put, leaving latest_operation_time and JavaAccountStateRoot untouched.
 func TestConsumeBandwidth_CreateNewAccount_ZeroFeeRefreshesOperationTime(t *testing.T) {
 	statedb := newTestState(t)
 	dynProps := state.NewDynamicProperties()
@@ -680,6 +681,12 @@ func TestConsumeBandwidth_CreateNewAccount_ZeroFeeRefreshesOperationTime(t *test
 
 	tx := makeTestTransferTx(1, 2, 100)
 	balBefore := statedb.GetBalance(sender)
+	baseRoot, err := statedb.JavaAccountStateRoot(tcommon.Hash{}, statedb.JournalMark())
+	if err != nil {
+		t.Fatalf("JavaAccountStateRoot baseline: %v", err)
+	}
+	statedb.SetAllowance(sender, 555_000)
+	mark := statedb.JournalMark()
 	res, err := consumeBandwidthWithResourceTime(statedb, dynProps, tx, testBandwidthBlockTime, testBandwidthHeadSlot)
 	if err != nil {
 		t.Fatalf("consumeBandwidth failed: %v", err)
@@ -690,7 +697,14 @@ func TestConsumeBandwidth_CreateNewAccount_ZeroFeeRefreshesOperationTime(t *test
 	if got := statedb.GetBalance(sender); got != balBefore {
 		t.Fatalf("balance: got %d, want unchanged %d", got, balBefore)
 	}
-	if got := statedb.GetLatestOperationTime(sender); got != testBandwidthBlockTime {
-		t.Fatalf("latest operation time: got %d, want %d", got, testBandwidthBlockTime)
+	if got := statedb.GetLatestOperationTime(sender); got != 0 {
+		t.Fatalf("latest operation time: got %d, want 0 (unchanged on zero fee)", got)
+	}
+	root, err := statedb.JavaAccountStateRoot(baseRoot, mark)
+	if err != nil {
+		t.Fatalf("JavaAccountStateRoot: %v", err)
+	}
+	if root != baseRoot {
+		t.Fatalf("JavaAccountStateRoot polluted on zero create_account_fee: got %x, want %x", root, baseRoot)
 	}
 }

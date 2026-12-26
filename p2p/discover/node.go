@@ -132,19 +132,27 @@ func EndpointToNode(ep *discoverpb.Endpoint) *Node {
 	return n
 }
 
-// PreferIP selects the peer's IPv6 address when enableIPv6 is true and IPv6 is
-// present, otherwise returning the primary IP (IPv4 or fallback).
+// PreferIP selects the peer's preferred IP address, preferring IPv4 whenever
+// present and falling back to IPv6 only when enableIPv6 is true (matching
+// java-tron Node.getPreferInetSocketAddress). When enableIPv6 is false,
+// IPv6-only nodes return nil.
 func (n *Node) PreferIP(enableIPv6 bool) net.IP {
 	if n == nil {
 		return nil
 	}
-	if enableIPv6 && n.IPv6 != nil && !n.IPv6.IsUnspecified() {
+	if n.IP != nil && !n.IP.IsUnspecified() && n.IP.To4() != nil {
+		return n.IP
+	}
+	if !enableIPv6 {
+		return nil
+	}
+	if n.IPv6 != nil && !n.IPv6.IsUnspecified() {
 		return n.IPv6
 	}
 	if n.IP != nil && !n.IP.IsUnspecified() {
 		return n.IP
 	}
-	return n.IPv6
+	return nil
 }
 
 // ValidNode reports whether n has a 64-byte node ID, a non-unspecified/non-multicast

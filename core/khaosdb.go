@@ -216,11 +216,66 @@ type KhaosDB struct {
 
 const khaosDefaultCapacity = 1024
 
+type khaosSnapshot struct {
+	miniStore       *khaosStore
+	head            *KhaosBlock
+	canonicalHead   *KhaosBlock
+	canonicalPinned bool
+}
+
 // NewKhaosDB creates an empty KhaosDB.
 func NewKhaosDB() *KhaosDB {
 	return &KhaosDB{
 		miniStore: newKhaosStore(khaosDefaultCapacity),
 	}
+}
+
+func (k *KhaosDB) readStore() *khaosStore {
+	k.mu.RLock()
+	s := k.miniStore
+	k.mu.RUnlock()
+	return s
+}
+
+// ResetTo reinitializes KhaosDB in place under k.mu.Lock() so off-lock readers
+// holding bc.khaosDB never race a struct-field pointer swap.
+func (k *KhaosDB) ResetTo(head *types.Block) {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.miniStore = newKhaosStore(khaosDefaultCapacity)
+	k.head = nil
+	k.canonicalHead = nil
+	k.canonicalPinned = false
+	if head != nil {
+		kb := &KhaosBlock{block: head, id: head.Hash(), num: head.Number()}
+		k.miniStore.insert(kb, kb.num, kb.id)
+		k.head = kb
+		k.canonicalHead = kb
+		k.canonicalPinned = true
+	}
+}
+
+func (k *KhaosDB) snapshot() khaosSnapshot {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return khaosSnapshot{
+		miniStore:       k.miniStore,
+		head:            k.head,
+		canonicalHead:   k.canonicalHead,
+		canonicalPinned: k.canonicalPinned,
+	}
+}
+
+func (k *KhaosDB) restore(s khaosSnapshot) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.miniStore = s.miniStore
+	k.head = s.head
+	k.canonicalHead = s.canonicalHead
+	k.canonicalPinned = s.canonicalPinned
 }
 
 // Start initializes KhaosDB with the current chain head (genesis or last committed block).
@@ -261,7 +316,7 @@ func (k *KhaosDB) SetMaxSize(n int) {
 	if n < 1 {
 		n = 1
 	}
-	k.miniStore.setMaxCapacity(n)
+	k.readStore().setMaxCapacity(n)
 }
 
 // Push adds a block to KhaosDB, linking it to its parent if known.
@@ -429,17 +484,17 @@ func (k *KhaosDB) SetHead(block *types.Block) {
 
 // ContainsBlock returns true if the hash is in miniStore.
 func (k *KhaosDB) ContainsBlock(hash tcommon.Hash) bool {
-	return k.miniStore.getByHash(hash) != nil
+	return k.readStore().getByHash(hash) != nil
 }
 
 // ContainsInMiniStore returns true if the hash is in the linked store.
 func (k *KhaosDB) ContainsInMiniStore(hash tcommon.Hash) bool {
-	return k.miniStore.getByHash(hash) != nil
+	return k.readStore().getByHash(hash) != nil
 }
 
 // GetBlock returns the block for the given hash from miniStore, or nil.
 func (k *KhaosDB) GetBlock(hash tcommon.Hash) *types.Block {
-	if kb := k.miniStore.getByHash(hash); kb != nil {
+	if kb := k.readStore().getByHash(hash); kb != nil {
 		return kb.block
 	}
 	return nil
@@ -457,5 +512,5 @@ func (k *KhaosDB) Head() *types.Block {
 
 // HasData reports whether the linked store has any blocks.
 func (k *KhaosDB) HasData() bool {
-	return !k.miniStore.empty()
+	return !k.readStore().empty()
 }

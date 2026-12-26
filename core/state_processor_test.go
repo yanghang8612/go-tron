@@ -48,6 +48,8 @@ func TestActuatorResultFieldPolicy(t *testing.T) {
 		"HasCallerEnergyLeft":           "execution-only",
 		"HasOriginEnergyLeft":           "execution-only",
 		"energyPreCharges":              "execution-only",
+		"energyPreChargeSnap":           "execution-only",
+		"hasEnergyPreChargeSnap":        "execution-only",
 		"NetUsage":                      "resource-receipt",
 		"NetFee":                        "resource-receipt-and-transaction-info",
 		"NetFeeForBandwidth":            "packing-fee-policy",

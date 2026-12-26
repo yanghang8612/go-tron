@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -295,7 +296,7 @@ type canonicalRangeExecutor struct {
 	// bc.asyncCommit; nil for the synchronous path (which reads the head cache).
 	lastDynProps       *state.DynamicProperties
 	txInfoBatches      *transactionInfoBatchPool
-	readAhead          *state.StateReadAhead
+	readAhead          atomic.Pointer[state.StateReadAhead]
 	blockHashMemo      vmBlockHashMemo
 	taposRing          *vmTaposRing
 	txDupPrewarm       *SignaturePrewarmRun
@@ -309,10 +310,10 @@ func (e *canonicalRangeExecutor) useAsyncCommit() bool {
 }
 
 func (e *canonicalRangeExecutor) enableStateReadAhead() {
-	if e == nil || e.bc == nil || e.bc.buffer == nil || e.readAhead != nil {
+	if e == nil || e.bc == nil || e.bc.buffer == nil || e.readAhead.Load() != nil {
 		return
 	}
-	e.readAhead = state.NewStateReadAhead(e.bc.buffer, state.StateReadAheadConfig{
+	ra := state.NewStateReadAhead(e.bc.buffer, state.StateReadAheadConfig{
 		SkipLegacyAssetPrefetch: func() bool {
 			return e.bc.readAheadDPFlags.Load()&readAheadDPFlagAllowSameTokenName != 0
 		},
@@ -324,7 +325,9 @@ func (e *canonicalRangeExecutor) enableStateReadAhead() {
 		},
 		SharedCaches: e.bc.readAheadCaches,
 	})
-	e.readAhead.Start()
+	if e.readAhead.CompareAndSwap(nil, ra) {
+		ra.Start()
+	}
 }
 
 func (bc *BlockChain) invalidateReadAheadForBlock(blockNum uint64, txs []*types.Transaction, deferredLatestFlush bool) {
@@ -347,14 +350,22 @@ func (bc *BlockChain) invalidateReadAheadForBlock(blockNum uint64, txs []*types.
 }
 
 func (e *canonicalRangeExecutor) PrepareReadAhead(blocks []*types.Block) int {
-	if e == nil || e.readAhead == nil {
+	if e == nil {
 		return 0
 	}
-	return e.readAhead.EnqueueBlocks(blocks)
+	ra := e.readAhead.Load()
+	if ra == nil {
+		return 0
+	}
+	return ra.EnqueueBlocks(blocks)
 }
 
 func (e *canonicalRangeExecutor) PrepareReadAheadBlock(block *types.Block, encodedBytes int) bool {
-	return e != nil && e.readAhead != nil && e.readAhead.EnqueueBlock(block, encodedBytes)
+	if e == nil {
+		return false
+	}
+	ra := e.readAhead.Load()
+	return ra != nil && ra.EnqueueBlock(block, encodedBytes)
 }
 
 func newCanonicalRangeExecutor(bc *BlockChain, allowSharedCommit bool) *canonicalRangeExecutor {
@@ -402,8 +413,8 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 	if block == nil {
 		return fmt.Errorf("canonical range executor: nil block")
 	}
-	if e.readAhead != nil {
-		e.readAhead.MarkApplying(block.Number())
+	if ra := e.readAhead.Load(); ra != nil {
+		ra.MarkApplying(block.Number())
 	}
 	bc := e.bc
 	current := e.tip()
@@ -444,7 +455,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		deferStateHistoryIndex: e.deferStateHistoryIndex,
 		txInfoBatch:            e.txInfoBatches.acquire(),
 		txInfoBatchPool:        e.txInfoBatches,
-		readAhead:              e.readAhead,
+		readAhead:              e.readAhead.Load(),
 		readAheadCaches:        bc.readAheadCaches,
 		blockHashMemo:          &e.blockHashMemo,
 		taposRing:              e.taposRing,
@@ -489,8 +500,8 @@ func (e *canonicalRangeExecutor) Reset() {
 	if e.commit != nil {
 		e.commit.Discard()
 	}
-	if e.readAhead != nil {
-		e.readAhead.Reset()
+	if ra := e.readAhead.Load(); ra != nil {
+		ra.Reset()
 	}
 	e.state = nil
 	e.commit = nil
@@ -527,8 +538,8 @@ func (e *canonicalRangeExecutor) Abort() error {
 	if e.commit != nil {
 		err = e.commit.Abort()
 	}
-	if e.readAhead != nil {
-		e.readAhead.Reset()
+	if ra := e.readAhead.Load(); ra != nil {
+		ra.Reset()
 	}
 	e.state = nil
 	e.commit = nil
@@ -549,9 +560,8 @@ func (e *canonicalRangeExecutor) Close() error {
 	if e == nil {
 		return nil
 	}
-	if e.readAhead != nil {
-		e.readAhead.Close()
-		e.readAhead = nil
+	if ra := e.readAhead.Swap(nil); ra != nil {
+		ra.Close()
 	}
 	e.taposRing.reset()
 	e.taposRing = nil

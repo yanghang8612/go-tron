@@ -23,26 +23,26 @@ const (
 // permission/signature failure (always reject, no replay tolerance) from a
 // state-precondition failure (insufficient balance, missing token, etc.).
 var (
-	ErrNoContract                = errors.New("transaction has no contract")
+	ErrNoContract                 = errors.New("transaction has no contract")
 	ErrContractSizeNotEqualToOne  = errors.New("transaction contract size should be exactly 1")
 	ErrTransactionHasAuths        = errors.New("transaction auths are not supported")
 	ErrAccountCreateNonNormalType = errors.New("AccountCreateContract only supports the Normal account type")
 	ErrInvalidTxSignatureLength   = errors.New("transaction signature length out of range")
-	ErrTransactionRetCount       = errors.New("transaction result count exceeds contract count")
-	ErrTransactionRetMissing     = errors.New("transaction vm result missing")
-	ErrTransactionRetMismatch    = errors.New("transaction vm result mismatch")
-	ErrTransactionTooLarge       = errors.New("transaction size exceeds maximum")
-	ErrTransactionExpiration     = errors.New("transaction expiration out of range")
-	ErrMissingOwnerAddress       = errors.New("contract has no owner address")
-	ErrNoSignature               = errors.New("transaction has no signature")
-	ErrTooManySignatures         = errors.New("transaction has more signatures than permission keys")
-	ErrPermissionNotFound        = errors.New("permission_id not configured on account")
-	ErrPermissionForbidsType     = errors.New("permission operations bitmask forbids this contract type")
-	ErrInsufficientWeight        = errors.New("signature weight below permission threshold")
-	ErrUnauthorizedSigner        = errors.New("signer not in permission key set")
-	ErrInvalidTxSignature        = errors.New("invalid transaction signature")
-	ErrDuplicateSignature        = errors.New("transaction has duplicate signer")
-	ErrSignatureWeightOverflow   = errors.New("signature weight overflow")
+	ErrTransactionRetCount        = errors.New("transaction result count exceeds contract count")
+	ErrTransactionRetMissing      = errors.New("transaction vm result missing")
+	ErrTransactionRetMismatch     = errors.New("transaction vm result mismatch")
+	ErrTransactionTooLarge        = errors.New("transaction size exceeds maximum")
+	ErrTransactionExpiration      = errors.New("transaction expiration out of range")
+	ErrMissingOwnerAddress        = errors.New("contract has no owner address")
+	ErrNoSignature                = errors.New("transaction has no signature")
+	ErrTooManySignatures          = errors.New("transaction has more signatures than permission keys")
+	ErrPermissionNotFound         = errors.New("permission_id not configured on account")
+	ErrPermissionForbidsType      = errors.New("permission operations bitmask forbids this contract type")
+	ErrInsufficientWeight         = errors.New("signature weight below permission threshold")
+	ErrUnauthorizedSigner         = errors.New("signer not in permission key set")
+	ErrInvalidTxSignature         = errors.New("invalid transaction signature")
+	ErrDuplicateSignature         = errors.New("transaction has duplicate signer")
+	ErrSignatureWeightOverflow    = errors.New("signature weight overflow")
 	// ErrShieldedUnexpectedSignature mirrors java TransactionCapsule
 	// .validateSignature: a transfer FROM a shielded address (no transparent
 	// owner) must carry NO transparent ECDSA signatures.
@@ -89,17 +89,30 @@ var (
 // threshold is met) so a duplicate or unauthorized signer trailing a
 // satisfied threshold still rejects the tx.
 func ValidateTxEnvelope(tx *types.Transaction, statedb *state.StateDB, multiSigByAddress bool, dynProps ...*state.DynamicProperties) error {
+	var dp *state.DynamicProperties
+	if len(dynProps) != 0 {
+		dp = dynProps[0]
+	}
+	return ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, false, dp)
+}
+
+var ErrPQSignatureNotAllowed = errors.New("pq_auth_sig not allowed: no post-quantum scheme is activated")
+
+// ValidateTxEnvelopeOnNetwork extends ValidateTxEnvelope with Nile PQ1 awareness:
+// once Nile VERSION_4_8_2_PQ1 (wire version 37) has activated, field 6 (pq_auth_sig)
+// is a recognized schema field and non-empty pq_auth_sig must be rejected with
+// ErrPQSignatureNotAllowed whenever no PQ scheme proposal is active.
+func ValidateTxEnvelopeOnNetwork(tx *types.Transaction, statedb *state.StateDB, multiSigByAddress bool, nilePQ1Active bool, dp *state.DynamicProperties) error {
 	if err := ValidateContractCount(tx); err != nil {
 		return err
 	}
 	pb := tx.Proto()
 	contract := pb.RawData.Contract[0]
-	var dp *state.DynamicProperties
-	if len(dynProps) != 0 {
-		dp = dynProps[0]
-	}
 	pqSigs := pb.GetPqAuthSig()
 	if !dp.AllowPQSignatures() {
+		if nilePQ1Active && len(pqSigs) > 0 {
+			return ErrPQSignatureNotAllowed
+		}
 		// Field 6 was unknown to pre-PQ java-tron. Historical mainnet includes
 		// transactions carrying an empty length-delimited value at that tag
 		// (for example block 10,476,216 tx 11). The PQ-aware protobuf decodes it

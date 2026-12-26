@@ -291,7 +291,32 @@ func (bc *BlockChain) AdvanceTransactionLookupStageInterruptible(maxBlocks uint6
 	if alreadyCovered {
 		return TransactionLookupStageResult{Rebuilt: collected.Result}, nil
 	}
-	if err := collected.LoadInterruptible(bc.db, interrupted); err != nil {
+	var (
+		txPruneFloor uint64
+		hasTxPrune   bool
+		expiryFloor  uint64
+	)
+	if pruned, ok, pErr := rawdb.ReadStageProgress(bc.db, rawdb.StageFreezerTxIndexPrune); pErr != nil {
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: read freezer tx-index prune progress: %w", pErr)
+	} else if ok {
+		txPruneFloor = pruned
+		hasTxPrune = true
+	}
+	if expTail, ok, eErr := rawdb.ReadChainBlockExpiryTail(bc.db); eErr != nil {
+		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: read block expiry tail: %w", eErr)
+	} else if ok {
+		expiryFloor = expTail
+	}
+	skipPruned := func(blockNum uint64) bool {
+		if blockNum > 0 && blockNum < expiryFloor {
+			return true
+		}
+		if hasTxPrune && blockNum < txPruneFloor && bc.chaindb.HasAncientTransactionIndex(blockNum) {
+			return true
+		}
+		return false
+	}
+	if err := collected.LoadInterruptibleFiltered(bc.db, skipPruned, interrupted); err != nil {
 		return TransactionLookupStageResult{}, fmt.Errorf("tx lookup stage: load [%d,%d]: %w", fromBlock, toBlock, err)
 	}
 	if interrupted != nil && interrupted() {

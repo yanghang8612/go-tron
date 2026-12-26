@@ -334,18 +334,14 @@ func applyRewardCycleSnapshot(db kvReadWriter, statedb *state.StateDB, dp *state
 	if !dp.ChangeDelegation() {
 		return
 	}
-	ws := maintenanceWitnessVotes(statedb)
-	if len(ws) == 0 {
-		return
-	}
-
 	nextCycle := dp.CurrentCycleNumber() + 1
+	dp.SetCurrentCycleNumber(nextCycle)
+	ws := maintenanceWitnessVotes(statedb)
 	for _, w := range ws {
 		brokerage := statedb.ReadWitnessBrokerage(w.addr)
 		_ = statedb.WriteCycleBrokerage(nextCycle, w.addr.Bytes(), int(brokerage))
 		_ = statedb.WriteCycleVote(nextCycle, w.addr.Bytes(), w.votes)
 	}
-	dp.SetCurrentCycleNumber(nextCycle)
 }
 
 // applyRewardMaintenance is retained for tests and standalone callers; the

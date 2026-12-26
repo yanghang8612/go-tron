@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -15,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/domains"
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -523,10 +525,10 @@ func TestRestartSyncFromHeightIncrementalUnwind(t *testing.T) {
 	if idx := rawdb.ReadTransactionIndex(bc.ChainDB(), tx4Hash[:]); idx != nil {
 		t.Fatalf("future tx index survived rewind: %d", *idx)
 	}
-	// Incremental rewind clamps LATEST_PBFT_BLOCK_NUM to the retained canonical
-	// head (matching rawdb.ClampLatestPbftBlockNum) rather than wiping it.
-	if got := rawdb.ReadLatestPbftBlockNum(diskdb); got != 2 {
-		t.Fatalf("latest PBFT after incremental rewind = %d, want 2", got)
+	// No psd-BLOCK proof exists at <= 2, so LATEST_PBFT_BLOCK_NUM must be deleted
+	// (-1) rather than fabricating PBFT finality at unconfirmed height 2.
+	if got := rawdb.ReadLatestPbftBlockNum(diskdb); got != -1 {
+		t.Fatalf("future latest PBFT survived rewind without psd-BLOCK proof: %d, want -1", got)
 	}
 	if pending, ok := bc.cycleRewards.PendingCycleReward(7, witness); !ok || pending != 3_200 {
 		t.Fatalf("pending cycle reward after rewind = %d ok=%v, want 3200/true", pending, ok)
@@ -1974,4 +1976,263 @@ func TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork(t *
 			t.Fatalf("startup recovery corrupted canonical block-1 atrace- sentinel: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
 		}
 	})
+}
+
+func TestPreflightRewindManifestRejectsHotPrunedStraddlingSegment(t *testing.T) {
+	snapDir := t.TempDir()
+	// Straddling cold StateDomainChange [txNum 10..50] + CallTraces [block 1..10]
+	// where HotPruneBlockNum = 5 (txNum 25): rewinding to block 6 (txNum 30) would
+	// retire the straddling StateDomainChange segment whose blocks 1..5 are ALREADY
+	// hot-pruned, causing permanent history loss!
+	manifest := statesnapshots.NewManifest(10, 50, []statesnapshots.SegmentRef{
+		{
+			Dataset:   statesnapshots.SegmentDatasetStateDomainChange,
+			Kind:      statesnapshots.SegmentHistory,
+			FromTxNum: 10,
+			ToTxNum:   50,
+			Size:      1,
+			Checksum:  "sha256:" + strings.Repeat("a", 64),
+			Path:      "history/state-domain-change-10-50.seg",
+		},
+		{
+			Dataset:     statesnapshots.SegmentDatasetStateDomainChange,
+			Kind:        statesnapshots.SegmentAccessor,
+			SelfIndexed: true,
+			FromTxNum:   10,
+			ToTxNum:     50,
+			Size:        1,
+			Checksum:    "sha256:" + strings.Repeat("e", 64),
+			Path:        "history/state-domain-change-10-50.kv",
+		},
+		{
+			Dataset:   statesnapshots.SegmentDatasetCallTraces,
+			Kind:      statesnapshots.SegmentCallTraceIndex,
+			FromTxNum: 1,
+			ToTxNum:   10,
+			Size:      1,
+			Checksum:  "sha256:" + strings.Repeat("b", 64),
+			Path:      "v1-call-traces.000001-000010.cti",
+		},
+		{
+			Dataset:    statesnapshots.SegmentDatasetCallTraces,
+			Kind:       statesnapshots.SegmentCallTraceRouting,
+			FromTxNum:  1,
+			ToTxNum:    10,
+			Size:       1,
+			Checksum:   "sha256:" + strings.Repeat("c", 64),
+			LookupRoot: "sha256:" + strings.Repeat("d", 64),
+			Path:       "v1-call-traces-routing.000001-000010.ctr",
+		},
+	})
+	manifest.Progress = &statesnapshots.Progress{
+		HotPruneBlockNum: 5,
+		HotPruneTxNum:    25,
+	}
+	if err := statesnapshots.PublishManifest(snapDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// 1) Target below HotPruneBlockNum (4 < 5) must fail closed.
+	if err := mgr.PreflightRewindManifestWithTxNum(4, 0, 20, true); err == nil || !strings.Contains(err.Error(), "hot-pruned") {
+		t.Fatalf("PreflightRewindManifestWithTxNum(4) err = %v, want hot-pruned watermark rejection", err)
+	}
+	// 2) Target at block 6 (txNum 30) straddling compacted segment [10..50] with HotPruneTxNum=25 must fail closed!
+	if err := mgr.PreflightRewindManifestWithTxNum(6, 0, 30, true); err == nil || !strings.Contains(err.Error(), "spans hot-pruned history") {
+		t.Fatalf("PreflightRewindManifestWithTxNum(6,30) err = %v, want straddling hot-pruned segment rejection", err)
+	}
+
+	// 3) Once HotPruneBlockNum/HotPruneTxNum == 0 (all hot history still retained),
+	// preflight succeeds and RewindManifestAbove retires straddling segments
+	// idempotently across simulated crash/retry!
+	manifest.Progress.HotPruneBlockNum = 0
+	manifest.Progress.HotPruneTxNum = 0
+	if err := statesnapshots.PublishManifest(snapDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatalf("OpenManager(unpruned): %v", err)
+	}
+	defer mgr2.Close()
+	if err := mgr2.PreflightRewindManifestWithTxNum(6, 0, 30, true); err != nil {
+		t.Fatalf("PreflightRewindManifestWithTxNum unpruned err: %v", err)
+	}
+	if err := mgr2.RewindManifestAbove(6, 30, true); err != nil {
+		t.Fatalf("first RewindManifestAbove err: %v", err)
+	}
+	after, err := statesnapshots.LoadProductionManifest(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Segments) != 0 || len(after.Retired) != 4 {
+		t.Fatalf("after RewindManifestAbove: active=%d retired=%d, want 0 active and 4 retired", len(after.Segments), len(after.Retired))
+	}
+	// Retry (crash recovery idempotency): retired list remains 4 without duplicates or error.
+	if err := mgr2.RewindManifestAbove(6, 30, true); err != nil {
+		t.Fatalf("idempotent RewindManifestAbove err: %v", err)
+	}
+	afterRetry, err := statesnapshots.LoadProductionManifest(snapDir)
+	if err != nil || len(afterRetry.Retired) != 4 {
+		t.Fatalf("after idempotent retry: retired=%d err=%v, want 4", len(afterRetry.Retired), err)
+	}
+}
+
+func TestPermUpdatedOwnersRejectsStaleValidatedTxAcrossPruneToPool(t *testing.T) {
+	owner := testInsertAddr(0x55)
+	bc := &BlockChain{}
+	tx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{Timestamp: 1234},
+	})
+	// Step 1: Transaction finishes ValidateTransaction before block N applies.
+	tx.SetValidatedPermToken(bc.permUpdatedOwners.CurrentToken())
+	if bc.HasPermissionUpdatedOwnerForTx(owner, tx) {
+		t.Fatal("freshly stamped tx must not appear invalidated before permission update")
+	}
+
+	// Step 2: Block N applies an AccountPermissionUpdateContract for owner, and
+	// Producer immediately runs PruneToPool against a pool that does NOT yet hold tx!
+	updAny, err := anypb.New(&contractpb.AccountPermissionUpdateContract{
+		OwnerAddress: owner.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updBlk := types.NewBlockFromPB(&corepb.Block{
+		Transactions: []*corepb.Transaction{{
+			RawData: &corepb.TransactionRaw{
+				Contract: []*corepb.Transaction_Contract{{
+					Type:      corepb.Transaction_Contract_AccountPermissionUpdateContract,
+					Parameter: updAny,
+				}},
+			},
+		}},
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 10},
+		},
+	})
+	bc.permUpdatedOwners.RecordBlock(10, updBlk.Transactions())
+	bc.permUpdatedOwners.PruneToPool(nil)
+
+	// Step 3: TxPool admission / BlockBuilder recheck MUST detect that owner's
+	// permissions changed after tx was validated even after PruneToPool emptied active!
+	if !bc.HasPermissionUpdatedOwnerForTx(owner, tx) {
+		t.Fatal("expected stale pre-validated tx to be invalidated across PruneToPool")
+	}
+}
+
+func TestConcurrentSwitchForkAndOffLockHeadReaders(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	w1Key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2Key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := crypto.PubkeyToAddress(&w1Key.PublicKey)
+	w2 := crypto.PubkeyToAddress(&w2Key.PublicKey)
+	keyByAddr := map[tcommon.Address]*ecdsa.PrivateKey{w1: w1Key, w2: w2Key}
+	genesis := &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts: []params.GenesisAccount{
+			{Address: w1, Balance: 100_000_000},
+			{Address: w2, Balance: 100_000_000},
+		},
+		Witnesses: []params.GenesisWitness{
+			{Address: w1, VoteCount: 1000, URL: "w1"},
+			{Address: w2, VoteCount: 1000, URL: "w2"},
+		},
+		DynamicProperties: map[string]int64{
+			"next_maintenance_time": 1<<62 - 1,
+		},
+	}
+	if _, _, err := SetupGenesisBlock(diskdb, genesis); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(diskdb, state.NewDatabase(diskdb), params.MainnetChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	bc.SetEngine(dpos.New(bc))
+
+	signBlk := func(parent *types.Block, num int64, ts int64) *types.Block {
+		slot := dpos.SlotForTime(ts, parent.Timestamp(), 0, false, 2)
+		w := dpos.GetScheduledWitness(slot, parent.Timestamp(), 0, bc.ActiveWitnesses(), false, 2)
+		b := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         num,
+					Timestamp:      ts,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: w.Bytes(),
+					TxTrieRoot:     make([]byte, tcommon.HashLength),
+					Version:        params.BlockVersion,
+				},
+			},
+		})
+		if err := SignBlock(b, keyByAddr[w]); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	g := bc.CurrentBlock()
+	a1 := signBlk(g, 1, 3000)
+	if err := bc.InsertBlock(a1); err != nil {
+		t.Fatalf("InsertBlock(a1): %v", err)
+	}
+	b1 := signBlk(g, 1, 6000)
+	b2 := signBlk(b1, 2, 9000)
+	probeAdv := signBlk(b2, 3, 12000)
+
+	stopReaders := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				if _, ok := bc.WitnessPermissionAddress(w1); !ok {
+					errCh <- errors.New("WitnessPermissionAddress(w1) failed during concurrent switchFork")
+					return
+				}
+				if err := bc.VerifyAdvBlockSignature(probeAdv); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+
+	if err := bc.InsertBlock(b1); err != nil {
+		close(stopReaders)
+		wg.Wait()
+		t.Fatalf("InsertBlock(b1): %v", err)
+	}
+	if err := bc.InsertBlock(b2); err != nil {
+		close(stopReaders)
+		wg.Wait()
+		t.Fatalf("InsertBlock(b2 switchFork): %v", err)
+	}
+	close(stopReaders)
+	wg.Wait()
+	select {
+	case rErr := <-errCh:
+		t.Fatalf("concurrent off-lock head reader failed during switchFork: %v", rErr)
+	default:
+	}
 }
