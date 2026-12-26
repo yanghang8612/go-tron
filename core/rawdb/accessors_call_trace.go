@@ -426,28 +426,22 @@ func buildHotCallTracePostings(
 						continue
 					}
 					expectedKey := callTracePostingKey(epoch, addr, frameHits[0].TxNum)
-					keyMismatch := !bytes.Equal(frameKey, expectedKey)
-					if keyMismatch {
-						if delErr := batch.Delete(frameKey); delErr != nil {
-							batch.Close()
-							return indexed, delErr
-						}
+					if !bytes.Equal(frameKey, expectedKey) {
+						batch.Close()
+						return indexed, fmt.Errorf("rawdb: call-trace posting key mismatch in epoch %d: key=%x want=%x", epoch, frameKey, expectedKey)
 					}
 					if frameHits[len(frameHits)-1].BlockNum >= cur {
 						keep := 0
 						for keep < len(frameHits) && frameHits[keep].BlockNum < cur {
 							keep++
 						}
-						lastKey = expectedKey
+						lastKey = frameKey
 						lastHits = frameHits[:keep]
 						forceRewriteLast = true
 						break
 					}
-					lastKey = expectedKey
+					lastKey = frameKey
 					lastHits = frameHits
-					if keyMismatch {
-						forceRewriteLast = true
-					}
 					break
 				}
 				if lastKey != nil && (forceRewriteLast || len(lastHits) < CallTracePostingFrameRows) {

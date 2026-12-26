@@ -19,7 +19,6 @@ import (
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -336,7 +335,6 @@ func TestApplyTransactionBlockHashThroughFrozenAncient(t *testing.T) {
 			}},
 		},
 	})
-	_ = proto.Size(tx.Proto())
 
 	runCase := func(t *testing.T, hotOnly bool) tcommon.Hash {
 		t.Helper()

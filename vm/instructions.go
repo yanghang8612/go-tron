@@ -509,6 +509,12 @@ type blockHashByNumberReader interface {
 	BlockHashByNumber(number uint64) (tcommon.Hash, bool)
 }
 
+// BlockHashByNumberStrict resolves a historical block hash through the same
+// strict reader / ancient fallback precedence used by TVM BLOCKHASH.
+func BlockHashByNumberStrict(db KVReadWriter, number uint64) (tcommon.Hash, bool, error) {
+	return tvmBlockHashByNumber(db, number)
+}
+
 func tvmBlockHashByNumber(db KVReadWriter, number uint64) (tcommon.Hash, bool, error) {
 	if db == nil {
 		return tcommon.Hash{}, false, nil

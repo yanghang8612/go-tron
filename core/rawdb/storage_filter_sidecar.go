@@ -762,38 +762,60 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 	}
 	// Resolve and verify boundStore BEFORE acquiring enrollSerializeMu / resetMu
 	// so scanning an external DirectHistoryStore never takes dhs.mu under tracker
-	// locks (preserving strict lock ordering with EnablePersistentSidecars).
-	scanDB := db
-	if t.writeHooked.Load() {
+	// locks (preserving strict lock ordering with EnablePersistentSidecars). If a
+	// concurrent rebind changes boundStore while acquiring enrollSerializeMu,
+	// release enrollSerializeMu and re-resolve outside tracker locks.
+	unwrapDirectHistoryHot := func(src ethdb.Iteratee) ethdb.Iteratee {
+		if dhs, ok := src.(*DirectHistoryStore); ok && dhs != nil {
+			dhs.mu.RLock()
+			hot := dhs.hot
+			dhs.mu.RUnlock()
+			if hot != nil {
+				return hot
+			}
+		}
+		return src
+	}
+	var scanDB ethdb.Iteratee
+	locked := false
+	for attempt := 0; attempt < 4; attempt++ {
+		scanDB = unwrapDirectHistoryHot(db)
+		var resolvedBound any
+		if t.writeHooked.Load() {
+			t.boundStoreMu.RLock()
+			bound := t.boundStore
+			t.boundStoreMu.RUnlock()
+			if !isTypedNil(bound) {
+				if !enrollTargetMatchesBoundStore(db, bound) {
+					return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
+				}
+				resolvedBound = bound
+				if boundIter, ok := bound.(ethdb.Iteratee); ok {
+					scanDB = unwrapDirectHistoryHot(boundIter)
+				}
+			}
+		}
+
+		t.enrollSerializeMu.Lock()
+		if !t.writeHooked.Load() {
+			locked = true
+			break
+		}
 		t.boundStoreMu.RLock()
 		bound := t.boundStore
 		t.boundStoreMu.RUnlock()
-		if !isTypedNil(bound) {
-			if !enrollTargetMatchesBoundStore(db, bound) {
-				return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
-			}
-			if boundIter, ok := bound.(ethdb.Iteratee); ok {
-				scanDB = boundIter
-			}
+		if isTypedNil(bound) || sameInterfaceIdentity(scanDB, bound) ||
+			(!isTypedNil(resolvedBound) && sameInterfaceIdentity(resolvedBound, bound)) {
+			locked = true
+			break
 		}
+		// boundStore changed concurrently; release enrollSerializeMu and re-verify outside locks.
+		t.enrollSerializeMu.Unlock()
 	}
-
-	t.enrollSerializeMu.Lock()
+	if !locked {
+		return 0, errors.New("rawdb: contract storage enrollment store changed concurrently")
+	}
 	defer t.enrollSerializeMu.Unlock()
-
-	if t.writeHooked.Load() {
-		t.boundStoreMu.RLock()
-		bound := t.boundStore
-		t.boundStoreMu.RUnlock()
-		if !isTypedNil(bound) && !sameInterfaceIdentity(scanDB, bound) {
-			if !enrollTargetMatchesBoundStore(scanDB, bound) {
-				return 0, errors.New("rawdb: contract storage enrollment store does not match tracker boundStore")
-			}
-			if boundIter, ok := bound.(ethdb.Iteratee); ok {
-				scanDB = boundIter
-			}
-		}
-	}
 
 	id0, id1, id2 := unpackEnrollAccountID(accountID)
 	// Transition to Scanning under resetMu.Lock() BEFORE opening the Pebble

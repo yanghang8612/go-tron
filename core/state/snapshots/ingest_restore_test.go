@@ -1461,4 +1461,3 @@ func BenchmarkLatestSnapshotRestoreETLAndFullScanVsSSTIngestInFlight(b *testing.
 		}
 	})
 }
-

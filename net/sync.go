@@ -5544,7 +5544,7 @@ func (ss *SyncService) hasPendingForkWork() bool {
 }
 
 func (ss *SyncService) isWedgedIdleSessionLocked(finishing bool, outboundRequests int) bool {
-	if ss.stopping.Load() || !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.activeHedges) > 0 || len(ss.stagingNum) > 0 || len(ss.importingHash) > 0 || ss.forkAdmitInFlight.Load() > 0 || ss.hasPendingForkWork() || ss.hasBudgetedHandoffRetryLocked() {
+	if ss.stopping.Load() || !ss.syncing.Load() || ss.pause.Paused() || finishing || outboundRequests > 0 || len(ss.peers) == 0 || len(ss.activeHedges) > 0 || len(ss.stagingNum) > 0 || (!ss.isDraining() && len(ss.importingHash) > 0) || ss.forkAdmitInFlight.Load() > 0 || ss.hasPendingForkWork() || ss.hasBudgetedHandoffRetryLocked() {
 		return false
 	}
 	var currentHead uint64
@@ -13958,7 +13958,8 @@ func (ss *SyncService) armHedgeTimerWithWaitLocked(wait time.Duration) {
 	}
 	deadline := time.Now().Add(wait)
 	// Do not push back an already-armed earlier hedge wakeup (e.g. an
-	// already-expired active hedge waiting for retirement in 5ms).
+	// already-expired active hedge waiting for retirement in 5ms). Every
+	// sessionGen bump routes through stopHedgeTimerLocked, zeroing deadline.
 	if ss.hedgeTimer != nil && !ss.hedgeTimerDeadline.IsZero() && !ss.hedgeTimerDeadline.After(deadline) {
 		return
 	}

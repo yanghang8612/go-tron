@@ -242,26 +242,11 @@ func (s *stickyErrBufferedKV) BlockHashByNumber(number uint64) (tcommon.Hash, bo
 }
 
 func (s *stickyErrBufferedKV) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool, error) {
-	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReaderStrict); ok {
-		hash, found, err := reader.BlockHashByNumberStrict(number)
-		if err != nil {
-			s.record(err)
-		}
-		return hash, found, err
-	}
-	hash, found, err := rawdb.ReadBlockHashByNumberStrict(s.BufferedKVStore, number)
+	hash, found, err := vm.BlockHashByNumberStrict(s.BufferedKVStore, number)
 	if err != nil {
 		s.record(err)
-		return tcommon.Hash{}, false, err
 	}
-	if found {
-		return hash, true, nil
-	}
-	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReader); ok {
-		hash, found := reader.BlockHashByNumber(number)
-		return hash, found, nil
-	}
-	return tcommon.Hash{}, false, nil
+	return hash, found, err
 }
 
 func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer) (result *actuator.Result, err error) {

@@ -70,6 +70,16 @@ func (db *ChainDB) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	return nil, pointread.ErrKeyValueSnapshotUnsupported
 }
 
+func (db *ChainDB) IsKeyNotFound(err error) bool {
+	if db == nil || db.KeyValueStore == nil || err == nil {
+		return false
+	}
+	if classifier, ok := db.KeyValueStore.(interface{ IsKeyNotFound(error) bool }); ok {
+		return classifier.IsKeyNotFound(err)
+	}
+	return false
+}
+
 func (db *ChainDB) GetWithPresence(key []byte) ([]byte, bool, error) {
 	if db == nil || db.KeyValueStore == nil {
 		return nil, false, fmt.Errorf("rawdb: nil database during get with presence")

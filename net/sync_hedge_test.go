@@ -1669,3 +1669,74 @@ func TestHedgeTimerNoSpinAfterHalfProgressAndThrottlesPeerJoin(t *testing.T) {
 		t.Fatalf("onHedgeTimerBound bypassed peerJoinAttemptInterval throttle: lastPeerJoinAttempt=%v, want %v", gotJoinAt, now)
 	}
 }
+
+func TestWedgedUnlinkedForkBlockRecoversAfterSettledDrain(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	ss := NewSyncService(bc, h)
+	t.Cleanup(func() {
+		ss.Stop()
+		h.Stop()
+	})
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.99:18888", false, h)
+	defer peer.Close()
+
+	unlinkedHash := tcommon.Hash{0xde, 0xad}
+	ss.mu.Lock()
+	ss.ensureSessionMapsLocked()
+	ss.syncing.Store(true)
+	ss.sessionGen = 1
+	ss.peers[peer.ID()] = &syncPeerState{
+		peer:             peer,
+		lastInventoryNum: 50,
+	}
+	ss.blockBuffer[5] = syncdl.BufferedBlock{
+		Num:  5,
+		Hash: unlinkedHash,
+	}
+	ss.bufferedHash[unlinkedHash] = struct{}{}
+	ss.importingHash = map[tcommon.Hash]uint64{unlinkedHash: 5}
+
+	// Outside the drain goroutine (isDraining == false), active importingHash
+	// must block wedged detection.
+	if ss.isWedgedIdleSessionLocked(false, 0) {
+		ss.mu.Unlock()
+		t.Fatal("expected non-drain caller to reject wedged check while importingHash is populated")
+	}
+
+	// On the settled drain path (ss.draining == true), recovery at
+	// drainBufferedBlocksOnce (before defer releaseImportingBlocksForDrain)
+	// must NOT be blocked by importingHash.
+	ss.drainMu.Lock()
+	ss.draining = true
+	ss.drainMu.Unlock()
+	if !ss.isWedgedIdleSessionLocked(false, 0) {
+		ss.drainMu.Lock()
+		ss.draining = false
+		ss.drainMu.Unlock()
+		ss.mu.Unlock()
+		t.Fatal("settled drain with unlinked block in importingHash was wrongly blocked from wedged recovery")
+	}
+	ss.mu.Unlock()
+
+	ss.resetIfWedgedIdleSession()
+
+	ss.drainMu.Lock()
+	ss.draining = false
+	ss.drainMu.Unlock()
+
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.syncing.Load() || len(ss.blockBuffer) != 0 {
+		t.Fatalf("expected wedged session to reset cleanly, syncing=%v buf=%d",
+			ss.syncing.Load(), len(ss.blockBuffer))
+	}
+	// doReset deliberately leaves importingHash to drainBufferedBlocksOnce's defer.
+	if len(ss.importingHash) != 1 {
+		t.Fatalf("expected doReset to preserve drain-owned importingHash until defer release, got %d", len(ss.importingHash))
+	}
+}

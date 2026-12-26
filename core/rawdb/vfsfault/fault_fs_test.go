@@ -533,4 +533,3 @@ func TestFaultInjectingFSCrossDirRenameOverlayFaultRuleAndObserver(t *testing.T)
 	_ = af.Close()
 	fs.SetFaultRule(nil)
 }
-
