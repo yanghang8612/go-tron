@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 )
@@ -642,7 +643,10 @@ func unwrapUnderlyingSidecarTarget(store any) (target any, explicit *CodeSizeInd
 			if v == nil {
 				return nil, explicit
 			}
-			cur = v.hot
+			v.mu.RLock()
+			hot := v.hot
+			v.mu.RUnlock()
+			cur = hot
 		case *stateHistorySnapshotDatabase:
 			if v == nil {
 				return nil, explicit
@@ -1043,6 +1047,25 @@ func (s *codeSizeIndexStore) DeleteRange(start, end []byte) error {
 		s.idx.Reset()
 	}
 	return nil
+}
+
+func (s *codeSizeIndexStore) EstimateDiskUsage(start, end []byte) (uint64, error) {
+	estimator, ok := s.KeyValueStore.(interface {
+		EstimateDiskUsage([]byte, []byte) (uint64, error)
+	})
+	if !ok {
+		return 0, errors.New("rawdb: disk usage estimates unsupported")
+	}
+	return estimator.EstimateDiskUsage(start, end)
+}
+
+func (s *codeSizeIndexStore) MaintenancePressure() maintenance.StoragePressure {
+	if sampler, ok := s.KeyValueStore.(interface {
+		MaintenancePressure() maintenance.StoragePressure
+	}); ok {
+		return sampler.MaintenancePressure()
+	}
+	return maintenance.StoragePressure{}
 }
 
 func (s *codeSizeIndexStore) NewBatch() ethdb.Batch {

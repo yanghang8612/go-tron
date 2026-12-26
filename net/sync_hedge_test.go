@@ -1589,3 +1589,83 @@ func TestBulkSyncAheadOfHeadPostGenesisWitnessHedgeAndOrphanedPrimaryRecovery(t 
 		t.Fatal("R3-2b: direct-child pre-PQ block with PQAuthSig under proto filter must fail BAD_BLOCK")
 	}
 }
+
+func TestHedgeTimerNoSpinAfterHalfProgressAndThrottlesPeerJoin(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	ss := NewSyncService(bc, h)
+	t.Cleanup(func() {
+		ss.Stop()
+		h.Stop()
+	})
+
+	now := time.Now()
+	nowFn := func() time.Time { return now }
+	ss.testNow.Store(&nowFn)
+	ss.syncing.Store(true)
+	ss.sessionGen = 1
+	ss.fetchTimeout = 30 * time.Second
+
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	peer := p2p.NewPeer(c1, "198.51.100.88:18888", false, h)
+	defer peer.Close()
+
+	bid := types.BlockID{Num: 10, Hash: tcommon.Hash{0xaa}}
+	ps := &syncPeerState{
+		peer:                peer,
+		inflight:            1,
+		pendingIDs:          map[tcommon.Hash]types.BlockID{bid.Hash: bid},
+		batchRequestCount:   10,
+		batchReceivedCount:  6, // >= 50% received so softDue (600ms) is bypassed while hardDue (1.2s) is in the future
+		batchStartedAt:      now.Add(-800 * time.Millisecond),
+		batchLastProgressAt: now.Add(-100 * time.Millisecond),
+	}
+	ss.mu.Lock()
+	ss.peers = map[string]*syncPeerState{peer.ID(): ps}
+	ss.requested = map[tcommon.Hash]string{bid.Hash: peer.ID()}
+
+	// Sanity check: batch is NOT straggler due because >=50% received and recent progress.
+	if ss.isBatchStragglerDueLocked(ps, 1, now) {
+		ss.mu.Unlock()
+		t.Fatal("expected batch with >=50% progress and recent progress not to be straggler-due")
+	}
+
+	// Arm hedge timer and verify it does NOT fire at 50ms (would indicate 20 Hz spin).
+	ss.armHedgeTimerLocked(now)
+	seqBefore := ss.hedgeSeq
+	ss.mu.Unlock()
+
+	time.Sleep(120 * time.Millisecond)
+
+	ss.mu.Lock()
+	if ss.hedgeSeq != seqBefore {
+		ss.mu.Unlock()
+		t.Fatalf("hedgeTimer fired prematurely during >=50%% progress window (seq %d -> %d)", seqBefore, ss.hedgeSeq)
+	}
+	ss.stopHedgeTimerLocked()
+
+	// Now make batch overdue and verify onHedgeTimerBound throttles lastPeerJoinAttempt.
+	ps.batchLastProgressAt = now.Add(-10 * time.Second)
+	ps.batchStartedAt = now.Add(-10 * time.Second)
+	ss.lastPeerJoinAttempt = now
+	seq := ss.hedgeSeq + 1
+	ss.hedgeSeq = seq
+	ss.mu.Unlock()
+
+	// Call onHedgeTimerBound immediately: lastPeerJoinAttempt was just set to now,
+	// so peer-join must remain throttled (lastPeerJoinAttempt unchanged).
+	now2 := now.Add(100 * time.Millisecond)
+	now2Fn := func() time.Time { return now2 }
+	ss.testNow.Store(&now2Fn)
+	ss.onHedgeTimerBound(ss.sessionGen, seq)
+
+	ss.mu.Lock()
+	gotJoinAt := ss.lastPeerJoinAttempt
+	ss.stopHedgeTimerLocked()
+	ss.mu.Unlock()
+	if !gotJoinAt.Equal(now) {
+		t.Fatalf("onHedgeTimerBound bypassed peerJoinAttemptInterval throttle: lastPeerJoinAttempt=%v, want %v", gotJoinAt, now)
+	}
+}

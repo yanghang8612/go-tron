@@ -273,3 +273,78 @@ func TestDirectHistoryStoreSSTIngestTargetAndWrappedSidecarInvalidation(t *testi
 		t.Fatalf("expected .sflt file removed, stat err=%v", err)
 	}
 }
+
+func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) {
+	for _, enableSflt := range []bool{false, true} {
+		name := "cidx_only"
+		if enableSflt {
+			name = "cidx_and_sflt"
+		}
+		t.Run(name, func(t *testing.T) {
+			hotDir := filepath.Join(t.TempDir(), "chaindata")
+			hot, err := pebbledb.New(hotDir, 16, 64, "test-hot", false, pebbledb.Options{})
+			if err != nil {
+				t.Fatalf("open hot pebble: %v", err)
+			}
+			defer hot.Close()
+			// Use a memorydb for history (which does NOT implement MaintenancePressure)
+			// so dhs.MaintenancePressure() succeeds ONLY if the wrapped hot store forwards it.
+			hist := rawdb.NewMemoryDatabase()
+			defer hist.Close()
+
+			dhs := rawdb.NewDirectHistoryStore(hot, hist)
+			_, sidecars := rawdb.EnablePersistentSidecars(dhs, rawdb.PersistentSidecarOptions{
+				ExpectedCodeEntries:     64,
+				EnableStorageFilter:     enableSflt,
+				ExpectedStorageKeys:     1024,
+				StorageFilterBitsPerKey: 16,
+				AutoEnrollThreshold:     4,
+			})
+			if sidecars == nil {
+				t.Fatal("expected non-nil PersistentSidecars")
+			}
+			defer sidecars.Detach()
+
+			// Write enough hot-prefix data and compact so hot Pebble reports non-zero
+			// disk usage and valid pressure thresholds through the sidecar wrapper.
+			val := make([]byte, 4096)
+			for i := range val {
+				val[i] = byte(i*31 + 7)
+			}
+			batch := dhs.NewBatch()
+			for i := 0; i < 64; i++ {
+				k := append([]byte("b"), byte(i>>8), byte(i))
+				if err := batch.Put(k, val); err != nil {
+					t.Fatalf("batch.Put: %v", err)
+				}
+			}
+			if err := batch.Write(); err != nil {
+				t.Fatalf("batch.Write: %v", err)
+			}
+			if err := dhs.Compact([]byte("b"), []byte("c")); err != nil {
+				t.Fatalf("dhs.Compact: %v", err)
+			}
+
+			// Hot-prefix EstimateDiskUsage must succeed through sidecar wrappers
+			// (previously returned "disk usage estimates unsupported").
+			usage, err := dhs.EstimateDiskUsage([]byte("b"), []byte("c"))
+			if err != nil {
+				t.Fatalf("DirectHistoryStore.EstimateDiskUsage failed after EnablePersistentSidecars: %v", err)
+			}
+			if usage == 0 {
+				t.Fatal("expected non-zero EstimateDiskUsage for compacted hot prefix")
+			}
+
+			// MaintenancePressure on the wrapped hot store itself must remain active
+			// instead of being silently dropped.
+			hotPressure := hot.MaintenancePressure()
+			dhsPressure := dhs.MaintenancePressure()
+			if !hotPressure.Available || hotPressure.L0StopWritesThreshold == 0 {
+				t.Fatalf("expected underlying hot Pebble to report available pressure: %+v", hotPressure)
+			}
+			if !dhsPressure.Available || dhsPressure.L0StopWritesThreshold != hotPressure.L0StopWritesThreshold {
+				t.Fatalf("DirectHistoryStore.MaintenancePressure dropped hot Pebble pressure: got %+v, want Available=true L0StopWrites=%d", dhsPressure, hotPressure.L0StopWritesThreshold)
+			}
+		})
+	}
+}

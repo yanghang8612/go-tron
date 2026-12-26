@@ -2,6 +2,7 @@ package snapshots
 
 import (
 	"bufio"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
@@ -1489,6 +1490,9 @@ type OnlineChainFreezerSourceConfig struct {
 	// SolidifiedBlock returns the current solidified (irreversible) height.
 	// Blocks above SolidifiedBlock are never exported from hot ChainDB.
 	SolidifiedBlock func() int64
+	// Context optionally bounds multi-segment cut catch-up passes so shutdown
+	// can abort between segments without waiting for all segments to finish.
+	Context context.Context
 }
 
 // BuildOnlineChainFreezerSnapshotPass incrementally exports sealed Ancient V2
@@ -1634,6 +1638,12 @@ func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, 
 	}
 	haveBuilt := false
 	for {
+		if srcCfg.Context != nil {
+			if err := srcCfg.Context.Err(); err != nil {
+				combined.CutCoverageIncomplete = cutCritical && combined.ColdHead < requiredForCut
+				return combined, err
+			}
+		}
 		passCfg := buildCfg
 		res, buildErr := BuildChainFreezerSnapshotPass(source, srcCfg.Chain, passCfg)
 		if buildErr != nil {

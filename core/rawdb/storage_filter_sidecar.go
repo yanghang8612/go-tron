@@ -16,6 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -1064,7 +1065,10 @@ func unwrapUnderlyingStorageFilterTarget(store any) (target any, explicit *Empty
 			if v == nil {
 				return nil, explicit
 			}
-			cur = v.hot
+			v.mu.RLock()
+			hot := v.hot
+			v.mu.RUnlock()
+			cur = hot
 		case *stateHistorySnapshotDatabase:
 			if v == nil {
 				return nil, explicit
@@ -1402,6 +1406,25 @@ func (s *storageFilterStore) DeleteRange(start, end []byte) error {
 	return rd.DeleteRange(start, end)
 }
 
+func (s *storageFilterStore) EstimateDiskUsage(start, end []byte) (uint64, error) {
+	estimator, ok := s.KeyValueStore.(interface {
+		EstimateDiskUsage([]byte, []byte) (uint64, error)
+	})
+	if !ok {
+		return 0, errors.New("rawdb: disk usage estimates unsupported")
+	}
+	return estimator.EstimateDiskUsage(start, end)
+}
+
+func (s *storageFilterStore) MaintenancePressure() maintenance.StoragePressure {
+	if sampler, ok := s.KeyValueStore.(interface {
+		MaintenancePressure() maintenance.StoragePressure
+	}); ok {
+		return sampler.MaintenancePressure()
+	}
+	return maintenance.StoragePressure{}
+}
+
 func (s *storageFilterStore) NewBatch() ethdb.Batch {
 	return &storageFilterBatch{Batch: s.KeyValueStore.NewBatch(), tracker: s.tracker}
 }
@@ -1669,10 +1692,13 @@ func verifyAndProbeReaderChainToTracker(start any, tracker *EmptySloadTracker, a
 			cur = v.KeyValueStore
 			continue
 		case *DirectHistoryStore:
-			if v.hot == nil {
+			v.mu.RLock()
+			hot := v.hot
+			v.mu.RUnlock()
+			if hot == nil {
 				return false
 			}
-			cur = v.hot
+			cur = hot
 			continue
 		case *stateHistorySnapshotDatabase:
 			if v.source == nil {

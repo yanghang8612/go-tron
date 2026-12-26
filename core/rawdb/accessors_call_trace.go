@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
 const (
@@ -383,32 +384,41 @@ func buildHotCallTracePostings(
 			})
 			for _, addr := range addrs {
 				hits := byAddr[addr]
-				// Inspect existing frames for (epoch, addr) so:
-				// 1) Any orphaned/unsynced post-cur frames or rows (from a crash
-				//    between history/ Sync and chaindata/ StageCallTraceIndex flush)
-				//    are removed idempotently without duplicating hits;
-				// 2) Live 15s ticks coalesce onto the trailing frame when it has
+				// Seek backward from the end of (epoch, addr) via SeekBefore so:
+				// 1) Normal monotonic live-tip ticks touch only the single trailing
+				//    frame in O(1) instead of rescanning the full 65,536-block epoch;
+				// 2) Any orphaned/unsynced post-cur frames or straddling rows (from
+				//    a crash between history/ Sync and chaindata/ StageCallTraceIndex
+				//    flush) are deleted/trimmed idempotently without duplicating hits;
+				// 3) Live 15s ticks coalesce onto the trailing frame when it has
 				//    fewer than CallTracePostingFrameRows entries.
 				prefix := callTracePostingEpochAddrPrefix(epoch, addr)
-				it := db.NewIterator(prefix, nil)
 				var (
-					lastKey  []byte
-					lastHits []CallTraceHit
+					upper            []byte
+					lastKey          []byte
+					lastHits         []CallTraceHit
+					forceRewriteLast bool
 				)
-				for it.Next() {
-					frameKey := bytes.Clone(it.Key())
-					frameHits, decErr := decodeCallTracePostingFrame(it.Value())
+				for {
+					frameKey, frameVal, found, seekErr := pointread.SeekBefore(db, prefix, upper)
+					if seekErr != nil {
+						batch.Close()
+						return indexed, seekErr
+					}
+					if !found || (upper != nil && bytes.Compare(frameKey, upper) >= 0) {
+						break
+					}
+					frameHits, decErr := decodeCallTracePostingFrame(frameVal)
 					if decErr != nil {
-						it.Release()
 						batch.Close()
 						return indexed, decErr
 					}
 					if len(frameHits) == 0 || frameHits[0].BlockNum >= cur {
 						if delErr := batch.Delete(frameKey); delErr != nil {
-							it.Release()
 							batch.Close()
 							return indexed, delErr
 						}
+						upper = frameKey
 						continue
 					}
 					if frameHits[len(frameHits)-1].BlockNum >= cur {
@@ -416,22 +426,16 @@ func buildHotCallTracePostings(
 						for keep < len(frameHits) && frameHits[keep].BlockNum < cur {
 							keep++
 						}
-						frameHits = frameHits[:keep]
-						// Force rewrite of the trimmed partial frame even if full.
 						lastKey = frameKey
-						lastHits = frameHits
-						continue
+						lastHits = frameHits[:keep]
+						forceRewriteLast = true
+						break
 					}
 					lastKey = frameKey
 					lastHits = frameHits
+					break
 				}
-				iterErr := it.Error()
-				it.Release()
-				if iterErr != nil {
-					batch.Close()
-					return indexed, iterErr
-				}
-				if lastKey != nil && len(lastHits) < CallTracePostingFrameRows {
+				if lastKey != nil && (forceRewriteLast || len(lastHits) < CallTracePostingFrameRows) {
 					merged := make([]CallTraceHit, 0, len(lastHits)+len(hits))
 					merged = append(merged, lastHits...)
 					merged = append(merged, hits...)

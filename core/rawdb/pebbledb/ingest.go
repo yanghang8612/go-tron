@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,13 +168,29 @@ func (d *Database) L6FilterEnabled() bool {
 	if err != nil {
 		return true
 	}
-	var latestName string
+	var (
+		latestName string
+		latestNum  uint64
+		haveNum    bool
+	)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, "OPTIONS-") && name > latestName {
+		suffix, ok := strings.CutPrefix(name, "OPTIONS-")
+		if !ok {
+			continue
+		}
+		if num, parseErr := strconv.ParseUint(suffix, 10, 64); parseErr == nil {
+			if !haveNum || num > latestNum {
+				latestNum = num
+				latestName = name
+				haveNum = true
+			}
+			continue
+		}
+		if !haveNum && name > latestName {
 			latestName = name
 		}
 	}

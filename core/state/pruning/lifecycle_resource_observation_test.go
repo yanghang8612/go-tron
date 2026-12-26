@@ -362,7 +362,7 @@ func TestSnapshotLifecycleResourceObservationDoesNotRepeatMaintenance(t *testing
 						DeviceQueueMilli: 500, DeviceAwait: time.Millisecond}
 				}},
 			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
-			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+			ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 				freezers.Add(1)
 				return snapshots.ChainFreezerSnapshotPassResult{}, nil
 			},
@@ -420,7 +420,7 @@ func TestSnapshotLifecycleRecoveryObservationWakesTheOrderedPass(t *testing.T) {
 				},
 			},
 			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
-			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+			ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 				if outerCalls.Add(1) == 1 {
 					time.Sleep(56 * time.Second)
 				}

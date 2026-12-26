@@ -4304,6 +4304,9 @@ func (bc *BlockChain) openCommittedHeadStateView() (*state.StateDB, ethdb.KeyVal
 			_ = snap.Close()
 		}
 		bc.archiveSnapshotMu.RUnlock()
+		if snapErr == nil {
+			snapErr = errors.New("committed head state view unavailable")
+		}
 		return nil, nil, nil, snapErr
 	}
 	sdb, err := bc.openState(bc.HeadStateRoot())
@@ -4873,6 +4876,9 @@ func (bc *BlockChain) HasEngine() bool {
 func (bc *BlockChain) ValidateTransaction(tx *types.Transaction) error {
 	if bc == nil || bc.closed.Load() {
 		return ErrBlockChainClosed
+	}
+	if err := ValidateContractCount(tx); err != nil {
+		return err
 	}
 	if err := ValidateTxAuths(tx); err != nil {
 		return err

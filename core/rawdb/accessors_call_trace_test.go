@@ -183,3 +183,61 @@ func TestCallTraceHotPostingsEpochAndPrune(t *testing.T) {
 		t.Fatalf("expected 0 postings after DeleteCallTracePostingsFromEpoch(1), got %+v", afterEpochDel)
 	}
 }
+
+func TestBuildHotCallTracePostings_TailCoalesceAndCrashRecovery(t *testing.T) {
+	db := memorydb.New()
+	alice := common.AccountID{0xaa, 0x01}
+
+	// Write 600 blocks (1 hit/block -> 3 frames: 256 + 256 + 88).
+	for blk := uint64(1); blk <= 600; blk++ {
+		if err := WriteCallTraceBlock(db, &CallTraceBlockRecord{
+			BlockNum: blk,
+			TxCount:  1,
+			Entries:  []CallTraceBlockEntry{{Addr: alice, TxIndex: 0, Role: CallTraceRoleFrom}},
+		}); err != nil {
+			t.Fatalf("WriteCallTraceBlock(%d): %v", blk, err)
+		}
+	}
+	txBegin := func(blk uint64) (uint64, error) { return blk * 10, nil }
+	blkHash := func(blk uint64) (common.Hash, error) { return common.Hash{byte(blk), byte(blk >> 8)}, nil }
+
+	if _, err := BuildHotCallTracePostings(context.Background(), db, 1, 550, txBegin, blkHash); err != nil {
+		t.Fatalf("initial build 1..550: %v", err)
+	}
+	// Simulate crash leaving orphaned post-500 frames (blocks 501..550 spanned
+	// straddling frame 2 [257..512] AND full trailing frame 3 [513..550]) while
+	// StageCallTraceIndex was still at 500 -> rebuild from 501..600.
+	if _, err := BuildHotCallTracePostings(context.Background(), db, 501, 600, txBegin, blkHash); err != nil {
+		t.Fatalf("crash-recovery rebuild 501..600: %v", err)
+	}
+	// Monotonic live-tip append 601..610 (coalescing onto partial trailing frame).
+	for blk := uint64(601); blk <= 610; blk++ {
+		if err := WriteCallTraceBlock(db, &CallTraceBlockRecord{
+			BlockNum: blk,
+			TxCount:  1,
+			Entries:  []CallTraceBlockEntry{{Addr: alice, TxIndex: 0, Role: CallTraceRoleTo}},
+		}); err != nil {
+			t.Fatalf("WriteCallTraceBlock(%d): %v", blk, err)
+		}
+	}
+	if _, err := BuildHotCallTracePostings(context.Background(), db, 601, 610, txBegin, blkHash); err != nil {
+		t.Fatalf("live append 601..610: %v", err)
+	}
+
+	var got []CallTraceHit
+	if err := IterateHotCallTracePostings(context.Background(), db, alice, 1, 610, 0, false, 0, false, func(h CallTraceHit) (bool, error) {
+		got = append(got, h)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("IterateHotCallTracePostings: %v", err)
+	}
+	if len(got) != 610 {
+		t.Fatalf("hit count = %d, want 610", len(got))
+	}
+	for i, h := range got {
+		wantBlk := uint64(i + 1)
+		if h.BlockNum != wantBlk || h.TxNum != wantBlk*10 {
+			t.Fatalf("hit[%d] = %+v, want block %d txNum %d", i, h, wantBlk, wantBlk*10)
+		}
+	}
+}

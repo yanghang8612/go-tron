@@ -54,7 +54,7 @@ type SectionBloomPruneFunc func() (*snapshots.PruneHotSectionBloomResult, error)
 type BalanceTracePruneFunc func() (*snapshots.PruneHotBalanceTraceResult, error)
 type StateChangeIndexPruneFunc func(context.Context) (*rawdb.StateChangePostingPruneResult, error)
 type RetiredPruneFunc func(context.Context, snapshots.ActiveManifestVerifier) (*snapshots.PruneRetiredSegmentFilesResult, error)
-type ChainFreezerBuildFunc func() (snapshots.ChainFreezerSnapshotPassResult, error)
+type ChainFreezerBuildFunc func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error)
 
 // SnapshotLifecyclePass is the result of one ordered lifecycle pass.
 type SnapshotLifecyclePass struct {
@@ -371,7 +371,7 @@ func (l *SnapshotLifecycle) OnePass() (out SnapshotLifecyclePass, passErr error)
 		}
 	}
 	if l.chainFreezerBuild != nil && !out.Snapshot.HistorySpaceDeferred {
-		result, err := l.chainFreezerBuild()
+		result, err := l.chainFreezerBuild(l.ctx)
 		if err != nil {
 			return out, err
 		}

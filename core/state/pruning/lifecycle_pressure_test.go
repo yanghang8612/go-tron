@@ -97,7 +97,7 @@ func TestSnapshotLifecyclePressureProbeFailureStillPrunesVerifiedCoverage(t *tes
 		Snapshot:                        snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1, HistoryPressureProbe: func(context.Context) (snapshots.HistoryPressure, error) { return snapshots.HistoryPressure{}, probeErr }},
 		Pruner:                          PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
 		DeferPruneOnSyncHistoryDeferral: true,
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			freezerCalled = true
 			return snapshots.ChainFreezerSnapshotPassResult{}, nil
 		},
@@ -142,7 +142,7 @@ func TestSnapshotLifecycleEarlyPruneSurvivesLaterFreezerFailure(t *testing.T) {
 	l := NewSnapshotLifecycle(&fakePruneChain{db: db, solidified: 3}, SnapshotLifecycleConfig{
 		Snapshot: snapshots.Config{Dir: dir, Enabled: true, HistoryWindow: 1},
 		Pruner:   PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			return snapshots.ChainFreezerSnapshotPassResult{}, freezerErr
 		},
 	})

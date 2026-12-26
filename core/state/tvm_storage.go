@@ -879,6 +879,12 @@ func (s *StateDB) definitelyAbsentSolidifiedContractStorage(obj *stateObject, ad
 		if !ok || reader == nil || reader.writer == nil || reader.atomicScope != nil {
 			return false
 		}
+		if reader.writer.index != s.accountKVIndex() {
+			return false
+		}
+		if s.storageReadScope != nil && s.storageReadScopeReader != reader {
+			return false
+		}
 		if reader.writer.mayHavePendingKV(addr, kvdomains.ContractStorage) {
 			if _, ok := reader.writer.pending[accountKVLatestPendingLookupKey(addr, obj.accountKVGeneration, kvdomains.ContractStorage, logicalKey)]; ok {
 				return false

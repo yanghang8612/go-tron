@@ -194,7 +194,10 @@ func resolveUnderlyingPebbleDatabase(store any) *pebbledb.Database {
 			if v == nil {
 				return nil
 			}
-			cur = v.hot
+			v.mu.RLock()
+			hot := v.hot
+			v.mu.RUnlock()
+			cur = hot
 		case *ChainDB:
 			if v == nil {
 				return nil

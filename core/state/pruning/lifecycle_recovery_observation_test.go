@@ -93,7 +93,7 @@ func TestSnapshotLifecycleRecoveryObservationDoesNotRepeatMaintenance(t *testing
 				HeavyWorkGate: maintenance.NewHeavyWorkGate(), HistoryLoadProbe: func() maintenance.StoragePressure { probes.Add(1); return healthy() },
 				HistoryRecoveryLoadProbe: func() maintenance.StoragePressure { recovery.Add(1); return healthy() }},
 			Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir}, Interval: time.Minute,
-			ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+			ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 				freezers.Add(1)
 				return snapshots.ChainFreezerSnapshotPassResult{}, nil
 			},

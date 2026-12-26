@@ -16,6 +16,7 @@ import (
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -2102,5 +2103,207 @@ func TestCompareRankedSyncCandidatesStrictWeakOrder(t *testing.T) {
 				t.Fatalf("shuffle %d index %d produced %s, want %s", s, i, perm[i].peerID, baseline[i].peerID)
 			}
 		}
+	}
+}
+
+func TestProcessIncomingTx_NonPoisoningNoRetryAndPoisoningBounded(t *testing.T) {
+	bc := makeTestChain(t)
+	bc.SetEngine(dpos.New(bc))
+	h := NewTronHandler(bc, txpool.New(), nil)
+	t.Cleanup(func() { h.Stop() })
+
+	newHandshakedPeer := func(id string) (*p2p.Peer, stdnet.Conn) {
+		ca, cb := stdnet.Pipe()
+		p := p2p.NewPeer(ca, id, false, h)
+		p.Start()
+		t.Cleanup(func() {
+			p.Stop()
+			_ = cb.Close()
+		})
+		h.OnPeerConnected(p)
+		h.mu.Lock()
+		h.peers[id].connState = peerStateHandshaked
+		h.mu.Unlock()
+		return p, cb
+	}
+
+	peerA, connA := newHandshakedPeer("198.51.100.1:18888")
+	peerB, connB := newHandshakedPeer("198.51.100.2:18888")
+	peerC, connC := newHandshakedPeer("198.51.100.3:18888")
+	peerD, connD := newHandshakedPeer("198.51.100.4:18888")
+
+	// Drain initial HELLO frames before checking that non-poisoning failure sends no FETCH_INV_DATA.
+	drainHello := func(c stdnet.Conn) {
+		_ = c.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		for {
+			code, _, ok := readAppFrameFromPipe(t, c)
+			if !ok || code != p2p.MsgHello {
+				break
+			}
+		}
+		_ = c.SetReadDeadline(time.Time{})
+	}
+	for _, c := range []stdnet.Conn{connA, connB, connC, connD} {
+		drainHello(c)
+	}
+
+	// 1) Non-poisoning validation error (expired tx):
+	//    must NOT disconnect peerA and must NOT send FETCH_INV_DATA to peerB (prevents infinite ping-pong).
+	nonPoisonTx := makeSignedTransferTx(1)
+	if err := bc.ValidateTransaction(nonPoisonTx); err == nil || isTxPoisoningError(err) {
+		t.Fatalf("expected non-poisoning ValidateTransaction error for expired tx, got %v", err)
+	}
+	nonPoisonHash := nonPoisonTx.Hash()
+	h.lookupPeerState(peerA).recordAdvReceive(corepb.Inventory_TRX, nonPoisonHash)
+	h.lookupPeerState(peerB).recordAdvReceive(corepb.Inventory_TRX, nonPoisonHash)
+
+	h.processIncomingTx(peerA, nonPoisonTx)
+
+	if h.lookupPeerState(peerA).closing.Load() {
+		t.Fatal("non-poisoning tx failure must not disconnect honest peerA")
+	}
+	_ = connB.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	for {
+		code, _, ok := readAppFrameFromPipe(t, connB)
+		if !ok {
+			break
+		}
+		if code == p2p.MsgFetchInvData {
+			t.Fatal("unexpected MsgFetchInvData retry sent to peerB on non-poisoning tx failure")
+		}
+	}
+	_ = connB.SetReadDeadline(time.Time{})
+
+	// 2) Poisoning validation error (ErrNoContract): must disconnect sender and
+	//    retry from alternate peers, bounded strictly by maxPoisonedTxRetries.
+	poisonTx := types.NewTransactionFromPB(&corepb.Transaction{
+		RawData: &corepb.TransactionRaw{},
+	})
+	if err := bc.ValidateTransaction(poisonTx); err == nil || !isTxPoisoningError(err) {
+		t.Fatalf("expected poisoning ValidateTransaction error for 0-contract tx, got %v", err)
+	}
+	poisonHash := poisonTx.Hash()
+	for _, p := range []*p2p.Peer{peerA, peerB, peerC, peerD} {
+		h.lookupPeerState(p).recordAdvReceive(corepb.Inventory_TRX, poisonHash)
+	}
+
+	readFetchCh := func(c stdnet.Conn) <-chan byte {
+		ch := make(chan byte, 4)
+		go func() {
+			for {
+				_ = c.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+				code, _, ok := readAppFrameFromPipe(t, c)
+				if !ok {
+					close(ch)
+					return
+				}
+				ch <- code
+			}
+		}()
+		return ch
+	}
+	chB := readFetchCh(connB)
+	chC := readFetchCh(connC)
+	chD := readFetchCh(connD)
+	// Drain connA so peerA's Disconnect send never blocks on net.Pipe.
+	_ = readFetchCh(connA)
+
+	h.processIncomingTx(peerA, poisonTx)
+	h.clearAdvFetching(poisonHash)
+	h.processIncomingTx(peerB, poisonTx)
+	h.clearAdvFetching(poisonHash)
+	h.processIncomingTx(peerC, poisonTx)
+
+	fetches := 0
+	for _, ch := range []<-chan byte{chB, chC, chD} {
+		for code := range ch {
+			if code == p2p.MsgFetchInvData {
+				fetches++
+			}
+		}
+	}
+	if fetches != maxPoisonedTxRetries {
+		t.Fatalf("poisoned tx retry fetches = %d, want %d (bounded)", fetches, maxPoisonedTxRetries)
+	}
+}
+
+func TestHandleBlock_RecentHedgedBlockSurvivesSyncPrecheck(t *testing.T) {
+	bc := makeTestChain(t)
+	h := NewTronHandler(bc, txpool.New(), nil)
+	ss := NewSyncService(bc, h)
+	h.SetSyncService(ss)
+	t.Cleanup(func() {
+		ss.Stop()
+		h.Stop()
+	})
+
+	ca, cb := stdnet.Pipe()
+	peer := p2p.NewPeer(ca, "198.51.100.77:18888", false, h)
+	peer.Start()
+	defer peer.Stop()
+	defer cb.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := cb.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	h.OnPeerConnected(peer)
+	h.mu.Lock()
+	h.peers[peer.ID()].connState = peerStateHandshaked
+	h.mu.Unlock()
+
+	// Build a valid child of genesis (makeTestChain uses nil engine so block 1 inserts cleanly).
+	blk := stubBlock(1, bc.CurrentBlock().Hash())
+	rawBlk, err := proto.Marshal(blk.Proto())
+	if err != nil {
+		t.Fatalf("marshal stub block: %v", err)
+	}
+
+	// Register an active sync hedge on peer at the same block height with a
+	// different hash so syncService.HandleRawBlockChecked enters
+	// checkMismatchedHedgeResponseLocked -> hasPeerAdvBlockRequest(peer, blk.Hash()).
+	otherHash := tcommon.Hash{0xee}
+	ss.mu.Lock()
+	ss.ensureSessionMapsLocked()
+	ss.syncing.Store(true)
+	ss.peers[peer.ID()] = &syncPeerState{peer: peer}
+	ss.activeHedges = map[uint64]*syncHedgeBatch{
+		1: {
+			id:            1,
+			hedgePeer:     peer,
+			hedgePeerID:   peer.ID(),
+			batchStart:    1,
+			batchEnd:      1,
+			pending:       map[tcommon.Hash]types.BlockID{otherHash: {Num: 1, Hash: otherHash}},
+			expectedByNum: map[uint64]tcommon.Hash{1: otherHash},
+		},
+	}
+	ss.mu.Unlock()
+
+	// Register a single-use recentHedgedBlocks entitlement for peer.
+	h.fetchBlockMu.Lock()
+	h.recentHedgedBlocks[blk.Hash()] = recentHedgedEntry{
+		peers:     map[*p2p.Peer]struct{}{peer: {}},
+		expiresAt: time.Now().Add(time.Minute),
+	}
+	h.fetchBlockMu.Unlock()
+
+	// Non-destructive peek used by sync must NOT consume recentHedgedBlocks.
+	if !h.hasPeerAdvBlockRequest(peer, blk.Hash()) {
+		t.Fatal("expected hasPeerAdvBlockRequest to see recentHedgedBlocks entitlement")
+	}
+	if !h.hasPeerAdvBlockRequest(peer, blk.Hash()) {
+		t.Fatal("hasPeerAdvBlockRequest destructively consumed recentHedgedBlocks entitlement")
+	}
+
+	// handleBlock enters syncService.HandleRawBlockChecked first (which checks
+	// hasPeerAdvBlockRequest) and then consumes hasHedgedBlockEntitlement;
+	// honest peer must NOT be disconnected as unsolicited.
+	h.handleBlock(peer, rawBlk)
+	if ps := h.lookupPeerState(peer); ps != nil && ps.closing.Load() {
+		t.Fatal("honest peer delivering recentHedgedBlocks adv block was falsely disconnected")
 	}
 }

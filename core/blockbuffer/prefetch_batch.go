@@ -635,6 +635,12 @@ func (b *Buffer) prefetchBatchParallel(
 	}()
 
 	coord.wg.Add(workers - 1)
+	workersWaited := false
+	defer func() {
+		if !workersWaited {
+			coord.wg.Wait()
+		}
+	}()
 	for w := 1; w < workers; w++ {
 		dispatchPrefetchWorkerTask(&coord.tasks[w])
 	}
@@ -642,6 +648,7 @@ func (b *Buffer) prefetchBatchParallel(
 	// drive concurrent NVMe queue depth on partitions 1..workers-1.
 	coord.tasks[0].execute()
 	coord.wg.Wait()
+	workersWaited = true
 
 	var attempts, eligible, cachedPresent, cachedAbsent, durableReads int64
 	for w := 0; w < workers; w++ {

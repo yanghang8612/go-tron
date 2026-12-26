@@ -7498,13 +7498,9 @@ func (s *StateDB) mayHaveDurableOptimizedStorage() bool {
 		case optStorageStateActive:
 			return true
 		case optStorageStateAbsent:
-			if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil {
-				for k := range scopeReader.writer.pending {
-					if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
-						s.db.markOptimizedStorageActive()
-						return true
-					}
-				}
+			if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil && scopeReader.writer.pendingOptimizedStorage > 0 {
+				s.db.markOptimizedStorageActive()
+				return true
 			}
 			return false
 		}
@@ -7512,13 +7508,9 @@ func (s *StateDB) mayHaveDurableOptimizedStorage() bool {
 	if _, isHist := s.accountKVLatestReader.(historicalLatestView); isHist {
 		return true
 	}
-	if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil {
-		for k := range scopeReader.writer.pending {
-			if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
-				s.db.markOptimizedStorageActive()
-				return true
-			}
-		}
+	if scopeReader, ok := s.accountKVLatestReader.(*commitScopeLatestReader); ok && scopeReader != nil && scopeReader.writer != nil && scopeReader.writer.pendingOptimizedStorage > 0 {
+		s.db.markOptimizedStorageActive()
+		return true
 	}
 	indexReader := s.accountKVIndex()
 	if indexReader == nil {

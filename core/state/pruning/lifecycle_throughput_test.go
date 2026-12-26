@@ -1,6 +1,7 @@
 package pruning
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestSnapshotLifecycleThroughputFinalizesPostBuildWorkAndFailure(t *testing.
 					CatchupUnthrottledLagBlocks: 1, DeferHistoryBuildWhileSyncing: true,
 					MaxDeferredHistoryBlocks: 2, MaxBusyDeferredHistoryBlocks: 4, SyncBuildReady: func() bool { return false }},
 				Pruner: PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
-				ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+				ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 					called = true
 					if failed {
 						time.Sleep(20 * time.Millisecond)

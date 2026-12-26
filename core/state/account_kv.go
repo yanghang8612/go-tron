@@ -206,6 +206,7 @@ type accountKVLatestBatch struct {
 	pendingPrefixScans       uint8
 	pendingPrefixPruned      int
 	pendingFrozenBandwidth   int // includes both puts and tombstones
+	pendingOptimizedStorage  int // 48-byte Proposal 99/102 ContractStorage rows
 	pendingDomainCounts      [kvDomainStatCount]int
 	pendingOtherDomain       int
 	pendingOwnerDomainFilter [pendingOwnerDomainFilterSize]uint16
@@ -881,6 +882,9 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 				if !w.deepAsync || provablyDurable(e.opLayer, e.hasOpLayer) || w.kvPendingDurable(k, e) {
 					delete(w.pending, k)
 					w.adjustPendingDomainCount(k.domain, -1)
+					if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
+						w.pendingOptimizedStorage--
+					}
 					w.removePendingOwnerDomain(k.owner, k.domain)
 					prunedKVCount++
 					if hasPrefixIndex && isPendingPrefixIndexedDomain(k.domain) {
@@ -968,6 +972,9 @@ func (w *accountKVLatestBatch) prunePendingWithBatchState(cutoff uint64, provenN
 		if !w.deepAsync || provablyDurable(e.opLayer, e.hasOpLayer) || w.kvPendingDurable(k, e) {
 			delete(w.pending, k)
 			w.adjustPendingDomainCount(k.domain, -1)
+			if k.domain == kvdomains.ContractStorage && len(k.logicalKey) == OptimizedStorageRowKeyLength {
+				w.pendingOptimizedStorage--
+			}
 			w.removePendingOwnerDomain(k.owner, k.domain)
 			prunedKVCount++
 			if hasPrefixIndex && isPendingPrefixIndexedDomain(k.domain) {
@@ -1090,6 +1097,7 @@ func (w *accountKVLatestBatch) clearPending() {
 	}
 	w.pending = nil
 	w.pendingFrozenBandwidth = 0
+	w.pendingOptimizedStorage = 0
 	w.pendingDomainCounts = [kvDomainStatCount]int{}
 	w.pendingOtherDomain = 0
 	w.resetPendingOwnerDomainFilter()
@@ -1803,6 +1811,9 @@ func (w *accountKVLatestBatch) indexPendingKey(key accountKVLatestPendingMapKey,
 		return
 	}
 	w.adjustPendingDomainCount(key.domain, 1)
+	if key.domain == kvdomains.ContractStorage && len(key.logicalKey) == OptimizedStorageRowKeyLength {
+		w.pendingOptimizedStorage++
+	}
 	w.addPendingOwnerDomain(key.owner, key.domain)
 	if !isPendingPrefixIndexedDomain(key.domain) {
 		return

@@ -280,7 +280,7 @@ func TestSnapshotLifecycleRateLimitedWakeRunsRemainingMaintenance(t *testing.T) 
 			Policy:      ArchiveColdPolicy(1, 1),
 			SnapshotDir: dir,
 		},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			chainFreezerBuilds++
 			return snapshots.ChainFreezerSnapshotPassResult{}, nil
 		},
@@ -323,7 +323,7 @@ func TestSnapshotLifecycleAcceleratedCatchupPreservesOrderedMaintenance(t *testi
 			Policy:      ArchiveColdPolicy(1, 1),
 			SnapshotDir: dir,
 		},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			chainFreezerBuilds++
 			return snapshots.ChainFreezerSnapshotPassResult{}, nil
 		},
@@ -1037,7 +1037,7 @@ func TestSnapshotLifecycleBuildsChainFreezerBeforePruningLookups(t *testing.T) {
 			Policy:   FullPolicy(2, 1),
 			Interval: time.Hour,
 		},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			chainFreezerBuilt = true
 			return snapshots.ChainFreezerSnapshotPassResult{
 				Built:     true,
@@ -1504,7 +1504,7 @@ func TestSnapshotLifecycleDefersCatalogPublishUntilChainFreezerCompletes(t *test
 			Interval:    time.Hour,
 			SnapshotDir: dir,
 		},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			if freezerCalls.Add(1) == 1 {
 				return snapshots.ChainFreezerSnapshotPassResult{
 					ColdHead:              0,

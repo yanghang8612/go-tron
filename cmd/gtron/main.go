@@ -2005,12 +2005,13 @@ func gtron(ctx *cli.Context) error {
 					return cov, observed
 				}
 			}
-			chainFreezerBuild = func() (statesnapshots.ChainFreezerSnapshotPassResult, error) {
+			chainFreezerBuild = func(ctx context.Context) (statesnapshots.ChainFreezerSnapshotPassResult, error) {
 				return statesnapshots.BuildOnlineChainFreezerSnapshotPass(statesnapshots.OnlineChainFreezerSourceConfig{
 					Ancient:          freezerSource,
 					TryAncientStatus: tryFreezerStatus,
 					Chain:            bc.ChainDB(),
 					SolidifiedBlock:  bc.DynProps().LatestSolidifiedBlockNum,
+					Context:          ctx,
 				}, statesnapshots.ChainFreezerSnapshotConfig{
 					Dir:               stateSnapshotDir,
 					ETL:               snapshotETL,

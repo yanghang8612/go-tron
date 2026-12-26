@@ -13972,42 +13972,140 @@ func (ss *SyncService) armHedgeTimerLocked(now time.Time) {
 		ss.stopHedgeTimerLocked()
 		return
 	}
-	wait := tsync.SyncHedgeCheckInterval
+
+	var (
+		earliestHedgeTimeout time.Duration
+		hasHedgeTimeout      bool
+	)
+	if ss.fetchTimeout > 0 {
+		for _, hb := range ss.activeHedges {
+			if hb == nil {
+				continue
+			}
+			ref := hb.sentAt
+			if ref.IsZero() {
+				ref = hb.plannedAt
+			}
+			if ref.IsZero() {
+				continue
+			}
+			rem := ss.fetchTimeout - now.Sub(ref)
+			if rem < 0 {
+				rem = 0
+			}
+			if !hasHedgeTimeout || rem < earliestHedgeTimeout {
+				earliestHedgeTimeout = rem
+				hasHedgeTimeout = true
+			}
+		}
+	}
+
+	wait := tsync.MaxSyncHedgeDelay
+	if hasHedgeTimeout && earliestHedgeTimeout < wait {
+		wait = earliestHedgeTimeout
+	}
+
 	if holPS != nil && len(holMissing) > 0 && !holPS.batchStartedAt.IsZero() {
+		if len(holMissing) > maxFetchBatch {
+			holMissing = holMissing[:maxFetchBatch]
+		}
 		if !ss.isBatchStragglerDueLocked(holPS, len(holMissing), now) {
 			hedgeAfter := ss.peerHedgeDelayLocked(holPS.peer)
-			softDue := holPS.batchStartedAt.Add(hedgeAfter)
-			idleDue := holPS.batchLastProgressAt.Add(hedgeAfter)
-			dueAt := softDue
-			if idleDue.Before(dueAt) {
-				dueAt = idleDue
+			hardAfter := ss.peerHardHedgeDelayLocked(holPS.peer)
+			reqCount := max(holPS.batchRequestCount, len(holMissing)+holPS.batchReceivedCount, 1)
+			dueAt := holPS.batchLastProgressAt.Add(hedgeAfter)
+			if hardDue := holPS.batchStartedAt.Add(hardAfter); hardDue.Before(dueAt) {
+				dueAt = hardDue
+			}
+			if holPS.batchReceivedCount*2 < reqCount {
+				if softDue := holPS.batchStartedAt.Add(hedgeAfter); softDue.Before(dueAt) {
+					dueAt = softDue
+				}
 			}
 			if dueAt.After(now) {
-				wait = dueAt.Sub(now)
+				if rem := dueAt.Sub(now); rem < wait {
+					wait = rem
+				}
+			} else if tsync.SyncHedgeCheckInterval < wait {
+				wait = tsync.SyncHedgeCheckInterval
 			}
 		} else {
-			// Head-of-line batch is already due: wake immediately as soon as the
-			// earliest candidate peer clears its 400ms anti-ban pacing window.
-			var earliest time.Duration
-			for id, candPS := range ss.peers {
-				if id == holPS.peer.ID() || candPS == nil || candPS.peer == nil || candPS.done || candPS.chainRequested {
+			// Head-of-line batch is already due. Avoid 20 Hz timer spin when
+			// capped, cooling down, or lacking any eligible idle candidate peer.
+			primaryID := holPS.peer.ID()
+			activeForBatch := 0
+			var cooldownRem time.Duration
+			for _, hb := range ss.activeHedges {
+				if hb == nil || hb.primaryPeerID != primaryID || hb.primaryReqSeq != holPS.fetchReqSeq || len(hb.pending) == 0 {
 					continue
 				}
-				candNext := candPS.nextFetchAt
-				if !candPS.lastFetchSentAt.IsZero() {
-					if minNext := candPS.lastFetchSentAt.Add(minFetchRequestInterval); minNext.After(candNext) {
-						candNext = minNext
+				activeForBatch++
+				refTime := hb.sentAt
+				if refTime.IsZero() {
+					refTime = hb.plannedAt
+				}
+				if !refTime.IsZero() {
+					if rem := ss.peerHedgeDelayLocked(hb.hedgePeer) - now.Sub(refTime); rem > cooldownRem {
+						cooldownRem = rem
 					}
 				}
-				if candNext.After(now) {
+			}
+			if len(ss.activeHedges) >= tsync.MaxConcurrentSyncHedges || activeForBatch >= 2 {
+				// Wait for the earliest active hedge timeout (already in wait).
+			} else if cooldownRem > 0 {
+				if cooldownRem < wait {
+					wait = cooldownRem
+				}
+			} else {
+				batchStart := holMissing[0].Num
+				batchEnd := holMissing[len(holMissing)-1].Num
+				var earliest time.Duration
+				readyNow := false
+				for id, candPS := range ss.peers {
+					if id == primaryID || candPS == nil || candPS.peer == nil {
+						continue
+					}
+					if holPS.batchHedgedBy != nil {
+						if _, already := holPS.batchHedgedBy[id]; already {
+							continue
+						}
+					}
+					if !ss.canPeerHedgeRangeLocked(candPS, batchStart, batchEnd, holMissing) {
+						continue
+					}
+					candNext := candPS.nextFetchAt
+					if !candPS.lastFetchSentAt.IsZero() {
+						if minNext := candPS.lastFetchSentAt.Add(minFetchRequestInterval); minNext.After(candNext) {
+							candNext = minNext
+						}
+					}
+					if !candNext.After(now) {
+						readyNow = true
+						break
+					}
 					rem := candNext.Sub(now)
 					if earliest == 0 || rem < earliest {
 						earliest = rem
 					}
 				}
-			}
-			if earliest > 0 && earliest < wait {
-				wait = earliest
+				switch {
+				case readyNow:
+					// An eligible peer is ready right now (e.g. score gate skipped it);
+					// re-evaluate at a calm cadence instead of 20 Hz.
+					if idleWait := 500 * time.Millisecond; idleWait < wait {
+						wait = idleWait
+					}
+				case earliest > 0:
+					if earliest < wait {
+						wait = earliest
+					}
+				default:
+					// No eligible candidate peer is currently idle; recheck calmly
+					// or wake when peer-join throttling next permits joining peers.
+					if idleWait := 500 * time.Millisecond; idleWait < wait {
+						wait = idleWait
+					}
+				}
 			}
 		}
 	}
@@ -14024,6 +14122,7 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	now := ss.nowTime()
 
 	// Retire any individual hedge batch that exceeded fetchTimeout without completing.
+	retiredAnyHedge := false
 	for id, hb := range ss.activeHedges {
 		if hb == nil {
 			delete(ss.activeHedges, id)
@@ -14034,6 +14133,7 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 			ref = hb.plannedAt
 		}
 		if ss.fetchTimeout > 0 && !ref.IsZero() && now.Sub(ref) >= ss.fetchTimeout {
+			retiredAnyHedge = true
 			delete(ss.activeHedges, id)
 			ss.peerScheduler().RecordTimeout(hb.hedgePeerID, ss.fetchTimeout, now)
 			primaryPS := ss.peers[hb.primaryPeerID]
@@ -14046,7 +14146,17 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	}
 
 	out := ss.fillFetchSlotsLocked(now)
-	needJoin := len(out) == 0 && len(ss.peers) < maxParallelSyncPeers && ss.hasOverdueHolBatchLocked(now)
+	if ss.hedgeTimer == nil {
+		ss.armHedgeTimerLocked(now)
+	}
+	needJoin := len(out) == 0 &&
+		len(ss.peers) < maxParallelSyncPeers &&
+		ss.hasOverdueHolBatchLocked(now) &&
+		(ss.lastPeerJoinAttempt.IsZero() || now.Sub(ss.lastPeerJoinAttempt) >= peerJoinAttemptInterval)
+	if needJoin {
+		ss.lastPeerJoinAttempt = now
+	}
+	needWedgedReset := retiredAnyHedge && len(out) == 0 && ss.isWedgedIdleSessionLocked(false, 0)
 	ss.mu.Unlock()
 
 	if ss.stopping.Load() {
@@ -14058,39 +14168,52 @@ func (ss *SyncService) onHedgeTimerBound(gen, seq uint64) {
 	if needJoin && ss.handler != nil {
 		ss.joinAvailablePeers()
 	}
+	if needWedgedReset {
+		ss.resetIfWedgedIdleSession()
+	}
 }
 
 func (ss *SyncService) checkMismatchedHedgeResponseLocked(peer *p2p.Peer, ps *syncPeerState, id types.BlockID) error {
 	if peer == nil {
 		return nil
 	}
-	if ss.handler != nil && ss.handler.hasPeerAdvBlockRequest(peer, id.Hash) {
-		return nil
-	}
 	peerID := peer.ID()
+	var mismatchErr error
 	for _, hb := range ss.activeHedges {
 		if hb == nil || hb.hedgePeerID != peerID {
 			continue
 		}
 		for _, expected := range hb.pending {
 			if expected.Num == id.Num && expected.Hash != id.Hash {
-				return fmt.Errorf("hedged sync block #%d hash mismatch: got %x, want %x", id.Num, id.Hash, expected.Hash)
+				mismatchErr = fmt.Errorf("hedged sync block #%d hash mismatch: got %x, want %x", id.Num, id.Hash, expected.Hash)
+				break
 			}
+		}
+		if mismatchErr != nil {
+			break
 		}
 		if id.Num >= hb.batchStart && id.Num <= hb.batchEnd {
 			if expHash, ok := hb.expectedByNum[id.Num]; ok && expHash != id.Hash {
-				return fmt.Errorf("hedged sync block #%d hash mismatch: got %x, want %x", id.Num, id.Hash, expHash)
+				mismatchErr = fmt.Errorf("hedged sync block #%d hash mismatch: got %x, want %x", id.Num, id.Hash, expHash)
+				break
 			}
 		}
 	}
-	if ps != nil && ps.peer == peer && ps.inflight > 0 {
+	if mismatchErr == nil && ps != nil && ps.peer == peer && ps.inflight > 0 {
 		for _, expected := range ps.pendingIDs {
 			if expected.Num == id.Num && expected.Hash != id.Hash && ss.firstActiveHedgeForBlockLocked(expected.Hash) != nil {
-				return fmt.Errorf("primary sync block #%d hash mismatch under active hedge: got %x, want %x", id.Num, id.Hash, expected.Hash)
+				mismatchErr = fmt.Errorf("primary sync block #%d hash mismatch under active hedge: got %x, want %x", id.Num, id.Hash, expected.Hash)
+				break
 			}
 		}
 	}
-	return nil
+	if mismatchErr == nil {
+		return nil
+	}
+	if ss.handler != nil && ss.handler.hasPeerAdvBlockRequest(peer, id.Hash) {
+		return nil
+	}
+	return mismatchErr
 }
 
 func (ss *SyncService) expectedContinuityForHedgedBlockLocked(id types.BlockID, _ *syncHedgeBatch) (expectedParent tcommon.Hash, hasExpectedParent bool, expectedChildParent tcommon.Hash, hasExpectedChildParent bool) {

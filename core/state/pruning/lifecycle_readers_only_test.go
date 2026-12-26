@@ -36,7 +36,7 @@ func TestSnapshotLifecycleReadersOnlyHoldsAllMaintenance(t *testing.T) {
 		ReadersOnly: true,
 		Snapshot:    snapshots.Config{Dir: dir, Enabled: true, Interval: time.Nanosecond, HistoryWindow: 1},
 		Pruner:      PrunerConfig{Policy: ArchiveColdPolicy(1, 1), SnapshotDir: dir},
-		ChainFreezerBuild: func() (snapshots.ChainFreezerSnapshotPassResult, error) {
+		ChainFreezerBuild: func(context.Context) (snapshots.ChainFreezerSnapshotPassResult, error) {
 			calls.Add(1)
 			return snapshots.ChainFreezerSnapshotPassResult{}, nil
 		},

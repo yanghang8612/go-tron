@@ -316,6 +316,8 @@ const (
 	advBlockFetchRate               = 20.0
 	advBlockFetchBurst              = 40.0
 	recentHedgedBlocksMax           = 256
+	maxPoisonedTxRetries            = 2
+	poisonedTxRetryCacheMax         = 4096
 	maxTrxBatchBytes                = 1_000_000
 	advFetchingTTL                  = 10 * time.Second
 	advFetchingMaxSize              = 2000
@@ -409,6 +411,9 @@ type TronHandler struct {
 	advFetchingMu sync.Mutex
 	advFetchingA  map[tcommon.Hash]advFetchEntry
 	advFetchingB  map[tcommon.Hash]advFetchEntry
+
+	poisonedTxRetryMu sync.Mutex
+	poisonedTxRetries map[tcommon.Hash]uint8
 
 	syncService         *SyncService
 	syncSched           atomic.Pointer[tsync.PeerScheduler]
@@ -506,6 +511,7 @@ func NewTronHandler(chain *core.BlockChain, pool *txpool.TxPool, broadcaster *Br
 		peers:                   make(map[string]*peerState),
 		advFetchingA:            make(map[tcommon.Hash]advFetchEntry),
 		advFetchingB:            make(map[tcommon.Hash]advFetchEntry),
+		poisonedTxRetries:       make(map[tcommon.Hash]uint8),
 		hedgedOriginPeers:       make(map[tcommon.Hash][]*p2p.Peer),
 		hedgedOriginSeqs:        make(map[tcommon.Hash]map[*p2p.Peer][]uint64),
 		insertingAdvBlocks:      make(map[tcommon.Hash]struct{}),
@@ -1620,7 +1626,7 @@ func (h *TronHandler) hasPeerAdvBlockRequest(peer *p2p.Peer, hash tcommon.Hash) 
 	if h == nil || peer == nil {
 		return false
 	}
-	if h.hasHedgedBlockEntitlement(peer, hash, time.Now()) {
+	if h.peekHedgedBlockEntitlement(peer, hash, time.Now()) {
 		return true
 	}
 	ps := h.lookupPeerState(peer)
@@ -2514,6 +2520,22 @@ func (h *TronHandler) SetStatefulTxValidator(fn func(*types.Transaction) error) 
 	h.statefulTxValidator.Store(&fn)
 }
 
+func (h *TronHandler) claimPoisonedTxRetrySlot(txHash tcommon.Hash) bool {
+	h.poisonedTxRetryMu.Lock()
+	defer h.poisonedTxRetryMu.Unlock()
+	if h.poisonedTxRetries == nil {
+		h.poisonedTxRetries = make(map[tcommon.Hash]uint8)
+	}
+	if count := h.poisonedTxRetries[txHash]; count >= maxPoisonedTxRetries {
+		return false
+	}
+	if len(h.poisonedTxRetries) >= poisonedTxRetryCacheMax {
+		clear(h.poisonedTxRetries)
+	}
+	h.poisonedTxRetries[txHash]++
+	return true
+}
+
 func (h *TronHandler) retryPoisonedTxFromAlternatePeer(badPeer *p2p.Peer, txHash tcommon.Hash) {
 	if h == nil || h.pool == nil || h.pool.IsKnown(txHash) {
 		return
@@ -2534,6 +2556,9 @@ func (h *TronHandler) retryPoisonedTxFromAlternatePeer(badPeer *p2p.Peer, txHash
 	}
 	h.mu.RUnlock()
 	if candidate == nil || candidatePS == nil {
+		return
+	}
+	if !h.claimPoisonedTxRetrySlot(txHash) {
 		return
 	}
 	if !h.reserveAdvFetchForPeerInstance(txHash, candidate, now) {
@@ -2569,10 +2594,8 @@ func (h *TronHandler) processIncomingTx(peer *p2p.Peer, tx *types.Transaction) {
 	// block tx-cache poisoning (Zellic 3.21), while tolerating benign races
 	// (already mined, expired, or TAPOS-shifted across head updates).
 	if err := h.chain.ValidateTransaction(tx); err != nil {
-		if peer != nil {
-			if isTxPoisoningError(err) {
-				h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("invalid tx %s: %w", txHash, err))
-			}
+		if peer != nil && isTxPoisoningError(err) {
+			h.rejectBadProtocol(peer, p2p.MsgTrxs, fmt.Errorf("invalid tx %s: %w", txHash, err))
 			h.retryPoisonedTxFromAlternatePeer(peer, txHash)
 		}
 		return
@@ -3617,6 +3640,30 @@ func (h *TronHandler) endInsertingAdvBlock(hash tcommon.Hash) {
 	h.fetchBlockMu.Lock()
 	delete(h.insertingAdvBlocks, hash)
 	h.fetchBlockMu.Unlock()
+}
+
+func (h *TronHandler) peekHedgedBlockEntitlement(peer *p2p.Peer, hash tcommon.Hash, now time.Time) bool {
+	if h == nil || peer == nil {
+		return false
+	}
+	h.fetchBlockMu.Lock()
+	defer h.fetchBlockMu.Unlock()
+	if h.inFlightBlock != nil && h.inFlightBlock.hash == hash && h.inFlightBlock.peer == peer {
+		return true
+	}
+	for _, p := range h.hedgedOriginPeers[hash] {
+		if p == peer {
+			return true
+		}
+	}
+	if entry, ok := h.recentHedgedBlocks[hash]; ok {
+		if now.Before(entry.expiresAt) {
+			_, entitled := entry.peers[peer]
+			return entitled
+		}
+		delete(h.recentHedgedBlocks, hash)
+	}
+	return false
 }
 
 func (h *TronHandler) hasHedgedBlockEntitlement(peer *p2p.Peer, hash tcommon.Hash, now time.Time) bool {
