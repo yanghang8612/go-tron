@@ -413,6 +413,19 @@ func (p *StateReadAhead) ObserveContractSlots(contract tcommon.Address, generati
 	}
 }
 
+// ObserveContractSlotWords records observed ContractStorage slots from a
+// successful TriggerSmartContract transaction against its full 32-byte calldata
+// argument words so future blocks can prefetch single/nested mapping and struct slots.
+func (p *StateReadAhead) ObserveContractSlotWords(contract tcommon.Address, generation uint64, call TriggerStorageCallWords, observed []tcommon.Hash) {
+	if p == nil {
+		return
+	}
+	if p.slotLearner.observeWords(contract, generation, call, observed) {
+		p.storageLearnedContracts.Add(1)
+		stateReadAheadStorageLearnedCounter.Inc(1)
+	}
+}
+
 func (p *StateReadAhead) blockAlreadyPassed(blockNumber uint64) bool {
 	applying := p.applyingBlock.Load()
 	return applying > 0 && blockNumber < applying
@@ -615,10 +628,7 @@ type stateReadAheadKVTarget struct {
 
 type stateReadAheadStorageTrigger struct {
 	contract tcommon.Address
-	selector [4]byte
-	caller20 [20]byte
-	arg0     [20]byte
-	arg1     [20]byte
+	call     TriggerStorageCallWords
 }
 
 func (p *StateReadAhead) warmBlock(job stateReadAheadJob) bool {
@@ -1023,7 +1033,7 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 		defer storageRows.Release()
 		var storagePlanned, storageCapped uint64
 		nextStorageID := 0
-		var predicted [16]tcommon.Hash
+		var predicted [24]tcommon.Hash
 		var optKeyBuf [OptimizedStorageRowKeyLength]byte
 		var (
 			lastSelKey    slotLearnerKey
@@ -1035,12 +1045,13 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			lastHasLayout bool
 			lastLayValid  bool
 		)
-		for _, trig := range storageTriggers {
+		for i := range storageTriggers {
+			trig := &storageTriggers[i]
 			gen, hasGen := generations[trig.contract]
 			if !hasGen {
 				continue
 			}
-			selKey := slotLearnerKey{address: trig.contract, generation: gen, selector: trig.selector}
+			selKey := slotLearnerKey{address: trig.contract, generation: gen, selector: trig.call.Selector}
 			var (
 				tpl         storageSlotTemplate
 				hasTemplate bool
@@ -1048,7 +1059,7 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			if lastSelValid && selKey == lastSelKey {
 				tpl, hasTemplate = lastTpl, lastHasTpl
 			} else {
-				tpl, hasTemplate = p.slotLearner.learnedTemplate(trig.contract, gen, trig.selector)
+				tpl, hasTemplate = p.slotLearner.learnedTemplate(trig.contract, gen, trig.call.Selector)
 				lastSelKey, lastTpl, lastHasTpl, lastSelValid = selKey, tpl, hasTemplate, true
 			}
 			if !hasTemplate {
@@ -1069,10 +1080,10 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 				continue
 			}
 			if storagePlanned >= maxStoragePrefetchRows {
-				storageCapped += countPredictedStorageSlots(tpl, trig.caller20, trig.arg0, trig.arg1)
+				storageCapped += countPredictedStorageSlotWords(tpl, &trig.call)
 				continue
 			}
-			slots := appendPredictedStorageSlots(predicted[:0], tpl, trig.caller20, trig.arg0, trig.arg1)
+			slots := appendPredictedStorageSlotWords(predicted[:0], tpl, &trig.call)
 			for i, slot := range slots {
 				if storagePlanned >= maxStoragePrefetchRows {
 					storageCapped += uint64(len(slots) - i)
@@ -1392,13 +1403,10 @@ func stateReadAheadTargetsForTxsInto(scratch *stateReadAheadWorkerScratch, witne
 							add(tcommon.SystemAccountAddress[:], false)
 						}
 					}
-					if sel, caller20, arg0, arg1, ok := ExtractTriggerStorageCall(c.OwnerAddress, c.Data); ok {
+					if callWords, ok := ExtractTriggerStorageWords(c.OwnerAddress, c.Data); ok {
 						storageTriggers = append(storageTriggers, stateReadAheadStorageTrigger{
 							contract: contractAddr,
-							selector: sel,
-							caller20: caller20,
-							arg0:     arg0,
-							arg1:     arg1,
+							call:     callWords,
 						})
 					}
 				}

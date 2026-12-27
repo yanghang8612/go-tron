@@ -1249,24 +1249,22 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		executionLogArena := &slot.executionLogArena
 		executionLogArena.Reset()
 		var (
-			observeStorage                          bool
-			observeContract                         tcommon.Address
-			observeSelector                         [4]byte
-			observeCaller, observeArg0, observeArg1 [20]byte
+			observeStorage  bool
+			observeContract tcommon.Address
+			observeCall     state.TriggerStorageCallWords
 		)
 		if options.storageLearner != nil && tx.ContractType() == corepb.Transaction_Contract_TriggerSmartContract {
 			if msg, decErr := tx.DecodedContract(); decErr == nil {
-				if trig, ok := msg.(*contractpb.TriggerSmartContract); ok && len(trig.ContractAddress) == tcommon.AddressLength {
-					if sel, caller20, arg0, arg1, matched := state.ExtractTriggerStorageCall(trig.OwnerAddress, trig.Data); matched {
-						contractAddr := tcommon.BytesToAddress(trig.ContractAddress)
-						gen, hasGen := statedb.PeekAccountKVGeneration(contractAddr)
-						if !hasGen || options.storageLearner.NeedsStorageObservation(contractAddr, gen, sel) {
+				if trig, ok := msg.(*contractpb.TriggerSmartContract); ok && len(trig.ContractAddress) == tcommon.AddressLength && len(trig.OwnerAddress) == tcommon.AddressLength && len(trig.Data) >= 4 {
+					contractAddr := tcommon.BytesToAddress(trig.ContractAddress)
+					var sel [4]byte
+					copy(sel[:], trig.Data[:4])
+					gen, hasGen := statedb.PeekAccountKVGeneration(contractAddr)
+					if !hasGen || options.storageLearner.NeedsStorageObservation(contractAddr, gen, sel) {
+						if callWords, matched := state.ExtractTriggerStorageWords(trig.OwnerAddress, trig.Data); matched {
 							observeStorage = true
 							observeContract = contractAddr
-							observeSelector = sel
-							observeCaller = caller20
-							observeArg0 = arg0
-							observeArg1 = arg1
+							observeCall = callWords
 							statedb.BeginStorageReadObservation(contractAddr)
 						}
 					}
@@ -1314,7 +1312,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			observedSlots := statedb.FinishStorageReadObservation()
 			if err == nil && result != nil && result.ContractRet == int32(corepb.Transaction_Result_SUCCESS) && len(observedSlots) > 0 {
 				if gen, hasGen := statedb.PeekAccountKVGeneration(observeContract); hasGen {
-					options.storageLearner.ObserveContractSlots(observeContract, gen, observeSelector, observeCaller, observeArg0, observeArg1, observedSlots)
+					options.storageLearner.ObserveContractSlotWords(observeContract, gen, observeCall, observedSlots)
 				}
 			}
 		}

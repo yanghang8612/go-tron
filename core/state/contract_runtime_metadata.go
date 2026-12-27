@@ -1,8 +1,10 @@
 package state
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -11,6 +13,39 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+// contractConstantSelectors holds an immutable sorted set of 4-byte big-endian
+// ABI function selectors marked constant/view/pure for one (contract, generation).
+type contractConstantSelectors struct {
+	selectors []uint32
+}
+
+var emptyContractConstantSelectors = contractConstantSelectors{}
+
+func newContractConstantSelectors(selectors []uint32) *contractConstantSelectors {
+	if len(selectors) == 0 {
+		return &emptyContractConstantSelectors
+	}
+	return &contractConstantSelectors{selectors: selectors}
+}
+
+func (c *contractConstantSelectors) has(selector [4]byte) bool {
+	if c == nil || len(c.selectors) == 0 {
+		return false
+	}
+	want := binary.BigEndian.Uint32(selector[:])
+	sels := c.selectors
+	if len(sels) <= 8 {
+		for _, s := range sels {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+	_, found := slices.BinarySearch(sels, want)
+	return found
+}
 
 var errContractLayoutDecode = errors.New("decode contract storage layout")
 
@@ -266,31 +301,68 @@ func (s *StateDB) ContractRuntime(addr tcommon.Address) (ContractRuntimeMetadata
 	return s.contractRuntime(obj)
 }
 
-func (s *StateDB) lookupContractRuntimeCache(obj *stateObject) (ContractRuntimeMetadata, bool, bool) {
-	if s == nil || len(s.contractRuntimeCache) == 0 || obj == nil || obj.deleted ||
+func (s *StateDB) canUseContractRuntimeCache(obj *stateObject) bool {
+	if s == nil || obj == nil || obj.deleted || obj.contractMeta != nil || obj.contractMetaDirty ||
 		!s.supportsExecutionReadCaches() || hasFreshAccountKVGeneration(obj) {
-		return ContractRuntimeMetadata{}, false, false
+		return false
 	}
 	if len(obj.kvDirty) > 0 {
 		if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractMetadata, contractMetaKVKey); dirty {
-			return ContractRuntimeMetadata{}, false, false
+			return false
 		}
 	}
+	return true
+}
+
+func (s *StateDB) lookupContractRuntimeCache(obj *stateObject) (ContractRuntimeMetadata, bool, bool) {
+	if !s.canUseContractRuntimeCache(obj) || len(s.contractRuntimeCache) == 0 {
+		return ContractRuntimeMetadata{}, false, false
+	}
 	entry, ok := s.contractRuntimeCache[obj.address]
-	if !ok || entry.generation != obj.accountKVGeneration {
+	if !ok || entry.generation != obj.accountKVGeneration || !entry.runtimeLoaded {
 		return ContractRuntimeMetadata{}, false, false
 	}
 	return entry.meta, entry.exists, true
 }
 
 func (s *StateDB) storeContractRuntimeCache(obj *stateObject, meta ContractRuntimeMetadata, exists bool) {
-	if s == nil || obj == nil || obj.deleted || !s.supportsExecutionReadCaches() || hasFreshAccountKVGeneration(obj) {
+	if !s.canUseContractRuntimeCache(obj) {
 		return
 	}
-	if len(obj.kvDirty) > 0 {
-		if _, dirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractMetadata, contractMetaKVKey); dirty {
-			return
+	var prevSelectors *contractConstantSelectors
+	if existing, ok := s.contractRuntimeCache[obj.address]; ok && existing.generation == obj.accountKVGeneration {
+		if exists {
+			prevSelectors = existing.constSelectors
+		} else {
+			prevSelectors = &emptyContractConstantSelectors
 		}
+	} else if s.contractRuntimeCache == nil {
+		s.contractRuntimeCache = make(map[tcommon.Address]cachedContractRuntime, 64)
+	} else if len(s.contractRuntimeCache) >= maxContractRuntimeCacheEntries {
+		clear(s.contractRuntimeCache)
+	}
+	s.contractRuntimeCache[obj.address] = cachedContractRuntime{
+		generation:     obj.accountKVGeneration,
+		meta:           meta,
+		exists:         exists,
+		runtimeLoaded:  true,
+		constSelectors: prevSelectors,
+	}
+}
+
+func (s *StateDB) storeContractConstantSelectorsCache(obj *stateObject, cs *contractConstantSelectors, exists bool) {
+	if !s.canUseContractRuntimeCache(obj) {
+		return
+	}
+	if existing, ok := s.contractRuntimeCache[obj.address]; ok && existing.generation == obj.accountKVGeneration {
+		existing.constSelectors = cs
+		if !exists {
+			existing.meta = ContractRuntimeMetadata{}
+			existing.exists = false
+			existing.runtimeLoaded = true
+		}
+		s.contractRuntimeCache[obj.address] = existing
+		return
 	}
 	if s.contractRuntimeCache == nil {
 		s.contractRuntimeCache = make(map[tcommon.Address]cachedContractRuntime, 64)
@@ -298,10 +370,64 @@ func (s *StateDB) storeContractRuntimeCache(obj *stateObject, meta ContractRunti
 		clear(s.contractRuntimeCache)
 	}
 	s.contractRuntimeCache[obj.address] = cachedContractRuntime{
-		generation: obj.accountKVGeneration,
-		meta:       meta,
-		exists:     exists,
+		generation:     obj.accountKVGeneration,
+		exists:         exists,
+		runtimeLoaded:  !exists,
+		constSelectors: cs,
 	}
+}
+
+// IsContractABIMethodConstant reports whether selector's first matching
+// Function entry in addr's ContractMetadata ABI is marked constant, view, or
+// pure (java-tron TransactionTrace.checkIsConstant). Clean contracts evaluate
+// against an immutable generation-keyed selector set without materializing or
+// deep-cloning SmartContract's protobuf ABI graph.
+func (s *StateDB) IsContractABIMethodConstant(addr tcommon.Address, selector [4]byte) bool {
+	obj := s.getStateObject(addr)
+	if obj == nil || obj.deleted {
+		return false
+	}
+	if obj.contractMeta != nil || obj.contractMetaDirty {
+		if obj.contractMeta == nil {
+			return false
+		}
+		return statecodec.IsABIMethodConstant(obj.contractMeta.GetAbi(), selector)
+	}
+	cacheable := s.canUseContractRuntimeCache(obj)
+	if cacheable && len(s.contractRuntimeCache) > 0 {
+		if entry, ok := s.contractRuntimeCache[obj.address]; ok && entry.generation == obj.accountKVGeneration {
+			if entry.runtimeLoaded && !entry.exists {
+				return false
+			}
+			if entry.constSelectors != nil {
+				return entry.constSelectors.has(selector)
+			}
+		}
+	}
+	data, ok, err := s.getAccountKVForDecodingFromObject(obj, obj.address, kvdomains.ContractMetadata, contractMetaKVKey)
+	if err != nil {
+		return false
+	}
+	if !ok {
+		if cacheable {
+			s.storeContractConstantSelectorsCache(obj, &emptyContractConstantSelectors, false)
+		}
+		return false
+	}
+	if len(data) == 0 {
+		s.recordStateError(fmt.Sprintf("decode contract metadata %s", obj.address.Hex()), errors.New("empty value"))
+		return false
+	}
+	sels, err := statecodec.ReadContractConstantSelectors(data)
+	if err != nil {
+		s.recordStateError(fmt.Sprintf("decode contract metadata %s", obj.address.Hex()), err)
+		return false
+	}
+	cs := newContractConstantSelectors(sels)
+	if cacheable {
+		s.storeContractConstantSelectorsCache(obj, cs, true)
+	}
+	return cs.has(selector)
 }
 
 func (s *StateDB) contractRuntime(obj *stateObject) (ContractRuntimeMetadata, bool) {
@@ -351,7 +477,9 @@ func (s *StateDB) contractRuntimeWithErr(obj *stateObject) (ContractRuntimeMetad
 	obj.contractRuntime = meta
 	obj.contractRuntimeLoaded = true
 	obj.contractRuntimeExists = true
-	s.storeContractRuntimeCache(obj, meta, true)
+	if statecodec.IsNative(data) {
+		s.storeContractRuntimeCache(obj, meta, true)
+	}
 	return meta, true, nil
 }
 

@@ -387,3 +387,243 @@ func TestContractStorageLayoutCacheSetEncodedSkipsDuplicateDecode(t *testing.T) 
 		t.Fatalf("cached layout changed on duplicate setEncoded: got=%+v ok=%v want=%+v", got, ok, want)
 	}
 }
+
+func testABISelector(sig string) [4]byte {
+	sum := tcommon.Keccak256([]byte(sig))
+	var sel [4]byte
+	copy(sel[:], sum[:4])
+	return sel
+}
+
+func TestIsContractABIMethodConstantCacheLifecycleAndEdgeCases(t *testing.T) {
+	addr := testAddr(0x81)
+	origin := testAddr(0x82)
+
+	// Build ABI with >8 constant selectors (exercising binary search) plus non-constant and duplicate selectors.
+	abi := &contractpb.SmartContract_ABI{}
+	var constSels [12][4]byte
+	for i := range constSels {
+		name := fmt.Sprintf("viewFn_%d", i)
+		constSels[i] = testABISelector(name + "(uint256)")
+		mut := contractpb.SmartContract_ABI_Entry_View
+		isConst := false
+		if i%3 == 0 {
+			mut = contractpb.SmartContract_ABI_Entry_UnknownMutabilityType
+			isConst = true
+		} else if i%3 == 1 {
+			mut = contractpb.SmartContract_ABI_Entry_Pure
+		}
+		abi.Entrys = append(abi.Entrys, &contractpb.SmartContract_ABI_Entry{
+			Name:            name,
+			Type:            contractpb.SmartContract_ABI_Entry_Function,
+			Constant:        isConst,
+			StateMutability: mut,
+			Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Name: "x", Type: "uint256"}},
+		})
+	}
+	mutSel := testABISelector("placeBet(uint256,bytes32)")
+	abi.Entrys = append(abi.Entrys,
+		&contractpb.SmartContract_ABI_Entry{
+			Name:            "placeBet",
+			Type:            contractpb.SmartContract_ABI_Entry_Function,
+			StateMutability: contractpb.SmartContract_ABI_Entry_Payable,
+			Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}, {Type: "bytes32"}},
+		},
+		// Duplicate entry after payable placeBet marked Constant:true must NOT override first entry!
+		&contractpb.SmartContract_ABI_Entry{
+			Name:     "placeBet",
+			Type:     contractpb.SmartContract_ABI_Entry_Function,
+			Constant: true,
+			Inputs:   []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}, {Type: "bytes32"}},
+		},
+	)
+
+	meta := &contractpb.SmartContract{
+		OriginAddress:              origin.Bytes(),
+		ContractAddress:            addr.Bytes(),
+		Abi:                        abi,
+		ConsumeUserResourcePercent: 50,
+		OriginEnergyLimit:          5_000_000,
+		TrxHash:                    mutationTestHash(0x83).Bytes(),
+		Version:                    1,
+	}
+
+	seed := newTestStateDB(t)
+	seed.CreateAccount(addr, corepb.AccountType_Contract)
+	seed.SetContract(addr, meta)
+	root, err := seed.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sdb, err := New(root, seed.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Call ContractRuntime first (mirroring VMActuator.Validate), then IsContractABIMethodConstant.
+	if _, ok := sdb.ContractRuntime(addr); !ok {
+		t.Fatal("expected committed ContractRuntime")
+	}
+	for i, sel := range constSels {
+		if !sdb.IsContractABIMethodConstant(addr, sel) {
+			t.Fatalf("constSels[%d] (%x) reported non-constant", i, sel)
+		}
+	}
+	if sdb.IsContractABIMethodConstant(addr, mutSel) {
+		t.Fatal("payable placeBet reported constant")
+	}
+	if sdb.IsContractABIMethodConstant(addr, [4]byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatal("unknown selector reported constant")
+	}
+	if obj := sdb.getStateObject(addr); obj.contractMeta != nil {
+		t.Fatal("IsContractABIMethodConstant materialized full SmartContract protobuf on clean stateObject")
+	}
+	if entry, ok := sdb.contractRuntimeCache[addr]; !ok || !entry.runtimeLoaded || entry.constSelectors == nil {
+		t.Fatalf("expected combined runtime+constSelectors cache entry, got ok=%v entry=%+v", ok, entry)
+	}
+
+	// Survives 4-block stateObject eviction without materializing contractMeta.
+	for i := 0; i < 5; i++ {
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, present := sdb.stateObjects[addr]; present {
+		t.Fatal("expected stateObject eviction after 5 idle blocks")
+	}
+	if !sdb.IsContractABIMethodConstant(addr, constSels[7]) || sdb.IsContractABIMethodConstant(addr, mutSel) {
+		t.Fatal("cached constant selector result wrong after stateObject eviction")
+	}
+
+	// Dirty SetContract (clearing ABI) + RevertToSnapshot must observe dirty ABI immediately and restore on revert.
+	snap := sdb.Snapshot()
+	cleared := proto.Clone(meta).(*contractpb.SmartContract)
+	cleared.Abi = nil
+	sdb.SetContract(addr, cleared)
+	if sdb.IsContractABIMethodConstant(addr, constSels[0]) {
+		t.Fatal("expected false after uncommitted ABI clear via SetContract")
+	}
+	sdb.RevertToSnapshot(snap)
+	if !sdb.IsContractABIMethodConstant(addr, constSels[0]) {
+		t.Fatal("expected true after reverting SetContract ABI clear")
+	}
+
+	// Raw SetAccountKV(ContractMetadata) mutation + RevertToSnapshot must bypass cache while dirty.
+	snap2 := sdb.Snapshot()
+	clearedBytes, err := statecodec.Marshal(cleared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.SetAccountKV(addr, kvdomains.ContractMetadata, contractMetaKVKey, clearedBytes); err != nil {
+		t.Fatal(err)
+	}
+	if sdb.IsContractABIMethodConstant(addr, constSels[0]) {
+		t.Fatal("expected false after raw SetAccountKV cleared ABI")
+	}
+	sdb.RevertToSnapshot(snap2)
+	if !sdb.IsContractABIMethodConstant(addr, constSels[0]) {
+		t.Fatal("expected true after reverting raw SetAccountKV")
+	}
+
+	// Corrupt/empty ContractMetadata rows must record StateDB.Error() and NOT cache.
+	for _, bad := range [][]byte{{}, {0x0a, 0x01, 0x41}, {0, 'G', 'T', 'S', 'V', 1, 0xff}} {
+		badSDB := newTestStateDB(t)
+		badAddr := testAddr(0x89)
+		badSDB.CreateAccount(badAddr, corepb.AccountType_Contract)
+		if err := badSDB.SetAccountKV(badAddr, kvdomains.ContractMetadata, contractMetaKVKey, bad); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := badSDB.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if badSDB.IsContractABIMethodConstant(badAddr, constSels[0]) {
+			t.Fatalf("corrupt metadata %x reported constant", bad)
+		}
+		if badSDB.Error() == nil {
+			t.Fatalf("corrupt metadata %x did not record StateDB.Error()", bad)
+		}
+		if _, cached := badSDB.contractRuntimeCache[badAddr]; cached {
+			t.Fatalf("corrupt metadata %x polluted contractRuntimeCache", bad)
+		}
+	}
+
+	// Non-native protobuf wire bytes read via ContractRuntime first must NOT enter
+	// contractRuntimeCache, and subsequent IsContractABIMethodConstant must fail closed.
+	wireSDB := newTestStateDB(t)
+	wireAddr := testAddr(0x8a)
+	wireSDB.CreateAccount(wireAddr, corepb.AccountType_Contract)
+	wireBytes, err := proto.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wireSDB.SetAccountKV(wireAddr, kvdomains.ContractMetadata, contractMetaKVKey, wireBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wireSDB.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wireSDB.ContractRuntime(wireAddr); !ok {
+		t.Fatal("expected wire fallback decode on ContractRuntime")
+	}
+	if _, cached := wireSDB.contractRuntimeCache[wireAddr]; cached {
+		t.Fatal("non-native protobuf wire ContractMetadata must not be stored in contractRuntimeCache")
+	}
+	if wireSDB.IsContractABIMethodConstant(wireAddr, constSels[0]) || wireSDB.Error() == nil {
+		t.Fatal("non-native ContractMetadata did not fail closed in IsContractABIMethodConstant")
+	}
+
+	// View rebind (clearLegacyStorageRowCache) must clear clean materialized obj.contractMeta.
+	if sc := sdb.GetContract(addr); sc == nil {
+		t.Fatal("expected committed GetContract")
+	}
+	if sdb.getStateObject(addr).contractMeta == nil {
+		t.Fatal("expected GetContract to materialize clean contractMeta")
+	}
+	sdb.clearLegacyStorageRowCache()
+	if sdb.getStateObject(addr).contractMeta != nil {
+		t.Fatal("clearLegacyStorageRowCache retained clean materialized contractMeta across view reset")
+	}
+}
+
+var benchmarkABIConstantSink bool
+
+func BenchmarkIsContractABIMethodConstantVsGetContract(b *testing.B) {
+	addr, input := contractRuntimeBenchmarkFixture(b, 64)
+	// Mark only the last entry non-payable so lookups traverse the full 64-entry ABI on uncached paths.
+	for i := 0; i < 63; i++ {
+		input.Abi.Entrys[i].StateMutability = contractpb.SmartContract_ABI_Entry_Nonpayable
+	}
+	input.Abi.Entrys[63].StateMutability = contractpb.SmartContract_ABI_Entry_View
+	targetSel := testABISelector("method_63(address,uint256)")
+
+	seed := newTestStateDB(b)
+	seed.CreateAccount(addr, corepb.AccountType_Contract)
+	seed.SetContract(addr, input)
+	root, err := seed.Commit()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("LegacyGetContractCloneAndScan", func(b *testing.B) {
+		sdb, err := New(root, seed.db)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			sc := sdb.GetContract(addr)
+			benchmarkABIConstantSink = statecodec.IsABIMethodConstant(sc.GetAbi(), targetSel)
+		}
+	})
+	b.Run("CachedIsContractABIMethodConstant", func(b *testing.B) {
+		sdb, err := New(root, seed.db)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, _ = sdb.ContractRuntime(addr)
+		b.ReportAllocs()
+		for b.Loop() {
+			benchmarkABIConstantSink = sdb.IsContractABIMethodConstant(addr, targetSel)
+		}
+	})
+}

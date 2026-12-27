@@ -1,11 +1,9 @@
 package actuator
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -214,10 +212,10 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		// before ALLOW_TVM_CONSTANTINOPLE, on-chain TriggerSmartContract calls to ABI
 		// methods marked constant/view/pure are rejected with VMIllegalException.
 		if ctx.DynProps != nil && !ctx.DynProps.AllowTvmConstantinople() && len(tsc.Data) >= 4 {
-			if fullContract := ctx.State.GetContract(contractAddr); fullContract != nil {
-				if isContractABIMethodConstant(fullContract.GetAbi(), tsc.Data) {
-					return errors.New("cannot call constant method")
-				}
+			var selector [4]byte
+			copy(selector[:], tsc.Data[:4])
+			if ctx.State.IsContractABIMethodConstant(contractAddr, selector) {
+				return errors.New("cannot call constant method")
 			}
 		}
 		if err := validateVMFeeLimit(ctx); err != nil {
@@ -569,37 +567,6 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 
 	result.ContractRet = 1 // SUCCESS
 	return result, nil
-}
-
-func isContractABIMethodConstant(abi *contractpb.SmartContract_ABI, data []byte) bool {
-	if abi == nil || len(abi.Entrys) == 0 || len(data) < 4 {
-		return false
-	}
-	selector := data[:4]
-	for _, entry := range abi.Entrys {
-		if entry == nil || entry.Type != contractpb.SmartContract_ABI_Entry_Function {
-			continue
-		}
-		var sig strings.Builder
-		sig.WriteString(entry.Name)
-		sig.WriteByte('(')
-		for i, p := range entry.Inputs {
-			if i > 0 {
-				sig.WriteByte(',')
-			}
-			if p != nil {
-				sig.WriteString(p.Type)
-			}
-		}
-		sig.WriteByte(')')
-		sum := common.Keccak256([]byte(sig.String()))
-		if bytes.Equal(sum[:4], selector) {
-			return entry.Constant ||
-				entry.StateMutability == contractpb.SmartContract_ABI_Entry_View ||
-				entry.StateMutability == contractpb.SmartContract_ABI_Entry_Pure
-		}
-	}
-	return false
 }
 
 func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) error {

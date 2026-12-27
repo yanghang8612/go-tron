@@ -10,7 +10,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sync"
 	"time"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
@@ -46,15 +45,6 @@ var (
 	stateExecutionCopyCachedCodeCounter  = metrics.NewRegisteredCounter("state/copy/execution/cached_code_objects", nil)
 	stateExecutionCopyOmittedCounter     = metrics.NewRegisteredCounter("state/copy/execution/omitted_clean_objects", nil)
 )
-
-// storageReadKeyPool keeps the computed 32-byte StorageRow key alive across
-// interface-based latest-domain reads. Passing a slice of a stack-local hash
-// through those reader interfaces makes it escape once per cold SLOAD; readers
-// consume request keys synchronously and never retain them, so the buffer can
-// be reused immediately after the call.
-var storageReadKeyPool = sync.Pool{
-	New: func() any { return new(tcommon.Hash) },
-}
 
 // maxStateObjectCachedStorageSlots bounds the cross-block SLOAD cache of one
 // repeatedly used contract. Large token contracts touch an effectively
@@ -461,9 +451,11 @@ type accountPermissionCacheEntry struct {
 }
 
 type cachedContractRuntime struct {
-	generation uint64
-	meta       ContractRuntimeMetadata
-	exists     bool
+	generation     uint64
+	meta           ContractRuntimeMetadata
+	exists         bool
+	runtimeLoaded  bool
+	constSelectors *contractConstantSelectors
 }
 
 type shieldedBestCache struct {
@@ -504,6 +496,11 @@ func (s *StateDB) FinishStorageReadObservation() []tcommon.Hash {
 
 func (s *StateDB) recordObservedStorageSlot(addr tcommon.Address, slot tcommon.Hash) {
 	if s.storageReadObserverActive && addr == s.storageReadObserverContract && s.storageReadObserverSlots != nil && s.storageReadObserverCount < len(s.storageReadObserverSlots) {
+		for i := 0; i < s.storageReadObserverCount; i++ {
+			if s.storageReadObserverSlots[i] == slot {
+				return
+			}
+		}
 		s.storageReadObserverSlots[s.storageReadObserverCount] = slot
 		s.storageReadObserverCount++
 	}
@@ -2968,6 +2965,10 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 			obj.releaseLegacyStorageRows()
 			obj.codeReadOnly = nil
 			obj.codeReadOnlyHash = tcommon.Hash{}
+			if !obj.contractMetaDirty {
+				obj.contractMeta = nil
+				obj.contractMetaEncoded = nil
+			}
 			obj.contractRuntime = ContractRuntimeMetadata{}
 			obj.contractRuntimeLoaded = false
 			obj.contractRuntimeExists = false
@@ -7436,10 +7437,8 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return tcommon.Hash{}, false
 		}
 	}
-	rowKey := storageReadKeyPool.Get().(*tcommon.Hash)
-	*rowKey = resolvedKey
-	raw, ok, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, rowKey[:])
-	storageReadKeyPool.Put(rowKey)
+	s.storageRowKeyScratch = resolvedKey
+	raw, ok, err := s.getAccountKVForDecodingFromObject(obj, addr, kvdomains.ContractStorage, s.storageRowKeyScratch[:])
 	if err != nil {
 		s.storageObservability.coldErrors++
 		return tcommon.Hash{}, false

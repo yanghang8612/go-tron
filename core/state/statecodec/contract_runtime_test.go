@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"golang.org/x/crypto/sha3"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -46,6 +48,9 @@ func assertContractRuntimeEquivalent(t testing.TB, data []byte) {
 		if gotErr == nil || gotErr.Error() != wantErr.Error() {
 			t.Fatalf("decode errors differ for %x: got %v, want %v", data, gotErr, wantErr)
 		}
+		if _, selErr := ReadContractConstantSelectors(data); selErr == nil || selErr.Error() != wantErr.Error() {
+			t.Fatalf("constant selector decode errors differ for %x: got %v, want %v", data, selErr, wantErr)
+		}
 		return
 	}
 	if gotErr != nil {
@@ -60,6 +65,14 @@ func assertContractRuntimeEquivalent(t testing.TB, data []byte) {
 	var fields [11][]byte
 	if !validateContractRuntimeMessage(data[len(magic):], contractRuntimeSchema, &fields) {
 		t.Fatalf("valid current-schema row unexpectedly used generic fallback: %x", data)
+	}
+	gotSels, gotSelErr := ReadContractConstantSelectors(data)
+	if gotSelErr != nil {
+		t.Fatalf("constant selector reader rejected generic-valid %x: %v", data, gotSelErr)
+	}
+	wantSels := ContractConstantSelectorsFromABI(want.GetAbi())
+	if !slices.Equal(gotSels, wantSels) {
+		t.Fatalf("constant selectors differ: got %x, want %x", gotSels, wantSels)
 	}
 }
 
@@ -258,4 +271,121 @@ func FuzzContractRuntimeNative(f *testing.F) {
 		f.Add(contractRuntimeWrapBody([]byte{0, 3, 0xff, 0, 1}, depth, false))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { assertContractRuntimeEquivalent(t, data) })
+}
+
+func testSelector4(sig string) ([4]byte, uint32) {
+	h := sha3.NewLegacyKeccak256()
+	_, _ = h.Write([]byte(sig))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var sel [4]byte
+	copy(sel[:], sum[:4])
+	return sel, binary.BigEndian.Uint32(sel[:])
+}
+
+func TestReadContractConstantSelectorsDuplicatePrecedenceAndSpill(t *testing.T) {
+	selConstFirst, uConstFirst := testSelector4("constFirst(uint256)")
+	selMutFirst, _ := testSelector4("mutFirst(address)")
+	selEventOnly, _ := testSelector4("Transfer(address,address,uint256)")
+
+	abi := &contractpb.SmartContract_ABI{
+		Entrys: []*contractpb.SmartContract_ABI_Entry{
+			// Event sharing signature must be ignored before Function entries.
+			{
+				Name:     "mutFirst",
+				Type:     contractpb.SmartContract_ABI_Entry_Event,
+				Constant: true,
+				Inputs:   []*contractpb.SmartContract_ABI_Entry_Param{{Type: "address"}},
+			},
+			// Event-only signature must never appear in constant function selectors.
+			{
+				Name:     "Transfer",
+				Type:     contractpb.SmartContract_ABI_Entry_Event,
+				Constant: true,
+				Inputs:   []*contractpb.SmartContract_ABI_Entry_Param{{Type: "address"}, {Type: "address"}, {Type: "uint256"}},
+			},
+			// Duplicate selector 1: first Function is View -> must be constant even if duplicate below is Nonpayable.
+			{
+				Name:            "constFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				StateMutability: contractpb.SmartContract_ABI_Entry_View,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}},
+			},
+			{
+				Name:            "constFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				StateMutability: contractpb.SmartContract_ABI_Entry_Nonpayable,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}},
+			},
+			// Duplicate selector 2: first Function is Nonpayable -> must NOT be constant even if duplicate below is Pure/Constant!
+			{
+				Name:            "mutFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				StateMutability: contractpb.SmartContract_ABI_Entry_Nonpayable,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "address"}},
+			},
+			{
+				Name:            "mutFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				Constant:        true,
+				StateMutability: contractpb.SmartContract_ABI_Entry_Pure,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "address"}},
+			},
+		},
+	}
+	// Add 40 extra functions (>32 seenSmall stack threshold) with alternating Pure / Nonpayable.
+	wantSet := map[uint32]bool{uConstFirst: true}
+	for i := 0; i < 40; i++ {
+		sigName := fmt.Sprintf("extra_%d", i)
+		isPure := i%2 == 0
+		mut := contractpb.SmartContract_ABI_Entry_Nonpayable
+		if isPure {
+			mut = contractpb.SmartContract_ABI_Entry_Pure
+			_, u := testSelector4(sigName + "(uint256,bytes32)")
+			wantSet[u] = true
+		}
+		abi.Entrys = append(abi.Entrys, &contractpb.SmartContract_ABI_Entry{
+			Name:            sigName,
+			Type:            contractpb.SmartContract_ABI_Entry_Function,
+			StateMutability: mut,
+			Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}, {Type: "bytes32"}},
+		})
+	}
+
+	sc := &contractpb.SmartContract{
+		OriginAddress: []byte{0x41, 1},
+		Abi:           abi,
+	}
+	data, err := Marshal(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadContractConstantSelectors(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromABI := ContractConstantSelectorsFromABI(abi)
+	if !slices.Equal(got, fromABI) {
+		t.Fatalf("native vs proto selector extraction mismatch: got %x, fromABI %x", got, fromABI)
+	}
+	if !slices.IsSorted(got) {
+		t.Fatalf("selectors not sorted: %x", got)
+	}
+	if len(got) != len(wantSet) {
+		t.Fatalf("selector count = %d, want %d (%x)", len(got), len(wantSet), got)
+	}
+	for _, u := range got {
+		if !wantSet[u] {
+			t.Fatalf("unexpected constant selector %#08x", u)
+		}
+	}
+	if !IsABIMethodConstant(abi, selConstFirst) {
+		t.Fatal("expected constFirst to be constant")
+	}
+	if IsABIMethodConstant(abi, selMutFirst) {
+		t.Fatal("expected mutFirst (first Function nonpayable, second duplicate pure) to be non-constant")
+	}
+	if IsABIMethodConstant(abi, selEventOnly) {
+		t.Fatal("expected Event entry not to match as constant Function")
+	}
 }

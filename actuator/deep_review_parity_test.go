@@ -226,6 +226,74 @@ func TestDeepReview_ExchangeWithdrawPreHardenBigDecimalAndPreConstantinopleConst
 	if err := act.Validate(ctx); err != nil {
 		t.Fatalf("post-Constantinople constant method Validate = %v, want nil", err)
 	}
+
+	// Verify committed clean contract path (covering View, Pure, Nonpayable, and
+	// duplicate-selector first-entry-wins parity across commits without GetContract
+	// clone). go-tron intentionally retains inline ContractMetadata.Abi in v1.0
+	// (matching 2018-2019 pre-Constantinople java-tron 3.x when blocks #0..#10,794,990
+	// were produced and locking MuHash3072 commitments; db-compare normalizes Abi
+	// against java-tron 4.x's 2021 AbiStore split fe0a9a9fab).
+	caller = makeTestAddr(11)
+	committedContract := makeTestAddr(12)
+	statedb.CreateAccount(caller, corepb.AccountType_Normal)
+	statedb.CreateAccount(committedContract, corepb.AccountType_Contract)
+	statedb.AddBalance(caller, 100_000_000)
+	committedABI := &contractpb.SmartContract_ABI{
+		Entrys: []*contractpb.SmartContract_ABI_Entry{
+			{
+				Name:            "peekPure",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				StateMutability: contractpb.SmartContract_ABI_Entry_Pure,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}},
+			},
+			{
+				Name:            "mutateFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				StateMutability: contractpb.SmartContract_ABI_Entry_Nonpayable,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}},
+			},
+			{
+				Name:            "mutateFirst",
+				Type:            contractpb.SmartContract_ABI_Entry_Function,
+				Constant:        true,
+				StateMutability: contractpb.SmartContract_ABI_Entry_View,
+				Inputs:          []*contractpb.SmartContract_ABI_Entry_Param{{Type: "uint256"}},
+			},
+		},
+	}
+	statedb.SetContract(committedContract, &contractpb.SmartContract{
+		OriginAddress:              caller.Bytes(),
+		ContractAddress:            committedContract.Bytes(),
+		Abi:                        committedABI,
+		ConsumeUserResourcePercent: 100,
+		OriginEnergyLimit:          10_000_000,
+	})
+	statedb.SetCode(committedContract, []byte{byte(vm.STOP)})
+	if _, err := statedb.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	makeTriggerCtx := func(sig string) *Context {
+		h := common.Keccak256([]byte(sig))
+		data := make([]byte, 36)
+		copy(data[:4], h[:4])
+		p, _ := anypb.New(&contractpb.TriggerSmartContract{
+			OwnerAddress:    caller.Bytes(),
+			ContractAddress: committedContract.Bytes(),
+			Data:            data,
+		})
+		c := setupContext(t, statedb, setupTxFromContract(corepb.Transaction_Contract_TriggerSmartContract, p, 10_000_000))
+		c.DynProps.SetAllowCreationOfContracts(true)
+		c.DynProps.SetAllowTvmConstantinople(false)
+		return c
+	}
+
+	if err := act.Validate(makeTriggerCtx("peekPure(uint256)")); err == nil || !strings.Contains(err.Error(), "cannot call constant method") {
+		t.Fatalf("committed Pure method pre-Constantinople Validate = %v, want cannot call constant method", err)
+	}
+	if err := act.Validate(makeTriggerCtx("mutateFirst(uint256)")); err != nil {
+		t.Fatalf("committed duplicate-selector (nonpayable first) pre-Constantinople Validate = %v, want nil", err)
+	}
 }
 
 func setupTxFromContract(ct corepb.Transaction_Contract_ContractType, param *anypb.Any, feeLimit int64) *types.Transaction {

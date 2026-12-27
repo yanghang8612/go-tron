@@ -1,6 +1,7 @@
 package state
 
 import (
+	"slices"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -409,5 +410,337 @@ func TestStateReadAheadStagePriorityAndBehindApplyShedding(t *testing.T) {
 	prefetcher.Wait()
 	if got := prefetcher.Stats().StorageRows; got <= storageRowsBefore {
 		t.Fatalf("expected Stage 2B storage warmup ahead of apply, storage rows stayed %d", got)
+	}
+}
+
+func testMapSlotWord(word tcommon.Hash, slot, offset uint8) tcommon.Hash {
+	h := sha3.NewLegacyKeccak256()
+	var buf [64]byte
+	copy(buf[:32], word[:])
+	buf[63] = slot
+	_, _ = h.Write(buf[:])
+	var out tcommon.Hash
+	h.Sum(out[:0])
+	return addStorageSlotOffset(out, offset)
+}
+
+func testNestedMapSlotWord(outerWord, innerWord tcommon.Hash, slot, offset uint8) tcommon.Hash {
+	outer := testMapSlotWord(outerWord, slot, 0)
+	h := sha3.NewLegacyKeccak256()
+	var buf [64]byte
+	copy(buf[:32], innerWord[:])
+	copy(buf[32:64], outer[:])
+	_, _ = h.Write(buf[:])
+	var out tcommon.Hash
+	h.Sum(out[:0])
+	return addStorageSlotOffset(out, offset)
+}
+
+func testHashWord32(word tcommon.Hash) tcommon.Hash {
+	h := sha3.NewLegacyKeccak256()
+	_, _ = h.Write(word[:])
+	var out tcommon.Hash
+	h.Sum(out[:0])
+	return out
+}
+
+func testWordsCalldata(selector [4]byte, words ...tcommon.Hash) []byte {
+	data := make([]byte, 4+32*len(words))
+	copy(data[:4], selector[:])
+	for i, w := range words {
+		copy(data[4+32*i:4+32*(i+1)], w[:])
+	}
+	return data
+}
+
+func TestGeneralizedWordsStructOffsetsRevealAndNegativeStoragePrefetch(t *testing.T) {
+	// 1. Verify 256-bit big-endian carry wrap in addStorageSlotOffset.
+	maxHash := tcommon.Hash{}
+	for i := range maxHash {
+		maxHash[i] = 0xff
+	}
+	if got := addStorageSlotOffset(maxHash, 1); got != (tcommon.Hash{}) {
+		t.Fatalf("0xff..ff + 1 = %x, want 0x00..00", got)
+	}
+	if got := addStorageSlotOffset(maxHash, 3); got != (tcommon.Hash{31: 2}) {
+		t.Fatalf("0xff..ff + 3 = %x, want 0x00..02", got)
+	}
+
+	// 2. Verify recordObservedStorageSlot deduplicates repeated SLOAD/SSTORE touches
+	// so >16 repeated pairs never drop slots 17..24.
+	sdb := newTestStateDB(t)
+	obsContract := readAheadAddress(0x91)
+	sdb.BeginStorageReadObservation(obsContract)
+	for i := 0; i < 24; i++ {
+		slot := tcommon.Hash{31: byte(i + 1)}
+		sdb.recordObservedStorageSlot(obsContract, slot)
+		sdb.recordObservedStorageSlot(obsContract, slot) // SSTORE re-read duplicate
+	}
+	observed := sdb.FinishStorageReadObservation()
+	if len(observed) != 24 {
+		t.Fatalf("deduplicated observed slot count = %d, want 24", len(observed))
+	}
+
+	// 3. Learn 4 real-world DApp patterns in contractSlotLearner:
+	//    (a) TRONbet placeBet(mask, modulo, commitLastBlock, commit, r, s): arg3 bytes32 struct fields +0 and +1
+	//    (b) TRONbet settleBet(uint256 reveal, bytes32 cleanCommit): keccak256(arg0) struct fields +0 and +1
+	//    (c) MasterChef deposit(uint256 pid, uint256 amount) with pid == 0: nested mapping(uint256 => mapping(address => UserInfo)) +0 and +1
+	//    (d) TRC-1155 safeTransferFrom(from, to, id, amount): nested (arg2, arg0) and (arg2, arg1)
+	learner := newContractSlotLearner()
+	owner1 := readAheadAddress(0x92)
+	owner2 := readAheadAddress(0x93)
+
+	// (a) placeBet arg3 struct offsets +0, +1
+	selPlaceBet := [4]byte{0x11, 0x22, 0x33, 0x44}
+	commit1 := tcommon.Hash{0: 0xaa, 31: 0x11}
+	commit2 := tcommon.Hash{0: 0xbb, 31: 0x22}
+	callPB1, ok := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selPlaceBet, tcommon.Hash{31: 2}, tcommon.Hash{31: 100}, tcommon.Hash{30: 0x13, 31: 0x88}, commit1))
+	if !ok || callPB1.ArgMask != 0x0f {
+		t.Fatalf("ExtractTriggerStorageWords placeBet1 = (%+v, %v)", callPB1, ok)
+	}
+	callPB2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(selPlaceBet, tcommon.Hash{31: 3}, tcommon.Hash{31: 100}, tcommon.Hash{30: 0x13, 31: 0x89}, commit2))
+	if learner.observeWords(obsContract, 1, callPB1, []tcommon.Hash{
+		{31: 3},
+		testMapSlotWord(commit1, 7, 0),
+		testMapSlotWord(commit1, 7, 1),
+	}) {
+		t.Fatal("learned placeBet after 1 sample")
+	}
+	if !learner.observeWords(obsContract, 1, callPB2, []tcommon.Hash{
+		{31: 3},
+		testMapSlotWord(commit2, 7, 0),
+		testMapSlotWord(commit2, 7, 1),
+	}) {
+		t.Fatal("failed to learn placeBet arg3 struct offsets +0/+1")
+	}
+	pbTpl, ok := learner.learnedTemplate(obsContract, 1, selPlaceBet)
+	if !ok {
+		t.Fatal("missing placeBet template")
+	}
+	commit3 := tcommon.Hash{0: 0xcc, 31: 0x33}
+	callPB3, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selPlaceBet, tcommon.Hash{31: 1}, tcommon.Hash{31: 50}, tcommon.Hash{30: 0x13, 31: 0x8a}, commit3))
+	pbPred := appendPredictedStorageSlotWords(nil, pbTpl, &callPB3)
+	if gotCount := countPredictedStorageSlotWords(pbTpl, &callPB3); gotCount != uint64(len(pbPred)) || len(pbPred) != 3 {
+		t.Fatalf("placeBet predicted len=%d count=%d (%x), want 3", len(pbPred), gotCount, pbPred)
+	}
+
+	// (b) settleBet keccak256(arg0) reveal -> commit struct offsets +0, +1
+	selSettle := [4]byte{0x55, 0x66, 0x77, 0x88}
+	reveal1 := tcommon.Hash{15: 0xde, 31: 0x01}
+	reveal2 := tcommon.Hash{15: 0xad, 31: 0x02}
+	cSettle1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selSettle, reveal1))
+	cSettle2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(selSettle, reveal2))
+	learner.observeWords(obsContract, 1, cSettle1, []tcommon.Hash{
+		testMapSlotWord(testHashWord32(reveal1), 7, 0),
+		testMapSlotWord(testHashWord32(reveal1), 7, 1),
+	})
+	if !learner.observeWords(obsContract, 1, cSettle2, []tcommon.Hash{
+		testMapSlotWord(testHashWord32(reveal2), 7, 0),
+		testMapSlotWord(testHashWord32(reveal2), 7, 1),
+	}) {
+		t.Fatal("failed to learn settleBet keccak256(arg0) struct offsets")
+	}
+
+	// (c) MasterChef deposit(uint256 pid=0, uint256 amount) with all-zero arg0 word!
+	selDeposit := [4]byte{0xe2, 0xbb, 0xb1, 0x58}
+	pidZero := tcommon.Hash{}
+	cDep1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selDeposit, pidZero, tcommon.Hash{31: 100}))
+	cDep2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(selDeposit, pidZero, tcommon.Hash{31: 250}))
+	learner.observeWords(obsContract, 1, cDep1, []tcommon.Hash{
+		testNestedMapSlotWord(pidZero, cDep1.CallerWord, 4, 0),
+		testNestedMapSlotWord(pidZero, cDep1.CallerWord, 4, 1),
+		testNestedMapSlotWord(pidZero, cDep1.CallerWord, 4, 2),
+	})
+	if !learner.observeWords(obsContract, 1, cDep2, []tcommon.Hash{
+		testNestedMapSlotWord(pidZero, cDep2.CallerWord, 4, 0),
+		testNestedMapSlotWord(pidZero, cDep2.CallerWord, 4, 1),
+		testNestedMapSlotWord(pidZero, cDep2.CallerWord, 4, 2),
+	}) {
+		t.Fatal("failed to learn MasterChef pid=0 nested userInfo struct fields +0/+1/+2")
+	}
+	depTpl, _ := learner.learnedTemplate(obsContract, 1, selDeposit)
+	depPred := appendPredictedStorageSlotWords(nil, depTpl, &cDep1)
+	if len(depPred) != 3 {
+		t.Fatalf("MasterChef pid=0 predicted len=%d (%x), want 3", len(depPred), depPred)
+	}
+
+	// (d) TRC-1155 safeTransferFrom(from, to, id, amount): (arg2, arg0) and (arg2, arg1)
+	sel1155 := [4]byte{0xf2, 0x42, 0x43, 0x2a}
+	var from1, to1, from2, to2 tcommon.Hash
+	addrA1 := readAheadAddress(0xa1)
+	addrA2 := readAheadAddress(0xa2)
+	addrA3 := readAheadAddress(0xa3)
+	addrA4 := readAheadAddress(0xa4)
+	copy(from1[12:], addrA1[1:21])
+	copy(to1[12:], addrA2[1:21])
+	copy(from2[12:], addrA3[1:21])
+	copy(to2[12:], addrA4[1:21])
+	tokenID1 := tcommon.Hash{31: 77}
+	tokenID2 := tcommon.Hash{31: 88}
+	c1155_1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(sel1155, from1, to1, tokenID1, tcommon.Hash{31: 5}))
+	c1155_2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(sel1155, from2, to2, tokenID2, tcommon.Hash{31: 9}))
+	learner.observeWords(obsContract, 1, c1155_1, []tcommon.Hash{
+		testNestedMapSlotWord(tokenID1, from1, 1, 0),
+		testNestedMapSlotWord(tokenID1, to1, 1, 0),
+	})
+	if !learner.observeWords(obsContract, 1, c1155_2, []tcommon.Hash{
+		testNestedMapSlotWord(tokenID2, from2, 1, 0),
+		testNestedMapSlotWord(tokenID2, to2, 1, 0),
+	}) {
+		t.Fatal("failed to learn TRC-1155 (arg2, arg0)/(arg2, arg1) nested slots")
+	}
+
+	// (e) Holder-initiated TRC-1155 safeTransferFrom (from == msg.sender, i.e., arg0 == CallerWord)
+	// followed by operator-initiated transfer (caller != from): MUST predict BOTH sender & recipient slots!
+	sel1155Holder := [4]byte{0xf2, 0x42, 0x43, 0x2b}
+	var owner1Word, owner2Word tcommon.Hash
+	copy(owner1Word[12:], owner1[1:21])
+	copy(owner2Word[12:], owner2[1:21])
+	cHolder1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(sel1155Holder, owner1Word, to1, tokenID1, tcommon.Hash{31: 5}))
+	cHolder2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(sel1155Holder, owner2Word, to2, tokenID2, tcommon.Hash{31: 9}))
+	learner.observeWords(obsContract, 1, cHolder1, []tcommon.Hash{
+		testNestedMapSlotWord(tokenID1, owner1Word, 1, 0),
+		testNestedMapSlotWord(tokenID1, to1, 1, 0),
+	})
+	if !learner.observeWords(obsContract, 1, cHolder2, []tcommon.Hash{
+		testNestedMapSlotWord(tokenID2, owner2Word, 1, 0),
+		testNestedMapSlotWord(tokenID2, to2, 1, 0),
+	}) {
+		t.Fatal("failed to learn holder-initiated TRC-1155 nested slots")
+	}
+	holderTpl, _ := learner.learnedTemplate(obsContract, 1, sel1155Holder)
+	operator := readAheadAddress(0xa5)
+	cOperator, _ := ExtractTriggerStorageWords(operator[:], testWordsCalldata(sel1155Holder, from1, to1, tokenID1, tcommon.Hash{31: 3}))
+	opPred := appendPredictedStorageSlotWords(nil, holderTpl, &cOperator)
+	wantSender := testNestedMapSlotWord(tokenID1, from1, 1, 0)
+	wantRecipient := testNestedMapSlotWord(tokenID1, to1, 1, 0)
+	if !slices.Contains(opPred, wantSender) || !slices.Contains(opPred, wantRecipient) {
+		t.Fatalf("operator TRC-1155 predictions after holder training = %x, want both sender=%x and recipient=%x", opPred, wantSender, wantRecipient)
+	}
+
+	// (f) Self-approve(self, amount), self-transferFrom(self, to, amount), and dirty-upper-12B ERC20 masking.
+	selfApproveContract := readAheadAddress(0xa6)
+	cSelfApp1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selectorERC20Approve, owner1Word, tcommon.Hash{31: 100}))
+	cSelfApp2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(selectorERC20Approve, owner2Word, tcommon.Hash{31: 200}))
+	if cSelfApp1.ArgMask != 0x01 {
+		t.Fatalf("ERC20 approve ArgMask = %#x, want 0x01 (amount omitted)", cSelfApp1.ArgMask)
+	}
+	learner.observeWords(selfApproveContract, 1, cSelfApp1, []tcommon.Hash{testNestedMapSlotWord(owner1Word, owner1Word, 3, 0)})
+	if !learner.observeWords(selfApproveContract, 1, cSelfApp2, []tcommon.Hash{testNestedMapSlotWord(owner2Word, owner2Word, 3, 0)}) {
+		t.Fatal("self-approve failed to learn allowance[caller][arg0]")
+	}
+	selfAppTpl, _ := learner.learnedTemplate(selfApproveContract, 1, selectorERC20Approve)
+	cOtherSpender, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selectorERC20Approve, to1, tcommon.Hash{31: 50}))
+	if got := appendPredictedStorageSlotWords(nil, selfAppTpl, &cOtherSpender); len(got) != 1 || got[0] != testNestedMapSlotWord(owner1Word, to1, 3, 0) {
+		t.Fatalf("post-self-approve prediction = %x, want [%x]", got, testNestedMapSlotWord(owner1Word, to1, 3, 0))
+	}
+
+	dirtyAddrWord := to1
+	dirtyAddrWord[0] = 0xde
+	dirtyAddrWord[11] = 0xad
+	cDirtyTransfer, ok := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selectorERC20Transfer, dirtyAddrWord, tcommon.Hash{31: 77}))
+	if !ok || cDirtyTransfer.ArgMask != 0x01 || cDirtyTransfer.Args[0] != to1 {
+		t.Fatalf("dirty upper-12B ERC20 transfer word = (ok=%v mask=%#x arg0=%x), want arg0=%x", ok, cDirtyTransfer.ArgMask, cDirtyTransfer.Args[0], to1)
+	}
+
+	// (g) RA-02: claim(uint256 pid, address recipient) with recipient == msg.sender
+	// reading 3 consecutive struct fields (+0, +1, +2) of users[pid][msg.sender]
+	// must retain all 3 distinct fields instead of exhausting maxTemplateNestedMapSlots on aliases.
+	selClaim3 := [4]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	pidClaim := tcommon.Hash{31: 2}
+	cClaim1, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selClaim3, pidClaim, owner1Word))
+	cClaim2, _ := ExtractTriggerStorageWords(owner2[:], testWordsCalldata(selClaim3, pidClaim, owner2Word))
+	learner.observeWords(obsContract, 1, cClaim1, []tcommon.Hash{
+		testNestedMapSlotWord(pidClaim, owner1Word, 5, 0),
+		testNestedMapSlotWord(pidClaim, owner1Word, 5, 1),
+		testNestedMapSlotWord(pidClaim, owner1Word, 5, 2),
+	})
+	if !learner.observeWords(obsContract, 1, cClaim2, []tcommon.Hash{
+		testNestedMapSlotWord(pidClaim, owner2Word, 5, 0),
+		testNestedMapSlotWord(pidClaim, owner2Word, 5, 1),
+		testNestedMapSlotWord(pidClaim, owner2Word, 5, 2),
+	}) {
+		t.Fatal("failed to learn 3-field nested claim with recipient == msg.sender")
+	}
+	claim3Tpl, _ := learner.learnedTemplate(obsContract, 1, selClaim3)
+	cClaimOtherRecipient, _ := ExtractTriggerStorageWords(owner1[:], testWordsCalldata(selClaim3, pidClaim, to1))
+	claim3Pred := appendPredictedStorageSlotWords(nil, claim3Tpl, &cClaimOtherRecipient)
+	for _, off := range []uint8{0, 1, 2} {
+		wantField := testNestedMapSlotWord(pidClaim, owner1Word, 5, off)
+		if !slices.Contains(claim3Pred, wantField) {
+			t.Fatalf("claim3 predictions %x missing struct field +%d (%x)", claim3Pred, off, wantField)
+		}
+	}
+
+	// 4. End-to-end negative-SLOAD prewarm verification: StateReadAhead pre-fetches
+	// brand-new absent bets[commit3] (+0 and +1) into blockbuffer.baseReadCache so
+	// foreground reads resolve ErrNotFound from RAM with ZERO durable base reads.
+	disk := rawdb.NewMemoryDatabase()
+	meta := &contractpb.SmartContract{
+		OriginAddress: owner1.Bytes(),
+		TrxHash:       []byte{0x42, 0x99},
+		Version:       1,
+	}
+	metaEncoded, err := statecodec.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contractEnv, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 1}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerEnv, err := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(disk, obsContract, contractEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(disk, owner1, ownerEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(disk, obsContract, 1, kvdomains.ContractMetadata, contractMetaKVKey, metaEncoded); err != nil {
+		t.Fatal(err)
+	}
+
+	base := &readAheadCountingReader{KeyValueReader: disk}
+	buffer := blockbuffer.New(base)
+	buffer.SetBaseReadCacheSize(1 << 20)
+	shared := NewReadAheadSharedCaches()
+	shared.slotLearner = learner
+	prefetcher := NewStateReadAhead(buffer, StateReadAheadConfig{
+		Workers:      2,
+		QueueBlocks:  8,
+		QueueBytes:   1 << 20,
+		SharedCaches: shared,
+	})
+	prefetcher.Start()
+	defer prefetcher.Close()
+
+	// Block 1 warms ContractMetadata into layoutCache; Block 5 pre-fetches absent bets[commit3] (+0 and +1).
+	bWarm := testTriggerBlock(t, 1, owner1, obsContract, testWordsCalldata(selPlaceBet, tcommon.Hash{31: 1}, tcommon.Hash{31: 50}, tcommon.Hash{30: 0x13, 31: 0x88}, commit1))
+	prefetcher.EnqueueBlocks([]*types.Block{bWarm})
+	prefetcher.Wait()
+
+	prefetcher.MarkApplying(2)
+	bAheadBet := testTriggerBlock(t, 5, owner1, obsContract, testWordsCalldata(selPlaceBet, tcommon.Hash{31: 1}, tcommon.Hash{31: 50}, tcommon.Hash{30: 0x13, 31: 0x8a}, commit3))
+	prefetcher.EnqueueBlocks([]*types.Block{bAheadBet})
+	prefetcher.Wait()
+
+	if st := prefetcher.Stats(); st.StorageMissing < 3 {
+		t.Fatalf("expected >= 3 absent storage slots pre-warmed into baseReadCache, got %+v", st)
+	}
+
+	readsBeforeForeground := base.gets.Load()
+	for _, off := range []uint8{0, 1} {
+		logicalSlot := testMapSlotWord(commit3, 7, off)
+		physRow := LegacyStorageRowKey(obsContract, logicalSlot, meta)
+		_, found, rErr := rawdb.ReadStateKVLatestNoCopy(buffer, obsContract, 1, kvdomains.ContractStorage, physRow[:])
+		if rErr != nil || found {
+			t.Fatalf("foreground read absent bets[commit3]+%d = (found=%v err=%v), want (false, nil)", off, found, rErr)
+		}
+	}
+	if after := base.gets.Load(); after != readsBeforeForeground {
+		t.Fatalf("foreground negative SLOAD missed baseReadCache and hit durable base: %d -> %d", readsBeforeForeground, after)
 	}
 }
