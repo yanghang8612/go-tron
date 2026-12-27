@@ -1035,7 +1035,10 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
+		legacyMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(legacyMark, snap, &outErr, legacyCompleted)
+		}()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
@@ -1402,7 +1405,10 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
+		legacyMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(legacyMark, snap, &outErr, legacyCompleted)
+		}()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
@@ -1556,7 +1562,10 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
+		legacyMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(legacyMark, snap, &outErr, legacyCompleted)
+		}()
 	}
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
@@ -1799,7 +1808,10 @@ func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy ui
 	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
+		legacyMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(legacyMark, snap, &outErr, legacyCompleted)
+		}()
 	}
 	logSnap := tvm.LogSnapshot()
 	defer func() {
@@ -1956,7 +1968,10 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	var legacyCompleted bool
 	snap := tvm.StateDB.Snapshot()
 	if !tvm.cfg.OptimizeStorage {
-		defer tvm.enterLegacyStorageFrame(snap, &outErr, &legacyCompleted)()
+		legacyMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(legacyMark, snap, &outErr, legacyCompleted)
+		}()
 	}
 	logSnap := tvm.LogSnapshot()
 

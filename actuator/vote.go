@@ -136,12 +136,9 @@ func (a *VoteWitnessActuator) Execute(ctx *Context) (*Result, error) {
 	// Store the epoch delta in VotesStore. java-tron does not mutate
 	// WitnessStore here; MaintenanceManager.countVote applies old/new
 	// vote deltas at the next maintenance boundary.
-	oldVotes := ctx.State.GetVotes(ownerAddr)
-
-	// Set new votes on account
 	voteBuffer, newVotes := coreVotesFromContract(vc.Votes)
 	defer voteBuffer.release(len(newVotes))
-	if err := recordPendingVotes(ctx, ownerAddr, oldVotes, newVotes); err != nil {
+	if err := recordPendingVotesFromAccount(ctx, ownerAddr, newVotes); err != nil {
 		return nil, err
 	}
 	ctx.State.SetVotes(ownerAddr, newVotes)

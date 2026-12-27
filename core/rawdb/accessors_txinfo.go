@@ -943,15 +943,30 @@ func ReadTransactionIndexStrict(db *ChainDB, txHash []byte) (uint64, bool, error
 	return readColdChainIndexBlockNumberByHash(db, txHash)
 }
 
-type chainIndexSinceReader interface {
+// ChainIndexSinceReader resolves a transaction hash against cold chain-index
+// segments whose upper block bound is at least minBlock.
+type ChainIndexSinceReader interface {
 	TransactionBlockNumberByHashSince(hash common.Hash, minBlock uint64) (uint64, bool, error)
+}
+
+// ChainIndexSinceView is a short-lived batch-pinned ChainIndexSinceReader that
+// amortizes manifest freshness checks across a batch of dup-precheck lookups.
+type ChainIndexSinceView interface {
+	ChainIndexSinceReader
+	Close() error
+}
+
+// ChainIndexSincePinner is optionally implemented by a cold ChainIndexReader to
+// provide a manifest-pinned batch view.
+type ChainIndexSincePinner interface {
+	PinChainIndexSinceReader() (ChainIndexSinceView, error)
 }
 
 // ReadTransactionIndexSinceStrict retrieves the block number for txHash if it
 // appears at or after minBlock, skipping ancient tx-index runs and cold
 // chain-index segments strictly below minBlock.
 func ReadTransactionIndexSinceStrict(db *ChainDB, txHash []byte, minBlock uint64) (uint64, bool, error) {
-	return ReadTransactionIndexSinceStrictWithCursor(db, nil, txHash, minBlock)
+	return ReadTransactionIndexSinceStrictWithCursorAndChainIndex(db, nil, nil, txHash, minBlock)
 }
 
 // ReadTransactionIndexSinceStrictWithCursor matches ReadTransactionIndexSinceStrict
@@ -959,6 +974,15 @@ func ReadTransactionIndexSinceStrict(db *ChainDB, txHash []byte, minBlock uint64
 // snapshot-scoped point-read cursor instead of creating a fresh DB iterator per
 // transaction.
 func ReadTransactionIndexSinceStrictWithCursor(db *ChainDB, txCursor pointread.Cursor, txHash []byte, minBlock uint64) (uint64, bool, error) {
+	return ReadTransactionIndexSinceStrictWithCursorAndChainIndex(db, txCursor, nil, txHash, minBlock)
+}
+
+// ReadTransactionIndexSinceStrictWithCursorAndChainIndex matches
+// ReadTransactionIndexSinceStrictWithCursor and optionally consults a
+// batch-pinned cold chain-index view (captured after txCursor's hot snapshot so
+// cold-publish-before-hot-prune visibility has zero gap) instead of re-statting
+// the snapshot manifest on every transaction.
+func ReadTransactionIndexSinceStrictWithCursorAndChainIndex(db *ChainDB, txCursor pointread.Cursor, chainIndex ChainIndexSinceReader, txHash []byte, minBlock uint64) (uint64, bool, error) {
 	if err := validateTransactionHashKey(txHash, "read transaction index"); err != nil {
 		return 0, false, err
 	}
@@ -1002,7 +1026,14 @@ func ReadTransactionIndexSinceStrictWithCursor(db *ChainDB, txCursor pointread.C
 		}
 		var hash common.Hash
 		copy(hash[:], txHash)
-		if bounded, ok := db.chainIndex.(chainIndexSinceReader); ok {
+		if chainIndex != nil {
+			num, ok, err := chainIndex.TransactionBlockNumberByHashSince(hash, minChainIndex)
+			if err != nil || !ok {
+				return 0, ok, err
+			}
+			return num, true, nil
+		}
+		if bounded, ok := db.chainIndex.(ChainIndexSinceReader); ok {
 			num, ok, err := bounded.TransactionBlockNumberByHashSince(hash, minChainIndex)
 			if err != nil || !ok {
 				return 0, ok, err
@@ -1249,6 +1280,23 @@ func readHotTransactionLocationWithCursorViewFallback(txCursor pointread.Cursor,
 func readHotTransactionLocationStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, int, bool, bool, error) {
 	if db == nil {
 		return 0, 0, false, false, fmt.Errorf("rawdb: nil database during read transaction index")
+	}
+	if len(txHash) == common.HashLength {
+		if fast, ok := db.(pointread.PrefixedHash8Reader); ok {
+			var hash [32]byte
+			copy(hash[:], txHash)
+			raw, valLen, exists, err := fast.GetPrefixedHash8(txPrefix, hash)
+			if err != nil {
+				return 0, 0, false, false, err
+			}
+			if !exists {
+				return 0, 0, false, false, nil
+			}
+			if valLen != len(raw) {
+				return 0, 0, false, true, fmt.Errorf("rawdb: transaction index %x has length %d, want 8", txHash, valLen)
+			}
+			return decodeHotTransactionLocationStrict(txHash, raw[:])
+		}
 	}
 	var keyBuf [64]byte
 	key := txKeyInto(keyBuf[:], txHash)

@@ -1490,12 +1490,30 @@ var stateCommitmentUnwindCleanupKey = []byte("state-muhash3072-unwind-cleanup-v1
 var stateGenesisRecipeKey = []byte("state-muhash3072-genesis-recipe-v1")
 
 // VotesIndex keys are logical keys in WitnessVoteState, not physical DB keys.
-func VotesIndexMetaStateKey() []byte      { return []byte("vi3-count") }
-func VotesIndexPageStatePrefix() []byte   { return []byte("vi3-page-") }
-func VotesIndexMemberStatePrefix() []byte { return []byte("vi3-member-") }
+var (
+	votesIndexMetaStateKey      = []byte("vi3-count")
+	votesIndexPageStatePrefix   = []byte("vi3-page-")
+	votesIndexMemberStatePrefix = []byte("vi3-member-")
+)
+
+func VotesIndexMetaStateKey() []byte      { return append([]byte(nil), votesIndexMetaStateKey...) }
+func VotesIndexPageStatePrefix() []byte   { return append([]byte(nil), votesIndexPageStatePrefix...) }
+func VotesIndexMemberStatePrefix() []byte { return append([]byte(nil), votesIndexMemberStatePrefix...) }
 func VotesIndexPageStateKey(page uint64) []byte {
-	return binary.BigEndian.AppendUint64(VotesIndexPageStatePrefix(), page)
+	return AppendVotesIndexPageStateKey(make([]byte, 0, len(votesIndexPageStatePrefix)+8), page)
 }
 func VotesIndexMemberStateKey(owner common.Address) []byte {
-	return append(VotesIndexMemberStatePrefix(), owner[:]...)
+	return AppendVotesIndexMemberStateKey(make([]byte, 0, len(votesIndexMemberStatePrefix)+common.AddressLength), owner)
+}
+
+// AppendVotesIndexPageStateKey appends the WitnessVoteState page key into dst.
+func AppendVotesIndexPageStateKey(dst []byte, page uint64) []byte {
+	dst = append(dst, votesIndexPageStatePrefix...)
+	return binary.BigEndian.AppendUint64(dst, page)
+}
+
+// AppendVotesIndexMemberStateKey appends the WitnessVoteState membership key into dst.
+func AppendVotesIndexMemberStateKey(dst []byte, owner common.Address) []byte {
+	dst = append(dst, votesIndexMemberStatePrefix...)
+	return append(dst, owner[:]...)
 }

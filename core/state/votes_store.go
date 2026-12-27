@@ -28,15 +28,25 @@ import (
 // All index rows use the same journal/history/MuHash lifecycle as vote records.
 const votesIndexPageEntries = 128
 
-var votesStoreIndexKey = rawdb.VotesIndexMetaStateKey()
+var (
+	votesStoreIndexKey    = rawdb.VotesIndexMetaStateKey()
+	votesIndexMemberValue = []byte{1}
+)
+
+// votesStoreKeyInto formats a voter address's logical key within
+// WitnessVoteState ("v" || 21-byte address) into dst.
+func votesStoreKeyInto(dst []byte, addr tcommon.Address) []byte {
+	dst = dst[:1+tcommon.AddressLength]
+	dst[0] = 'v'
+	copy(dst[1:], addr[:])
+	return dst
+}
 
 // votesStoreKey maps a voter address to its logical key within the
 // WitnessVoteState domain: a fixed "v" tag followed by the 21-byte address.
 func votesStoreKey(addr tcommon.Address) []byte {
 	k := make([]byte, 1+tcommon.AddressLength)
-	k[0] = 'v'
-	copy(k[1:], addr.Bytes())
-	return k
+	return votesStoreKeyInto(k, addr)
 }
 
 // ReadVotes resolves a voter's pending vote record from the rooted system-KV
@@ -54,15 +64,15 @@ func (s *StateDB) ReadVotes(addr tcommon.Address) *corepb.Votes {
 // ReadVotesStrict resolves a voter's pending vote record and distinguishes
 // missing rows from unreadable or malformed rooted data.
 func (s *StateDB) ReadVotesStrict(addr tcommon.Address) (*corepb.Votes, bool, error) {
-	raw, ok, err := s.SystemKVGet(kvdomains.WitnessVoteState, votesStoreKey(addr))
+	raw, ok, err := s.SystemKVGet(kvdomains.WitnessVoteState, votesStoreKeyInto(s.votesKeyScratch[:], addr))
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	if len(raw) == 0 {
 		return nil, true, fmt.Errorf("decode votes: empty value")
 	}
-	votes := &corepb.Votes{}
-	if err := statecodec.Unmarshal(raw, votes); err != nil {
+	votes, err := statecodec.UnmarshalVotes(raw)
+	if err != nil {
 		return nil, true, fmt.Errorf("decode votes: %w", err)
 	}
 	return votes, true, nil
@@ -82,11 +92,11 @@ func (s *StateDB) WriteVotes(addr tcommon.Address, votes *corepb.Votes) error {
 	if len(votes.Address) == 0 {
 		votes.Address = addr.Bytes()
 	}
-	data, err := statecodec.Marshal(votes)
+	data, err := statecodec.MarshalVotes(votes)
 	if err != nil {
 		return err
 	}
-	if err := s.SystemKVPut(kvdomains.WitnessVoteState, votesStoreKey(addr), data); err != nil {
+	if err := s.SystemKVPut(kvdomains.WitnessVoteState, votesStoreKeyInto(s.votesKeyScratch[:], addr), data); err != nil {
 		return err
 	}
 	return s.AppendVotesIndex(addr)
@@ -95,7 +105,7 @@ func (s *StateDB) WriteVotes(addr tcommon.Address, votes *corepb.Votes) error {
 // DeleteVotes removes a voter's pending vote record from the system-KV. The
 // index is left untouched (the drain clears it wholesale via WriteVotesIndex).
 func (s *StateDB) DeleteVotes(addr tcommon.Address) error {
-	return s.SystemKVDelete(kvdomains.WitnessVoteState, votesStoreKey(addr))
+	return s.SystemKVDelete(kvdomains.WitnessVoteState, votesStoreKeyInto(s.votesKeyScratch[:], addr))
 }
 
 // ReadVotesIndex returns the rooted voter index (nil if unset). KV error
@@ -142,7 +152,7 @@ func decodeVotesIndexPage(raw []byte, ok bool, page, expected uint64) ([]tcommon
 	return entries, nil
 }
 func (s *StateDB) votesIndexPage(page, expected uint64) ([]tcommon.Address, error) {
-	raw, ok, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.VotesIndexPageStateKey(page))
+	raw, ok, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.AppendVotesIndexPageStateKey(s.votesKeyScratch[:0], page))
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +213,7 @@ func (s *StateDB) WriteVotesIndex(voters []tcommon.Address) error {
 
 // AppendVotesIndex performs bounded point reads and only rewrites the tail page.
 func (s *StateDB) AppendVotesIndex(addr tcommon.Address) error {
-	member, exists, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.VotesIndexMemberStateKey(addr))
+	member, exists, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.AppendVotesIndexMemberStateKey(s.votesKeyScratch[:0], addr))
 	if err != nil {
 		return err
 	}
@@ -228,11 +238,12 @@ func (s *StateDB) AppendVotesIndex(addr tcommon.Address) error {
 		}
 	}
 	entries = append(entries, addr)
-	if err = s.SystemKVPut(kvdomains.WitnessVoteState, rawdb.VotesIndexPageStateKey(n/votesIndexPageEntries), encodeAddressList(entries)); err != nil {
+	if err = s.SystemKVPut(kvdomains.WitnessVoteState, rawdb.AppendVotesIndexPageStateKey(s.votesKeyScratch[:0], n/votesIndexPageEntries), encodeAddressList(entries)); err != nil {
 		return err
 	}
-	if err = s.SystemKVPut(kvdomains.WitnessVoteState, rawdb.VotesIndexMemberStateKey(addr), []byte{1}); err != nil {
+	if err = s.SystemKVPut(kvdomains.WitnessVoteState, rawdb.AppendVotesIndexMemberStateKey(s.votesKeyScratch[:0], addr), votesIndexMemberValue); err != nil {
 		return err
 	}
-	return s.SystemKVPut(kvdomains.WitnessVoteState, votesStoreIndexKey, binary.BigEndian.AppendUint64(nil, n+1))
+	binary.BigEndian.PutUint64(s.votesCountScratch[:], n+1)
+	return s.SystemKVPut(kvdomains.WitnessVoteState, votesStoreIndexKey, s.votesCountScratch[:])
 }

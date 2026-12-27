@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -440,6 +441,74 @@ func (m *Manager) TransactionBlockNumberByHash(hash common.Hash) (uint64, bool, 
 	return lookup.BlockNum, true, nil
 }
 
+var _ rawdb.ChainIndexSincePinner = (*Manager)(nil)
+
+type emptyChainIndexSinceView struct{}
+
+func (emptyChainIndexSinceView) TransactionBlockNumberByHashSince(common.Hash, uint64) (uint64, bool, error) {
+	return 0, false, nil
+}
+
+func (emptyChainIndexSinceView) Close() error { return nil }
+
+type pinnedChainIndexSinceView struct {
+	mgr      *Manager
+	manifest *Manifest
+	refs     []SegmentRef
+	release  func()
+}
+
+func (p *pinnedChainIndexSinceView) TransactionBlockNumberByHashSince(hash common.Hash, minBlock uint64) (uint64, bool, error) {
+	if p == nil || p.mgr == nil || len(p.refs) == 0 || p.refs[0].ToTxNum < minBlock {
+		return 0, false, nil
+	}
+	return p.mgr.transactionBlockNumberByHashSinceWithRefs(p.manifest, p.refs, hash, minBlock)
+}
+
+func (p *pinnedChainIndexSinceView) Close() error {
+	if p != nil && p.release != nil {
+		p.release()
+	}
+	return nil
+}
+
+// PinChainIndexSinceReader captures the current manifest once for a batch of
+// bounded transaction-index lookups (such as block signature prewarm). When no
+// chain-index segments exist in the manifest, the read lease is released
+// immediately and lookups short-circuit in O(1) without statting manifest.json.
+// When chain-index segments are present, the read lease stays held until Close
+// so files cannot be physically retired mid-batch. If retirement is in progress,
+// (nil, nil) is returned so the caller falls back to live per-lookup reads.
+func (m *Manager) PinChainIndexSinceReader() (rawdb.ChainIndexSinceView, error) {
+	if m == nil {
+		return nil, nil
+	}
+	if !historyReadLeaseGate.TryRLock() {
+		return nil, nil
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			historyReadLeaseGate.RUnlock()
+		}
+	}()
+	manifest, err := m.currentManifest()
+	if err != nil {
+		return nil, err
+	}
+	refs := chainIndexRefs(manifest)
+	if len(refs) == 0 {
+		return emptyChainIndexSinceView{}, nil
+	}
+	transferred = true
+	return &pinnedChainIndexSinceView{
+		mgr:      m,
+		manifest: manifest,
+		refs:     refs,
+		release:  sync.OnceFunc(historyReadLeaseGate.RUnlock),
+	}, nil
+}
+
 // TransactionBlockNumberByHashSince searches only chain-index segments whose
 // inclusive upper block bound (ToTxNum) is at least minBlock. chainIndexRefs
 // returns segments sorted descending by ToTxNum, so older segments are skipped
@@ -449,7 +518,11 @@ func (m *Manager) TransactionBlockNumberByHashSince(hash common.Hash, minBlock u
 	if err != nil || manifest == nil {
 		return 0, false, err
 	}
-	for _, ref := range chainIndexRefs(manifest) {
+	return m.transactionBlockNumberByHashSinceWithRefs(manifest, chainIndexRefs(manifest), hash, minBlock)
+}
+
+func (m *Manager) transactionBlockNumberByHashSinceWithRefs(manifest *Manifest, refs []SegmentRef, hash common.Hash, minBlock uint64) (uint64, bool, error) {
+	for _, ref := range refs {
 		if ref.ToTxNum < minBlock {
 			break
 		}

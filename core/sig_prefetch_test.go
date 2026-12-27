@@ -1968,3 +1968,132 @@ func TestPrewarm_TxPoolSignerCacheSourceReuse(t *testing.T) {
 		}
 	})
 }
+
+type spyPinnedChainIndex struct {
+	dupHash     tcommon.Hash
+	dupBlock    uint64
+	pinCalls    atomic.Int64
+	closeCalls  atomic.Int64
+	pinnedReads atomic.Int64
+	directReads atomic.Int64
+}
+
+func (s *spyPinnedChainIndex) BlockNumberByHash(tcommon.Hash) (uint64, bool, error) {
+	return 0, false, nil
+}
+func (s *spyPinnedChainIndex) TransactionBlockNumberByHash(h tcommon.Hash) (uint64, bool, error) {
+	s.directReads.Add(1)
+	if h == s.dupHash {
+		return s.dupBlock, true, nil
+	}
+	return 0, false, nil
+}
+func (s *spyPinnedChainIndex) TransactionBlockNumberByHashSince(h tcommon.Hash, minBlock uint64) (uint64, bool, error) {
+	s.directReads.Add(1)
+	if h == s.dupHash && s.dupBlock >= minBlock {
+		return s.dupBlock, true, nil
+	}
+	return 0, false, nil
+}
+func (s *spyPinnedChainIndex) PinChainIndexSinceReader() (rawdb.ChainIndexSinceView, error) {
+	s.pinCalls.Add(1)
+	return &spyPinnedChainIndexView{parent: s}, nil
+}
+
+type spyPinnedChainIndexView struct {
+	parent *spyPinnedChainIndex
+	closed atomic.Bool
+}
+
+func (v *spyPinnedChainIndexView) TransactionBlockNumberByHashSince(h tcommon.Hash, minBlock uint64) (uint64, bool, error) {
+	v.parent.pinnedReads.Add(1)
+	if h == v.parent.dupHash && v.parent.dupBlock >= minBlock {
+		return v.parent.dupBlock, true, nil
+	}
+	return 0, false, nil
+}
+
+func (v *spyPinnedChainIndexView) Close() error {
+	if v.closed.CompareAndSwap(false, true) {
+		v.parent.closeCalls.Add(1)
+	}
+	return nil
+}
+
+func TestSignaturePrewarmPinsChainIndexOncePerBatch(t *testing.T) {
+	txs := make([]*types.Transaction, 32)
+	txPBs := make([]*corepb.Transaction, len(txs))
+	for i := range txs {
+		pb := &corepb.Transaction{
+			RawData: &corepb.TransactionRaw{
+				RefBlockBytes: []byte{0x01, byte(i)},
+				Timestamp:     int64(1000 + i),
+			},
+		}
+		txs[i] = types.NewTransactionFromPB(pb)
+		txPBs[i] = pb
+	}
+	dupHash := txs[7].Hash()
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 2000},
+		},
+		Transactions: txPBs,
+	})
+
+	// 1. Snapshot-capable Pebble backend pins chain-index view once per batch
+	//    after opening txSnap and closes it when workers finish.
+	pdb, err := pebbledb.New(t.TempDir(), 16, 64, "sig-prewarm-pin", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("pebbledb.New: %v", err)
+	}
+	defer pdb.Close()
+	chaindb := rawdb.NewChainDB(pdb, rawdb.NoopAncient{})
+	spy := &spyPinnedChainIndex{dupHash: dupHash, dupBlock: 5}
+	chaindb.SetChainIndexReader(spy)
+
+	var pending pendingTxIndex
+	var closed atomic.Bool
+	run := startBlockSignaturePrewarmFull([]*types.Block{blk}, nil, false, nil, chaindb, &pending, &closed)
+	run.Wait()
+
+	if got := spy.pinCalls.Load(); got != 1 {
+		t.Fatalf("PinChainIndexSinceReader calls = %d, want 1", got)
+	}
+	if got := spy.closeCalls.Load(); got != 1 {
+		t.Fatalf("pinned view Close calls = %d, want 1", got)
+	}
+	if got := spy.directReads.Load(); got != 0 {
+		t.Fatalf("unpinned direct chain-index reads = %d, want 0", got)
+	}
+	if got := spy.pinnedReads.Load(); got != int64(len(txs)) {
+		t.Fatalf("pinned chain-index reads = %d, want %d", got, len(txs))
+	}
+
+	cursor := 0
+	slots, _ := run.txDupForBlock(blk, &cursor)
+	if len(slots) != len(txs) {
+		t.Fatalf("slots = %d, want %d", len(slots), len(txs))
+	}
+	if slots[7].state.Load() != txDupPrecheckHit || slots[7].foundBlock != 5 || slots[7].hash != dupHash {
+		t.Fatalf("dup slot[7] = (state=%d block=%d hash=%x), want hit@5", slots[7].state.Load(), slots[7].foundBlock, slots[7].hash)
+	}
+	if slots[0].state.Load() != txDupPrecheckMiss || slots[0].hash != txs[0].Hash() {
+		t.Fatalf("fresh slot[0] = (state=%d hash=%x), want miss", slots[0].state.Load(), slots[0].hash)
+	}
+
+	// 2. Non-snapshot backend (txSnap == nil) must NOT pin chainIndexView so
+	//    live hot reads never pair with an older pinned cold manifest.
+	memDB := rawdb.NewChainDB(ethrawdb.NewMemoryDatabase(), rawdb.NoopAncient{})
+	memSpy := &spyPinnedChainIndex{dupHash: dupHash, dupBlock: 5}
+	memDB.SetChainIndexReader(memSpy)
+	runMem := startBlockSignaturePrewarmFull([]*types.Block{blk}, nil, false, nil, memDB, &pending, &closed)
+	runMem.Wait()
+
+	if got := memSpy.pinCalls.Load(); got != 0 {
+		t.Fatalf("non-snapshot PinChainIndexSinceReader calls = %d, want 0", got)
+	}
+	if got := memSpy.directReads.Load(); got != int64(len(txs)) {
+		t.Fatalf("non-snapshot direct chain-index reads = %d, want %d", got, len(txs))
+	}
+}

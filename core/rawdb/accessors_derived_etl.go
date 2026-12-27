@@ -123,9 +123,11 @@ func (c *DerivedIndexCollector) PutTransactionIndex(txHash []byte, blockNum uint
 	if err := validateTransactionHashKey(txHash, "collect transaction index"); err != nil {
 		return err
 	}
-	var num [8]byte
-	binary.BigEndian.PutUint64(num[:], blockNum)
-	return c.collector.Put(txKey(txHash), num[:])
+	return c.collector.PutEncoded(len(txPrefix)+len(txHash), 8, func(key, value []byte) {
+		n := copy(key, txPrefix)
+		copy(key[n:], txHash)
+		binary.BigEndian.PutUint64(value, blockNum)
+	})
 }
 
 func (c *DerivedIndexCollector) PutAccountTrace(owner []byte, blockNum int64, balance int64) error {

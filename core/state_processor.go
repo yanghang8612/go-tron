@@ -69,6 +69,7 @@ func ApplyTransactionWithResourceSlotAndEnergyFork(statedb *state.StateDB, dynPr
 type applyTransactionScratch struct {
 	context                actuator.Context
 	result                 actuator.Result
+	stickyDB               stickyErrBufferedKV
 	precompileHook         func(vm.PrecompileCallEvent)
 	callTraceHook          func(vm.CallTraceEvent)
 	marketMakerHook        func(tcommon.Address)
@@ -256,6 +257,9 @@ func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties,
 func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer, scratch *applyTransactionScratch, internalTxArena *vm.InternalTransactionArena, executionLogArena *vm.ExecutionLogArena) (result *actuator.Result, err error) {
 	var revertOnOverflow func()
 	defer func() {
+		if scratch != nil {
+			scratch.stickyDB = stickyErrBufferedKV{}
+		}
 		if recovered := recover(); recovered != nil {
 			if overflow, ok := tcommon.ArithmeticOverflowFromPanic(recovered); ok {
 				if revertOnOverflow != nil {
@@ -271,7 +275,12 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	rawDB := db
 	var stickyDB *stickyErrBufferedKV
 	if db != nil {
-		stickyDB = &stickyErrBufferedKV{BufferedKVStore: db}
+		if scratch != nil {
+			scratch.stickyDB = stickyErrBufferedKV{BufferedKVStore: db}
+			stickyDB = &scratch.stickyDB
+		} else {
+			stickyDB = &stickyErrBufferedKV{BufferedKVStore: db}
+		}
 		db = stickyDB
 	}
 	stateFailure := func(stage string) error {
@@ -1182,8 +1191,36 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
 	}
 	var txCallTrace calltrace.TxCollector
+	type precompileHookCursor struct {
+		idx int
+		tx  *types.Transaction
+	}
+	var precompileCursor *precompileHookCursor
+	if options.precompileHook != nil {
+		precompileCursor = &precompileHookCursor{}
+	}
 	if options.callTraceCollector != nil {
 		options.callTraceCollector.Reset(block.Number(), len(transactions))
+		txScratch.callTraceHook = txCallTrace.HandleVMCallTrace
+		txScratch.marketMakerHook = txCallTrace.RecordMarketMaker
+		if precompileCursor != nil {
+			txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
+				txCallTrace.HandlePrecompile(ev)
+				options.precompileHook(precompileCursor.idx, precompileCursor.tx, ev)
+			}
+		} else {
+			txScratch.precompileHook = txCallTrace.HandlePrecompile
+		}
+	} else {
+		txScratch.callTraceHook = nil
+		txScratch.marketMakerHook = nil
+		if precompileCursor != nil {
+			txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
+				options.precompileHook(precompileCursor.idx, precompileCursor.tx, ev)
+			}
+		} else {
+			txScratch.precompileHook = nil
+		}
 	}
 
 	for i := startIdx; i < len(transactions); i++ {
@@ -1273,30 +1310,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 		if options.callTraceCollector != nil {
 			txCallTrace.Reset()
-			txScratch.callTraceHook = txCallTrace.HandleVMCallTrace
-			txScratch.marketMakerHook = txCallTrace.RecordMarketMaker
-			if options.precompileHook != nil {
-				txIdx := i
-				txRef := tx
-				txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
-					txCallTrace.HandlePrecompile(ev)
-					options.precompileHook(txIdx, txRef, ev)
-				}
-			} else {
-				txScratch.precompileHook = txCallTrace.HandlePrecompile
-			}
-		} else {
-			txScratch.callTraceHook = nil
-			txScratch.marketMakerHook = nil
-			if options.precompileHook != nil {
-				txIdx := i
-				txRef := tx
-				txScratch.precompileHook = func(ev vm.PrecompileCallEvent) {
-					options.precompileHook(txIdx, txRef, ev)
-				}
-			} else {
-				txScratch.precompileHook = nil
-			}
+		}
+		if precompileCursor != nil {
+			precompileCursor.idx = i
+			precompileCursor.tx = tx
 		}
 		if txTracer != nil && options.ctx != nil {
 			if deadline, ok := options.ctx.Deadline(); ok {

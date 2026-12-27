@@ -41,7 +41,7 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 		}
 	}
 
-	currentVotes := voteEntriesFromVotes(statedb.GetVotes(addr))
+	currentVotes := voteEntriesFromVotes(statedb.GetVotesReadOnly(addr))
 	if statedb.Error() != nil {
 		return
 	}
@@ -133,7 +133,7 @@ func queryReward(db BufferedKVStore, statedb *state.StateDB, dp *state.DynamicPr
 	}
 	endCycle = currentCycle
 
-	currentVotes := voteEntriesFromVotes(statedb.GetVotes(addr))
+	currentVotes := voteEntriesFromVotes(statedb.GetVotesReadOnly(addr))
 	if statedb.Error() != nil {
 		return 0
 	}

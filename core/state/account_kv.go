@@ -2074,6 +2074,13 @@ func kvCompositeHashKeyString(domain kvdomains.KVDomain, key tcommon.Hash) strin
 	return ownedBytesString(out)
 }
 
+func (s *StateDB) kvCompositeHashKeyString(domain kvdomains.KVDomain, key tcommon.Hash) string {
+	out := s.kvEntryArena.alloc(2 + len(key))
+	binary.BigEndian.PutUint16(out, uint16(domain))
+	copy(out[2:], key[:])
+	return ownedBytesString(out)
+}
+
 // appendKVCompositeHashKeyString appends the fixed-width composite key to a
 // commit-owned arena and returns an immutable view of the appended bytes. The
 // destination map keeps that backing allocation reachable after this helper
@@ -2805,23 +2812,32 @@ func (s *StateDB) setAccountKVWithPrev(owner tcommon.Address, domain kvdomains.K
 	return s.setAccountKVResolved(obj, domain, key, value, nil, journal, prevValue, prevExists, prevLoaded, prevDirty, dirty)
 }
 
-func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool) (err error) {
+func (s *StateDB) recordAccountKVWriteErr(obj *stateObject, domain kvdomains.KVDomain, key []byte, err error) error {
+	if err != nil && s.Error() == nil {
+		return s.recordStateError(fmt.Sprintf("write rooted account kv %s domain=%d key=%x", obj.address.Hex(), domain, key), err)
+	}
+	return err
+}
+
+func (s *StateDB) recordAccountKVDeleteErr(owner tcommon.Address, domain kvdomains.KVDomain, key []byte, err error) error {
+	if err != nil && s.Error() == nil {
+		return s.recordStateError(fmt.Sprintf("delete rooted account kv %s domain=%d key=%x", owner.Hex(), domain, key), err)
+	}
+	return err
+}
+
+func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool) error {
 	if obj == nil {
 		if err := s.Error(); err != nil {
 			return err
 		}
 		return errors.New("account kv: nil state object")
 	}
-	defer func() {
-		if err != nil && s.Error() == nil {
-			err = s.recordStateError(fmt.Sprintf("write rooted account kv %s domain=%d key=%x", obj.address.Hex(), domain, key), err)
-		}
-	}()
 	if err := s.Error(); err != nil {
 		return err
 	}
 	if !kvdomains.IsRegistered(domain) {
-		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
+		return s.recordAccountKVWriteErr(obj, domain, key, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
 	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	if !dirty {
@@ -2835,14 +2851,150 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 		} else {
 			current, exists, err := s.readAccountKVLatestBorrowed(obj.address, obj.accountKVGeneration, domain, key, false)
 			if err != nil {
-				return err
+				return s.recordAccountKVWriteErr(obj, domain, key, err)
 			}
 			prevValue = current
 			prevExists = exists
 			prevLoaded = true
 		}
 	}
-	return s.setAccountKVResolved(obj, domain, key, value, nil, journal, prevValue, prevExists, prevLoaded, prevDirty, dirty)
+	if err := s.setAccountKVResolved(obj, domain, key, value, nil, journal, prevValue, prevExists, prevLoaded, prevDirty, dirty); err != nil {
+		return s.recordAccountKVWriteErr(obj, domain, key, err)
+	}
+	return nil
+}
+
+// writeLegacyContractStorageRowKV is the specialized ContractStorage (32-byte
+// physical row, journal=true) fast path used by LegacyTVMStorageCommitter and
+// WriteLegacyTVMStorageRow. It preserves exact setAccountKVForObjectWithPrev /
+// deleteAccountKVForObjectWithPrev semantics while bypassing generic domain
+// dispatch, defer setup, and non-storage cache invalidations.
+func (s *StateDB) writeLegacyContractStorageRowKV(obj *stateObject, key, value tcommon.Hash, deleted bool, prevValue []byte, prevExists, prevLoaded bool) error {
+	if obj == nil {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return errors.New("account kv: nil state object")
+	}
+	if err := s.Error(); err != nil {
+		return err
+	}
+	var lookup [2 + tcommon.HashLength]byte
+	binary.BigEndian.PutUint16(lookup[:2], uint16(kvdomains.ContractStorage))
+	copy(lookup[2:], key[:])
+	var (
+		prevDirty kvEntry
+		dirty     bool
+	)
+	if len(obj.kvDirty) > 0 {
+		prevDirty, dirty = obj.kvDirty[string(lookup[:])]
+	}
+	if deleted {
+		noopDelete := false
+		if dirty {
+			if prevDirty.deleted {
+				noopDelete = true
+			}
+		} else if prevLoaded {
+			if !prevExists {
+				noopDelete = true
+			}
+		} else if obj.overrideClearedStorage {
+			noopDelete = true
+		} else if hasFreshAccountKVGeneration(obj) {
+			recordFreshAccountKVPreimageReadAvoided()
+			noopDelete = true
+		} else {
+			s.storageRowKeyScratch = key
+			current, exists, err := s.readAccountKVLatestBorrowed(obj.address, obj.accountKVGeneration, kvdomains.ContractStorage, s.storageRowKeyScratch[:], false)
+			if err != nil {
+				return s.recordAccountKVDeleteErr(obj.address, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
+			}
+			if !exists {
+				noopDelete = true
+			} else {
+				prevValue = current
+				prevExists = true
+				prevLoaded = true
+			}
+		}
+		if len(obj.dirtyStorage) > 0 {
+			s.storageRowKeyScratch = key
+			if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:]); err != nil {
+				return s.recordAccountKVDeleteErr(obj.address, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
+			}
+		}
+		if noopDelete {
+			return nil
+		}
+		mk := s.kvCompositeHashKeyString(kvdomains.ContractStorage, key)
+		s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+		entry := kvEntry{deleted: true}
+		if dirty {
+			entry.inheritPrev(prevDirty)
+		} else if prevLoaded {
+			s.setKVEntryPrev(&entry, prevValue, prevExists)
+		}
+		s.storageOverlayEpoch++
+		if obj.address != tcommon.SystemAccountAddress && (len(s.cleanAccountCache) > 0 || len(s.cleanAccountCachePrev) > 0) {
+			if _, active := s.stateObjects[obj.address]; !active {
+				s.evictCleanAccount(obj.address)
+			}
+		}
+		obj.setKVDirty(mk, entry)
+		obj.markDirty()
+		return nil
+	}
+
+	if !dirty {
+		if prevLoaded {
+			// Caller supplied exact durable pre-image.
+		} else if obj.overrideClearedStorage {
+			prevLoaded = true
+		} else if hasFreshAccountKVGeneration(obj) {
+			recordFreshAccountKVPreimageReadAvoided()
+			prevLoaded = true
+		} else {
+			s.storageRowKeyScratch = key
+			current, exists, err := s.readAccountKVLatestBorrowed(obj.address, obj.accountKVGeneration, kvdomains.ContractStorage, s.storageRowKeyScratch[:], false)
+			if err != nil {
+				return s.recordAccountKVWriteErr(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
+			}
+			prevValue = current
+			prevExists = exists
+			prevLoaded = true
+		}
+	}
+	if len(obj.dirtyStorage) > 0 {
+		s.storageRowKeyScratch = key
+		if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:]); err != nil {
+			return s.recordAccountKVWriteErr(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
+		}
+	}
+	if dirty {
+		if !prevDirty.deleted && bytes.Equal(prevDirty.val, value[:]) {
+			return nil
+		}
+	} else if prevLoaded && prevExists && bytes.Equal(prevValue, value[:]) {
+		return nil
+	}
+	mk := s.kvCompositeHashKeyString(kvdomains.ContractStorage, key)
+	s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+	entry := s.newKVHashEntry(value, false)
+	if dirty {
+		entry.inheritPrev(prevDirty)
+	} else if prevLoaded {
+		s.setKVEntryPrev(&entry, prevValue, prevExists)
+	}
+	s.storageOverlayEpoch++
+	if obj.address != tcommon.SystemAccountAddress && (len(s.cleanAccountCache) > 0 || len(s.cleanAccountCachePrev) > 0) {
+		if _, active := s.stateObjects[obj.address]; !active {
+			s.evictCleanAccount(obj.address)
+		}
+	}
+	obj.setKVDirty(mk, entry)
+	obj.markDirty()
+	return nil
 }
 
 // setAccountKVResolved receives the allocation-free dirty lookup performed by
@@ -2967,7 +3119,7 @@ func (s *StateDB) stageStorageCommitWithPrevArenaUndo(obj *stateObject, rowKey, 
 
 	var mk string
 	if arena == nil {
-		mk = kvCompositeHashKeyString(kvdomains.ContractStorage, rowKey)
+		mk = s.kvCompositeHashKeyString(kvdomains.ContractStorage, rowKey)
 	} else {
 		mk = appendKVCompositeHashKeyString(arena, kvdomains.ContractStorage, rowKey)
 	}
@@ -3064,13 +3216,8 @@ func (s *StateDB) deleteAccountKVForObjectWithPrev(obj *stateObject, domain kvdo
 	return s.deleteAccountKVForObjectWithPrevOpts(obj, domain, key, prevValue, prevExists, prevLoaded, true)
 }
 
-func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain kvdomains.KVDomain, key, prevValue []byte, prevExists, prevLoaded, reconcileLogical bool) (err error) {
+func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain kvdomains.KVDomain, key, prevValue []byte, prevExists, prevLoaded, reconcileLogical bool) error {
 	owner := obj.address
-	defer func() {
-		if err != nil && s.Error() == nil {
-			err = s.recordStateError(fmt.Sprintf("delete rooted account kv %s domain=%d key=%x", owner.Hex(), domain, key), err)
-		}
-	}()
 	if err := s.Error(); err != nil {
 		return err
 	}
@@ -3099,7 +3246,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 		} else {
 			current, exists, err := s.readAccountKVLatestBorrowed(owner, obj.accountKVGeneration, domain, key, false)
 			if err != nil {
-				return err
+				return s.recordAccountKVDeleteErr(owner, domain, key, err)
 			}
 			if !exists {
 				noopDelete = true
@@ -3112,7 +3259,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 	}
 	if reconcileLogical && domain == kvdomains.ContractStorage && len(obj.dirtyStorage) > 0 {
 		if err := s.reconcileConflictingDirtyStorageForPhysicalKey(obj, domain, key); err != nil {
-			return err
+			return s.recordAccountKVDeleteErr(owner, domain, key, err)
 		}
 	}
 	if noopDelete && !(!dirty && obj.contractMetaDirty && domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && (len(obj.contractMetaEncoded) > 0 || obj.contractMeta != nil)) {
@@ -3143,7 +3290,7 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && len(obj.dirtyStorage) > 0 {
 		if err := s.reconcileDirtyStorageOnLayoutChange(obj); err != nil {
 			s.needStorageOptReconcile = true
-			return err
+			return s.recordAccountKVDeleteErr(owner, domain, key, err)
 		}
 	}
 	return nil
@@ -3366,8 +3513,9 @@ func (s *StateDB) commitAccountKVLatest(obj *stateObject, plan *accountKVCommitP
 	wrote := false
 	owned, canTransfer := latest.(statedomains.OwnedWriter)
 	encoded, canTransferEncoded := latest.(statedomains.EncodedOwnedWriter)
-	for _, item := range plan.items {
-		entry := item.entry
+	for i := range plan.items {
+		item := &plan.items[i]
+		entry := &item.entry
 		wrote = true
 		if entry.deleted {
 			if canTransfer {

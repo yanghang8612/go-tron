@@ -128,6 +128,8 @@ type StateDB struct {
 	assetBytesKeyScratch     [33]byte
 	assetBandwidthKeyScratch [33]byte
 	accountUint32KeyScratch  [4]byte
+	votesKeyScratch          [40]byte
+	votesCountScratch        [8]byte
 	// Witness capsule keys are address-dependent but the witness set is tiny and
 	// stable across a replay range. Cache one immutable fixed key per observed
 	// witness so repeated lookups do not allocate a 23-byte temporary that
@@ -6706,8 +6708,10 @@ func (s *StateDB) InvalidateOldTronPower(addr tcommon.Address) {
 	obj.markDirty()
 }
 
-// GetVotes returns the votes for an account.
-func (s *StateDB) GetVotes(addr tcommon.Address) []*corepb.Vote {
+// GetVotesReadOnly returns a read-only view of the account's votes without
+// cloning each Vote entry. Callers must not mutate the returned slice or its
+// elements and must consume it before mutating votes on addr.
+func (s *StateDB) GetVotesReadOnly(addr tcommon.Address) []*corepb.Vote {
 	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
 		return nil
@@ -6716,6 +6720,15 @@ func (s *StateDB) GetVotes(addr tcommon.Address) []*corepb.Vote {
 		return nil
 	}
 	votes := obj.account.Votes()
+	if len(votes) == 0 {
+		return nil
+	}
+	return votes
+}
+
+// GetVotes returns the votes for an account.
+func (s *StateDB) GetVotes(addr tcommon.Address) []*corepb.Vote {
+	votes := s.GetVotesReadOnly(addr)
 	if len(votes) == 0 {
 		return nil
 	}
@@ -10560,7 +10573,7 @@ func (s *StateDB) prepareAccountCommitPlanWithArena(addr tcommon.Address, obj *s
 	// any now-stale typed observation when this commit succeeds.
 	if len(obj.storage) > 0 {
 		for composite := range obj.kvDirty {
-			domain, key, ok := splitKVCompositeKeyView([]byte(composite))
+			domain, key, ok := splitKVCompositeKeyView(ownedStringBytes(composite))
 			if ok && domain == kvdomains.ContractStorage && (len(key) == tcommon.HashLength || len(key) == OptimizedStorageRowKeyLength) {
 				plan.physicalStorageDirty = true
 				break

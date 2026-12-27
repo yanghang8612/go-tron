@@ -3931,14 +3931,15 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 		if err := rawdb.DeleteBlockSignData(batch, int64(blockNum)); err != nil {
 			return fmt.Errorf("delete PBFT sign data for block %d: %w", blockNum, err)
 		}
+		var txKeyBuf [64]byte
 		for _, tx := range block.Transactions() {
 			txHash := tx.Hash()
 			// ti- is no longer written for new blocks, but deleting it keeps a
 			// reorg correct for databases created by prior releases.
-			if err := rawdb.DeleteTransactionInfo(batch, txHash[:]); err != nil {
+			if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
 				return fmt.Errorf("delete transaction info %x: %w", txHash, err)
 			}
-			if err := rawdb.DeleteTransactionIndex(batch, txHash[:]); err != nil {
+			if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
 				return fmt.Errorf("delete transaction index %x: %w", txHash, err)
 			}
 		}
@@ -4546,6 +4547,7 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 			if err := rawdb.DeleteBlockNumberHash(batch, num); err != nil {
 				return fmt.Errorf("delete orphaned block number hash %d: %w", num, err)
 			}
+			var txKeyBuf [64]byte
 			for _, tx := range block.Transactions() {
 				txHash := tx.Hash()
 				txNum, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, txHash[:])
@@ -4553,10 +4555,10 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 					return fmt.Errorf("read orphaned tx index %x: %w", txHash, err)
 				}
 				if found && txNum > headNum {
-					if err := rawdb.DeleteTransactionIndex(batch, txHash[:]); err != nil {
+					if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
 						return fmt.Errorf("delete orphaned tx index %x: %w", txHash, err)
 					}
-					if err := rawdb.DeleteTransactionInfo(batch, txHash[:]); err != nil {
+					if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
 						return fmt.Errorf("delete orphaned tx info %x: %w", txHash, err)
 					}
 					deletedTxIndexes++

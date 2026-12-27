@@ -1242,12 +1242,13 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 			return fmt.Errorf("delete tx infos by block %d: %w", b.Number(), err)
 		}
 		// Per-tx tx-info (ti-) and tx-index (tx-) for each transaction
+		var txKeyBuf [64]byte
 		for _, tx := range b.Transactions() {
 			h := tx.Hash()
-			if err := rawdb.DeleteTransactionInfo(batch, h[:]); err != nil {
+			if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], h[:]); err != nil {
 				return fmt.Errorf("delete tx info %x: %w", h, err)
 			}
-			if err := rawdb.DeleteTransactionIndex(batch, h[:]); err != nil {
+			if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], h[:]); err != nil {
 				return fmt.Errorf("delete tx index %x: %w", h, err)
 			}
 		}

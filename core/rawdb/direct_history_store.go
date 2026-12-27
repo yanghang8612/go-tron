@@ -64,6 +64,38 @@ func (d *DirectHistoryStore) GetWithPresence(key []byte) ([]byte, bool, error) {
 	defer d.mu.Unlock()
 	return readPresentValue(d.store(key), key, "direct history store")
 }
+func (d *DirectHistoryStore) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	if history, exclusive := directHistoryPrefixPartition(prefix); exclusive {
+		target := d.hot
+		if history {
+			target = d.history
+		}
+		if fast, ok := target.(pointread.PrefixedHash8Reader); ok {
+			return fast.GetPrefixedHash8(prefix, hash)
+		}
+	}
+	var keyBuf [64]byte
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(keyBuf) {
+		n := copy(keyBuf[:], prefix)
+		copy(keyBuf[n:], hash[:])
+		key = keyBuf[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	data, ok, err := d.GetWithPresence(key)
+	if err != nil || !ok {
+		return val, 0, false, err
+	}
+	valLen = len(data)
+	if valLen == len(val) {
+		copy(val[:], data)
+	}
+	return val, valLen, true, nil
+}
 func (d *DirectHistoryStore) View(key []byte, fn func([]byte) error) error {
 	if !d.acquireHandleRef() {
 		return errDirectHistoryStoreClosed
@@ -968,12 +1000,14 @@ func (c *directHistoryCursor) View(key []byte, fn func([]byte) error) (bool, err
 }
 
 func (c *directHistoryCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
-	target := c.hot
-	if IsDirectHistoryKey(prefix) {
-		target = c.history
-	}
-	if fast, ok := target.(pointread.PrefixedHashCursor); ok {
-		return fast.GetPrefixedHash8(prefix, hash)
+	if history, exclusive := directHistoryPrefixPartition(prefix); exclusive {
+		target := c.hot
+		if history {
+			target = c.history
+		}
+		if fast, ok := target.(pointread.PrefixedHashCursor); ok {
+			return fast.GetPrefixedHash8(prefix, hash)
+		}
 	}
 	var keyBuf [64]byte
 	var key []byte
@@ -986,6 +1020,10 @@ func (c *directHistoryCursor) GetPrefixedHash8(prefix []byte, hash [32]byte) (va
 		key = make([]byte, need)
 		n := copy(key, prefix)
 		copy(key[n:], hash[:])
+	}
+	target := c.hot
+	if IsDirectHistoryKey(key) {
+		target = c.history
 	}
 	found, err = target.View(key, func(data []byte) error {
 		valLen = len(data)

@@ -92,6 +92,52 @@ func (db *ChainDB) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return readPresentValue(db.KeyValueStore, key, "chain db")
 }
 
+// GetPrefixedHash8 forwards fixed-width (prefix || hash) point reads to an
+// allocation-free hot store when supported.
+func (db *ChainDB) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	if db == nil || db.KeyValueStore == nil {
+		return val, 0, false, fmt.Errorf("rawdb: nil database during get prefixed hash")
+	}
+	if fast, ok := db.KeyValueStore.(pointread.PrefixedHash8Reader); ok {
+		return fast.GetPrefixedHash8(prefix, hash)
+	}
+	var keyBuf [64]byte
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(keyBuf) {
+		n := copy(keyBuf[:], prefix)
+		copy(keyBuf[n:], hash[:])
+		key = keyBuf[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	data, ok, err := db.GetWithPresence(key)
+	if err != nil || !ok {
+		return val, 0, false, err
+	}
+	valLen = len(data)
+	if valLen == len(val) {
+		copy(val[:], data)
+	}
+	return val, valLen, true, nil
+}
+
+// PinChainIndexSinceReader captures a short-lived batch read view of the
+// attached cold chain-index sidecar (when supported) so batch dup prechecks
+// check manifest visibility once per batch instead of once per transaction.
+func (db *ChainDB) PinChainIndexSinceReader() (ChainIndexSinceView, error) {
+	if db == nil || db.chainIndex == nil {
+		return nil, nil
+	}
+	pinner, ok := db.chainIndex.(ChainIndexSincePinner)
+	if !ok {
+		return nil, nil
+	}
+	return pinner.PinChainIndexSinceReader()
+}
+
 // OpenPointReadSnapshotWithCapacity opens a short-lived MVCC point-read
 // snapshot on the underlying hot store when supported. Intentionally named so
 // ChainDB does not structurally satisfy pointread.Snapshotter when backed by

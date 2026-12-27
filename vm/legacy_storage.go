@@ -379,7 +379,13 @@ func (s *legacyStorageState) rollbackTo(journalMark, touchedMark int) {
 	s.touchedStack = s.touchedStack[:touchedMark]
 }
 
-func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error, completed ...*bool) func() {
+type legacyStorageFrameMark struct {
+	depth       int
+	journalMark int
+	touchedMark int
+}
+
+func (tvm *TVM) pushLegacyStorageFrame() legacyStorageFrameMark {
 	s := tvm.legacyStorage
 	if s == nil {
 		s = tvm.legacyStoragePool
@@ -390,72 +396,83 @@ func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error, completed .
 		tvm.legacyStorage = s
 	}
 	s.depth++
-	frameDepth := s.depth
-	journalMark := len(s.journal)
-	touchedMark := len(s.touchedStack)
+	return legacyStorageFrameMark{
+		depth:       s.depth,
+		journalMark: len(s.journal),
+		touchedMark: len(s.touchedStack),
+	}
+}
 
-	return func() {
-		frameOK := (len(completed) == 0 || (completed[0] != nil && *completed[0])) && *outErr == nil
-		if frameDepth > 1 {
-			if !frameOK {
-				s.rollbackTo(journalMark, touchedMark)
+func (tvm *TVM) finishLegacyStorageFrame(mark legacyStorageFrameMark, snapshot int, outErr *error, completed bool) {
+	s := tvm.legacyStorage
+	frameOK := completed && *outErr == nil
+	if mark.depth > 1 {
+		if !frameOK {
+			s.rollbackTo(mark.journalMark, mark.touchedMark)
+		} else {
+			// Promote caches touched or created in this frame to parent depth.
+			// Keep entries on touchedStack so an eventual revert or success of
+			// the parent frame also adjusts their depth cleanly.
+			for i := mark.touchedMark; i < len(s.touchedStack); i++ {
+				c := s.touchedStack[i]
+				if c.touchedDepth == mark.depth {
+					c.touchedDepth = mark.depth - 1
+				}
+			}
+			if mark.depth == 2 {
+				// Returning to the root frame: root revert discards all
+				// caches via resetAll(), so committed child undo entries
+				// are no longer needed and can be reclaimed immediately.
+				clear(s.journal[mark.journalMark:])
+				s.journal = s.journal[:mark.journalMark]
+				clear(s.touchedStack[mark.touchedMark:])
+				s.touchedStack = s.touchedStack[:mark.touchedMark]
+			}
+		}
+		s.depth = mark.depth - 1
+		return
+	}
+
+	// Root frame exit: publish dirty rows on success, then recycle state.
+	if frameOK && len(s.active) > 0 {
+		for _, cache := range s.active {
+			if len(cache.dirtySlots) == 0 {
+				continue
+			}
+			var err error
+			if !cache.hasDirtyPhysicalCollision() {
+				committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, true)
+				for _, slot := range cache.dirtySlots {
+					row := cache.rows[slot]
+					if !row.dirty {
+						continue
+					}
+					if err = committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
+						break
+					}
+				}
 			} else {
-				// Promote caches touched or created in this frame to parent depth.
-				// Keep entries on touchedStack so an eventual revert or success of
-				// the parent frame also adjusts their depth cleanly.
-				for i := touchedMark; i < len(s.touchedStack); i++ {
-					c := s.touchedStack[i]
-					if c.touchedDepth == frameDepth {
-						c.touchedDepth = frameDepth - 1
-					}
-				}
-				if frameDepth == 2 {
-					// Returning to the root frame: root revert discards all
-					// caches via resetAll(), so committed child undo entries
-					// are no longer needed and can be reclaimed immediately.
-					clear(s.journal[journalMark:])
-					s.journal = s.journal[:journalMark]
-					clear(s.touchedStack[touchedMark:])
-					s.touchedStack = s.touchedStack[:touchedMark]
-				}
+				committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, false)
+				err = cache.commitWithSlot(func(slot tcommon.Hash, row legacyStorageRow) error {
+					return committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
+				})
 			}
-			s.depth = frameDepth - 1
-			return
+			if err != nil {
+				tvm.StateDB.RevertToSnapshot(snapshot)
+				*outErr = err
+				break
+			}
 		}
+	}
+	s.resetAll()
+	tvm.legacyStorage = nil
+}
 
-		// Root frame exit: publish dirty rows on success, then recycle state.
-		if frameOK && len(s.active) > 0 {
-			for _, cache := range s.active {
-				if len(cache.dirtySlots) == 0 {
-					continue
-				}
-				var err error
-				if !cache.hasDirtyPhysicalCollision() {
-					committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, true)
-					for _, slot := range cache.dirtySlots {
-						row := cache.rows[slot]
-						if !row.dirty {
-							continue
-						}
-						if err = committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
-							break
-						}
-					}
-				} else {
-					committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, false)
-					err = cache.commitWithSlot(func(slot tcommon.Hash, row legacyStorageRow) error {
-						return committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
-					})
-				}
-				if err != nil {
-					tvm.StateDB.RevertToSnapshot(snapshot)
-					*outErr = err
-					break
-				}
-			}
-		}
-		s.resetAll()
-		tvm.legacyStorage = nil
+func (tvm *TVM) enterLegacyStorageFrame(snapshot int, outErr *error, completed ...*bool) func() {
+	mark := tvm.pushLegacyStorageFrame()
+	return func() {
+		done := len(completed) == 0 || (completed[0] != nil && *completed[0])
+		tvm.finishLegacyStorageFrame(mark, snapshot, outErr, done)
 	}
 }
 

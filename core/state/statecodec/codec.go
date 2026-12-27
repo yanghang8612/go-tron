@@ -14,6 +14,7 @@ import (
 	"sort"
 	"unicode/utf8"
 
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -37,6 +38,13 @@ func IsNative(data []byte) bool {
 
 // Marshal deterministically encodes msg without using protobuf wire encoding.
 func Marshal(msg proto.Message) ([]byte, error) {
+	if v, ok := msg.(*corepb.Votes); ok {
+		return MarshalVotes(v)
+	}
+	return marshalGeneric(msg)
+}
+
+func marshalGeneric(msg proto.Message) ([]byte, error) {
 	if msg == nil || !msg.ProtoReflect().IsValid() {
 		return nil, errors.New("statecodec: nil message")
 	}
@@ -52,6 +60,13 @@ func Marshal(msg proto.Message) ([]byte, error) {
 // this build only supports databases produced by a genesis sync with the
 // native codec enabled.
 func Unmarshal(data []byte, msg proto.Message) error {
+	if v, ok := msg.(*corepb.Votes); ok {
+		return UnmarshalVotesInto(data, v)
+	}
+	return unmarshalGeneric(data, msg)
+}
+
+func unmarshalGeneric(data []byte, msg proto.Message) error {
 	if msg == nil || !msg.ProtoReflect().IsValid() {
 		return errors.New("statecodec: nil message")
 	}

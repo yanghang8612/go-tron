@@ -93,12 +93,22 @@ type Cursor interface {
 	Close() error
 }
 
+// PrefixedHash8Reader is an optional zero-allocation point-lookup capability
+// for (prefix || hash) keys storing exact 8-byte values. Passing the fixed
+// 32-byte hash by value avoids escaping per-call key scratch buffers or value
+// slices across interface boundaries. When found is true, valLen reports the
+// actual stored value length and val holds the payload iff valLen == 8 (callers
+// must inspect valLen == 8 before decoding val).
+type PrefixedHash8Reader interface {
+	GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error)
+}
+
 // PrefixedHashCursor is an optional Cursor extension for zero-allocation point
 // lookups of (prefix || hash) returning up to 8 bytes by value without escaping
 // per-call key buffers or callbacks across the interface boundary.
 type PrefixedHashCursor interface {
 	Cursor
-	GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error)
+	PrefixedHash8Reader
 }
 
 // Snapshot is a stable point-in-time view of a durable key-value store.

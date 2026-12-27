@@ -1357,6 +1357,50 @@ func (d *Database) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return ret, true, nil
 }
 
+var prefixedHashKeyBufPool = sync.Pool{
+	New: func() any {
+		return new([64]byte)
+	},
+}
+
+// GetPrefixedHash8 retrieves a (prefix || hash) row into a fixed 8-byte value
+// without allocating a heap key buffer or copying the value into a new slice.
+func (d *Database) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return val, 0, false, pebble.ErrClosed
+	}
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= 64 {
+		pooled := prefixedHashKeyBufPool.Get().(*[64]byte)
+		defer prefixedHashKeyBufPool.Put(pooled)
+		n := copy(pooled[:], prefix)
+		copy(pooled[n:], hash[:])
+		key = pooled[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	dat, closer, getErr := d.db.Get(key)
+	if getErr == pebble.ErrNotFound {
+		return val, 0, false, nil
+	}
+	if getErr != nil {
+		return val, 0, false, getErr
+	}
+	valLen = len(dat)
+	if valLen == len(val) {
+		copy(val[:], dat)
+	}
+	if closeErr := closer.Close(); closeErr != nil {
+		return val, 0, false, closeErr
+	}
+	return val, valLen, true, nil
+}
+
 // View invokes fn with the Pebble-owned value for key while its closer remains
 // open. fn must consume or copy value synchronously and must not retain or
 // mutate it. Blockbuffer uses this optional capability to copy a durable-base

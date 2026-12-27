@@ -225,7 +225,7 @@ func (r fallbackAncientReader) HasTransactionIndexBlock(blockNum uint64) bool {
 }
 
 func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
-	var intervals [][2]uint64
+	var maxCov uint64
 	for _, reader := range r.readers {
 		indexed, ok := reader.(AncientTransactionIndexReader)
 		if !ok {
@@ -240,24 +240,16 @@ func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
 				tail = t
 			}
 		}
-		if cov > tail {
-			intervals = append(intervals, [2]uint64{tail, cov})
-		}
-	}
-	if len(intervals) == 0 {
-		return 0
-	}
-	var maxCov uint64
-	for _, iv := range intervals {
-		if iv[1] > maxCov {
-			maxCov = iv[1]
+		if cov > tail && cov > maxCov {
+			maxCov = cov
 		}
 	}
 	return maxCov
 }
 
 func (r fallbackAncientReader) TransactionIndexTail() uint64 {
-	var intervals [][2]uint64
+	var stack [4][2]uint64
+	intervals := stack[:0]
 	for _, reader := range r.readers {
 		indexed, ok := reader.(AncientTransactionIndexReader)
 		if !ok {

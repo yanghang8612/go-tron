@@ -14,11 +14,11 @@ import (
 )
 
 var (
-	blockPreprocessBlocksCounter         = metrics.NewRegisteredCounter("core/block_preprocess/blocks", nil)
-	blockPreprocessTransactionsCounter   = metrics.NewRegisteredCounter("core/block_preprocess/transactions", nil)
-	blockPreprocessContractErrorsCounter = metrics.NewRegisteredCounter("core/block_preprocess/contract_errors", nil)
-	blockPreprocessRunsCounter           = metrics.NewRegisteredCounter("core/block_preprocess/runs", nil)
-	blockPreprocessWallNanosCounter      = metrics.NewRegisteredCounter("core/block_preprocess/wall_nanos", nil)
+	blockPreprocessBlocksCounter               = metrics.NewRegisteredCounter("core/block_preprocess/blocks", nil)
+	blockPreprocessTransactionsCounter         = metrics.NewRegisteredCounter("core/block_preprocess/transactions", nil)
+	blockPreprocessContractErrorsCounter       = metrics.NewRegisteredCounter("core/block_preprocess/contract_errors", nil)
+	blockPreprocessRunsCounter                 = metrics.NewRegisteredCounter("core/block_preprocess/runs", nil)
+	blockPreprocessWallNanosCounter            = metrics.NewRegisteredCounter("core/block_preprocess/wall_nanos", nil)
 	blockPreprocessReusedRunsCounter           = metrics.NewRegisteredCounter("core/block_preprocess/reused_runs", nil)
 	blockPreprocessMismatchedRunsCounter       = metrics.NewRegisteredCounter("core/block_preprocess/mismatched_runs", nil)
 	blockPreprocessOversizedSigsSkippedCounter = metrics.NewRegisteredCounter("core/block_preprocess/oversized_sigs_skipped", nil)
@@ -372,12 +372,22 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 	// Pin one hot point-read snapshot AFTER capturing txDupGen so every worker
 	// can reuse a single Pebble GetCursor across all hot `tx-` lookups in this
 	// batch while guaranteeing visibility of every block pruned at <= txDupGen.
+	// Pin the cold chain-index manifest view AFTER txSnap so any tx pruned from
+	// hot Pebble before txSnap was opened is guaranteed visible in ancient or
+	// the pinned chain-index view (cold publish precedes hot prune).
 	var txSnap pointread.Snapshot
 	var txPrefix []byte
+	var chainIndexView rawdb.ChainIndexSinceView
 	if enableDupPrecheck && workers > 0 {
 		if snap, err := chaindb.OpenPointReadSnapshotWithCapacity(workers); err == nil {
 			txSnap = snap
 			txPrefix = rawdb.TransactionIndexPrefix()
+			// Only pin the cold chain-index view once the hot snapshot is
+			// pinned so T_hot <= T_cold strictly holds (zero visibility gap
+			// across cold-publish-before-hot-prune).
+			if view, err := chaindb.PinChainIndexSinceReader(); err == nil {
+				chainIndexView = view
+			}
 		}
 	}
 
@@ -406,13 +416,20 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 				if txCursor != nil {
 					_ = txCursor.Close()
 				}
-				if activeWorkers.Add(-1) == 0 && txSnap != nil {
-					_ = txSnap.Close()
+				if activeWorkers.Add(-1) == 0 {
+					if chainIndexView != nil {
+						_ = chainIndexView.Close()
+					}
+					if txSnap != nil {
+						_ = txSnap.Close()
+					}
 				}
 			}()
+			var workerChainIndexView rawdb.ChainIndexSinceReader
 			if txSnap != nil {
 				if cur, err := pointread.NewCursorWithPurpose(txSnap, txPrefix, pointread.CursorPurposeTxIndex); err == nil {
 					txCursor = cur
+					workerChainIndexView = chainIndexView
 				}
 			}
 			for {
@@ -420,7 +437,7 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 				if idx >= n {
 					return
 				}
-				runSigJob(jobs[idx], engine, signerSrc, chaindb, txCursor, closed)
+				runSigJob(jobs[idx], engine, signerSrc, chaindb, txCursor, workerChainIndexView, closed)
 				if run.remaining.Add(-1) == 0 {
 					elapsed := time.Since(run.started).Nanoseconds()
 					run.wallNanos.Store(elapsed)
@@ -520,7 +537,7 @@ func signaturePrewarmWorkerCount(jobCount int) int {
 // runSigJob executes one immutable preprocessing job. Errors are intentionally
 // discarded here: the serial path consumes the same memo and returns them at
 // the original ordered validation boundary.
-func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, closed *atomic.Bool) {
+func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, chainIndexView rawdb.ChainIndexSinceReader, closed *atomic.Bool) {
 	if sigPrewarmJobHook != nil {
 		sigPrewarmJobHook()
 	}
@@ -553,13 +570,16 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerS
 		}
 	}
 	if job.dupSlot != nil && chaindb != nil && (closed == nil || !closed.Load()) {
-		h := job.tx.Hash()
+		// Store hash into the already heap-allocated precheck slot before
+		// passing a slice into ReadTransactionIndexSinceStrict so the 32-byte
+		// hash never triggers a separate per-tx heap escape. Consumers only
+		// read dupSlot.hash after observing a published terminal state.
+		job.dupSlot.hash = job.tx.Hash()
 		var minBlock uint64
 		if job.blockNum > recentTxWindowBlocks {
 			minBlock = job.blockNum - recentTxWindowBlocks
 		}
-		num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursor(chaindb, txCursor, h[:], minBlock)
-		job.dupSlot.hash = h
+		num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursorAndChainIndex(chaindb, txCursor, chainIndexView, job.dupSlot.hash[:], minBlock)
 		if err != nil {
 			job.dupSlot.state.Store(txDupPrecheckError)
 		} else if !found {

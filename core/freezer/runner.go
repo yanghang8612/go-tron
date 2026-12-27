@@ -1744,6 +1744,7 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		batch.Reset()
 		return nil
 	}
+	var deleteKeyBuf [64]byte
 	deleteHash := func(hash []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1756,7 +1757,7 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		} else if hasHot && hotBlock >= end {
 			return nil
 		}
-		if err := rawdb.DeleteTransactionIndex(batch, hash); err != nil {
+		if err := rawdb.DeleteTransactionIndexInto(batch, deleteKeyBuf[:], hash); err != nil {
 			return err
 		}
 		if batch.ValueSize() >= txIndexDeleteBatchBytes {

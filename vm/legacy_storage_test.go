@@ -592,3 +592,66 @@ func BenchmarkLegacyStorageCacheReset(b *testing.B) {
 		}
 	})
 }
+
+func TestLegacyStoragePushFinishFrameZeroAllocs(t *testing.T) {
+	tvm := newTestEVM(t)
+	defer ReleaseTVM(tvm)
+	// Warm up pooled legacyStorageState once.
+	var warmErr error
+	mark := tvm.pushLegacyStorageFrame()
+	tvm.finishLegacyStorageFrame(mark, 0, &warmErr, true)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		var rootErr error
+		rootCompleted := false
+		rootMark := tvm.pushLegacyStorageFrame()
+		defer func() {
+			tvm.finishLegacyStorageFrame(rootMark, 0, &rootErr, rootCompleted)
+		}()
+		var childErr error
+		childCompleted := false
+		childMark := tvm.pushLegacyStorageFrame()
+		func() {
+			defer func() {
+				tvm.finishLegacyStorageFrame(childMark, 0, &childErr, childCompleted)
+			}()
+			childCompleted = true
+		}()
+		rootCompleted = true
+	})
+	if allocs != 0 {
+		t.Fatalf("pushLegacyStorageFrame + finishLegacyStorageFrame allocated %.1f times, want 0", allocs)
+	}
+}
+
+func BenchmarkLegacyStorageFramePushFinish(b *testing.B) {
+	tvm := newTestEVM(b)
+	defer ReleaseTVM(tvm)
+	var warmErr error
+	m := tvm.pushLegacyStorageFrame()
+	tvm.finishLegacyStorageFrame(m, 0, &warmErr, true)
+
+	b.Run("PushFinish", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var outErr error
+			done := true
+			mark := tvm.pushLegacyStorageFrame()
+			func() {
+				defer func() {
+					tvm.finishLegacyStorageFrame(mark, 0, &outErr, done)
+				}()
+			}()
+		}
+	})
+	b.Run("EnterClosure", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			var outErr error
+			done := true
+			func() {
+				defer tvm.enterLegacyStorageFrame(0, &outErr, &done)()
+			}()
+		}
+	})
+}

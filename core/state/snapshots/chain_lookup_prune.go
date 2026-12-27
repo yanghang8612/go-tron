@@ -258,9 +258,10 @@ func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, 
 			rawdb.DeleteBlockStateRoot(db, blockHash)
 			result.StateRootsDeleted++
 		}
+		var txKeyBuf [64]byte
 		for _, tx := range block.Transactions() {
 			txHash := tx.Hash()
-			if err := rawdb.DeleteTransactionIndex(db, txHash[:]); err != nil {
+			if err := rawdb.DeleteTransactionIndexInto(db, txKeyBuf[:], txHash[:]); err != nil {
 				return err
 			}
 			result.TxIndexesDeleted++
@@ -273,7 +274,7 @@ func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, 
 					continue
 				}
 			}
-			if err := rawdb.DeleteTransactionInfo(db, txHash[:]); err != nil {
+			if err := rawdb.DeleteTransactionInfoInto(db, txKeyBuf[:], txHash[:]); err != nil {
 				return err
 			}
 			result.TxInfosDeleted++
