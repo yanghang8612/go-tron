@@ -35,8 +35,9 @@ func main() {
 		storeDiffs     = flag.Int("max-diffs-per-store", 100, "maximum detailed differences retained for each store (0 disables per-store cap)")
 		liveDiffs      = flag.Int("live-max-diffs", 1000, "maximum detailed differences written to each in-progress JSON snapshot")
 		jsonOut        = flag.Bool("json", false, "write the full report as JSON")
-		oneWay         = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
-		reverseStores  = flag.Bool("reverse-stores", true, "enable reverse detection of gtron-only rows across supported stores")
+		oneWay            = flag.Bool("java-only-accounts", false, "skip reverse detection of accounts present only in gtron")
+		reverseStores     = flag.Bool("reverse-stores", true, "enable reverse detection of gtron-only rows across supported stores")
+		strictLegacyStats = flag.Bool("strict-legacy-stats", false, "enforce raw byte equality on pre-v3.7 mainnet non-consensus stats (witness.totalMissed and BLOCK_FILLED_SLOTS_INDEX)")
 		workers        = flag.Int("workers", 0, "parallel comparison workers for large stores (0=auto, maximum 64)")
 		onlyStore      = flag.String("only-store", "", "compare only one store (e.g. storage-row, properties, account)")
 		storesFlag     = flag.String("stores", "", "comma-separated allowlist of stores to compare")
@@ -212,7 +213,7 @@ func main() {
 		CodeColdHistory: codeCold, CodeColdTxNum: codeColdTxNum,
 		StorageMode: *storageMode, TmpDir: *tmpDir,
 		MaxDifferences: *maxDiffs, MaxDifferencesPerStore: *storeDiffs,
-		ReverseAccounts: !*oneWay, ReverseStores: *reverseStores, AsOfMeta: asOfMeta,
+		ReverseAccounts: !*oneWay, ReverseStores: *reverseStores, StrictLegacyStats: *strictLegacyStats, AsOfMeta: asOfMeta,
 		Workers:                *workers,
 		ProgressMaxDifferences: &progressDifferenceLimit,
 		Progress: func(event dbcompare.ProgressEvent) {

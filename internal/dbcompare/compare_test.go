@@ -838,3 +838,428 @@ func writeJavaProto(t *testing.T, db ethdb.KeyValueWriter, key []byte, message p
 		t.Fatal(err)
 	}
 }
+
+func TestCompareMerkleTreesCurrentTreeEmptyFallbackAndFailClosed(t *testing.T) {
+	emptyTree := &contractpb.IncrementalMerkleTree{}
+	nonEmptyTree := &contractpb.IncrementalMerkleTree{
+		Left: &contractpb.PedersenHash{Content: bytes.Repeat([]byte{0xab}, 32)},
+	}
+
+	t.Run("absent-current-falls-back-when-last-persisted-empty", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sdb.WriteLastMerkleTree(emptyTree); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		writeJavaProto(t, java, []byte("LAST_TREE"), emptyTree)
+		writeJavaProto(t, java, []byte("CURRENT_TREE"), emptyTree)
+
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareMerkleTrees(sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Compared != 2 || got.Equal != 2 || got.Mismatches() != 0 {
+			t.Fatalf("merkle result = %+v, want 2/2 equal", got)
+		}
+	})
+
+	t.Run("absent-current-with-non-empty-java-current-fails-closed", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sdb.WriteLastMerkleTree(emptyTree); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		writeJavaProto(t, java, []byte("CURRENT_TREE"), nonEmptyTree)
+
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareMerkleTrees(sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Different != 1 || got.Mismatches() != 1 {
+			t.Fatalf("merkle result = %+v, want 1 different", got)
+		}
+	})
+
+	t.Run("absent-current-with-non-empty-last-stays-missing", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sdb.WriteLastMerkleTree(nonEmptyTree); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		writeJavaProto(t, java, []byte("CURRENT_TREE"), nonEmptyTree)
+
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareMerkleTrees(sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.MissingGtron != 1 || got.Mismatches() != 1 {
+			t.Fatalf("merkle result = %+v, want 1 missing_gtron", got)
+		}
+	})
+
+	t.Run("absent-current-with-absent-last-stays-missing", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		writeJavaProto(t, java, []byte("CURRENT_TREE"), emptyTree)
+
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareMerkleTrees(sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.MissingGtron != 1 || got.Mismatches() != 1 {
+			t.Fatalf("merkle result = %+v, want 1 missing_gtron", got)
+		}
+	})
+}
+
+func TestCompareWitnessScheduleLegacyShuffledRelic(t *testing.T) {
+	w1 := tcommon.BytesToAddress(address(1))
+	w2 := tcommon.BytesToAddress(address(2))
+	activeBytes := append(append([]byte(nil), w1.Bytes()...), w2.Bytes()...)
+
+	t.Run("skips-absent-legacy-current-shuffled-and-compares-active", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sdb.WriteActiveWitnesses([]tcommon.Address{w1, w2}); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		if err := java.Put([]byte("active_witnesses"), activeBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := java.Put([]byte("current_shuffled_witnesses"), activeBytes); err != nil {
+			t.Fatal(err)
+		}
+
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareWitnessSchedule(gtron, sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Compared != 1 || got.Equal != 1 || got.Skipped != 1 || got.Mismatches() != 0 {
+			t.Fatalf("witness_schedule result = %+v, want cmp=1 eq=1 skip=1 mism=0", got)
+		}
+	})
+
+	t.Run("rejects-corrupt-current-shuffled-and-compares-when-present-in-gtron", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteShuffledWitnesses(gtron, []tcommon.Address{w1}); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		if err := java.Put([]byte("current_shuffled_witnesses"), activeBytes); err != nil {
+			t.Fatal(err)
+		}
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareWitnessSchedule(gtron, sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.report.Stores[0]; got.Different != 1 {
+			t.Fatalf("present gtron shuffled mismatch = %+v, want different=1", got)
+		}
+
+		// Corrupt Java length must fail closed as invalid.
+		javaBad := rawdb.NewMemoryDatabase()
+		if err := javaBad.Put([]byte("current_shuffled_witnesses"), []byte{0x41, 0x01}); err != nil {
+			t.Fatal(err)
+		}
+		cBad := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := cBad.compareWitnessSchedule(rawdb.NewMemoryDatabase(), sdb, javaBad); err != nil {
+			t.Fatal(err)
+		}
+		if got := cBad.report.Stores[0]; got.Invalid != 1 {
+			t.Fatalf("corrupt java shuffled = %+v, want invalid=1", got)
+		}
+	})
+}
+
+func TestComparePropertiesLegacyRemovedKeysAndPassedForkBitmaps(t *testing.T) {
+	t.Run("skips-exact-7-removed-pre-v3-properties", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		for _, k := range []string{
+			"BLOCK_FILLED_SLOTS_NUMBER",
+			"BLOCK_NET_USAGE",
+			"MAX_FROZEN_NUMBER",
+			"MAX_VOTE_NUMBER",
+			"NON_EXISTENT_ACCOUNT_TRANSFER_MIN",
+			"SINGLE_REPEAT",
+			"VOTE_REWARD_RATE",
+		} {
+			if err := java.Put([]byte(k), make([]byte, 8)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+		if err := c.compareProperties(gtron, sdb, state.NewDynamicProperties(), java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Skipped != 7 || got.Mismatches() != 0 {
+			t.Fatalf("deprecated legacy properties = %+v, want skipped=7 mism=0", got)
+		}
+	})
+
+	t.Run("passed-fork-version-bitmaps-match-semantically-unpassed-fail-closed", func(t *testing.T) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp := state.NewDynamicProperties()
+		dp.SetLatestBlockHeaderNumber(89_103_595)
+		dp.SetLatestBlockHeaderTimestamp(1_797_985_746_000)
+		dp.SetVersionNumber(39)
+
+		// Mainnet v39 requires 70% of 27 = ceil(18.9) = 19 upvotes.
+		javaAll27 := bytes.Repeat([]byte{1}, 27)
+		gtronQuorum19 := append(bytes.Repeat([]byte{1}, 19), bytes.Repeat([]byte{0}, 8)...)
+		gtronShort18 := append(bytes.Repeat([]byte{1}, 18), bytes.Repeat([]byte{0}, 9)...)
+
+		sdb.WriteForkStats(39, gtronQuorum19)
+		sdb.WriteForkStats(38, gtronShort18) // below 70% quorum -> must fail!
+		sdb.WriteForkStats(40, gtronQuorum19) // > latest_version=39 (and < 80% for v40) -> must fail!
+
+		java := rawdb.NewMemoryDatabase()
+		if err := java.Put([]byte("FORK_VERSION_39"), javaAll27); err != nil {
+			t.Fatal(err)
+		}
+		if err := java.Put([]byte("FORK_VERSION_38"), javaAll27); err != nil {
+			t.Fatal(err)
+		}
+		if err := java.Put([]byte("FORK_VERSION_40"), javaAll27); err != nil {
+			t.Fatal(err)
+		}
+
+		c := &comparer{
+			opts:                 Options{Height: 89_103_595, MaxDifferences: 10},
+			hasEnergyLimitFork:   true,
+			energyLimitForkBlock: 4_727_890,
+			report:               &Report{Network: "mainnet"},
+		}
+		if err := c.compareProperties(gtron, sdb, dp, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Compared != 3 || got.Equal != 1 || got.Different != 2 {
+			t.Fatalf("fork bitmap compare = %+v, want cmp=3 eq=1 diff=2", got)
+		}
+		for _, d := range c.report.Differences {
+			if d.Key == "FORK_VERSION_39" {
+				t.Fatalf("passed FORK_VERSION_39 should not be reported as diff: %+v", d)
+			}
+		}
+	})
+}
+
+func TestComparePropertiesMainnetFilledSlotsRotationAndStrictFlag(t *testing.T) {
+	// Construct a chronological 128-slot ring with a single missed slot 5 slots ago.
+	chrono := bytes.Repeat([]byte{1}, state.BlockFilledSlotsNumber)
+	chrono[state.BlockFilledSlotsNumber-5] = 0
+
+	encodeRingAtIndex := func(idx int, ascii bool) []byte {
+		raw := make([]byte, state.BlockFilledSlotsNumber)
+		for age := 0; age < state.BlockFilledSlotsNumber; age++ {
+			pos := (idx + age) % state.BlockFilledSlotsNumber
+			v := chrono[age]
+			if ascii {
+				v += '0'
+			}
+			raw[pos] = v
+		}
+		return raw
+	}
+	encodeIdx := func(idx int) []byte {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(idx))
+		return b[:]
+	}
+
+	makeFixture := func(javaIdx, gtronIdx int, corruptChrono bool) (ethdb.KeyValueStore, *state.StateDB, *state.DynamicProperties, ethdb.KeyValueStore) {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp := state.NewDynamicProperties()
+		gtronRing := encodeRingAtIndex(gtronIdx, false)
+		if corruptChrono {
+			gtronRing[(gtronIdx+state.BlockFilledSlotsNumber-5)%state.BlockFilledSlotsNumber] = 1
+		}
+		dp.SetBlockFilledSlots(gtronRing)
+		dp.SetBlockFilledSlotsIndex(int64(gtronIdx))
+
+		java := rawdb.NewMemoryDatabase()
+		if err := java.Put([]byte("BLOCK_FILLED_SLOTS"), encodeRingAtIndex(javaIdx, true)); err != nil {
+			t.Fatal(err)
+		}
+		if err := java.Put([]byte("BLOCK_FILLED_SLOTS_INDEX"), encodeIdx(javaIdx)); err != nil {
+			t.Fatal(err)
+		}
+		return gtron, sdb, dp, java
+	}
+
+	t.Run("mainnet-matching-rotated-ring-skips-cursor-offset", func(t *testing.T) {
+		gtron, sdb, dp, java := makeFixture(117, 30, false)
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: &Report{Network: "mainnet"}}
+		if err := c.compareProperties(gtron, sdb, dp, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Compared != 1 || got.Equal != 1 || got.Skipped != 1 || got.Mismatches() != 0 {
+			t.Fatalf("mainnet rotated slots = %+v, want cmp=1 eq=1 skip=1 mism=0", got)
+		}
+	})
+
+	t.Run("mainnet-divergent-rotated-ring-fails-both", func(t *testing.T) {
+		gtron, sdb, dp, java := makeFixture(117, 30, true)
+		c := &comparer{opts: Options{MaxDifferences: 10}, report: &Report{Network: "mainnet"}}
+		if err := c.compareProperties(gtron, sdb, dp, java); err != nil {
+			t.Fatal(err)
+		}
+		got := c.report.Stores[0]
+		if got.Different != 2 || got.Skipped != 0 {
+			t.Fatalf("mainnet divergent slots = %+v, want diff=2 skip=0", got)
+		}
+	})
+
+	t.Run("strict-legacy-stats-and-nile-keep-index-strict", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			net    string
+			strict bool
+		}{
+			{"mainnet-strict", "mainnet", true},
+			{"nile-default", "nile", false},
+			{"unknown-default", "unknown", false},
+		} {
+			gtron, sdb, dp, java := makeFixture(117, 30, false)
+			c := &comparer{
+				opts:   Options{MaxDifferences: 10, StrictLegacyStats: tc.strict},
+				isNile: tc.net == "nile",
+				report: &Report{Network: tc.net},
+			}
+			if err := c.compareProperties(gtron, sdb, dp, java); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.report.Stores[0]; got.Different != 2 || got.Skipped != 0 {
+				t.Fatalf("%s = %+v, want diff=2 skip=0", tc.name, got)
+			}
+		}
+	})
+}
+
+func TestCompareWitnessesLegacyTotalMissedNormalizationAndFailClosed(t *testing.T) {
+	addr := tcommon.BytesToAddress(address(7))
+	javaWit := &corepb.Witness{
+		Address:        addr.Bytes(),
+		VoteCount:      1000,
+		Url:            "https://example.org",
+		TotalProduced:  500,
+		TotalMissed:    96,
+		LatestBlockNum: 4203064,
+		LatestSlotNum:  514188000,
+		IsJobs:         true,
+	}
+	gtronMissedOnly := proto.Clone(javaWit).(*corepb.Witness)
+	gtronMissedOnly.TotalMissed = 240
+
+	gtronProducedDiff := proto.Clone(gtronMissedOnly).(*corepb.Witness)
+	gtronProducedDiff.TotalProduced = 501
+
+	run := func(net string, strict bool, gtronProto *corepb.Witness) StoreResult {
+		gtron := rawdb.NewMemoryDatabase()
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sdb.SetWitnessCapsule(types.NewWitnessFromPB(gtronProto)); err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		writeJavaProto(t, java, addr.Bytes(), javaWit)
+
+		c := &comparer{
+			opts:   Options{MaxDifferences: 10, StrictLegacyStats: strict},
+			isNile: net == "nile",
+			report: &Report{Network: net},
+		}
+		if err := c.compareWitnesses(gtron, sdb, java); err != nil {
+			t.Fatal(err)
+		}
+		return c.report.Stores[0]
+	}
+
+	if got := run("mainnet", false, gtronMissedOnly); got.Equal != 1 || got.Mismatches() != 0 {
+		t.Fatalf("mainnet totalMissed-only diff = %+v, want eq=1 mism=0", got)
+	}
+	if got := run("mainnet", false, gtronProducedDiff); got.Different != 1 {
+		t.Fatalf("mainnet totalProduced diff = %+v, want diff=1", got)
+	}
+	if got := run("mainnet", true, gtronMissedOnly); got.Different != 1 {
+		t.Fatalf("mainnet strict totalMissed diff = %+v, want diff=1", got)
+	}
+	if got := run("nile", false, gtronMissedOnly); got.Different != 1 {
+		t.Fatalf("nile totalMissed diff = %+v, want diff=1", got)
+	}
+	if got := run("unknown", false, gtronMissedOnly); got.Different != 1 {
+		t.Fatalf("unknown totalMissed diff = %+v, want diff=1", got)
+	}
+}
+
+func TestCheckpointMetadataIncludesStrictLegacyStats(t *testing.T) {
+	base := storeCheckpointMeta{
+		Version:     storeCheckpointVersion,
+		Store:       "witness",
+		Height:      100,
+		GtronHead:   100,
+		JavaHead:    100,
+		Network:     "mainnet",
+		StorageMode: "bucket",
+	}
+	strict := base
+	strict.StrictLegacyStats = true
+
+	fpBase, err := base.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpStrict, err := strict.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpBase == fpStrict {
+		t.Fatalf("StrictLegacyStats did not change checkpoint fingerprint: %s", fpBase)
+	}
+}

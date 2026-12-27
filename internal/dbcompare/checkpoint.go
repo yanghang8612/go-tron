@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const storeCheckpointVersion = 3
+const storeCheckpointVersion = 4
 
 type storeCheckpointMeta struct {
 	Version                       int              `json:"version"`
@@ -40,6 +40,7 @@ type storeCheckpointMeta struct {
 	JavaWALRecoveredStores        map[string]int   `json:"java_wal_recovered_stores,omitempty"`
 	ReverseAccounts               bool             `json:"reverse_accounts"`
 	ReverseStores                 bool             `json:"reverse_stores"`
+	StrictLegacyStats             bool             `json:"strict_legacy_stats,omitempty"`
 	StorageMode                   string           `json:"storage_mode"`
 	CodeColdHistory               bool             `json:"code_cold_history,omitempty"`
 	CodeColdTxNum                 uint64           `json:"code_cold_tx_num,omitempty"`

@@ -71,6 +71,7 @@ type Options struct {
 	MaxDifferencesPerStore int
 	ReverseAccounts        bool
 	ReverseStores          bool
+	StrictLegacyStats      bool
 	AsOfMeta               *AsOfOverlayMeta
 	Workers                int
 	Progress               func(ProgressEvent)
@@ -769,6 +770,7 @@ func (c *comparer) buildCheckpointMetaBase(gtron ethdb.KeyValueStore, chainDB *r
 		Network:                c.report.Network,
 		ReverseAccounts:        c.opts.ReverseAccounts,
 		ReverseStores:          c.opts.ReverseStores,
+		StrictLegacyStats:      c.opts.StrictLegacyStats,
 		StorageMode:            normalizeStorageMode(c.opts.StorageMode),
 		CodeColdHistory:        c.opts.CodeColdHistory != nil,
 		CodeColdTxNum:          c.opts.CodeColdTxNum,
@@ -938,6 +940,7 @@ func (c *comparer) checkpointMetaForStore(name string) storeCheckpointMeta {
 	}
 	meta.ReverseAccounts = c.opts.ReverseAccounts
 	meta.ReverseStores = c.opts.ReverseStores
+	meta.StrictLegacyStats = c.opts.StrictLegacyStats
 	meta.StorageMode = normalizeStorageMode(c.opts.StorageMode)
 	meta.CodeColdHistory = c.opts.CodeColdHistory != nil
 	meta.CodeColdTxNum = c.opts.CodeColdTxNum
@@ -1206,6 +1209,119 @@ func (s *strictForkStatsStore) ReadForkStats(version int32) []byte {
 
 func (s *strictForkStatsStore) WriteForkStats(int32, []byte) {}
 
+// deprecatedJavaLegacyProperties lists the exact 7 keys removed from java-tron's
+// DynamicPropertiesStore in commit 686e461d08 (2018-07-10). Modern java-tron
+// never writes or reads them, but in-place-upgraded 2018 mainnet snapshots still
+// retain those dead rows on disk. Any unknown property outside this explicit
+// allowlist MUST remain a missing_gtron mismatch.
+var deprecatedJavaLegacyProperties = map[string]struct{}{
+	"block_filled_slots_number":         {},
+	"block_net_usage":                   {},
+	"max_frozen_number":                 {},
+	"max_vote_number":                   {},
+	"non_existent_account_transfer_min": {},
+	"single_repeat":                     {},
+	"vote_reward_rate":                  {},
+}
+
+type singleVersionForkStatsStore struct {
+	version int32
+	stats   []byte
+}
+
+func (s *singleVersionForkStatsStore) ReadForkStats(version int32) []byte {
+	if version == s.version {
+		return s.stats
+	}
+	return nil
+}
+
+func (s *singleVersionForkStatsStore) WriteForkStats(int32, []byte) {}
+
+func isValidForkStatsBitmap(stats []byte) bool {
+	if len(stats) == 0 {
+		return false
+	}
+	for _, b := range stats {
+		if b != forks.VoteDowngrade && b != forks.VoteUpgrade {
+			return false
+		}
+	}
+	return true
+}
+
+// allowLegacyMainnetStats reports whether pre-v3.7 Mainnet non-consensus
+// statistic drift (witness.totalMissed from pre-v3.7 Manager.java and
+// BLOCK_FILLED_SLOTS_INDEX historical ring-cursor offset) is normalized.
+// Strictly scoped to mainnet when StrictLegacyStats is false; Nile, unknown/dev
+// chains, and --strict-legacy-stats remain raw-strict.
+func (c *comparer) allowLegacyMainnetStats() bool {
+	return !c.opts.StrictLegacyStats && c.report != nil && c.report.Network == "mainnet"
+}
+
+// forkVersionBitmapsEquivalentPassed reports whether differing fork_version_<V>
+// vote bitmaps are semantically equivalent because version V has already passed
+// activation on both sides. Pre-v4.7.2 java-tron (before commit 25df6605ab,
+// 2023-05-25) kept recording votes until 27/27 slots upgraded, whereas modern
+// java-tron and go-tron stop recording votes once pass(V) reaches quorum and
+// advances latest_version.
+func (c *comparer) forkVersionBitmapsEquivalentPassed(
+	version int32,
+	javaStats, gtronStats []byte,
+	dp *state.DynamicProperties,
+) bool {
+	if len(javaStats) == 0 || len(javaStats) != len(gtronStats) {
+		return false
+	}
+	if !isValidForkStatsBitmap(javaStats) || !isValidForkStatsBitmap(gtronStats) {
+		return false
+	}
+	if int64(version) > dp.VersionNumber() {
+		return false
+	}
+	blockNum := int64(c.opts.Height)
+	if blockNum == 0 {
+		blockNum = dp.LatestBlockHeaderNumber()
+	}
+	ts := dp.LatestBlockHeaderTimestamp()
+	maintInterval := dp.MaintenanceTimeInterval()
+	newSingleFC := func(stats []byte) *forks.ForkController {
+		fc := forks.NewForkControllerFromStore(&singleVersionForkStatsStore{
+			version: version,
+			stats:   stats,
+		}, c.isNile)
+		if c.hasEnergyLimitFork {
+			fc.SetEnergyLimitForkBlockNum(c.energyLimitForkBlock)
+		}
+		return fc
+	}
+	return newSingleFC(gtronStats).PassAtBlock(version, blockNum, ts, maintInterval) &&
+		newSingleFC(javaStats).PassAtBlock(version, blockNum, ts, maintInterval)
+}
+
+func decodeFilledSlotsIndex(raw []byte) (int, bool) {
+	var v int64
+	switch len(raw) {
+	case 4:
+		v = int64(int32(binary.BigEndian.Uint32(raw)))
+	case 8:
+		v = int64(binary.BigEndian.Uint64(raw))
+	default:
+		return 0, false
+	}
+	if v < 0 || v >= state.BlockFilledSlotsNumber {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func rotateFilledSlots(slots []byte, idx int) []byte {
+	out := make([]byte, len(slots))
+	copy(out, slots[idx:])
+	copy(out[len(slots)-idx:], slots[:idx])
+	return out
+}
+
 func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.StateDB, dp *state.DynamicProperties, java ethdb.KeyValueStore) error {
 	r := StoreResult{Name: "properties", Scope: "state", Present: true}
 	defer c.trackStore(&r)()
@@ -1215,14 +1331,54 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 	if c.hasEnergyLimitFork {
 		forkController.SetEnergyLimitForkBlockNum(c.energyLimitForkBlock)
 	}
+	type javaPropertyRow struct {
+		rawKey []byte
+		name   string
+		value  []byte
+	}
+	var (
+		javaRows           []javaPropertyRow
+		javaFilledSlots    []byte
+		javaFilledSlotsIdx int
+		hasJavaFilledIdx   bool
+	)
 	progress := c.newProgressCounter(&r, "comparing java properties")
 	it := java.NewIterator(nil, nil)
-	defer it.Release()
 	for it.Next() {
-		progress.Add(1)
-		name := normalizePropertyKey(it.Key())
+		rawKey := append([]byte(nil), it.Key()...)
+		name := normalizePropertyKey(rawKey)
 		value := normalizeJavaPropertyValue(name, it.Value())
 		javaKeys[name] = value
+		javaRows = append(javaRows, javaPropertyRow{rawKey: rawKey, name: name, value: value})
+		switch name {
+		case "block_filled_slots":
+			javaFilledSlots = value
+		case "block_filled_slots_index":
+			javaFilledSlotsIdx, hasJavaFilledIdx = decodeFilledSlotsIndex(value)
+		}
+	}
+	itErr := it.Error()
+	it.Release()
+	if itErr != nil {
+		return itErr
+	}
+
+	rawGtronFilledSlots, hasGtronFilledSlots := dp.GetString("block_filled_slots")
+	gtronFilledIdx, hasGtronFilledIdx := dp.Get("block_filled_slots_index")
+	canRotateFilledSlots := c.allowLegacyMainnetStats() &&
+		hasJavaFilledIdx &&
+		hasGtronFilledSlots &&
+		hasGtronFilledIdx &&
+		len(javaFilledSlots) == state.BlockFilledSlotsNumber &&
+		len(rawGtronFilledSlots) == state.BlockFilledSlotsNumber &&
+		gtronFilledIdx >= 0 && gtronFilledIdx < state.BlockFilledSlotsNumber
+	filledSlotsRotatedMatch := canRotateFilledSlots &&
+		bytes.Equal(rotateFilledSlots(javaFilledSlots, javaFilledSlotsIdx), rotateFilledSlots([]byte(rawGtronFilledSlots), int(gtronFilledIdx)))
+
+	for _, row := range javaRows {
+		progress.Add(1)
+		name := row.name
+		value := row.value
 		var want []byte
 		switch {
 		case name == "latest_block_header_hash":
@@ -1231,7 +1387,7 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			version, err := strconv.ParseInt(strings.TrimPrefix(name, "fork_version_"), 10, 32)
 			if err != nil {
 				r.Invalid++
-				c.addDiff("properties", printableKey(it.Key()), "invalid_java", "invalid fork version property name")
+				c.addDiff("properties", printableKey(row.rawKey), "invalid_java", "invalid fork version property name")
 				continue
 			}
 			want = forkStore.ReadForkStats(int32(version))
@@ -1240,14 +1396,26 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			}
 			if want == nil {
 				r.MissingGtron++
-				c.addDiff("properties", printableKey(it.Key()), "missing_gtron", "rooted fork-version bitmap not found")
+				c.addDiff("properties", printableKey(row.rawKey), "missing_gtron", "rooted fork-version bitmap not found")
 				continue
 			}
+			r.Compared++
+			if bytes.Equal(value, want) {
+				r.Equal++
+				continue
+			}
+			if c.forkVersionBitmapsEquivalentPassed(int32(version), value, want, dp) {
+				r.Equal++
+			} else {
+				r.Different++
+				c.addByteDiff("properties", printableKey(row.rawKey), value, want)
+			}
+			continue
 		case strings.HasPrefix(name, "fork_controller"):
 			version, err := strconv.ParseInt(strings.TrimPrefix(name, "fork_controller"), 10, 32)
 			if err != nil {
 				r.Invalid++
-				c.addDiff("properties", printableKey(it.Key()), "invalid_java", "invalid fork-controller property name")
+				c.addDiff("properties", printableKey(row.rawKey), "invalid_java", "invalid fork-controller property name")
 				continue
 			}
 			passed := forkController.PassAtBlock(int32(version), int64(c.opts.Height), dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval())
@@ -1266,27 +1434,43 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 					binary.BigEndian.PutUint64(want, uint64(v))
 				default:
 					r.Invalid++
-					c.addDiff("properties", printableKey(it.Key()), "invalid_java", fmt.Sprintf("numeric property value has %d bytes, want 4 or 8", len(value)))
+					c.addDiff("properties", printableKey(row.rawKey), "invalid_java", fmt.Sprintf("numeric property value has %d bytes, want 4 or 8", len(value)))
 					continue
 				}
 			} else if v, ok := dp.GetString(name); ok {
 				want = []byte(v)
+			} else if _, deprecated := deprecatedJavaLegacyProperties[name]; deprecated {
+				r.Skipped++
+				continue
 			} else {
 				r.MissingGtron++
-				c.addDiff("properties", printableKey(it.Key()), "missing_gtron", "java dynamic property is not implemented by gtron")
+				c.addDiff("properties", printableKey(row.rawKey), "missing_gtron", "java dynamic property is not implemented by gtron")
 				continue
 			}
+		}
+		if name == "block_filled_slots" && canRotateFilledSlots {
+			javaRot := rotateFilledSlots(value, javaFilledSlotsIdx)
+			gtronRot := rotateFilledSlots(want, int(gtronFilledIdx))
+			r.Compared++
+			if bytes.Equal(javaRot, gtronRot) {
+				r.Equal++
+			} else {
+				r.Different++
+				c.addByteDiff("properties", printableKey(row.rawKey), javaRot, gtronRot)
+			}
+			continue
+		}
+		if name == "block_filled_slots_index" && !bytes.Equal(value, want) && filledSlotsRotatedMatch {
+			r.Skipped++
+			continue
 		}
 		r.Compared++
 		if bytes.Equal(value, want) {
 			r.Equal++
 		} else {
 			r.Different++
-			c.addByteDiff("properties", printableKey(it.Key()), value, want)
+			c.addByteDiff("properties", printableKey(row.rawKey), value, want)
 		}
-	}
-	if err := it.Error(); err != nil {
-		return err
 	}
 	// Reverse-check only values that are actually persisted. DynamicProperties
 	// contains a full defaults table, but a default that was never written is
@@ -1827,9 +2011,18 @@ func normalizeAccountForStoreComparison(account *corepb.Account) *corepb.Account
 	return cloned
 }
 
+func witnessEqualIgnoringTotalMissed(java, gtron *corepb.Witness) bool {
+	jCopy := proto.Clone(java).(*corepb.Witness)
+	gCopy := proto.Clone(gtron).(*corepb.Witness)
+	jCopy.TotalMissed = 0
+	gCopy.TotalMissed = 0
+	return proto.Equal(jCopy, gCopy)
+}
+
 func (c *comparer) compareWitnesses(gtron ethdb.KeyValueStore, sdb *state.StateDB, java ethdb.KeyValueStore) error {
 	r := StoreResult{Name: "witness", Scope: "state", Present: true}
 	defer c.trackStore(&r)()
+	ignoreTotalMissed := c.allowLegacyMainnetStats()
 	progress := c.newProgressCounter(&r, "comparing java witnesses")
 	it := java.NewIterator(nil, nil)
 	defer it.Release()
@@ -1844,12 +2037,15 @@ func (c *comparer) compareWitnesses(gtron ethdb.KeyValueStore, sdb *state.StateD
 		addr := tcommon.BytesToAddress(want.Address)
 		got := sdb.GetWitness(addr)
 		if got == nil {
+			if err := sdb.Error(); err != nil {
+				return fmt.Errorf("compare gtron witness state: %w", err)
+			}
 			r.MissingGtron++
 			c.addDiff("witness", hex.EncodeToString(addr.Bytes()), "missing_gtron", "witness not found")
 			continue
 		}
 		r.Compared++
-		if proto.Equal(&want, got.Proto()) {
+		if proto.Equal(&want, got.Proto()) || (ignoreTotalMissed && witnessEqualIgnoringTotalMissed(&want, got.Proto())) {
 			r.Equal++
 		} else {
 			r.Different++
@@ -1859,10 +2055,17 @@ func (c *comparer) compareWitnesses(gtron ethdb.KeyValueStore, sdb *state.StateD
 	if err := it.Error(); err != nil {
 		return err
 	}
+	if err := sdb.Error(); err != nil {
+		return fmt.Errorf("compare gtron witness state: %w", err)
+	}
 	if !c.opts.ReverseStores {
 		return nil
 	}
-	for _, addr := range sdb.ReadWitnessIndex() {
+	witnessIndex, _, err := sdb.ReadWitnessIndexStrict()
+	if err != nil {
+		return fmt.Errorf("read gtron witness index: %w", err)
+	}
+	for _, addr := range witnessIndex {
 		has, err := java.Has(addr.Bytes())
 		if err != nil {
 			return err

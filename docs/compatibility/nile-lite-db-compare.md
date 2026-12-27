@@ -81,10 +81,28 @@ The full supported state-store set is:
   `tree-block-index`, `recent-block`.
 
 Java `FORK_VERSION_*` and `FORK_CONTROLLER<version>` rows are checked against
-gtron's rooted fork controller. Unknown dynamic-property rows are mismatches,
-not skipped. The account comparison normalizes java-tron's account-asset
-physical optimization because the moved balances are checked independently in
-`account-asset`.
+gtron's rooted fork controller. When both sides hold valid same-length bitmaps
+for an already-activated version (`<= latest_version`) that independently pass
+`ForkController.PassAtBlock`, differing vote tails from pre-v4.7.2 java-tron
+(which filled bitmaps to 27/27 before commit `25df6605ab`) are accepted as
+semantically equal; unactivated or mismatched forks remain strict mismatches.
+The 7 dead pre-v3.0 properties removed from java-tron in commit `686e461d08`
+(`BLOCK_FILLED_SLOTS_NUMBER`, `BLOCK_NET_USAGE`, `MAX_FROZEN_NUMBER`,
+`MAX_VOTE_NUMBER`, `NON_EXISTENT_ACCOUNT_TRANSFER_MIN`, `SINGLE_REPEAT`,
+`VOTE_REWARD_RATE`) and the removed pre-v3.7 `witness_schedule` key
+`current_shuffled_witnesses` (deleted in commit `fb5dc23552`) are explicitly
+skipped when absent in gtron, while any unknown dynamic-property row remains a
+mismatch. For `IncrementalMerkleTree/CURRENT_TREE`, an absent gtron sentinel
+falls back to `LAST_TREE` only when `LAST_TREE` is persisted and empty
+(matching `MerkleContainer.getCurrentMerkle()`). On Mainnet snapshots
+originating before v3.7, `BLOCK_FILLED_SLOTS` is compared in chronologically
+rotated order and pre-v3.7 non-consensus statistic drift
+(`BLOCK_FILLED_SLOTS_INDEX` cursor offset when the rotated 128-slot ring
+matches, and `witness.totalMissed` when all 8 consensus/production fields match)
+is normalized unless `--strict-legacy-stats` is passed; Nile and private/devnet
+audits remain strictly raw-compared by default. The account comparison
+normalizes java-tron's account-asset physical optimization because the moved
+balances are checked independently in `account-asset`.
 
 The `contract` adapter compares serialized metadata bytes first. Exact matches
 avoid unmarshalling both `SmartContract` messages; rows whose encoding differs

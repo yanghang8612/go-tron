@@ -1226,20 +1226,74 @@ func (c *comparer) compareNullifiers(sdb *state.StateDB, java ethdb.KeyValueStor
 }
 
 func (c *comparer) compareMerkleTrees(sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareProtoStore("IncrementalMerkleTree", "state", java,
-		func() proto.Message { return new(contractpb.IncrementalMerkleTree) },
-		func(key []byte, _ proto.Message) (proto.Message, bool, error) {
-			var got *contractpb.IncrementalMerkleTree
-			switch string(key) {
-			case "LAST_TREE":
-				got = sdb.ReadLastMerkleTree()
-			case "CURRENT_TREE":
-				got = sdb.ReadCurrentMerkleTree()
-			default:
-				got = sdb.ReadIncrMerkleTree(key)
+	r := StoreResult{Name: "IncrementalMerkleTree", Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	progress := c.newProgressCounter(&r, "comparing java rows")
+	it := java.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		progress.Add(1)
+		key := append([]byte(nil), it.Key()...)
+		var want contractpb.IncrementalMerkleTree
+		if err := proto.Unmarshal(it.Value(), &want); err != nil {
+			r.Invalid++
+			c.addDiff("IncrementalMerkleTree", printableKey(key), "invalid_java", err.Error())
+			continue
+		}
+		var (
+			got *contractpb.IncrementalMerkleTree
+			ok  bool
+			err error
+		)
+		switch string(key) {
+		case "LAST_TREE":
+			got, ok, err = sdb.ReadLastMerkleTreeStrict()
+		case "CURRENT_TREE":
+			got, ok, err = sdb.ReadCurrentMerkleTreeStrict()
+			if err == nil && !ok {
+				// go-tron's MerkleContainer.ResetCurrent intentionally omits a
+				// redundant empty CURRENT_TREE sentinel when LAST_TREE is empty
+				// (GetCurrent falls back to GetBest identically to java-tron's
+				// MerkleContainer.getCurrentMerkle). Only fall back when
+				// LAST_TREE is persisted and empty so missing non-empty state
+				// fails closed.
+				last, lastOK, lastErr := sdb.ReadLastMerkleTreeStrict()
+				if lastErr != nil {
+					return fmt.Errorf("read gtron IncrementalMerkleTree LAST_TREE fallback: %w", lastErr)
+				}
+				if lastOK && last != nil && proto.Equal(last, new(contractpb.IncrementalMerkleTree)) {
+					got, ok = last, true
+				}
 			}
-			return got, got != nil, nil
-		})
+		default:
+			got, ok, err = sdb.ReadIncrMerkleTreeStrict(key)
+		}
+		if err != nil {
+			return fmt.Errorf("read gtron IncrementalMerkleTree %s: %w", printableKey(key), err)
+		}
+		if !ok || got == nil {
+			r.MissingGtron++
+			c.addDiff("IncrementalMerkleTree", printableKey(key), "missing_gtron", "corresponding gtron state row not found")
+			continue
+		}
+		r.Compared++
+		if proto.Equal(&want, got) {
+			r.Equal++
+		} else {
+			r.Different++
+			c.addProtoDiff("IncrementalMerkleTree", printableKey(key), &want, got)
+		}
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	if err := sdb.Error(); err != nil {
+		return fmt.Errorf("compare gtron IncrementalMerkleTree state: %w", err)
+	}
+	return nil
 }
 
 func (c *comparer) compareProposals(sdb *state.StateDB, java ethdb.KeyValueStore) error {
@@ -2000,27 +2054,78 @@ func (c *comparer) compareVotes(sdb *state.StateDB, java ethdb.KeyValueStore) er
 }
 
 func (c *comparer) compareWitnessSchedule(gtron ethdb.KeyValueStore, sdb *state.StateDB, java ethdb.KeyValueStore) error {
-	return c.compareByteStore("witness_schedule", "state", java, func(key []byte) ([]byte, bool, error) {
-		var addresses []tcommon.Address
-		switch string(key) {
-		case "active_witnesses":
-			addresses = sdb.ReadActiveWitnesses()
-		case "current_shuffled_witnesses":
-			addresses = rawdb.ReadShuffledWitnesses(gtron)
-		case "previous_shuffled_witnesses":
-			addresses = rawdb.ReadPreviousShuffledWitnesses(gtron)
-		default:
-			return nil, false, fmt.Errorf("unknown witness schedule key %q", key)
-		}
-		if len(addresses) == 0 {
-			return nil, false, nil
-		}
+	r := StoreResult{Name: "witness_schedule", Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	encodeAddresses := func(addresses []tcommon.Address) []byte {
 		out := make([]byte, 0, len(addresses)*tcommon.AddressLength)
 		for _, addr := range addresses {
 			out = append(out, addr.Bytes()...)
 		}
-		return out, true, nil
-	})
+		return out
+	}
+	progress := c.newProgressCounter(&r, "comparing java rows")
+	it := java.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		progress.Add(1)
+		key := append([]byte(nil), it.Key()...)
+		val := append([]byte(nil), it.Value()...)
+		var addresses []tcommon.Address
+		switch string(key) {
+		case "active_witnesses":
+			var err error
+			addresses, _, err = sdb.ReadActiveWitnessesStrict()
+			if err != nil {
+				return fmt.Errorf("read gtron active_witnesses: %w", err)
+			}
+		case "current_shuffled_witnesses":
+			// Removed from java-tron in commit fb5dc23552 (2019-09-30, deleting
+			// WitnessController.java). Modern java-tron v3.7..v4.8.3 and go-tron
+			// never write this key; in-place-upgraded 2018 mainnet snapshots
+			// still retain the frozen genesis witness list.
+			if len(val) == 0 || len(val)%tcommon.AddressLength != 0 {
+				r.Invalid++
+				c.addDiff("witness_schedule", printableKey(key), "invalid_java",
+					fmt.Sprintf("witness_schedule value has %d bytes, want positive multiple of %d", len(val), tcommon.AddressLength))
+				continue
+			}
+			addresses = rawdb.ReadShuffledWitnesses(gtron)
+			if len(addresses) == 0 {
+				r.Skipped++
+				continue
+			}
+		case "previous_shuffled_witnesses":
+			addresses = rawdb.ReadPreviousShuffledWitnesses(gtron)
+		default:
+			r.Invalid++
+			c.addDiff("witness_schedule", printableKey(key), "invalid_java_key",
+				fmt.Sprintf("unknown witness schedule key %q", key))
+			continue
+		}
+		if len(addresses) == 0 {
+			r.MissingGtron++
+			c.addDiff("witness_schedule", printableKey(key), "missing_gtron", "corresponding gtron state row not found")
+			continue
+		}
+		got := encodeAddresses(addresses)
+		r.Compared++
+		if bytes.Equal(val, got) {
+			r.Equal++
+		} else {
+			r.Different++
+			c.addByteDiff("witness_schedule", printableKey(key), val, got)
+		}
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	if err := sdb.Error(); err != nil {
+		return fmt.Errorf("compare gtron witness_schedule state: %w", err)
+	}
+	return nil
 }
 
 func (c *comparer) compareZKProofs(sdb *state.StateDB, java ethdb.KeyValueStore) error {
