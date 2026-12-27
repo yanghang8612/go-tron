@@ -845,6 +845,10 @@ func PopulateTransactionInfoIDsForBlock(blockNum uint64, txs []*types.Transactio
 	return nil
 }
 
+type mutationBatchWriter interface {
+	ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error
+}
+
 // WriteTransactionIndex stores a tx-hash to block-number mapping.
 func WriteTransactionIndex(db ethdb.KeyValueWriter, txHash []byte, blockNum uint64) error {
 	if err := validateTransactionHashKey(txHash, "write transaction index"); err != nil {
@@ -852,6 +856,9 @@ func WriteTransactionIndex(db ethdb.KeyValueWriter, txHash []byte, blockNum uint
 	}
 	num := make([]byte, 8)
 	binary.BigEndian.PutUint64(num, blockNum)
+	if kp, ok := db.(keyPartsOwnedValueWriter); ok {
+		return kp.PutKeyPartsOwnedValue(txPrefix, txHash, num)
+	}
 	if owned, ok := db.(ownedValueWriter); ok {
 		return owned.PutOwnedValue(txKey(txHash), num)
 	}
@@ -869,6 +876,18 @@ func WriteTransactionIndices(db ethdb.KeyValueWriter, txs []*types.Transaction, 
 	binary.BigEndian.PutUint64(num, blockNum)
 	keyBuf := make([]byte, len(txPrefix)+common.HashLength)
 	copy(keyBuf, txPrefix)
+	if bw, ok := db.(mutationBatchWriter); ok {
+		for _, tx := range txs {
+			if tx == nil {
+				return errors.New("rawdb: nil transaction during write transaction index")
+			}
+		}
+		return bw.ApplyMutationBatch(len(txs), len(txs)*len(keyBuf), len(txs)*len(num), func(i int) ([]byte, []byte, bool) {
+			hash := txs[i].Hash()
+			copy(keyBuf[len(txPrefix):], hash[:])
+			return keyBuf, num, false
+		})
+	}
 	if owned, ok := db.(ownedValueWriter); ok {
 		for _, tx := range txs {
 			if tx == nil {

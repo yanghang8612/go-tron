@@ -26,6 +26,40 @@ func returnSplitReadKey(key *[splitReadKeyStackSize]byte) {
 	splitReadKeyPool.Put(key)
 }
 
+type mutationBatchEntry struct {
+	keyStart int
+	keyEnd   int
+	valStart int
+	valEnd   int
+	isDelete bool
+	next     int // next entry index + 1; zero terminates the shard chain
+}
+
+var mutationBatchEntriesPool = sync.Pool{
+	New: func() any {
+		entries := make([]mutationBatchEntry, 0, 256)
+		return &entries
+	},
+}
+
+func borrowMutationBatchEntries(size int) *[]mutationBatchEntry {
+	ptr := mutationBatchEntriesPool.Get().(*[]mutationBatchEntry)
+	if cap(*ptr) < size {
+		*ptr = make([]mutationBatchEntry, size)
+	} else {
+		*ptr = (*ptr)[:size]
+	}
+	return ptr
+}
+
+func returnMutationBatchEntries(ptr *[]mutationBatchEntry) {
+	entries := *ptr
+	if cap(entries) <= 4096 {
+		*ptr = entries[:0]
+		mutationBatchEntriesPool.Put(ptr)
+	}
+}
+
 type ownedValueBatchLink struct {
 	end  int
 	next int // next entry index + 1; zero terminates the shard chain
@@ -300,6 +334,122 @@ func (b *Buffer) putIntoString(l *layer, key string, value []byte) {
 	b.putIntoStringOwnedValue(l, key, v)
 }
 
+// applyMutationBatchInto publishes count point puts and deletes into l in one
+// arena-packed, shard-grouped operation. Keys and put values are copied
+// defensively into contiguous immutable arenas (at most 2 allocations regardless
+// of count) before advancing next, so callers may pass temporary slices that
+// are reused across iterations. Each touched shard lock is acquired once,
+// preserving exact per-key batch order for duplicate keys.
+func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error {
+	if count <= 0 {
+		return nil
+	}
+	if totalKeyBytes < 0 || totalValBytes < 0 {
+		return errors.New("blockbuffer: negative mutation batch byte size")
+	}
+	keyArena := l.reserveOwnedKeyBytes(totalKeyBytes, 1)
+	var valArena []byte
+	if totalValBytes > 0 {
+		valArena = make([]byte, totalValBytes)
+	}
+	entriesPtr := borrowMutationBatchEntries(count)
+	defer returnMutationBatchEntries(entriesPtr)
+	entries := *entriesPtr
+
+	var (
+		heads, tails, putCounts, delCounts [layerShardCount]int
+		keyOff, valOff                     int
+	)
+	for i := 0; i < count; i++ {
+		k, v, isDel := next(i)
+		kStart := keyOff
+		kEnd := kStart + len(k)
+		if kEnd > len(keyArena) {
+			return errors.New("blockbuffer: mutation batch key bytes exceed reserved arena")
+		}
+		copy(keyArena[kStart:kEnd], k)
+		keyOff = kEnd
+
+		vStart := valOff
+		vEnd := vStart
+		if !isDel && len(v) > 0 {
+			vEnd = vStart + len(v)
+			if vEnd > len(valArena) {
+				return errors.New("blockbuffer: mutation batch value bytes exceed reserved arena")
+			}
+			copy(valArena[vStart:vEnd], v)
+			valOff = vEnd
+		}
+
+		shard := layerShardIndexBytes(keyArena[kStart:kEnd])
+		entries[i] = mutationBatchEntry{
+			keyStart: kStart,
+			keyEnd:   kEnd,
+			valStart: vStart,
+			valEnd:   vEnd,
+			isDelete: isDel,
+		}
+		idx := i + 1
+		if tails[shard] == 0 {
+			heads[shard] = idx
+		} else {
+			entries[tails[shard]-1].next = idx
+		}
+		tails[shard] = idx
+		if isDel {
+			delCounts[shard]++
+		} else {
+			putCounts[shard]++
+		}
+	}
+
+	for shard, head := range heads {
+		if head == 0 {
+			continue
+		}
+		s := &l.shards[shard]
+		s.mu.Lock()
+		l.clearEmpty()
+		s.markFlag(layerShardFlagNonEmpty)
+		if putCounts[shard] > 0 && s.writes == nil {
+			s.writes = make(map[string][]byte, putCounts[shard])
+		}
+		if delCounts[shard] > 0 && s.deletes == nil {
+			s.deletes = make(map[string]struct{}, delCounts[shard])
+		}
+		for idx := head; idx != 0; idx = entries[idx-1].next {
+			e := &entries[idx-1]
+			var key string
+			if e.keyEnd > e.keyStart {
+				key = unsafe.String(unsafe.SliceData(keyArena[e.keyStart:e.keyEnd]), e.keyEnd-e.keyStart)
+			}
+			l.addBloomString(key)
+			s.trackPrefixBucketKeyBeforeMutation(key)
+			s.trackIteratorKeyBeforeMutation(key)
+			if e.isDelete {
+				delete(s.writes, key)
+				if len(s.durableWrites) > 0 {
+					delete(s.durableWrites, key)
+				}
+				s.deletes[key] = struct{}{}
+			} else {
+				delete(s.deletes, key)
+				if len(s.durableWrites) > 0 {
+					delete(s.durableWrites, key)
+				}
+				var val []byte
+				if e.valEnd > e.valStart {
+					val = valArena[e.valStart:e.valEnd:e.valEnd]
+				}
+				s.writes[key] = val
+			}
+			l.invalidatePrefixSnapForKey(key)
+		}
+		s.mu.Unlock()
+	}
+	return nil
+}
+
 // putIntoStringOwnedValue publishes a caller-transferred immutable value
 // without copying it. Keep this separate from putIntoString so ordinary
 // ethdb.Put semantics remain defensive even if the caller mutates its slice.
@@ -514,6 +664,12 @@ func (v *LayerView) PutStateKVLatest(prefix []byte, accountID common.AccountID, 
 func (v *LayerView) PutStateKVLatestOwnedValue(prefix []byte, accountID common.AccountID, generation uint64, domain uint16, logicalKey, value []byte) error {
 	v.b.putIntoStateKVLatestOwnedValue(v.l, prefix, accountID, generation, domain, logicalKey, value)
 	return nil
+}
+
+// ApplyMutationBatch publishes count point puts and deletes into the bound
+// layer in one arena-packed, shard-grouped operation. See Buffer.ApplyMutationBatch.
+func (v *LayerView) ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error {
+	return v.b.applyMutationBatchInto(v.l, count, totalKeyBytes, totalValBytes, next)
 }
 
 // DeleteStateKVLatest is the structured flat-latest delete counterpart.

@@ -10,7 +10,9 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
+	"unsafe"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -1241,6 +1243,13 @@ func cloneFlushedPhysicalKVState(st flushedPhysicalKVState) flushedPhysicalKVSta
 	st.origVal = bytes.Clone(st.origVal)
 	st.curVal = bytes.Clone(st.curVal)
 	return st
+}
+
+func cloneFlushedPhysicalKVKey(fk flushedPhysicalKVKey) flushedPhysicalKVKey {
+	if len(fk.key) > 0 {
+		fk.key = strings.Clone(fk.key)
+	}
+	return fk
 }
 
 // domainPublishedBaseline stores an incremental O(delta) view of genuinely
@@ -2509,12 +2518,14 @@ type domainChangeSetCapture struct {
 	flushedValSlab                 []byte
 	flushedValSlabs                [][]byte
 	flushedPhysicalKV              map[flushedPhysicalKVKey]flushedPhysicalKVState
-	flushedKVByAddrGen             map[flushedAddrGenKey][]flushedPhysicalKVKey
+	flushedKVByAddrGenHead         map[flushedAddrGenKey]int32
+	flushedKVByAddrGenPool         []flushedKVAddrGenNode
 	flushedKVCleared               map[flushedAddrGenKey]bool
-	flushedStorageSlots            map[flushedStorageSlotKey]tcommon.Hash
+	flushedStorageSlots            map[flushedStorageSlotKey]int32
 	flushedStorageSlotsDel         map[flushedStorageSlotKey]struct{}
-	flushedStorageSlotsByAddrGen   map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}
-	flushedStorageSlotsByAGCap     map[flushedAddrGenKey]int
+	flushedStorageSlotHeads        map[flushedAddrGenKey]int32
+	flushedStorageSlotNodes        []flushedStorageSlotNode
+	flushedStorageSlotFreeHead     int32
 	flushedStorageSlotsCleared     map[flushedAddrGenKey]struct{}
 	flushedKVGenerations           map[tcommon.Address]flushedKVGenState
 	flushedSyntheticOwners         map[tcommon.Address]flushedSyntheticOwnerState
@@ -2568,6 +2579,18 @@ type domainChangeSetCapture struct {
 	oversizedMaps                  bool
 }
 
+type flushedKVAddrGenNode struct {
+	key  flushedPhysicalKVKey
+	next int32
+}
+
+type flushedStorageSlotNode struct {
+	key    flushedStorageSlotKey
+	rowKey tcommon.Hash
+	prev   int32
+	next   int32
+}
+
 const (
 	domainChangeReuseMaxMapEntries = 4096
 	domainChangeReuseMaxSliceCap   = 1024
@@ -2605,6 +2628,177 @@ func (c *domainChangeSetCapture) copyFlushedVal(src []byte) []byte {
 	return c.flushedValSlab[start : start+n : start+n]
 }
 
+// copyFlushedKey copies a physical KV key into the capture-owned byte slab and
+// returns a string view with the exact same lifetime as flushedValSlab
+// (released/reused strictly at resetForReuse). Every escape boundary out of
+// domainChangeSetCapture (checkpoint delta, collected overlay, StateDB.Copy)
+// clones via cloneFlushedPhysicalKVKey so no slab-backed string can outlive
+// resetForReuse.
+func (c *domainChangeSetCapture) copyFlushedKey(src []byte) string {
+	if len(src) == 0 {
+		return ""
+	}
+	b := c.copyFlushedVal(src)
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+func (c *domainChangeSetCapture) addFlushedKVAddrGen(ag flushedAddrGenKey, fk flushedPhysicalKVKey) {
+	if c.flushedKVByAddrGenHead == nil {
+		c.flushedKVByAddrGenHead = make(map[flushedAddrGenKey]int32, 4)
+	}
+	prevHead, ok := c.flushedKVByAddrGenHead[ag]
+	if !ok {
+		prevHead = -1
+	}
+	idx := int32(len(c.flushedKVByAddrGenPool))
+	c.flushedKVByAddrGenPool = append(c.flushedKVByAddrGenPool, flushedKVAddrGenNode{
+		key:  fk,
+		next: prevHead,
+	})
+	c.flushedKVByAddrGenHead[ag] = idx
+}
+
+func (c *domainChangeSetCapture) hasFlushedKVAddrGen(ag flushedAddrGenKey) bool {
+	if len(c.flushedKVByAddrGenHead) == 0 {
+		return false
+	}
+	_, ok := c.flushedKVByAddrGenHead[ag]
+	return ok
+}
+
+func (c *domainChangeSetCapture) getFlushedStorageSlot(sk flushedStorageSlotKey) (tcommon.Hash, bool) {
+	if len(c.flushedStorageSlots) == 0 {
+		return tcommon.Hash{}, false
+	}
+	idx, ok := c.flushedStorageSlots[sk]
+	if !ok {
+		return tcommon.Hash{}, false
+	}
+	return c.flushedStorageSlotNodes[idx].rowKey, true
+}
+
+func (c *domainChangeSetCapture) setFlushedStorageSlot(sk flushedStorageSlotKey, rowKey tcommon.Hash) {
+	if c.flushedStorageSlots == nil {
+		c.flushedStorageSlots = make(map[flushedStorageSlotKey]int32, 4)
+	}
+	if idx, exists := c.flushedStorageSlots[sk]; exists {
+		c.flushedStorageSlotNodes[idx].rowKey = rowKey
+		return
+	}
+	var idx int32
+	if c.flushedStorageSlotFreeHead != 0 {
+		idx = c.flushedStorageSlotFreeHead - 1
+		nextFree := c.flushedStorageSlotNodes[idx].next
+		if nextFree >= 0 {
+			c.flushedStorageSlotFreeHead = nextFree + 1
+		} else {
+			c.flushedStorageSlotFreeHead = 0
+		}
+	} else {
+		idx = int32(len(c.flushedStorageSlotNodes))
+		c.flushedStorageSlotNodes = append(c.flushedStorageSlotNodes, flushedStorageSlotNode{})
+	}
+	ag := flushedAddrGenKey{addr: sk.addr, gen: sk.gen}
+	if c.flushedStorageSlotHeads == nil {
+		c.flushedStorageSlotHeads = make(map[flushedAddrGenKey]int32, 4)
+	}
+	oldHead, hasHead := c.flushedStorageSlotHeads[ag]
+	if !hasHead {
+		oldHead = -1
+	} else {
+		c.flushedStorageSlotNodes[oldHead].prev = idx
+	}
+	c.flushedStorageSlotNodes[idx] = flushedStorageSlotNode{
+		key:    sk,
+		rowKey: rowKey,
+		prev:   -1,
+		next:   oldHead,
+	}
+	c.flushedStorageSlotHeads[ag] = idx
+	c.flushedStorageSlots[sk] = idx
+}
+
+func (c *domainChangeSetCapture) deleteFlushedStorageSlotLocal(sk flushedStorageSlotKey) {
+	if len(c.flushedStorageSlots) == 0 {
+		return
+	}
+	idx, ok := c.flushedStorageSlots[sk]
+	if !ok {
+		return
+	}
+	delete(c.flushedStorageSlots, sk)
+	node := c.flushedStorageSlotNodes[idx]
+	ag := flushedAddrGenKey{addr: sk.addr, gen: sk.gen}
+	if node.prev >= 0 {
+		c.flushedStorageSlotNodes[node.prev].next = node.next
+	} else if node.next >= 0 {
+		c.flushedStorageSlotHeads[ag] = node.next
+	} else {
+		delete(c.flushedStorageSlotHeads, ag)
+	}
+	if node.next >= 0 {
+		c.flushedStorageSlotNodes[node.next].prev = node.prev
+	}
+	nextFree := int32(-1)
+	if c.flushedStorageSlotFreeHead != 0 {
+		nextFree = c.flushedStorageSlotFreeHead - 1
+	}
+	c.flushedStorageSlotNodes[idx] = flushedStorageSlotNode{prev: -1, next: nextFree}
+	c.flushedStorageSlotFreeHead = idx + 1
+}
+
+func (c *domainChangeSetCapture) purgeFlushedStorageSlotsAddrGenLocal(ag flushedAddrGenKey) {
+	if len(c.flushedStorageSlotHeads) == 0 {
+		return
+	}
+	head, ok := c.flushedStorageSlotHeads[ag]
+	if !ok {
+		return
+	}
+	delete(c.flushedStorageSlotHeads, ag)
+	for idx := head; idx >= 0; {
+		c.flushedSlotSecondaryVisits++
+		node := c.flushedStorageSlotNodes[idx]
+		next := node.next
+		delete(c.flushedStorageSlots, node.key)
+		nextFree := int32(-1)
+		if c.flushedStorageSlotFreeHead != 0 {
+			nextFree = c.flushedStorageSlotFreeHead - 1
+		}
+		c.flushedStorageSlotNodes[idx] = flushedStorageSlotNode{prev: -1, next: nextFree}
+		c.flushedStorageSlotFreeHead = idx + 1
+		idx = next
+	}
+}
+
+func (c *domainChangeSetCapture) hasFlushedStorageSlotAddrGen(ag flushedAddrGenKey) bool {
+	if len(c.flushedStorageSlotHeads) == 0 {
+		return false
+	}
+	_, ok := c.flushedStorageSlotHeads[ag]
+	return ok
+}
+
+func (c *domainChangeSetCapture) flushedStorageSlotCount(ag flushedAddrGenKey) int {
+	head, ok := c.flushedStorageSlotHeads[ag]
+	if !ok {
+		return 0
+	}
+	count := 0
+	for idx := head; idx >= 0; idx = c.flushedStorageSlotNodes[idx].next {
+		count++
+	}
+	return count
+}
+
+func (c *domainChangeSetCapture) hasFlushedStorageSlotInAddrGen(ag flushedAddrGenKey, sk flushedStorageSlotKey) bool {
+	if sk.addr != ag.addr || sk.gen != ag.gen {
+		return false
+	}
+	_, ok := c.flushedStorageSlots[sk]
+	return ok
+}
+
 func resetMapForReuse[K comparable, V any](m map[K]V, maxEntries int) map[K]V {
 	if m == nil || len(m) > maxEntries {
 		return nil
@@ -2630,12 +2824,13 @@ func (c *domainChangeSetCapture) noteMapOversized() {
 		return
 	}
 	if len(c.flushedPhysicalKV) > domainChangeReuseMaxMapEntries ||
-		len(c.flushedKVByAddrGen) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedKVByAddrGenHead) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedKVByAddrGenPool) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedKVCleared) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedStorageSlots) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedStorageSlotsDel) > domainChangeReuseMaxMapEntries ||
-		len(c.flushedStorageSlotsByAddrGen) > domainChangeReuseMaxMapEntries ||
-		len(c.flushedStorageSlotsByAGCap) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotHeads) > domainChangeReuseMaxMapEntries ||
+		len(c.flushedStorageSlotNodes) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedStorageSlotsCleared) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedKVGenerations) > domainChangeReuseMaxMapEntries ||
 		len(c.flushedSyntheticOwners) > domainChangeReuseMaxMapEntries ||
@@ -2671,12 +2866,13 @@ func (c *domainChangeSetCapture) resetForReuse() domainChangeSetCapture {
 		scratch:                        c.scratch,
 		flushedValSlab:                 reusedValSlab,
 		flushedPhysicalKV:              resetMapForReuse(c.flushedPhysicalKV, domainChangeReuseMaxMapEntries),
-		flushedKVByAddrGen:             resetMapForReuse(c.flushedKVByAddrGen, domainChangeReuseMaxMapEntries),
+		flushedKVByAddrGenHead:         resetMapForReuse(c.flushedKVByAddrGenHead, domainChangeReuseMaxMapEntries),
+		flushedKVByAddrGenPool:         resetSliceForReuse(c.flushedKVByAddrGenPool, domainChangeReuseMaxMapEntries),
 		flushedKVCleared:               resetMapForReuse(c.flushedKVCleared, domainChangeReuseMaxMapEntries),
 		flushedStorageSlots:            resetMapForReuse(c.flushedStorageSlots, domainChangeReuseMaxMapEntries),
 		flushedStorageSlotsDel:         resetMapForReuse(c.flushedStorageSlotsDel, domainChangeReuseMaxMapEntries),
-		flushedStorageSlotsByAddrGen:   resetMapForReuse(c.flushedStorageSlotsByAddrGen, domainChangeReuseMaxMapEntries),
-		flushedStorageSlotsByAGCap:     resetMapForReuse(c.flushedStorageSlotsByAGCap, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotHeads:        resetMapForReuse(c.flushedStorageSlotHeads, domainChangeReuseMaxMapEntries),
+		flushedStorageSlotNodes:        resetSliceForReuse(c.flushedStorageSlotNodes, domainChangeReuseMaxMapEntries),
 		flushedStorageSlotsCleared:     resetMapForReuse(c.flushedStorageSlotsCleared, domainChangeReuseMaxMapEntries),
 		flushedKVGenerations:           resetMapForReuse(c.flushedKVGenerations, domainChangeReuseMaxMapEntries),
 		flushedSyntheticOwners:         resetMapForReuse(c.flushedSyntheticOwners, domainChangeReuseMaxMapEntries),
@@ -3473,7 +3669,7 @@ func (s *StateDB) capturePendingFlushDeltaForCheckpoint() *domainPublishedDelta 
 		for _, item := range s.changeSet.pendingFlushedPhysicalKV {
 			*visits++
 			d.physicalKV = append(d.physicalKV, pendingFlushedPhysicalKV{
-				key:        item.key,
+				key:        cloneFlushedPhysicalKVKey(item.key),
 				prevExists: item.prevExists,
 				prevVal:    bytes.Clone(item.prevVal),
 				nextExists: item.nextExists,
@@ -3904,14 +4100,17 @@ func (s *StateDB) restoreFlushedFromPublishedBaseline(b *domainPublishedBaseline
 	}
 	if len(b.physicalKV) > 0 {
 		s.changeSet.flushedPhysicalKV = make(map[flushedPhysicalKVKey]flushedPhysicalKVState, len(b.physicalKV))
-		s.changeSet.flushedKVByAddrGen = make(map[flushedAddrGenKey][]flushedPhysicalKVKey, len(b.kvByAddrGen))
+		s.changeSet.flushedKVByAddrGenHead = make(map[flushedAddrGenKey]int32, len(b.kvByAddrGen))
+		s.changeSet.flushedKVByAddrGenPool = make([]flushedKVAddrGenNode, 0, len(b.physicalKV))
 		for fk, st := range b.physicalKV {
 			*visits++
 			s.changeSet.flushedPhysicalKV[fk] = cloneFlushedPhysicalKVState(st)
 		}
 		for ag, keys := range b.kvByAddrGen {
 			*visits += uint64(len(keys))
-			s.changeSet.flushedKVByAddrGen[ag] = slices.Clone(keys)
+			for _, fk := range keys {
+				s.changeSet.addFlushedKVAddrGen(ag, fk)
+			}
 		}
 	}
 	if len(b.storageSlotsCleared) > 0 {
@@ -3929,21 +4128,16 @@ func (s *StateDB) restoreFlushedFromPublishedBaseline(b *domainPublishedBaseline
 		}
 	}
 	if len(b.storageSlots) > 0 {
-		s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]tcommon.Hash, len(b.storageSlots))
-		s.changeSet.flushedStorageSlotsByAddrGen = make(map[flushedAddrGenKey]map[flushedStorageSlotKey]struct{}, len(b.storageSlotsByAG))
-		s.changeSet.flushedStorageSlotsByAGCap = make(map[flushedAddrGenKey]int, len(b.storageSlotsByAG))
-		for ag, slots := range b.storageSlotsByAG {
-			cpSlots := make(map[flushedStorageSlotKey]struct{}, len(slots))
+		s.changeSet.flushedStorageSlots = make(map[flushedStorageSlotKey]int32, len(b.storageSlots))
+		s.changeSet.flushedStorageSlotHeads = make(map[flushedAddrGenKey]int32, len(b.storageSlotsByAG))
+		s.changeSet.flushedStorageSlotNodes = make([]flushedStorageSlotNode, 0, len(b.storageSlots))
+		s.changeSet.flushedStorageSlotFreeHead = 0
+		for _, slots := range b.storageSlotsByAG {
 			for sk := range slots {
 				*visits++
 				if rowKey, ok := b.storageSlots[sk]; ok {
-					cpSlots[sk] = struct{}{}
-					s.changeSet.flushedStorageSlots[sk] = rowKey
+					s.changeSet.setFlushedStorageSlot(sk, rowKey)
 				}
-			}
-			if len(cpSlots) > 0 {
-				s.changeSet.flushedStorageSlotsByAddrGen[ag] = cpSlots
-				s.changeSet.flushedStorageSlotsByAGCap[ag] = len(cpSlots)
 			}
 		}
 	}
@@ -9730,7 +9924,7 @@ func (s *StateDB) snapshotCopiedPublishedState() (*copiedPublishedState, uint64)
 			clearKVAddrGen(ag, keepRT)
 		}
 		for fk, st := range s.changeSet.flushedPhysicalKV {
-			putKV(fk, cloneFlushedPhysicalKVState(st))
+			putKV(cloneFlushedPhysicalKVKey(fk), cloneFlushedPhysicalKVState(st))
 		}
 		if ov != nil {
 			for ag, keepRT := range ov.kvCleared {
@@ -9751,7 +9945,7 @@ func (s *StateDB) snapshotCopiedPublishedState() (*copiedPublishedState, uint64)
 					st.curVal = bytes.Clone(item.nextVal)
 					out.physicalKV[item.key] = st
 				} else {
-					putKV(item.key, flushedPhysicalKVState{
+					putKV(cloneFlushedPhysicalKVKey(item.key), flushedPhysicalKVState{
 						origExists: item.prevExists,
 						origVal:    bytes.Clone(item.prevVal),
 						curExists:  item.nextExists,
@@ -9827,8 +10021,8 @@ func (s *StateDB) snapshotCopiedPublishedState() (*copiedPublishedState, uint64)
 		for sk := range s.changeSet.flushedStorageSlotsDel {
 			delSlot(sk)
 		}
-		for sk, rowKey := range s.changeSet.flushedStorageSlots {
-			putSlot(sk, rowKey)
+		for sk, idx := range s.changeSet.flushedStorageSlots {
+			putSlot(sk, s.changeSet.flushedStorageSlotNodes[idx].rowKey)
 		}
 		if ov != nil {
 			for ag := range ov.storageSlotsCleared {

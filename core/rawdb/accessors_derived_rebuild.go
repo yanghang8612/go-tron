@@ -902,6 +902,11 @@ func validateTransactionInfoEntryPrefix(blockNum uint64, txIndex int, info *core
 	return nil
 }
 
+//go:noinline
+func errTransactionInfoEntryHashMismatch(blockNum uint64, txIndex int, infoID []byte, txHash common.Hash, context string) error {
+	return fmt.Errorf("rawdb: transaction info id %x does not match canonical tx %x at block %d index %d during %s", infoID, txHash[:], blockNum, txIndex, context)
+}
+
 func validateTransactionInfoEntryHash(blockNum uint64, txIndex int, info *corepb.TransactionInfo, txHash common.Hash, context string) error {
 	if len(info.Id) == 0 {
 		return nil
@@ -910,7 +915,7 @@ func validateTransactionInfoEntryHash(blockNum uint64, txIndex int, info *corepb
 		return fmt.Errorf("rawdb: transaction info id length %d at block %d index %d during %s", len(info.Id), blockNum, txIndex, context)
 	}
 	if !bytes.Equal(info.Id, txHash[:]) {
-		return fmt.Errorf("rawdb: transaction info id %x does not match canonical tx %x at block %d index %d during %s", info.Id, txHash[:], blockNum, txIndex, context)
+		return errTransactionInfoEntryHashMismatch(blockNum, txIndex, info.Id, txHash, context)
 	}
 	return nil
 }

@@ -530,6 +530,10 @@ func (c *storagePreimageCache) prepareFlush(records []StoragePreimageRecord, che
 	return toWrite, dedupHits
 }
 
+type storagePreimageMutationBatchWriter interface {
+	ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error
+}
+
 func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StoragePreimageRecord, toWrite []pendingStoragePreimageWrite) error {
 	if target == nil || len(toWrite) == 0 {
 		return nil
@@ -545,6 +549,19 @@ func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StorageP
 			}
 		}
 		return batch.Write()
+	}
+	if bw, ok := target.(storagePreimageMutationBatchWriter); ok {
+		const fixedPrefixLen = 4 + tcommon.AccountIDLength + 8
+		totalKeyBytes := 0
+		for _, item := range toWrite {
+			totalKeyBytes += fixedPrefixLen + int(records[item.idx].PhysicalKeyLen)
+		}
+		totalValBytes := len(toWrite) * tcommon.HashLength
+		return bw.ApplyMutationBatch(len(toWrite), totalKeyBytes, totalValBytes, func(i int) ([]byte, []byte, bool) {
+			rec := &records[toWrite[i].idx]
+			k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+			return k, rec.RawSlot[:], false
+		})
 	}
 	for _, item := range toWrite {
 		rec := &records[item.idx]

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // Test hooks for deterministic mid-extraction cancellation testing (nil in production).
@@ -231,6 +232,208 @@ func canonicalizeUnknownSegment(raw []byte, endGroupNum protowire.Number, depth 
 	return out, totalConsumed, true, true
 }
 
+// fastUnknownFieldsLayoutOK guards concrete zero-reflection unknown-field
+// walkers against future protobuf schema additions. Verified once at init by
+// inspecting every message/group-typed singular, repeated, and map-value field
+// on the reachable Block/Transaction graph. If a new nested message field is
+// ever generated via `make proto`, it automatically falls back to generic
+// protoreflect walking until the concrete walker is updated.
+var fastUnknownFieldsLayoutOK = verifyFastUnknownFieldsLayout()
+
+func verifyMessageSubmessageFields(md protoreflect.MessageDescriptor, wantFields ...protoreflect.FieldNumber) bool {
+	if md == nil {
+		return false
+	}
+	want := make(map[protoreflect.FieldNumber]struct{}, len(wantFields))
+	for _, num := range wantFields {
+		want[num] = struct{}{}
+	}
+	fields := md.Fields()
+	matched := 0
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		hasNestedMsg := false
+		switch {
+		case fd.IsMap():
+			k := fd.MapValue().Kind()
+			hasNestedMsg = k == protoreflect.MessageKind || k == protoreflect.GroupKind
+		default:
+			k := fd.Kind()
+			hasNestedMsg = k == protoreflect.MessageKind || k == protoreflect.GroupKind
+		}
+		if !hasNestedMsg {
+			continue
+		}
+		if _, ok := want[fd.Number()]; !ok {
+			return false
+		}
+		matched++
+	}
+	return matched == len(want)
+}
+
+func verifyFastUnknownFieldsLayout() bool {
+	return verifyMessageSubmessageFields((*corepb.AccountId)(nil).ProtoReflect().Descriptor()) &&
+		verifyMessageSubmessageFields((*corepb.PQAuthSig)(nil).ProtoReflect().Descriptor()) &&
+		verifyMessageSubmessageFields((*corepb.MarketOrderDetail)(nil).ProtoReflect().Descriptor()) &&
+		verifyMessageSubmessageFields((*anypb.Any)(nil).ProtoReflect().Descriptor()) &&
+		verifyMessageSubmessageFields((*corepb.BlockHeaderRaw)(nil).ProtoReflect().Descriptor()) &&
+		verifyMessageSubmessageFields((*corepb.Authority)(nil).ProtoReflect().Descriptor(), 1) &&
+		verifyMessageSubmessageFields((*corepb.Transaction_Contract)(nil).ProtoReflect().Descriptor(), 2) &&
+		verifyMessageSubmessageFields((*corepb.Transaction_Result)(nil).ProtoReflect().Descriptor(), 26) &&
+		verifyMessageSubmessageFields((*corepb.TransactionRaw)(nil).ProtoReflect().Descriptor(), 9, 11) &&
+		verifyMessageSubmessageFields((*corepb.Transaction)(nil).ProtoReflect().Descriptor(), 1, 5, 6) &&
+		verifyMessageSubmessageFields((*corepb.BlockHeader)(nil).ProtoReflect().Descriptor(), 1, 3) &&
+		verifyMessageSubmessageFields((*corepb.Block)(nil).ProtoReflect().Descriptor(), 1, 2)
+}
+
+func anyHasUnknownFields(m *anypb.Any) bool {
+	return m != nil && len(m.ProtoReflect().GetUnknown()) > 0
+}
+
+func accountIdHasUnknownFields(m *corepb.AccountId) bool {
+	return m != nil && len(m.ProtoReflect().GetUnknown()) > 0
+}
+
+func pqAuthSigHasUnknownFields(m *corepb.PQAuthSig) bool {
+	return m != nil && len(m.ProtoReflect().GetUnknown()) > 0
+}
+
+func marketOrderDetailHasUnknownFields(m *corepb.MarketOrderDetail) bool {
+	return m != nil && len(m.ProtoReflect().GetUnknown()) > 0
+}
+
+func authorityHasUnknownFields(m *corepb.Authority) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	return accountIdHasUnknownFields(m.Account)
+}
+
+func transactionContractHasUnknownFields(m *corepb.Transaction_Contract) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	return anyHasUnknownFields(m.Parameter)
+}
+
+func transactionResultHasUnknownFields(m *corepb.Transaction_Result) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	for _, od := range m.OrderDetails {
+		if marketOrderDetailHasUnknownFields(od) {
+			return true
+		}
+	}
+	return false
+}
+
+func transactionRawHasUnknownFields(m *corepb.TransactionRaw) bool {
+	if m == nil {
+		return false
+	}
+	if !fastUnknownFieldsLayoutOK {
+		return protoHasUnknownFields(m.ProtoReflect())
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	for _, c := range m.Contract {
+		if transactionContractHasUnknownFields(c) {
+			return true
+		}
+	}
+	for _, a := range m.Auths {
+		if authorityHasUnknownFields(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func transactionHasUnknownFields(m *corepb.Transaction) bool {
+	if m == nil {
+		return false
+	}
+	if !fastUnknownFieldsLayoutOK {
+		return protoHasUnknownFields(m.ProtoReflect())
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	if transactionRawHasUnknownFields(m.RawData) {
+		return true
+	}
+	for _, r := range m.Ret {
+		if transactionResultHasUnknownFields(r) {
+			return true
+		}
+	}
+	for _, pq := range m.PqAuthSig {
+		if pqAuthSigHasUnknownFields(pq) {
+			return true
+		}
+	}
+	return false
+}
+
+func blockHeaderRawHasUnknownFields(m *corepb.BlockHeaderRaw) bool {
+	if m == nil {
+		return false
+	}
+	if !fastUnknownFieldsLayoutOK {
+		return protoHasUnknownFields(m.ProtoReflect())
+	}
+	return len(m.ProtoReflect().GetUnknown()) > 0
+}
+
+func blockHeaderHasUnknownFields(m *corepb.BlockHeader) bool {
+	if m == nil {
+		return false
+	}
+	if !fastUnknownFieldsLayoutOK {
+		return protoHasUnknownFields(m.ProtoReflect())
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	if blockHeaderRawHasUnknownFields(m.RawData) {
+		return true
+	}
+	return pqAuthSigHasUnknownFields(m.PqAuthSig)
+}
+
+func blockHasUnknownFields(m *corepb.Block) bool {
+	if m == nil {
+		return false
+	}
+	if !fastUnknownFieldsLayoutOK {
+		return protoHasUnknownFields(m.ProtoReflect())
+	}
+	if len(m.ProtoReflect().GetUnknown()) > 0 {
+		return true
+	}
+	if blockHeaderHasUnknownFields(m.BlockHeader) {
+		return true
+	}
+	for _, tx := range m.Transactions {
+		if transactionHasUnknownFields(tx) {
+			return true
+		}
+	}
+	return false
+}
+
 func protoHasUnknownFields(m protoreflect.Message) bool {
 	if !m.IsValid() {
 		return false
@@ -320,7 +523,7 @@ func canonicalizeProtoUnknownFields(m protoreflect.Message) bool {
 // (including RawData and nested submessages) in place so Go proto marshaling and
 // Transaction.Hash() match protobuf-java UnknownFieldSet wire encoding.
 func NormalizeJavaTransactionProto(pbTx *corepb.Transaction) bool {
-	if pbTx == nil || !protoHasUnknownFields(pbTx.ProtoReflect()) {
+	if pbTx == nil || !transactionHasUnknownFields(pbTx) {
 		return false
 	}
 	return canonicalizeProtoUnknownFields(pbTx.ProtoReflect())
@@ -331,7 +534,7 @@ func NormalizeJavaTransactionProto(pbTx *corepb.Transaction) bool {
 // transactions without non-canonical unknown fields it returns tx unchanged with
 // zero allocations.
 func NormalizeJavaTransaction(tx *Transaction) *Transaction {
-	if tx == nil || tx.Proto() == nil || !protoHasUnknownFields(tx.Proto().ProtoReflect()) {
+	if tx == nil || tx.Proto() == nil || !transactionHasUnknownFields(tx.Proto()) {
 		return tx
 	}
 	cloned := proto.Clone(tx.Proto()).(*corepb.Transaction)
@@ -344,6 +547,23 @@ func NormalizeJavaTransaction(tx *Transaction) *Transaction {
 // ProtoHasUnknownFields reports whether m or any nested submessage carries
 // unknown protobuf wire fields.
 func ProtoHasUnknownFields(m protoreflect.Message) bool {
+	if !m.IsValid() {
+		return false
+	}
+	if fastUnknownFieldsLayoutOK {
+		switch concrete := m.Interface().(type) {
+		case *corepb.Transaction:
+			return transactionHasUnknownFields(concrete)
+		case *corepb.TransactionRaw:
+			return transactionRawHasUnknownFields(concrete)
+		case *corepb.Block:
+			return blockHasUnknownFields(concrete)
+		case *corepb.BlockHeader:
+			return blockHeaderHasUnknownFields(concrete)
+		case *corepb.BlockHeaderRaw:
+			return blockHeaderRawHasUnknownFields(concrete)
+		}
+	}
 	return protoHasUnknownFields(m)
 }
 
@@ -354,7 +574,7 @@ func CanonicalJavaBlockHeaderRawBytes(raw *corepb.BlockHeaderRaw) ([]byte, error
 		return nil, nil
 	}
 	target := raw
-	if protoHasUnknownFields(raw.ProtoReflect()) {
+	if blockHeaderRawHasUnknownFields(raw) {
 		target = proto.Clone(raw).(*corepb.BlockHeaderRaw)
 		canonicalizeProtoUnknownFields(target.ProtoReflect())
 	}
@@ -369,7 +589,7 @@ func CanonicalJavaTransactionRawBytes(raw *corepb.TransactionRaw) ([]byte, error
 		return nil, nil
 	}
 	target := raw
-	if protoHasUnknownFields(raw.ProtoReflect()) {
+	if transactionRawHasUnknownFields(raw) {
 		target = proto.Clone(raw).(*corepb.TransactionRaw)
 		canonicalizeProtoUnknownFields(target.ProtoReflect())
 	}
@@ -382,7 +602,7 @@ var emptySHA256Hash = common.Hash(sha256.Sum256(nil))
 // pbTx (or any nested submessage) contains non-canonical unknown fields, or pbTx
 // unchanged with zero allocations on standard transactions.
 func NormalizeJavaTransactionProtoCopy(pbTx *corepb.Transaction) *corepb.Transaction {
-	if pbTx == nil || !protoHasUnknownFields(pbTx.ProtoReflect()) {
+	if pbTx == nil || !transactionHasUnknownFields(pbTx) {
 		return pbTx
 	}
 	cloned := proto.Clone(pbTx).(*corepb.Transaction)
@@ -395,7 +615,7 @@ func NormalizeJavaTransactionProtoCopy(pbTx *corepb.Transaction) *corepb.Transac
 // NormalizeJavaBlockHeaderProto returns a canonicalized copy of hdr when hdr
 // contains non-canonical unknown fields, or hdr unchanged with zero allocations.
 func NormalizeJavaBlockHeaderProto(hdr *corepb.BlockHeader) *corepb.BlockHeader {
-	if hdr == nil || !protoHasUnknownFields(hdr.ProtoReflect()) {
+	if hdr == nil || !blockHeaderHasUnknownFields(hdr) {
 		return hdr
 	}
 	cloned := proto.Clone(hdr).(*corepb.BlockHeader)
@@ -409,7 +629,7 @@ func NormalizeJavaBlockHeaderProto(hdr *corepb.BlockHeader) *corepb.BlockHeader 
 // transactions contain non-canonical unknown fields, or blk unchanged with zero
 // allocations on standard blocks.
 func NormalizeJavaBlockProto(blk *corepb.Block) *corepb.Block {
-	if blk == nil || !protoHasUnknownFields(blk.ProtoReflect()) {
+	if blk == nil || !blockHasUnknownFields(blk) {
 		return blk
 	}
 	cloned := proto.Clone(blk).(*corepb.Block)
@@ -431,7 +651,7 @@ func CanonicalJavaTransactionHash(tx *Transaction) common.Hash {
 	if raw == nil {
 		return emptySHA256Hash
 	}
-	if !protoHasUnknownFields(raw.ProtoReflect()) {
+	if !transactionRawHasUnknownFields(raw) {
 		return tx.Hash()
 	}
 	rawBytes, err := CanonicalJavaTransactionRawBytes(raw)
@@ -449,7 +669,7 @@ func CanonicalJavaBlockHash(block *Block) common.Hash {
 		return common.Hash{}
 	}
 	hdrRaw := block.Proto().GetBlockHeader().GetRawData()
-	if hdrRaw == nil || !protoHasUnknownFields(hdrRaw.ProtoReflect()) {
+	if hdrRaw == nil || !blockHeaderRawHasUnknownFields(hdrRaw) {
 		return block.Hash()
 	}
 	cloned := proto.Clone(hdrRaw).(*corepb.BlockHeaderRaw)

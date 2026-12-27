@@ -139,6 +139,48 @@ func foldMuHashDeltas(acc *muhash3072.Accumulator, deltas []rawdb.StateCommitmen
 	return nil
 }
 
+// mutationBatchWriter is the structural fast path exposed by blockbuffer.Buffer
+// and blockbuffer.LayerView to publish a block's materialized deltas in one
+// arena-packed, shard-grouped batch instead of per-key Put/Delete allocations.
+type mutationBatchWriter interface {
+	ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error
+}
+
+func materializeMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	if bw, ok := db.(mutationBatchWriter); ok {
+		totalKeyBytes := 0
+		totalValBytes := 0
+		for i := range deltas {
+			totalKeyBytes += len(deltas[i].Key)
+			if deltas[i].AfterExists {
+				totalValBytes += len(deltas[i].After)
+			}
+		}
+		return bw.ApplyMutationBatch(len(deltas), totalKeyBytes, totalValBytes, func(i int) ([]byte, []byte, bool) {
+			d := &deltas[i]
+			if d.AfterExists {
+				return d.Key, d.After, false
+			}
+			return d.Key, nil, true
+		})
+	}
+	for _, d := range deltas {
+		var err error
+		if d.AfterExists {
+			err = db.Put(d.Key, d.After)
+		} else {
+			err = db.Delete(d.Key)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CommitmentIdentity binds a canonical source cut; zero Hash is reserved for
 // explicitly initialized standalone state/genesis construction, never startup.
 type CommitmentIdentity struct {
@@ -238,15 +280,8 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	// Materialize the captured source cut into the SAME bound layer unless the
 	// caller already flushed the exact same latest-domain updates into db.
 	if materialize {
-		for _, d := range deltas {
-			if d.AfterExists {
-				err = db.Put(d.Key, d.After)
-			} else {
-				err = db.Delete(d.Key)
-			}
-			if err != nil {
-				return common.Hash{}, err
-			}
+		if err = materializeMuHashDeltas(db, deltas); err != nil {
+			return common.Hash{}, err
 		}
 	}
 	next := head
@@ -633,15 +668,8 @@ func (s *MuHashBatchSession) recordStep(db CommitmentDB, deltas []rawdb.StateCom
 			return common.Hash{}, err
 		}
 		if materialize {
-			for _, d := range deltas {
-				if d.AfterExists {
-					err = db.Put(d.Key, d.After)
-				} else {
-					err = db.Delete(d.Key)
-				}
-				if err != nil {
-					return common.Hash{}, err
-				}
+			if err := materializeMuHashDeltas(db, deltas); err != nil {
+				return common.Hash{}, err
 			}
 		}
 		s.baseHead = head
@@ -681,16 +709,9 @@ func (s *MuHashBatchSession) recordStep(db CommitmentDB, deltas []rawdb.StateCom
 		return common.Hash{}, err
 	}
 	if materialize {
-		for _, d := range deltas {
-			if d.AfterExists {
-				err = db.Put(d.Key, d.After)
-			} else {
-				err = db.Delete(d.Key)
-			}
-			if err != nil {
-				_ = s.acc.RestoreSnapshot(prevSnap)
-				return common.Hash{}, err
-			}
+		if err := materializeMuHashDeltas(db, deltas); err != nil {
+			_ = s.acc.RestoreSnapshot(prevSnap)
+			return common.Hash{}, err
 		}
 	}
 	s.snaps = append(s.snaps, snap)

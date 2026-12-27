@@ -3618,6 +3618,21 @@ func (b *Buffer) PutStateKVLatestOwnedValue(prefix []byte, accountID common.Acco
 	return nil
 }
 
+// ApplyMutationBatch publishes count point puts and deletes into the active
+// layer in one arena-packed, shard-grouped operation. Callers may return
+// temporary slices from next valid only until the next call; ApplyMutationBatch
+// copies all keys and values defensively into immutable layer-owned arenas.
+// Panics if no layer is active.
+func (b *Buffer) ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error {
+	b.mu.RLock()
+	active := b.newestInflightLocked()
+	b.mu.RUnlock()
+	if active == nil {
+		panic("blockbuffer: ApplyMutationBatch called with no active layer")
+	}
+	return b.applyMutationBatchInto(active, count, totalKeyBytes, totalValBytes, next)
+}
+
 // Delete tombstones a key in the active layer.
 // Panics if no layer is active.
 func (b *Buffer) Delete(key []byte) error {

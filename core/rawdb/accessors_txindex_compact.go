@@ -36,5 +36,8 @@ func WriteEncodedTransactionLocation(db ethdb.KeyValueWriter, txHash []byte, loc
 	}
 	var value [8]byte
 	binary.BigEndian.PutUint64(value[:], location)
+	if kp, ok := db.(keyPartsWriter); ok {
+		return kp.PutKeyParts(txPrefix, txHash, value[:])
+	}
 	return db.Put(txKey(txHash), value[:])
 }

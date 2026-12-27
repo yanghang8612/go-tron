@@ -11279,7 +11279,7 @@ func TestRound16_R15P302_CopiedPublishedStateOperationsAreLinearAndConstantTime(
 				finalCap = cp.changeSet.collectedOverlay.storageSlotsByAGCap[ag]
 			}
 		} else if leaveOneLive {
-			finalCap = cp.changeSet.flushedStorageSlotsByAGCap[ag]
+			finalCap = cp.changeSet.flushedStorageSlotCount(ag)
 			for i := 0; i < n; i++ {
 				mMeta := cp.DomainChangeJournalMark()
 				cp.SetContract(addr, &contractpb.SmartContract{
@@ -14710,13 +14710,12 @@ func TestRound20_R19P303_R19P304_R19P305_LinearCheckpointV0HeapAndOverlayRewindC
 			t.Fatal("R19-P3-05: expected rewind compaction to account slot visits")
 		}
 
-		// Fold compacted overlay into StateDB flushed* maps -> flushedStorageSlotsByAGCap[ag] MUST be 1!
+		// Fold compacted overlay into StateDB flushed* arena -> live slot count for ag MUST be 1!
 		s.foldCollectedOverlayIntoFlushed(ov)
-		if len(s.changeSet.flushedStorageSlotsByAddrGen[ag]) != 1 || s.changeSet.flushedStorageSlotsByAGCap[ag] != 1 {
-			t.Fatalf("R19-P3-05: foldCollectedOverlayIntoFlushed produced (len=%d,cap=%d), want (1,1)",
-				len(s.changeSet.flushedStorageSlotsByAddrGen[ag]), s.changeSet.flushedStorageSlotsByAGCap[ag])
+		if gotCount := s.changeSet.flushedStorageSlotCount(ag); gotCount != 1 {
+			t.Fatalf("R19-P3-05: foldCollectedOverlayIntoFlushed produced count=%d, want 1", gotCount)
 		}
-		if _, ok := s.changeSet.flushedStorageSlotsByAddrGen[ag][anchor]; !ok {
+		if !s.changeSet.hasFlushedStorageSlotInAddrGen(ag, anchor) {
 			t.Fatal("R19-P3-05: anchor slot missing after foldCollectedOverlayIntoFlushed")
 		}
 
@@ -23146,8 +23145,8 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 				t.Fatal(err)
 			}
 			txNum++
-			if n := len(s2.changeSet.flushedStorageSlotsByAddrGen[ag]); n != 1 {
-				t.Fatalf("cycle %d after write: flushedStorageSlotsByAddrGen len=%d, want 1", i, n)
+			if n := s2.changeSet.flushedStorageSlotCount(ag); n != 1 {
+				t.Fatalf("cycle %d after write: flushedStorageSlotCount=%d, want 1", i, n)
 			}
 
 			mC := s2.DomainChangeJournalMark()
@@ -23159,8 +23158,8 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 				t.Fatal(err)
 			}
 			txNum++
-			if n := len(s2.changeSet.flushedStorageSlotsByAddrGen[ag]); n != 0 {
-				t.Fatalf("cycle %d after opt clear: flushedStorageSlotsByAddrGen len=%d, want 0", i, n)
+			if n := s2.changeSet.flushedStorageSlotCount(ag); n != 0 {
+				t.Fatalf("cycle %d after opt clear: flushedStorageSlotCount=%d, want 0", i, n)
 			}
 		}
 		// R18-P3-03 upgraded unchanged-layout individual opt clears from O(N)
@@ -23171,9 +23170,9 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 		if s2.changeSet.dirtyStorageScanVisits > cycles {
 			t.Fatalf("dirtyStorageScanVisits=%d, want <= %d", s2.changeSet.dirtyStorageScanVisits, cycles)
 		}
-		if len(s2.changeSet.flushedStorageSlots) != 0 || len(s2.changeSet.flushedStorageSlotsByAddrGen) != 0 {
+		if len(s2.changeSet.flushedStorageSlots) != 0 || len(s2.changeSet.flushedStorageSlotHeads) != 0 {
 			t.Fatalf("post-clear slot indexes not empty: primary=%d secondary=%d",
-				len(s2.changeSet.flushedStorageSlots), len(s2.changeSet.flushedStorageSlotsByAddrGen))
+				len(s2.changeSet.flushedStorageSlots), len(s2.changeSet.flushedStorageSlotHeads))
 		}
 	})
 
@@ -23316,9 +23315,9 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 		if s2.changeSet.deletedGenDedupChecks < nOwners || s2.changeSet.deletedGenDedupChecks > nOwners*2 {
 			t.Fatalf("deletedGenDedupChecks=%d outside [%d,%d]", s2.changeSet.deletedGenDedupChecks, nOwners, nOwners*2)
 		}
-		if len(s2.changeSet.flushedPhysicalKV) != 0 || len(s2.changeSet.flushedKVByAddrGen) != 0 {
+		if len(s2.changeSet.flushedPhysicalKV) != 0 || len(s2.changeSet.flushedKVByAddrGenHead) != 0 {
 			t.Fatalf("post-batch-delete indexes not cleared: phys=%d byAG=%d",
-				len(s2.changeSet.flushedPhysicalKV), len(s2.changeSet.flushedKVByAddrGen))
+				len(s2.changeSet.flushedPhysicalKV), len(s2.changeSet.flushedKVByAddrGenHead))
 		}
 	})
 

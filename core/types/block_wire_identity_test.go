@@ -14,6 +14,7 @@ import (
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func assertBlockWireIdentityOracles(t *testing.T, wire []byte) {
@@ -1115,6 +1116,221 @@ func TestExtractSelectedTxHashesParityAndEdgeCases(t *testing.T) {
 			// if it fell back, ONLY [2, 4] may be hashed!
 			if len(hashedOrdinals) != 0 {
 				t.Fatalf("canonHeaderFirst fallback hashed ordinals = %v, want [] or [2 4]", hashedOrdinals)
+			}
+		}
+	})
+}
+
+func TestFastUnknownFieldsLayoutMatchesProtoSchema(t *testing.T) {
+	if !fastUnknownFieldsLayoutOK {
+		t.Fatal("fastUnknownFieldsLayoutOK is false: proto schema diverged from concrete unknown-field walkers")
+	}
+}
+
+func TestConcreteUnknownFieldsParityAllNestingLevels(t *testing.T) {
+	unk := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 7)
+
+	makeCleanBlock := func() *corepb.Block {
+		return &corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Timestamp:      1700000000,
+					Number:         12345,
+					ParentHash:     bytes.Repeat([]byte{0x11}, 32),
+					WitnessAddress: bytes.Repeat([]byte{0x41}, 21),
+				},
+				WitnessSignature: bytes.Repeat([]byte{0x22}, 65),
+				PqAuthSig: &corepb.PQAuthSig{
+					PublicKey: []byte{1, 2, 3},
+					Signature: []byte{4, 5, 6},
+				},
+			},
+			Transactions: []*corepb.Transaction{
+				nil,
+				{
+					RawData: &corepb.TransactionRaw{
+						RefBlockBytes: []byte{0x01, 0x02},
+						RefBlockHash:  bytes.Repeat([]byte{0x33}, 8),
+						Expiration:    1700001000,
+						Timestamp:     1700000000,
+						Auths: []*corepb.Authority{
+							nil,
+							{
+								Account: &corepb.AccountId{
+									Name:    []byte("owner"),
+									Address: bytes.Repeat([]byte{0x41}, 21),
+								},
+								PermissionName: []byte("active"),
+							},
+						},
+						Contract: []*corepb.Transaction_Contract{
+							nil,
+							{
+								Type: corepb.Transaction_Contract_TriggerSmartContract,
+								Parameter: &anypb.Any{
+									TypeUrl: "type.googleapis.com/protocol.TriggerSmartContract",
+									Value:   []byte{0x0a, 0x01, 0x02},
+								},
+							},
+						},
+					},
+					Signature: [][]byte{bytes.Repeat([]byte{0x44}, 65)},
+					Ret: []*corepb.Transaction_Result{
+						nil,
+						{
+							Ret:         corepb.Transaction_Result_SUCESS,
+							ContractRet: corepb.Transaction_Result_SUCCESS,
+							OrderDetails: []*corepb.MarketOrderDetail{
+								nil,
+								{MakerOrderId: []byte{1}, TakerOrderId: []byte{2}},
+							},
+							CancelUnfreezeV2Amount: map[string]int64{"BANDWIDTH": 100},
+						},
+					},
+					PqAuthSig: []*corepb.PQAuthSig{
+						nil,
+						{PublicKey: []byte{7}, Signature: []byte{8}},
+					},
+				},
+			},
+		}
+	}
+
+	assertParity := func(t *testing.T, name string, blk *corepb.Block, want bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			generic := protoHasUnknownFields(blk.ProtoReflect())
+			if generic != want {
+				t.Fatalf("generic protoHasUnknownFields(block) = %v, want %v", generic, want)
+			}
+			if got := blockHasUnknownFields(blk); got != generic {
+				t.Fatalf("blockHasUnknownFields = %v, generic = %v", got, generic)
+			}
+			if got := ProtoHasUnknownFields(blk.ProtoReflect()); got != generic {
+				t.Fatalf("ProtoHasUnknownFields(block) = %v, generic = %v", got, generic)
+			}
+			if blk.BlockHeader != nil {
+				gHdr := protoHasUnknownFields(blk.BlockHeader.ProtoReflect())
+				if got := blockHeaderHasUnknownFields(blk.BlockHeader); got != gHdr {
+					t.Fatalf("blockHeaderHasUnknownFields = %v, generic = %v", got, gHdr)
+				}
+				if got := ProtoHasUnknownFields(blk.BlockHeader.ProtoReflect()); got != gHdr {
+					t.Fatalf("ProtoHasUnknownFields(header) = %v, generic = %v", got, gHdr)
+				}
+				if blk.BlockHeader.RawData != nil {
+					gHdrRaw := protoHasUnknownFields(blk.BlockHeader.RawData.ProtoReflect())
+					if got := blockHeaderRawHasUnknownFields(blk.BlockHeader.RawData); got != gHdrRaw {
+						t.Fatalf("blockHeaderRawHasUnknownFields = %v, generic = %v", got, gHdrRaw)
+					}
+					if got := ProtoHasUnknownFields(blk.BlockHeader.RawData.ProtoReflect()); got != gHdrRaw {
+						t.Fatalf("ProtoHasUnknownFields(headerRaw) = %v, generic = %v", got, gHdrRaw)
+					}
+				}
+			}
+			for _, tx := range blk.Transactions {
+				if tx == nil {
+					continue
+				}
+				gTx := protoHasUnknownFields(tx.ProtoReflect())
+				if got := transactionHasUnknownFields(tx); got != gTx {
+					t.Fatalf("transactionHasUnknownFields = %v, generic = %v", got, gTx)
+				}
+				if got := ProtoHasUnknownFields(tx.ProtoReflect()); got != gTx {
+					t.Fatalf("ProtoHasUnknownFields(tx) = %v, generic = %v", got, gTx)
+				}
+				if tx.RawData != nil {
+					gTxRaw := protoHasUnknownFields(tx.RawData.ProtoReflect())
+					if got := transactionRawHasUnknownFields(tx.RawData); got != gTxRaw {
+						t.Fatalf("transactionRawHasUnknownFields = %v, generic = %v", got, gTxRaw)
+					}
+					if got := ProtoHasUnknownFields(tx.RawData.ProtoReflect()); got != gTxRaw {
+						t.Fatalf("ProtoHasUnknownFields(txRaw) = %v, generic = %v", got, gTxRaw)
+					}
+				}
+			}
+		})
+	}
+
+	assertParity(t, "clean", makeCleanBlock(), false)
+
+	injections := []struct {
+		name   string
+		mutate func(*corepb.Block)
+	}{
+		{"block", func(b *corepb.Block) { b.ProtoReflect().SetUnknown(unk) }},
+		{"block_header", func(b *corepb.Block) { b.BlockHeader.ProtoReflect().SetUnknown(unk) }},
+		{"block_header_raw", func(b *corepb.Block) { b.BlockHeader.RawData.ProtoReflect().SetUnknown(unk) }},
+		{"block_header_pq", func(b *corepb.Block) { b.BlockHeader.PqAuthSig.ProtoReflect().SetUnknown(unk) }},
+		{"tx", func(b *corepb.Block) { b.Transactions[1].ProtoReflect().SetUnknown(unk) }},
+		{"tx_raw", func(b *corepb.Block) { b.Transactions[1].RawData.ProtoReflect().SetUnknown(unk) }},
+		{"tx_raw_auth", func(b *corepb.Block) { b.Transactions[1].RawData.Auths[1].ProtoReflect().SetUnknown(unk) }},
+		{"tx_raw_auth_account", func(b *corepb.Block) { b.Transactions[1].RawData.Auths[1].Account.ProtoReflect().SetUnknown(unk) }},
+		{"tx_raw_contract", func(b *corepb.Block) { b.Transactions[1].RawData.Contract[1].ProtoReflect().SetUnknown(unk) }},
+		{"tx_raw_contract_any", func(b *corepb.Block) { b.Transactions[1].RawData.Contract[1].Parameter.ProtoReflect().SetUnknown(unk) }},
+		{"tx_ret", func(b *corepb.Block) { b.Transactions[1].Ret[1].ProtoReflect().SetUnknown(unk) }},
+		{"tx_ret_order_detail", func(b *corepb.Block) { b.Transactions[1].Ret[1].OrderDetails[1].ProtoReflect().SetUnknown(unk) }},
+		{"tx_pq", func(b *corepb.Block) { b.Transactions[1].PqAuthSig[1].ProtoReflect().SetUnknown(unk) }},
+	}
+	for _, inj := range injections {
+		b := makeCleanBlock()
+		inj.mutate(b)
+		assertParity(t, "unknown_in_"+inj.name, b, true)
+	}
+
+	// Verify 0 heap allocations on standard clean block/tx graphs.
+	clean := makeCleanBlock()
+	cleanTx := clean.Transactions[1]
+	allocs := testing.AllocsPerRun(200, func() {
+		if blockHasUnknownFields(clean) ||
+			blockHeaderHasUnknownFields(clean.BlockHeader) ||
+			blockHeaderRawHasUnknownFields(clean.BlockHeader.RawData) ||
+			transactionHasUnknownFields(cleanTx) ||
+			transactionRawHasUnknownFields(cleanTx.RawData) ||
+			ProtoHasUnknownFields(cleanTx.ProtoReflect()) ||
+			ProtoHasUnknownFields(cleanTx.RawData.ProtoReflect()) ||
+			ProtoHasUnknownFields(clean.ProtoReflect()) {
+			t.Fatal("unexpected unknown field")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("concrete unknown-field walkers allocated %v allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkTransactionHasUnknownFields(b *testing.B) {
+	tx := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: []byte{0x01, 0x02},
+			RefBlockHash:  bytes.Repeat([]byte{0x33}, 8),
+			Expiration:    1700001000,
+			Timestamp:     1700000000,
+			Contract: []*corepb.Transaction_Contract{
+				{
+					Type: corepb.Transaction_Contract_TriggerSmartContract,
+					Parameter: &anypb.Any{
+						TypeUrl: "type.googleapis.com/protocol.TriggerSmartContract",
+						Value:   bytes.Repeat([]byte{0xaa}, 68),
+					},
+				},
+			},
+			FeeLimit: 100_000_000,
+		},
+		Signature: [][]byte{bytes.Repeat([]byte{0x44}, 65)},
+		Ret:       []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}},
+	}
+	b.Run("ConcreteFastPath", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if transactionHasUnknownFields(tx) {
+				b.Fatal("unexpected")
+			}
+		}
+	})
+	b.Run("GenericReflect", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if protoHasUnknownFields(tx.ProtoReflect()) {
+				b.Fatal("unexpected")
 			}
 		}
 	})

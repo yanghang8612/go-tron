@@ -48,7 +48,7 @@ func TestV1AuditF19_CopiedStorageSlotIndexPreservedAndPurgedOnDelete(t *testing.
 		t.Fatal(err)
 	}
 	sk := flushedStorageSlotKey{addr: addr, gen: 0, slot: slot1}
-	wantRowKey, okOrig := s2.changeSet.flushedStorageSlots[sk]
+	wantRowKey, okOrig := s2.changeSet.getFlushedStorageSlot(sk)
 	if !okOrig {
 		t.Fatal("expected flushedStorageSlots populated on source")
 	}

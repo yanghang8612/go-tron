@@ -1156,7 +1156,7 @@ func (tvm *TVM) create(caller tcommon.Address, contractAddr tcommon.Address, cod
 			// and any enclosing parent CREATE/CREATE2 pushes 0 and continues.
 			err = errExecutionFailed
 		}
-		if internal && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+		if internal && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(tvm.cfg.Deadline) {
 			opName := "create"
 			if isCreate2 {
 				opName = "create2"
@@ -1480,7 +1480,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	penaltySnap := tvm.EnergyPenaltyTotal
 	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALL' operation executing")
 	}
 
@@ -1715,7 +1715,7 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	penaltySnap := tvm.EnergyPenaltyTotal
 	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'CALLTOKEN' operation executing")
 	}
 
@@ -1862,7 +1862,7 @@ func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy ui
 	penaltySnap := tvm.EnergyPenaltyTotal
 	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for 'STATICCALL' operation executing")
 	}
 
@@ -2012,7 +2012,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	penaltySnap := tvm.EnergyPenaltyTotal
 	nonceSnap := tvm.Nonce
 	ret, err := tvm.runContract(contract)
-	if tvm.Depth > 0 && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && time.Now().After(tvm.cfg.Deadline) {
+	if tvm.Depth > 0 && tvm.cfg.TvmResourceOptimization && !tvm.cfg.Deadline.IsZero() && !isFatalVMError(err) && !errors.Is(err, ErrTraceTimeout) && time.Now().After(tvm.cfg.Deadline) {
 		err = cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
 	}
 

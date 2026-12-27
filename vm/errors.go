@@ -350,7 +350,44 @@ func WrapFatalStorageError(err error) error {
 	return FatalStorageError{Err: err}
 }
 
+type errorUnwrapper interface {
+	Unwrap() error
+}
+
+type errorMultiUnwrapper interface {
+	Unwrap() []error
+}
+
+type errorAsMatcher interface {
+	As(any) bool
+}
+
+type errorIsMatcher interface {
+	Is(error) bool
+}
+
 func IsFatalStorageError(err error) bool {
+	for err != nil {
+		if _, ok := err.(FatalStorageError); ok {
+			return true
+		}
+		if _, ok := err.(errorAsMatcher); ok {
+			return isFatalStorageErrorSlow(err)
+		}
+		if u, ok := err.(errorUnwrapper); ok {
+			err = u.Unwrap()
+			continue
+		}
+		if _, ok := err.(errorMultiUnwrapper); ok {
+			return isFatalStorageErrorSlow(err)
+		}
+		return false
+	}
+	return false
+}
+
+//go:noinline
+func isFatalStorageErrorSlow(err error) bool {
 	var target FatalStorageError
 	return errors.As(err, &target)
 }
@@ -360,12 +397,53 @@ func IsFatalStorageError(err error) bool {
 // shielded precompile invocation must fail closed rather than returning a false
 // "invalid proof" payload.
 func IsShieldedBackendUnavailableError(err error) bool {
-	return errors.Is(err, zksnark.ErrProofVerificationUnavailable) ||
-		errors.Is(err, zksnark.ErrProofParamsUnavailable) ||
-		errors.Is(err, zksnark.ErrPedersenUnimplemented)
+	if err == nil {
+		return false
+	}
+	if err == zksnark.ErrProofVerificationUnavailable ||
+		err == zksnark.ErrProofParamsUnavailable ||
+		err == zksnark.ErrPedersenUnimplemented {
+		return true
+	}
+	return isShieldedBackendUnavailableErrorSlow(err)
+}
+
+func isShieldedBackendUnavailableErrorSlow(err error) bool {
+	for err != nil {
+		if err == zksnark.ErrProofVerificationUnavailable ||
+			err == zksnark.ErrProofParamsUnavailable ||
+			err == zksnark.ErrPedersenUnimplemented {
+			return true
+		}
+		if _, ok := err.(errorIsMatcher); ok {
+			return errors.Is(err, zksnark.ErrProofVerificationUnavailable) ||
+				errors.Is(err, zksnark.ErrProofParamsUnavailable) ||
+				errors.Is(err, zksnark.ErrPedersenUnimplemented)
+		}
+		if u, ok := err.(errorUnwrapper); ok {
+			err = u.Unwrap()
+			continue
+		}
+		if _, ok := err.(errorMultiUnwrapper); ok {
+			return errors.Is(err, zksnark.ErrProofVerificationUnavailable) ||
+				errors.Is(err, zksnark.ErrProofParamsUnavailable) ||
+				errors.Is(err, zksnark.ErrPedersenUnimplemented)
+		}
+		return false
+	}
+	return false
 }
 
 func isFatalVMError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == ErrExecutionReverted || err == ErrOutOfEnergy || err == errExecutionFailed {
+		return false
+	}
+	if err == ErrAlreadyTimeOut || err == ErrJVMStackOverflow || err == ErrPrecompileJVMOOM {
+		return true
+	}
 	return errors.Is(err, ErrAlreadyTimeOut) ||
 		errors.Is(err, ErrJVMStackOverflow) ||
 		errors.Is(err, ErrPrecompileJVMOOM) ||
