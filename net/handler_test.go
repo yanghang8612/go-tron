@@ -2,7 +2,6 @@ package net
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -18,6 +17,7 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
@@ -1734,29 +1734,29 @@ func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
 		t.Fatal("higher-head peer[1] should not be evicted while lagging peers exist")
 	}
 
-	// Verify history backpressure (StallRecoveryBlocked) suppresses eviction and resets grace clock.
+	// Verify backpressure (StallRecoveryBlocked) suppresses eviction and resets grace clock.
 	h.mu.Lock()
 	delete(h.peers, peers[2].ID())
 	h.mu.Unlock()
-	var lag atomic.Uint64
-	lag.Store(20)
-	if err := ss.ConfigureHistoryBacklogAdmission(HistoryBacklogAdmissionConfig{
-		Enabled:    true,
-		HighBlocks: 20,
-		LowBlocks:  10,
-		Probe: func(ctx context.Context) (HistoryBacklogSample, error) {
-			return backlogTestSample(lag.Load()), nil
+	var steps atomic.Uint64
+	steps.Store(20)
+	ctrl, err := maintenance.NewBackpressureController(maintenance.BackpressureConfig{
+		Enabled:               true,
+		StateJournalHighSteps: 16,
+		StateJournalLowSteps:  8,
+		Probes: maintenance.BackpressureProbes{
+			StateJournalBacklog: func() (uint64, uint64) { return 0, steps.Load() },
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if adm := ss.historyBacklog.Load(); adm != nil {
-		adm.ctx, adm.cancel = context.WithCancel(context.Background())
-		t.Cleanup(adm.cancel)
-		_ = adm.check()
+	if err := ss.ConfigureBackpressure(ctrl); err != nil {
+		t.Fatal(err)
 	}
+	_ = ctrl.Evaluate()
 	if !ss.StallRecoveryBlocked() {
-		t.Fatal("expected StallRecoveryBlocked() == true under history backpressure")
+		t.Fatal("expected StallRecoveryBlocked() == true under backpressure")
 	}
 	tBlocked := t0.Add(300 * time.Millisecond)
 	h.checkBlockStall(tBlocked)
@@ -1766,7 +1766,8 @@ func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
 		}
 	}
 	// Clear backpressure: first tick after resume resets the grace clock (no immediate eviction).
-	ss.historyBacklog.Store(nil)
+	steps.Store(4)
+	ctrl.NotifyProgress()
 	h.checkBlockStall(tBlocked.Add(200 * time.Millisecond))
 	for i := 3; i < totalOut; i++ {
 		if ps := h.lookupPeerState(peers[i]); ps != nil && ps.closing.Load() {

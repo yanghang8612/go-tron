@@ -111,7 +111,6 @@ func TestMultiPeerSyncBuffersOutOfOrderBlocks(t *testing.T) {
 		t.Fatalf("sync import stage = %+v ok=%v err=%v, want block2", row, ok, err)
 	}
 	assertSyncPipelineProgress(t, bc.DB(), block2)
-	ss.derivedWG.Wait()
 	// Blocks 1..2 are still unsolidified on makeTestChain (no active witnesses,
 	// so durable StageFinish stays at genesis #0). Durable StageTxLookup must
 	// remain bounded by durable StageFinish rather than advancing ahead of it.

@@ -2,6 +2,7 @@ package net
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -409,26 +411,18 @@ type SyncService struct {
 	// is safe.
 	stats *tsync.Stats
 
-	importBatchSize       int
-	historyBacklog        atomic.Pointer[historyBacklogAdmission]
-	historyBacklogStarted atomic.Bool
+	importBatchSize     int
+	backpressure        atomic.Pointer[syncBackpressure]
+	backpressureStarted atomic.Bool
 
 	// watchdog runs the periodic isolation check. Owns its own goroutine
 	// and ticker; Start/Stop fan-out launches and joins it.
 	watchdog *tsync.Watchdog
 
-	progressMu           sync.Mutex
-	progressStop         chan struct{}
-	progressWG           sync.WaitGroup
-	derivedMu            sync.Mutex
-	derivedRunning       bool
-	derivedPending       bool
-	derivedSteady        bool
-	derivedBulkGen       uint64
-	onDerivedWorkerPass  func()
-	derivedStageInterval time.Duration
-	derivedWG            sync.WaitGroup
-	inventoryStageMu     sync.Mutex
+	progressMu       sync.Mutex
+	progressStop     chan struct{}
+	progressWG       sync.WaitGroup
+	inventoryStageMu sync.Mutex
 
 	stalledFetchLogMu sync.Mutex
 	stalledFetchLog   stalledFetchRecoveryLogState
@@ -492,30 +486,15 @@ type SyncService struct {
 	finishWG      sync.WaitGroup
 }
 
-// transactionLookupStageBatchBlocks bounds one derived-index catch-up pass.
-// The stage runs after canonical import settlement, so a large restored
-// downloader buffer cannot hold the chain writer lock for an unbounded ETL
-// sort/load.
 const (
-	transactionLookupStageBatchBlocks         = 4096
-	stateHistoryIndexStageMinBlocks           = 256
-	stateHistoryIndexStageBatchBlocks         = 4096
-	stateHistoryIndexExpiredFastForwardMargin = 16384
-	syncNearTipStateHistoryIndexMaxPasses     = 4
-	finishSyncStateHistoryIndexMaxPasses      = 16
-	// Steady-state derived-stage catch-up closes the post-sync solidified gap
-	// during live gossip so StageStateHistoryIndex never freezes behind head
-	// and forces unbounded unindexed hot-tail scans on archive RPCs.
-	steadyDerivedStageInterval         = 30 * time.Second
-	steadyDerivedStageMaxPassesPerTick = 16
 	// A deep async InsertSession normally spans every locally available chunk.
-	// Bound it so derived stages cannot lag indefinitely while peers keep the
-	// downloader continuously supplied. This still reuses one executor across
-	// dozens of 100-block chunks and matches the maximum ETL pass size.
-	syncDerivedStageBarrierBlocks = 4096
+	// Rotate periodically so deep async sessions settle staged-body deletes and
+	// release writer scopes cleanly while still reusing one executor across dozens
+	// of 100-block chunks.
+	syncSessionRotateBlocks = 4096
 	// Bound retained async staged-block delete retries across rotations so
 	// persistent storage failures pause sync instead of growing RAM unboundedly.
-	maxPendingAsyncStagedDeletes = syncDerivedStageBarrierBlocks * 2
+	maxPendingAsyncStagedDeletes = syncSessionRotateBlocks * 2
 )
 
 type pendingChainProbe struct {
@@ -531,25 +510,7 @@ type pendingChainProbe struct {
 }
 
 var (
-	transactionLookupStagePassesCounter       = metrics.NewRegisteredCounter("sync/stage/tx_lookup/passes", nil)
-	transactionLookupStageBlocksCounter       = metrics.NewRegisteredCounter("sync/stage/tx_lookup/blocks", nil)
-	transactionLookupStageAncientCounter      = metrics.NewRegisteredCounter("sync/stage/tx_lookup/ancient_blocks", nil)
-	transactionLookupStageHotCounter          = metrics.NewRegisteredCounter("sync/stage/tx_lookup/hot_iterator_blocks", nil)
-	transactionLookupStageTransactionsCounter = metrics.NewRegisteredCounter("sync/stage/tx_lookup/transactions", nil)
-	transactionLookupStageInterruptedCounter  = metrics.NewRegisteredCounter("sync/stage/tx_lookup/interrupted", nil)
-	transactionLookupStageNanosCounter        = metrics.NewRegisteredCounter("sync/stage/tx_lookup/nanos", nil)
-	stateHistoryIndexStagePassesCounter       = metrics.NewRegisteredCounter("sync/stage/state_history_index/passes", nil)
-	stateHistoryIndexStageBlocksCounter       = metrics.NewRegisteredCounter("sync/stage/state_history_index/blocks", nil)
-	stateHistoryIndexStageChangesCounter      = metrics.NewRegisteredCounter("sync/stage/state_history_index/changes", nil)
-	stateHistoryIndexPostingFramesCounter     = metrics.NewRegisteredCounter("sync/stage/state_history_index/posting_frames_written", nil)
-	stateHistoryIndexDirectoryWritesCounter   = metrics.NewRegisteredCounter("sync/stage/state_history_index/directory_writes", nil)
-	stateHistoryIndexStageAppliedCounter      = metrics.NewRegisteredCounter("sync/stage/state_history_index/etl_applied", nil)
-	stateHistoryIndexStageInputBytesCounter   = metrics.NewRegisteredCounter("sync/stage/state_history_index/etl_input_bytes", nil)
-	stateHistoryIndexStageBatchWritesCounter  = metrics.NewRegisteredCounter("sync/stage/state_history_index/etl_batch_writes", nil)
-	stateHistoryIndexStageInterruptedCounter  = metrics.NewRegisteredCounter("sync/stage/state_history_index/interrupted", nil)
-	stateHistoryIndexStageFastForwardCounter  = metrics.NewRegisteredCounter("sync/stage/state_history_index/expired_fast_forward_blocks", nil)
-	stateHistoryIndexStageNanosCounter        = metrics.NewRegisteredCounter("sync/stage/state_history_index/nanos", nil)
-	signatureLookaheadBatchesCounter          = metrics.NewRegisteredCounter("sync/signature_lookahead/batches", nil)
+	signatureLookaheadBatchesCounter      = metrics.NewRegisteredCounter("sync/signature_lookahead/batches", nil)
 	signatureLookaheadDecodeNanosCounter      = metrics.NewRegisteredCounter("sync/signature_lookahead/decode_nanos", nil)
 	signatureLookaheadReusedCounter           = metrics.NewRegisteredCounter("sync/signature_lookahead/reused", nil)
 	signatureLookaheadDiscardedCounter        = metrics.NewRegisteredCounter("sync/signature_lookahead/discarded", nil)
@@ -722,9 +683,9 @@ func (ss *SyncService) Start() {
 		go ss.drainWorkerLoop(ss.drainStopCh)
 	}
 	ss.drainStopMu.Unlock()
-	ss.historyBacklogStarted.Store(true)
-	if admission := ss.historyBacklog.Load(); admission != nil {
-		admission.start(ss)
+	ss.backpressureStarted.Store(true)
+	if bp := ss.backpressure.Load(); bp != nil {
+		bp.start(ss)
 	}
 	ss.pauseIfStopHeightReached()
 	if ss.watchdog != nil {
@@ -741,6 +702,11 @@ func (ss *SyncService) Stop() {
 	ss.stageDiskMu.Lock()
 	ss.stopping.Store(true)
 	ss.stageDiskMu.Unlock()
+	if bp := ss.backpressure.Load(); bp != nil {
+		// Unblock any active waitForBackpressureRelease immediately so Stop()
+		// never waits for a backpressure release or fallback poll timer.
+		bp.cancelWait()
+	}
 	ss.stopDelayedDrainRetry()
 	ss.drainStopMu.Lock()
 	stopCh := ss.drainStopCh
@@ -766,15 +732,13 @@ func (ss *SyncService) Stop() {
 	// head even though the block commit itself succeeded.
 	syncdl.ApplySessionResetPlan(syncdl.PlanSessionQuiesce(), syncSessionResetApplier{service: ss})
 	ss.mu.Unlock()
-	if admission := ss.historyBacklog.Load(); admission != nil {
-		// The poller can own the active drain. Quiesce first so joining it
-		// waits only for the selected batch and its normal Finish barrier.
-		admission.stop()
+	if bp := ss.backpressure.Load(); bp != nil {
+		bp.stop()
 	}
 	ss.waitForDrain()
 	// Barrier + join all tracked async workers (in-flight StartSync calls,
-	// timer callbacks, fork-block drain, async finishSync, derived stages, and
-	// off-lock staging disk I/O) before final cleanup so no goroutine outlives Stop().
+	// timer callbacks, fork-block drain, async finishSync, and off-lock staging
+	// disk I/O) before final cleanup so no goroutine outlives Stop().
 	ss.startOpMu.Lock()
 	ss.startOpMu.Unlock()
 	if hook := ss.testBeforeStartOpWait.Load(); hook != nil && *hook != nil {
@@ -801,7 +765,6 @@ func (ss *SyncService) Stop() {
 	ss.finishMu.Lock()
 	ss.finishMu.Unlock()
 	ss.finishWG.Wait()
-	ss.derivedWG.Wait()
 	ss.stageDiskMu.Lock()
 	ss.stageDiskMu.Unlock()
 	// Serialize the final preservation decision, uncapped stop-height Ready
@@ -973,10 +936,10 @@ func (ss *SyncService) RecoverStalledFetch() {
 	ss.logStalledFetchRecovery(before, after, ss.IsSyncing(), time.Now())
 }
 
-// StallRecoveryBlocked suppresses fetch recovery while history backlog applies
-// explicit import backpressure. Latest-state commitment never rebuilds on sync.
+// StallRecoveryBlocked suppresses fetch recovery while closed-loop
+// backpressure applies explicit import admission control.
 func (ss *SyncService) StallRecoveryBlocked() bool {
-	blocked := ss.historyBacklogHolding()
+	blocked := ss.backpressureHolding()
 	if blocked {
 		ss.stalledFetchLogMu.Lock()
 		ss.stalledFetchLog = stalledFetchRecoveryLogState{}
@@ -1017,6 +980,9 @@ func (ss *SyncService) PausedStatus() (paused bool, atNum uint64, at time.Time, 
 // SyncStatus is a point-in-time downloader snapshot for operational APIs.
 type SyncStatus struct {
 	HistoryBacklog        HistoryBacklogAdmissionStatus
+	BackpressureHolding   bool
+	BackpressureReason    string
+	Backpressure          maintenance.BackpressureSnapshot
 	Active                bool
 	Paused                bool
 	SyncPeerCount         int
@@ -1054,8 +1020,12 @@ func (ss *SyncService) Status() SyncStatus {
 			}
 		}
 	}
+	histBacklog, bpHolding, bpReason, bpSnap := ss.backpressureStatus()
 	return SyncStatus{
-		HistoryBacklog:      ss.historyBacklogStatus(),
+		HistoryBacklog:      histBacklog,
+		BackpressureHolding: bpHolding,
+		BackpressureReason:  bpReason,
+		Backpressure:        bpSnap,
 		Active:              ss.syncing.Load(),
 		Paused:              paused,
 		SyncPeerCount:       len(ss.peers),
@@ -1487,9 +1457,6 @@ func (ss *SyncService) initSessionLockedWithOptions(now time.Time, deferClearPre
 }
 
 func (ss *SyncService) initSessionLockedWithStartupOptions(now time.Time, deferClearPreserve bool, suppressGapPrune bool) bool {
-	if admission := ss.historyBacklog.Load(); admission != nil {
-		admission.reset()
-	}
 	ss.bumpSessionGenLocked()
 	// Pin an even canonical HeadStateSeq() BEFORE reading CurrentBlock() so
 	// startup never evaluates handoff targets or runs destructive
@@ -5650,14 +5617,6 @@ func (ss *SyncService) triggerDrain() {
 
 func (ss *SyncService) drainWorkerLoop(stopCh <-chan struct{}) {
 	defer ss.drainLoopWG.Done()
-	ss.derivedMu.Lock()
-	interval := ss.derivedStageInterval
-	ss.derivedMu.Unlock()
-	if interval <= 0 {
-		interval = steadyDerivedStageInterval
-	}
-	derivedTicker := time.NewTicker(interval)
-	defer derivedTicker.Stop()
 	for {
 		select {
 		case <-stopCh:
@@ -5667,13 +5626,6 @@ func (ss *SyncService) drainWorkerLoop(stopCh <-chan struct{}) {
 				return
 			}
 			ss.drainBufferedBlocks()
-		case <-derivedTicker.C:
-			if ss.stopping.Load() {
-				return
-			}
-			if !ss.IsSyncing() && !ss.IsPaused() {
-				ss.scheduleSteadyDerivedSyncStages()
-			}
 		}
 	}
 }
@@ -5973,9 +5925,13 @@ func (a *syncSignatureLookahead) discard() {
 }
 
 func (ss *SyncService) drainBufferedBlocksOnce() {
-	// Admission happens before a session owns an executor or lifetime gate.
-	// Held triggers return; one owned poller eventually retries the drain.
-	if !ss.historyBacklogAdmissionReady() {
+	// Admission happens before a session owns an executor, chainmu, or lifetime
+	// gate. Held triggers park cleanly without touching ss.pause; Tier-0
+	// NotifyProgress() (or waitForBackpressureRelease fallback) wakes the drain.
+	if ready, err := ss.backpressureAdmissionReady(context.Background()); err != nil || !ready {
+		if err == nil && !ss.stopping.Load() {
+			ss.armBackpressureWait()
+		}
 		return
 	}
 	// Only this drain owns decoded imports. Finish below joins async commitment
@@ -6017,11 +5973,11 @@ func (ss *SyncService) drainBufferedBlocksOnce() {
 	handoffAttemptedThisPass := false
 	pauseBlock := uint64(0)
 	sessionAppliedBlocks := uint64(0)
-	rotatedForDerivedStages := false
+	rotatedSession := false
+	yieldedForBackpressure := false
 	drainForkRetryPending := false
 	var (
 		lookahead        *syncSignatureLookahead
-		appliedGen       uint64
 		iterForkAdmitted uint64
 	)
 	defer func() { lookahead.discard() }()
@@ -6398,9 +6354,7 @@ drainLoop:
 		prewarm.Wait()
 		if applied := importRun.Run.Outcome.Applied; applied > 0 {
 			sessionAppliedBlocks += uint64(applied)
-			appliedGen = batchGen
 		}
-		rotateForDerivedStages := sess != nil && !paused && !peerRejected && !forkRetryPending && sessionAppliedBlocks >= syncDerivedStageBarrierBlocks
 		importLoop := syncdl.PlanImportBatchDrainLoopFinalization(importRun)
 		if importLoop.HasLastPeer {
 			lastPeer = importLoop.LastPeer
@@ -6422,6 +6376,15 @@ drainLoop:
 			}
 			break drainLoop
 		}
+		backpressureYield := false
+		if sess != nil && !paused && !peerRejected && !forkRetryPending && !ss.stopping.Load() {
+			if ss.backpressureShouldYieldFast() {
+				backpressureYield = true
+			} else if ready, err := ss.backpressureAdmissionReady(context.Background()); err == nil && !ready {
+				backpressureYield = true
+			}
+		}
+		rotateSession := sess != nil && !paused && !peerRejected && !forkRetryPending && sessionAppliedBlocks >= syncSessionRotateBlocks
 		if importLoop.YieldResumePhase {
 			resumePhases = importLoop.ResumePhases
 			resumePhasesEpoch = drainDeleteEpoch
@@ -6432,7 +6395,7 @@ drainLoop:
 			// earlier chunk too; stopping here would drain the worker after every
 			// local chunk and defeat the cross-chunk session. Depth 2 still uses an
 			// unbuffered rendezvous queue, so this does not widen its in-flight cap.
-			if depth > 0 && !rotateForDerivedStages {
+			if depth > 0 && !rotateSession && !backpressureYield {
 				continue drainLoop
 			}
 		} else if depth > 0 && importRun.Run.HasRecord && !importRun.Run.RecordProgressFailed() {
@@ -6442,8 +6405,12 @@ drainLoop:
 			resumePhases = nil
 			resumePhasesEpoch = 0
 		}
-		if rotateForDerivedStages {
-			rotatedForDerivedStages = true
+		if backpressureYield {
+			yieldedForBackpressure = true
+			break drainLoop
+		}
+		if rotateSession {
+			rotatedSession = true
 			break drainLoop
 		}
 		if importLoop.StopLoop {
@@ -6543,13 +6510,12 @@ drainLoop:
 	}
 	publishPausedPrefix := paused && syncdl.ImportResumePhaseSuffixPrecedesBlock(resumePhases, pauseBlock)
 	resumePublish := ss.publishImportResumePhaseProgressForOwner(resumePhases, commitBarrier.FinishOK, paused && !publishPausedPrefix, resumePhasesEpoch, hasDrainDeleteEpoch)
-	if commitBarrier.FinishOK && !paused && sessionAppliedBlocks > 0 {
-		ss.scheduleDerivedSyncStagesForSession(appliedGen)
-	}
 	if !publishPausedPrefix && !staleResume {
-		ss.applyImportResumePhaseDrainContinuationForEpoch(resumePublish, lastPeer, resumePhasesEpoch, hasDrainDeleteEpoch)
+		ss.applyImportResumePhaseDrainContinuationForEpochWithSuppress(resumePublish, lastPeer, resumePhasesEpoch, hasDrainDeleteEpoch, yieldedForBackpressure)
 	}
-	if rotatedForDerivedStages && !paused {
+	if yieldedForBackpressure && !paused && !ss.stopping.Load() {
+		ss.armBackpressureWait()
+	} else if rotatedSession && !paused {
 		ss.requestDrainAgain()
 	}
 }
@@ -6559,6 +6525,10 @@ func (ss *SyncService) applyImportResumePhaseDrainContinuation(run syncdl.Import
 }
 
 func (ss *SyncService) applyImportResumePhaseDrainContinuationForEpoch(run syncdl.ImportResumePhasePublishFinalizationRunApplyResult, lastPeer *p2p.Peer, expectedEpoch uint64, checkEpoch bool) {
+	ss.applyImportResumePhaseDrainContinuationForEpochWithSuppress(run, lastPeer, expectedEpoch, checkEpoch, false)
+}
+
+func (ss *SyncService) applyImportResumePhaseDrainContinuationForEpochWithSuppress(run syncdl.ImportResumePhasePublishFinalizationRunApplyResult, lastPeer *p2p.Peer, expectedEpoch uint64, checkEpoch bool, suppressDrainAgain bool) {
 	resumeContinuation := syncdl.PlanImportResumePhaseDrainContinuation(run)
 	if resumeContinuation.Pause {
 		if checkEpoch {
@@ -6573,7 +6543,7 @@ func (ss *SyncService) applyImportResumePhaseDrainContinuationForEpoch(run syncd
 		ss.stageDiskMu.Unlock()
 		return
 	}
-	if resumeContinuation.DrainAgain {
+	if resumeContinuation.DrainAgain && !suppressDrainAgain {
 		ss.requestDrainAgain()
 	}
 }
@@ -8864,295 +8834,6 @@ func (ss *SyncService) bumpSessionGenLocked() uint64 {
 	return ss.sessionGen
 }
 
-func (ss *SyncService) derivedStageInterrupted() bool {
-	return ss == nil || ss.stopping.Load() || ss.IsPaused()
-}
-
-func (ss *SyncService) advanceTransactionLookupStage() bool {
-	return ss.advanceTransactionLookupStageWithInterrupted(ss.derivedStageInterrupted)
-}
-
-func (ss *SyncService) advanceTransactionLookupStageWithInterrupted(interrupted func() bool) bool {
-	if ss == nil || ss.chain == nil || interrupted == nil || interrupted() {
-		return false
-	}
-	started := time.Now()
-	result, err := ss.chain.AdvanceTransactionLookupStageInterruptible(transactionLookupStageBatchBlocks, interrupted)
-	transactionLookupStageNanosCounter.Inc(time.Since(started).Nanoseconds())
-	if err != nil {
-		if errors.Is(err, core.ErrBlockChainClosed) {
-			return false
-		}
-		if errors.Is(err, rawdb.ErrTransactionLookupRebuildInterrupted) && interrupted() {
-			transactionLookupStageInterruptedCounter.Inc(1)
-			return false
-		}
-		if errors.Is(err, core.ErrStageProgressChanged) {
-			syncLog.Debug("Transaction lookup stage progress advanced concurrently, deferring to next wake", "err", err)
-			return false
-		}
-		// TxLookup is derived from durable canonical bodies. Keep consensus import
-		// live on a transient ETL failure; the watermark remains unchanged and a
-		// later drain wake retries the same range.
-		syncLog.Warn("Advance transaction lookup stage failed", "err", err)
-		return false
-	}
-	if result.Advanced {
-		transactionLookupStagePassesCounter.Inc(1)
-		if result.Rebuilt != nil {
-			transactionLookupStageBlocksCounter.Inc(int64(result.Rebuilt.BlocksScanned))
-			transactionLookupStageAncientCounter.Inc(int64(result.Rebuilt.AncientBlocksScanned))
-			transactionLookupStageHotCounter.Inc(int64(result.Rebuilt.HotBlocksScanned))
-			transactionLookupStageTransactionsCounter.Inc(int64(result.Rebuilt.TransactionsIndexed))
-		}
-		return true
-	}
-	return false
-}
-
-func (ss *SyncService) advanceStateHistoryIndexStage() bool {
-	return ss.advanceStateHistoryIndexStageWithMinimum(stateHistoryIndexStageMinBlocks, false, true)
-}
-
-// scheduleDerivedSyncStages coalesces import-barrier wakes onto one background
-// worker. Both stages use immutable source snapshots and serialize their own
-// watermark publication, so canonical import no longer pays their ETL wall
-// time or chain-write-lock hold time.
-func (ss *SyncService) scheduleDerivedSyncStages() {
-	if ss == nil {
-		return
-	}
-	ss.scheduleDerivedSyncStagesForSession(ss.sessionGenAtomic.Load())
-}
-
-// scheduleDerivedSyncStagesForSession schedules bulk derived-stage work bound
-// to the originating session generation that applied the imported blocks. If a
-// session reset has already advanced sessionGenAtomic past sessionGen, the
-// stale wake is discarded before modifying pending worker state.
-func (ss *SyncService) scheduleDerivedSyncStagesForSession(sessionGen uint64) {
-	ss.scheduleDerivedSyncStagesMode(false, sessionGen)
-}
-
-// scheduleSteadyDerivedSyncStages drains any solidified StateHistoryIndex or
-// TxLookup lag while the node is in steady-state live gossip (not syncing or
-// paused). Bulk sync always leaves ~19-27 unsolidified blocks behind head at
-// finishSyncInternal, which prevents inline StageStateHistoryIndex progression
-// on subsequent gossip blocks unless this background pass keeps catching up to
-// solidified.
-func (ss *SyncService) scheduleSteadyDerivedSyncStages() {
-	ss.scheduleDerivedSyncStagesMode(true, 0)
-}
-
-func (ss *SyncService) scheduleDerivedSyncStagesMode(steady bool, bulkGen uint64) {
-	if ss == nil || ss.chain == nil || ss.derivedStageInterrupted() {
-		return
-	}
-	if !steady && bulkGen != ss.sessionGenAtomic.Load() {
-		return
-	}
-	ss.derivedMu.Lock()
-	if !steady && bulkGen != ss.sessionGenAtomic.Load() {
-		ss.derivedMu.Unlock()
-		return
-	}
-	if steady {
-		ss.derivedSteady = true
-	} else {
-		ss.derivedSteady = false
-		ss.derivedBulkGen = bulkGen
-	}
-	if ss.derivedRunning {
-		ss.derivedPending = true
-		ss.derivedMu.Unlock()
-		return
-	}
-	runSteady := ss.derivedSteady
-	runBulkGen := ss.derivedBulkGen
-	ss.derivedSteady = false
-	ss.derivedBulkGen = 0
-	ss.derivedRunning = true
-	ss.derivedWG.Add(1)
-	ss.derivedMu.Unlock()
-
-	go func() {
-		defer ss.derivedWG.Done()
-		for {
-			if ss.onDerivedWorkerPass != nil {
-				ss.onDerivedWorkerPass()
-			}
-			if ss.derivedStageInterrupted() {
-				// Never advance derived stages while sync is stopping or paused.
-			} else if runSteady {
-				if !ss.IsSyncing() {
-					steadyInterrupted := func() bool {
-						return ss.derivedStageInterrupted() || ss.IsSyncing()
-					}
-					for passes := 0; passes < steadyDerivedStageMaxPassesPerTick && !steadyInterrupted(); passes++ {
-						if !ss.advanceStateHistoryIndexStageWithInterrupted(1, false, false, steadyInterrupted) {
-							break
-						}
-					}
-					for passes := 0; passes < steadyDerivedStageMaxPassesPerTick && !steadyInterrupted(); passes++ {
-						if !ss.advanceTransactionLookupStageWithInterrupted(steadyInterrupted) {
-							break
-						}
-					}
-				}
-			} else {
-				bulkInterrupted := func() bool {
-					return ss.derivedStageInterrupted() || ss.sessionGenAtomic.Load() != runBulkGen
-				}
-				if !bulkInterrupted() {
-					maxHistPasses := 1
-					if ss.isNearTipFiniteHistorySync() {
-						maxHistPasses = syncNearTipStateHistoryIndexMaxPasses
-					}
-					for passes := 0; passes < maxHistPasses && !bulkInterrupted(); passes++ {
-						if !ss.advanceStateHistoryIndexStageWithInterrupted(stateHistoryIndexStageMinBlocks, false, true, bulkInterrupted) {
-							break
-						}
-					}
-					if !bulkInterrupted() {
-						ss.advanceTransactionLookupStageWithInterrupted(bulkInterrupted)
-					}
-				}
-			}
-
-			ss.derivedMu.Lock()
-			if ss.derivedPending && !ss.derivedStageInterrupted() {
-				ss.derivedPending = false
-				runSteady = ss.derivedSteady
-				runBulkGen = ss.derivedBulkGen
-				ss.derivedSteady = false
-				ss.derivedBulkGen = 0
-				ss.derivedMu.Unlock()
-				continue
-			}
-			ss.derivedPending = false
-			ss.derivedSteady = false
-			ss.derivedBulkGen = 0
-			ss.derivedRunning = false
-			ss.derivedMu.Unlock()
-			return
-		}
-	}()
-}
-
-func (ss *SyncService) finiteHistorySyncWindow() (uint64, bool) {
-	if ss == nil || ss.chain == nil || !ss.IsSyncing() || ss.IsPaused() {
-		return 0, false
-	}
-	cfg := ss.chain.Config()
-	if cfg == nil || !cfg.HistoryEnabled {
-		return 0, false
-	}
-	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeMinimal, params.HistoryModeFull, params.HistoryModeBlocks:
-	default:
-		return 0, false
-	}
-	histWindow := cfg.EffectiveHistoryPruneWindow()
-	if histWindow == 0 {
-		return 0, false
-	}
-	if blockWindow := cfg.EffectiveBlockPruneWindow(); blockWindow > 0 && blockWindow < histWindow {
-		return 0, false
-	}
-	return histWindow, true
-}
-
-func (ss *SyncService) shouldFastForwardExpiredStateHistoryIndex() bool {
-	histWindow, ok := ss.finiteHistorySyncWindow()
-	if !ok {
-		return false
-	}
-	remaining, ok := ss.SyncRemainingBlocks()
-	if !ok || remaining <= 0 {
-		return false
-	}
-	return uint64(remaining) > stateHistoryIndexExpiredFastForwardMargin &&
-		uint64(remaining)-stateHistoryIndexExpiredFastForwardMargin > histWindow
-}
-
-// isNearTipFiniteHistorySync reports whether a finite non-cold history node
-// (minimal, full, blocks) has entered the near-tip transition zone where
-// expired fast-forward stops and the retained suffix should be indexed briskly
-// before returning to live gossip. Cold modes (snap, archive) always return
-// false so deep cold-mode sync keeps its balanced 1:1 schedule with TxLookup.
-func (ss *SyncService) isNearTipFiniteHistorySync() bool {
-	histWindow, ok := ss.finiteHistorySyncWindow()
-	if !ok {
-		return false
-	}
-	remaining, ok := ss.SyncRemainingBlocks()
-	if !ok || remaining <= 0 {
-		return true
-	}
-	return uint64(remaining) <= stateHistoryIndexExpiredFastForwardMargin ||
-		uint64(remaining)-stateHistoryIndexExpiredFastForwardMargin <= histWindow
-}
-
-func (ss *SyncService) advanceStateHistoryIndexStageWithMinimum(minBlocks uint64, requestAgain, allowExpiredFastForward bool) bool {
-	return ss.advanceStateHistoryIndexStageWithInterrupted(minBlocks, requestAgain, allowExpiredFastForward, ss.derivedStageInterrupted)
-}
-
-func (ss *SyncService) advanceStateHistoryIndexStageWithInterrupted(minBlocks uint64, requestAgain, allowExpiredFastForward bool, interrupted func() bool) bool {
-	if ss == nil || ss.chain == nil || interrupted == nil || interrupted() {
-		return false
-	}
-	started := time.Now()
-	var (
-		result core.StateHistoryIndexStageResult
-		err    error
-	)
-	if allowExpiredFastForward && ss.shouldFastForwardExpiredStateHistoryIndex() {
-		result, err = ss.chain.AdvanceStateHistoryIndexStageExpiredOnlyInterruptible(minBlocks, interrupted)
-	} else {
-		result, err = ss.chain.AdvanceStateHistoryIndexStageBatchedInterruptible(minBlocks, stateHistoryIndexStageBatchBlocks, interrupted)
-	}
-	stateHistoryIndexStageNanosCounter.Inc(time.Since(started).Nanoseconds())
-	if err != nil {
-		if errors.Is(err, core.ErrBlockChainClosed) {
-			return false
-		}
-		if errors.Is(err, rawdb.ErrStateHistoryIndexRebuildInterrupted) && interrupted() {
-			stateHistoryIndexStageInterruptedCounter.Inc(1)
-			return false
-		}
-		if errors.Is(err, core.ErrStageProgressChanged) {
-			syncLog.Debug("State history index stage progress advanced concurrently, deferring to next wake", "err", err)
-			return false
-		}
-		// The inverse index is derived from authoritative changesets. Preserve
-		// canonical import on transient ETL failure; bounded archive reads scan
-		// the unindexed tail until a later drain retries this watermark.
-		syncLog.Warn("Advance state history index stage failed", "err", err)
-		return false
-	}
-	if result.Advanced {
-		stateHistoryIndexStagePassesCounter.Inc(1)
-		if result.ExpiredFastForwardBlocks > 0 {
-			stateHistoryIndexStageFastForwardCounter.Inc(int64(result.ExpiredFastForwardBlocks))
-		}
-		if result.Rebuilt != nil {
-			stateHistoryIndexStageBlocksCounter.Inc(int64(result.Rebuilt.BlocksScanned))
-			stateHistoryIndexStageChangesCounter.Inc(int64(result.Rebuilt.ChangesScanned))
-			// ETL.Applied counts unpacked block references, not physical frames.
-			// Directory writes include upserts of already existing logical keys.
-			stateHistoryIndexPostingFramesCounter.Inc(int64(result.Rebuilt.PostingRows))
-			stateHistoryIndexDirectoryWritesCounter.Inc(int64(result.Rebuilt.DirectoryRows))
-			stateHistoryIndexStageAppliedCounter.Inc(int64(result.Rebuilt.ETL.Applied))
-			stateHistoryIndexStageInputBytesCounter.Inc(int64(result.Rebuilt.ETL.InputBytes))
-			stateHistoryIndexStageBatchWritesCounter.Inc(int64(result.Rebuilt.ETL.BatchWrites))
-		}
-		if requestAgain {
-			ss.requestDrainAgain()
-		}
-		return true
-	}
-	return false
-}
-
 func (a syncImportBatchRunApplier) ApplyImportedBatchRecord(plan syncdl.ImportedBatchRecordPlan) syncdl.ImportedBatchRecordApplyResult {
 	return a.service.applyImportedBatchRecordWithPendingForEpoch(plan, a.pendingAsyncDeletes, a.deleteEpoch, a.checkDeleteEpoch)
 }
@@ -9736,7 +9417,7 @@ func (ss *SyncService) writeAsyncImportedSyncProgressForEpoch(deletes []rawdb.Sy
 		return result, ready
 	}
 	// Defer ALL staged-body deletes for pipelined/async sessions until
-	// sess.Finish() succeeds (sessions are bounded by syncDerivedStageBarrierBlocks),
+	// sess.Finish() succeeds (sessions are bounded by syncSessionRotateBlocks),
 	// so an async commit failure can never lose uncommitted or unflushed blocks.
 	// Reserve each deferred item in ss.pendingAsyncReserved before appending so
 	// even direct callers bypassing drain selection stay strictly within the
@@ -12037,9 +11718,6 @@ func (a syncSessionResetApplier) StopPeerTimers() {
 }
 
 func (a syncSessionResetApplier) DeactivateSession() {
-	if admission := a.service.historyBacklog.Load(); admission != nil {
-		admission.reset()
-	}
 	if a.service.stats != nil {
 		a.service.stats.EndSession(time.Now())
 	}
@@ -12889,38 +12567,13 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 	if totalStart.IsZero() {
 		totalStart = time.Now()
 	}
-	// Drain any prior async derived-stage worker before returning to gossip.
-	// When this session imported zero blocks, skip redundant derived-stage passes.
-	ss.derivedWG.Wait()
-	ss.mu.Lock()
-	if ss.derivedStageInterrupted() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
-		ss.mu.Unlock()
-		return
-	}
-	ss.mu.Unlock()
-	if totalBlocks > 0 {
-		sessionInterrupted := func() bool {
-			return ss.derivedStageInterrupted() || ss.sessionGenAtomic.Load() != expectedGen
-		}
-		// Drain bounded solidified StateHistoryIndex batches before returning to
-		// live gossip; any remaining tail drains via steadyDerivedStageInterval
-		// without stalling gossip transition.
-		for passes := 0; passes < finishSyncStateHistoryIndexMaxPasses && !sessionInterrupted() && ss.advanceStateHistoryIndexStageWithInterrupted(1, false, false, sessionInterrupted); passes++ {
-		}
-		// Drain all solidified/durable-Finish TxLookup batches before returning
-		// to live gossip; any remaining unsolidified tail blocks stay covered
-		// by pendingTxIndex for duplicate-tx validation and drain via
-		// scheduleSteadyDerivedSyncStages as they solidify and flush.
-		for !sessionInterrupted() && ss.advanceTransactionLookupStageWithInterrupted(sessionInterrupted) {
-		}
-	}
 	type peerRecent struct {
 		peer   *p2p.Peer
 		hashes []tcommon.Hash
 	}
 	var toRecord []peerRecent
 	ss.mu.Lock()
-	if ss.derivedStageInterrupted() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
+	if ss.stopping.Load() || ss.IsPaused() || !ss.syncing.Load() || ss.sessionGen != expectedGen || !ss.sessionProgressLocked().ShouldFinish() {
 		ss.mu.Unlock()
 		return
 	}
@@ -12955,11 +12608,11 @@ func (ss *SyncService) finishSyncInternalForGen(expectedGen uint64, waitDrain bo
 			ss.handler.recordRecentSyncBlocks(pr.peer, pr.hashes)
 		}
 	}
-	if ss.derivedStageInterrupted() {
+	if ss.stopping.Load() || ss.IsPaused() {
 		return
 	}
 	ss.notifySyncComplete()
-	if ss.handler != nil && !ss.derivedStageInterrupted() {
+	if ss.handler != nil && !ss.stopping.Load() && !ss.IsPaused() {
 		ss.handler.SendPendingSyncAcks()
 	}
 

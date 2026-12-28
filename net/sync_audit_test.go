@@ -7083,7 +7083,6 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								}
 								dcase.clearParkHook(ssDef)
 								if dcase.name == "post-finish-pre-release" {
-									ssDef.derivedWG.Wait()
 									if err := rawdb.WriteSyncStagedBlock(baseDBDef, bD9); err != nil {
 										t.Fatalf("P3-R22-5(2g-6i/2e-defer/%s): stage #9 at post-finish boundary: %v", dcase.name, err)
 									}
