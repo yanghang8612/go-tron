@@ -890,3 +890,132 @@ func stateTxRangeForTxNumInManifest(ctx context.Context, dir string, manifest *M
 	}
 	return nil, false, nil
 }
+
+// StateHistoryColdBlockSpan describes one active cold StateDomainChange
+// segment's block and txNum coverage.
+type StateHistoryColdBlockSpan struct {
+	FirstBlock uint64
+	LastBlock  uint64
+	FromTxNum  uint64
+	ToTxNum    uint64
+}
+
+// StateHistoryColdBlockCoverage returns the contiguous block coverage
+// [fromBlock, toBlock] and maximum covered txNum across all active
+// StateDomainChange history segments in the current manifest. Returns ok=false
+// when no active state-history segments exist.
+func (m *Manager) StateHistoryColdBlockCoverage(ctx context.Context) (fromBlock, toBlock, toTxNum uint64, ok bool, err error) {
+	spans, err := m.stateHistoryColdBlockSpans(ctx)
+	if err != nil || len(spans) == 0 {
+		return 0, 0, 0, false, err
+	}
+	fromBlock = spans[0].FirstBlock
+	toBlock = spans[0].LastBlock
+	toTxNum = spans[0].ToTxNum
+	for _, sp := range spans[1:] {
+		if sp.FirstBlock > toBlock+1 {
+			break
+		}
+		if sp.LastBlock > toBlock {
+			toBlock = sp.LastBlock
+		}
+		if sp.ToTxNum > toTxNum {
+			toTxNum = sp.ToTxNum
+		}
+	}
+	return fromBlock, toBlock, toTxNum, true, nil
+}
+
+// StateHistoryColdRetainedPrefix returns the longest contiguous active cold
+// StateDomainChange prefix starting at block <= 1 whose segments ALL end at
+// block <= maxBlock (excluding any segment straddling maxBlock that would be
+// retired on rewind to maxBlock). Returns ok=false if no such prefix exists.
+func (m *Manager) StateHistoryColdRetainedPrefix(ctx context.Context, maxBlock uint64) (toBlock, toTxNum uint64, spans []StateHistoryColdBlockSpan, ok bool, err error) {
+	if maxBlock == 0 {
+		return 0, 0, nil, false, nil
+	}
+	all, err := m.stateHistoryColdBlockSpans(ctx)
+	if err != nil || len(all) == 0 {
+		return 0, 0, nil, false, err
+	}
+	var kept []StateHistoryColdBlockSpan
+	for _, sp := range all {
+		if sp.LastBlock > maxBlock {
+			continue
+		}
+		if len(kept) == 0 {
+			if sp.FirstBlock > 1 {
+				return 0, 0, nil, false, nil
+			}
+			kept = append(kept, sp)
+			toBlock = sp.LastBlock
+			toTxNum = sp.ToTxNum
+			continue
+		}
+		if sp.FirstBlock > toBlock+1 {
+			break
+		}
+		// Ensure tx continuity across adjacent segments too.
+		if sp.FromTxNum > toTxNum+1 {
+			break
+		}
+		kept = append(kept, sp)
+		if sp.LastBlock > toBlock {
+			toBlock = sp.LastBlock
+		}
+		if sp.ToTxNum > toTxNum {
+			toTxNum = sp.ToTxNum
+		}
+	}
+	if len(kept) == 0 {
+		return 0, 0, nil, false, nil
+	}
+	return toBlock, toTxNum, kept, true, nil
+}
+
+func (m *Manager) stateHistoryColdBlockSpans(ctx context.Context) ([]StateHistoryColdBlockSpan, error) {
+	if m == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return nil, err
+	}
+	registry := DefaultDomainRegistry()
+	boundsCache := m.getTxRangeBoundsCache()
+	var spans []StateHistoryColdBlockSpan
+	for _, seg := range manifest.Segments {
+		if seg.Kind != SegmentHistory || seg.normalizedDataset() != SegmentDatasetStateDomainChange {
+			continue
+		}
+		bounds, err := m.segmentTxRangeBoundsContext(ctx, manifest, registry, boundsCache, seg)
+		if err != nil {
+			return nil, err
+		}
+		if !bounds.hasBlocks {
+			continue
+		}
+		spans = append(spans, StateHistoryColdBlockSpan{
+			FirstBlock: bounds.firstBlock,
+			LastBlock:  bounds.lastBlock,
+			FromTxNum:  seg.FromTxNum,
+			ToTxNum:    seg.ToTxNum,
+		})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].FirstBlock != spans[j].FirstBlock {
+			return spans[i].FirstBlock < spans[j].FirstBlock
+		}
+		if spans[i].LastBlock != spans[j].LastBlock {
+			return spans[i].LastBlock > spans[j].LastBlock
+		}
+		return spans[i].FromTxNum < spans[j].FromTxNum
+	})
+	return spans, nil
+}

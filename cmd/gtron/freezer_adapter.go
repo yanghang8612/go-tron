@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	freezerTableSize             = 2 * 1024 * 1024 * 1024
-	epochBlockMetadataOverheadB  = 128
+	freezerTableSize            = 2 * 1024 * 1024 * 1024
+	epochBlockMetadataOverheadB = 128
 )
 
 // freezerChainEpochSource adapts *core.BlockChain to chainfreezer.ChainEpochSource

@@ -487,6 +487,34 @@ func EnsureManifestDirSynced(dir string) error {
 	return nil
 }
 
+// EnsureManifestDirSyncedForce unconditionally fsyncs dir when it exists and
+// clears any pending in-process post-rename dir-sync sequence. Call on process
+// startup strictly before destructive recovery (such as ArchiveJournal.Recover)
+// so a crash between a prior process's os.Rename(tmp, manifest.json) and its
+// directory fsync cannot leave manifest.json unpersisted on power loss.
+func EnsureManifestDirSyncedForce(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	targetDir := canonicalSnapshotPath(dir)
+	pendingManifestSyncMu.Lock()
+	latest := pendingManifestSyncLatest[targetDir]
+	pendingManifestSyncMu.Unlock()
+	if err := runManifestPostRenameDirSync(targetDir, syncSnapshotoutputDirFn()); err != nil {
+		return &manifestPostRenameSyncError{err: err}
+	}
+	if latest > 0 {
+		completeManifestDirPendingSync(targetDir, latest)
+	}
+	return nil
+}
+
 func syncSnapshotoutputDirFn() func(string) error {
 	if hook := syncSnapshotOutputDirHook; hook != nil {
 		return hook

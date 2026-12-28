@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+
+	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 // validateSealedBlockDir verifies every structural invariant of a sealed
@@ -1466,4 +1469,176 @@ func (s *callTraceStream) Reset() error {
 	}
 	err = errors.Join(err, s.fs.syncDir(s.dir))
 	return err
+}
+
+// ReadStateTxRangeReadOnly resolves blockNum's CRC-verified StateTxRange directly
+// from on-disk .sjrn extents under <dir>/state without creating directories,
+// truncating files, or unlinking extents. Used by read-only offline tools such
+// as `gtron snapshot build-latest`.
+func ReadStateTxRangeReadOnly(dir string, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if dir == "" {
+		return nil, false, nil
+	}
+	stateDir := filepath.Join(dir, "state")
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	var found []discoveredExtent
+	for _, entry := range entries {
+		if entry.IsDir() || !isStateExtentFileName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(stateDir, entry.Name())
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, false, err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, false, err
+		}
+		sz := st.Size()
+		if sz < ExtentHeaderSize {
+			_ = f.Close()
+			continue
+		}
+		var hdrRaw [ExtentHeaderSize]byte
+		if _, err := f.ReadAt(hdrRaw[:], 0); err != nil {
+			_ = f.Close()
+			return nil, false, fmt.Errorf("%w: read %s header: %w", ErrCorruptHeader, entry.Name(), err)
+		}
+		_ = f.Close()
+		hdr, err := DecodeExtentHeader(hdrRaw[:])
+		if err != nil || hdr.Kind != StreamState {
+			if err == nil {
+				err = fmt.Errorf("%w: unexpected stream kind %s in %s", ErrCorruptHeader, hdr.Kind, entry.Name())
+			}
+			return nil, false, fmt.Errorf("%s: %w", entry.Name(), err)
+		}
+		if hdr.FromBlock > blockNum {
+			continue
+		}
+		found = append(found, discoveredExtent{name: entry.Name(), path: path, size: sz, hdr: hdr})
+	}
+	if len(found) == 0 {
+		return nil, false, nil
+	}
+	// Check newest extents first (highest FromBlock / Seq).
+	slices.SortFunc(found, func(a, b discoveredExtent) int {
+		if c := cmp.Compare(b.hdr.FromBlock, a.hdr.FromBlock); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.hdr.Seq, a.hdr.Seq)
+	})
+
+	for idx := range found {
+		d := &found[idx]
+		f, err := os.Open(d.path)
+		if err != nil {
+			return nil, false, err
+		}
+
+		// Fast path: sealed extent with valid footer + BlockDir.
+		if d.size >= ExtentHeaderSize+ExtentFooterSize {
+			var ftrRaw [ExtentFooterSize]byte
+			if _, err := f.ReadAt(ftrRaw[:], d.size-ExtentFooterSize); err == nil && bytes.Equal(ftrRaw[0:8], SealedFooterMagic[:]) {
+				footer, ftrErr := DecodeExtentFooter(ftrRaw[:])
+				if ftrErr != nil {
+					_ = f.Close()
+					return nil, false, fmt.Errorf("%s: %w", d.name, ftrErr)
+				}
+				if footer.BlockCount == 0 || footer.BlockDirOff < ExtentHeaderSize ||
+					footer.BlockDirOff+uint64(footer.BlockCount)*BlockDirEntrySize+ExtentFooterSize != uint64(d.size) {
+					_ = f.Close()
+					return nil, false, fmt.Errorf("%s: %w: invalid blockDir bounds", d.name, ErrCorruptFooter)
+				}
+				if footer.ToBlock < blockNum {
+					_ = f.Close()
+					continue
+				}
+				dirRaw := make([]byte, uint64(footer.BlockCount)*BlockDirEntrySize)
+				if _, err := f.ReadAt(dirRaw, int64(footer.BlockDirOff)); err != nil {
+					_ = f.Close()
+					return nil, false, fmt.Errorf("%w: read block dir in %s: %w", ErrCorruptBlockDir, d.name, err)
+				}
+				blocks, err := DecodeBlockDir(dirRaw, footer.BlockCount, footer.BlockDirCRC32C)
+				if err != nil {
+					_ = f.Close()
+					return nil, false, fmt.Errorf("%s: %w", d.name, err)
+				}
+				if err := validateSealedBlockDir(d.hdr, footer, blocks, StateFrameHeaderSize, true); err != nil {
+					_ = f.Close()
+					return nil, false, fmt.Errorf("%s: %w", d.name, err)
+				}
+				pos := sort.Search(len(blocks), func(i int) bool { return blocks[i].BlockNum >= blockNum })
+				if pos < len(blocks) && blocks[pos].BlockNum == blockNum {
+					_, fh, err := VerifyAndReadStateFrame(f, blocks[pos])
+					_ = f.Close()
+					if err != nil {
+						return nil, false, fmt.Errorf("%s: verify block %d: %w", d.name, blockNum, err)
+					}
+					return &rawdb.StateTxRange{
+						BlockNum:   fh.BlockNum,
+						BlockHash:  fh.BlockHash,
+						BeginTxNum: fh.BeginTxNum,
+						EndTxNum:   fh.EndTxNum,
+					}, true, nil
+				}
+				_ = f.Close()
+				continue
+			}
+		}
+
+		// Unsealed active extent: stream frames strictly read-only until blockNum.
+		off := uint64(ExtentHeaderSize)
+		fileSize := uint64(d.size)
+		var hdrBuf [StateFrameHeaderSize]byte
+		for off+StateFrameHeaderSize <= fileSize {
+			if _, err := f.ReadAt(hdrBuf[:], int64(off)); err != nil {
+				break
+			}
+			fh, err := DecodeStateFrameHeader(hdrBuf[:])
+			if err != nil {
+				break
+			}
+			frameLen := uint64(StateFrameHeaderSize) + uint64(fh.PayloadLen)
+			if frameLen > fileSize-off {
+				break
+			}
+			if fh.BlockNum > blockNum {
+				break
+			}
+			if fh.BlockNum == blockNum {
+				bm := BlockMeta{
+					BlockNum:   fh.BlockNum,
+					BlockHash:  fh.BlockHash,
+					BeginTxNum: fh.BeginTxNum,
+					EndTxNum:   fh.EndTxNum,
+					FrameOff:   off,
+					FrameLen:   uint32(frameLen),
+					RowCount:   fh.RowCount,
+				}
+				_, verifiedFH, err := VerifyAndReadStateFrame(f, bm)
+				_ = f.Close()
+				if err != nil {
+					return nil, false, fmt.Errorf("%s: verify block %d: %w", d.name, blockNum, err)
+				}
+				return &rawdb.StateTxRange{
+					BlockNum:   verifiedFH.BlockNum,
+					BlockHash:  verifiedFH.BlockHash,
+					BeginTxNum: verifiedFH.BeginTxNum,
+					EndTxNum:   verifiedFH.EndTxNum,
+				}, true, nil
+			}
+			off += frameLen
+		}
+		_ = f.Close()
+	}
+	return nil, false, nil
 }

@@ -309,3 +309,49 @@ func TestMakeStateDatabaseConfigStoragePreimages(t *testing.T) {
 		t.Fatal("expected negative --state.storage-preimages.cache to fail")
 	}
 }
+
+func TestResolveExplicitNodeDBHandlesRaisesAndClampsWithWarning(t *testing.T) {
+	var raisedTo uint64
+	var warned bool
+	var warnReq, warnEff, warnLim int
+
+	got := resolveExplicitNodeDBHandlesWithLimits(
+		8192,
+		func(limit uint64) (uint64, error) {
+			raisedTo = limit
+			return limit, nil
+		},
+		func() (int, error) { return 4096, nil },
+		func() (int, error) { return 4096, nil },
+		func(req, eff, lim int) {
+			warned = true
+			warnReq, warnEff, warnLim = req, eff, lim
+		},
+	)
+	if raisedTo != 4096 {
+		t.Fatalf("fdlimit.Raise called with %d, want 4096 (clamped to maxLimit)", raisedTo)
+	}
+	if got != 2048 {
+		t.Fatalf("resolved handles = %d, want 2048 (RLIMIT_NOFILE/2)", got)
+	}
+	if !warned || warnReq != 8192 || warnEff != 2048 || warnLim != 4096 {
+		t.Fatalf("warn = (%v, %d, %d, %d), want (true, 8192, 2048, 4096)", warned, warnReq, warnEff, warnLim)
+	}
+
+	// When RLIMIT_NOFILE is sufficient (>= 2*target), raises to >=16384 and does NOT clamp/warn.
+	warned = false
+	raisedTo = 0
+	got2 := resolveExplicitNodeDBHandlesWithLimits(
+		8192,
+		func(limit uint64) (uint64, error) {
+			raisedTo = limit
+			return limit, nil
+		},
+		func() (int, error) { return 131072, nil },
+		func() (int, error) { return 131072, nil },
+		func(req, eff, lim int) { warned = true },
+	)
+	if raisedTo != 16384 || got2 != 8192 || warned {
+		t.Fatalf("sufficient limit = (raised=%d, got=%d, warned=%v), want (16384, 8192, false)", raisedTo, got2, warned)
+	}
+}

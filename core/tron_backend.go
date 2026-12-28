@@ -536,12 +536,25 @@ func (b *TronBackend) headBlockAndStateRootStrict() (*types.Block, tcommon.Hash,
 }
 
 // openPinnedHeadSession captures a single version-consistent view of the head
-// block, state root, and underlying KV store. When a blockbuffer is present it
-// prefers a lightweight head-only MVCC snapshot under archiveSnapshotMu.RLock()
-// without acquiring cold-history leases, constructing PersistentHistoryReader,
+// block, state root, cold snapshot read view, and underlying KV store. When a
+// blockbuffer is present it prefers a lightweight head-only MVCC snapshot
+// under archiveSnapshotMu.RLock() without constructing PersistentHistoryReader
 // or stalling on WaitForCommitSettled() under async commit; non-MVCC backends
 // fall back to chainmu.
 func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateSession, error) {
+	var session *archiveStateSession
+	err := retryHistoryReadLeaseBusy(ctx, historyReadLeaseRetryBudget, func() error {
+		var attemptErr error
+		session, attemptErr = b.openPinnedHeadSessionOnce(ctx)
+		return attemptErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+func (b *TronBackend) openPinnedHeadSessionOnce(ctx context.Context) (*archiveStateSession, error) {
 	if b == nil || b.chain == nil {
 		return nil, errors.New("head state root: nil backend")
 	}
@@ -549,6 +562,20 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	pinCold := func() (state.StateDomainChangeColdHistory, func(), error) {
+		cold := b.stateColdHistory
+		if coldManager, ok := cold.(*snapshots.Manager); ok && coldManager != nil {
+			pinned, release, err := coldManager.PinHistoryReadView()
+			if err != nil {
+				return nil, nil, err
+			}
+			if pinned != nil {
+				pinned.SetColdRangeCache(b.archiveColdRangeCache())
+			}
+			return pinned, release, nil
+		}
+		return cold, nil, nil
 	}
 	if b.chain.buffer != nil {
 		if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
@@ -572,31 +599,44 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 			return h.Number(), true
 		})
 		if snapshotErr == nil {
-			chainView := b.newPinnedChainView(snapshot, nil)
+			readerColdHistory, releaseCold, coldErr := pinCold()
+			if coldErr != nil {
+				_ = snapshot.Close()
+				b.chain.archiveSnapshotMu.RUnlock()
+				return nil, coldErr
+			}
+			closeResources := func() {
+				_ = snapshot.Close()
+				if releaseCold != nil {
+					releaseCold()
+				}
+			}
+			chainView := b.newPinnedChainView(snapshot, readerColdHistory)
 			root, ok, err := stateRootForKnownBlockStrictInView(chainView, snapshot, capturedHead)
 			if err != nil {
-				_ = snapshot.Close()
+				closeResources()
 				b.chain.archiveSnapshotMu.RUnlock()
 				return nil, err
 			}
 			if !ok {
-				_ = snapshot.Close()
+				closeResources()
 				b.chain.archiveSnapshotMu.RUnlock()
 				return nil, fmt.Errorf("state root for head block %d not available", headNum)
 			}
 			solidified := b.fastSolidifiedBlockNum(headNum)
 			b.chain.archiveSnapshotMu.RUnlock()
 			return &archiveStateSession{
-				headNum:    headNum,
-				headHash:   capturedHead.Hash(),
-				headBlock:  capturedHead,
-				headRoot:   root,
-				solidified: solidified,
-				kv:         snapshot,
-				txRangeKV:  snapshot,
-				chainView:  chainView,
-				hotHistory: snapshot.HotHistory(),
-				release:    func() { _ = snapshot.Close() },
+				headNum:     headNum,
+				headHash:    capturedHead.Hash(),
+				headBlock:   capturedHead,
+				headRoot:    root,
+				solidified:  solidified,
+				kv:          snapshot,
+				txRangeKV:   snapshot,
+				chainView:   chainView,
+				coldHistory: readerColdHistory,
+				hotHistory:  snapshot.HotHistory(),
+				release:     closeResources,
 			}, nil
 		}
 		b.chain.archiveSnapshotMu.RUnlock()
@@ -626,38 +666,64 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 			return nil, errors.New("head state root: no current block")
 		}
 		headNum = head.Number()
+		readerColdHistory, releaseCold, coldErr := pinCold()
+		if coldErr != nil {
+			b.chain.chainmu.Unlock()
+			return nil, coldErr
+		}
 		root, ok, err := stateRootForKnownBlockStrictInView(b.chain.chaindb, b.chain.buffer, head)
 		if err != nil {
+			if releaseCold != nil {
+				releaseCold()
+			}
 			b.chain.chainmu.Unlock()
 			return nil, err
 		}
 		if !ok {
+			if releaseCold != nil {
+				releaseCold()
+			}
 			b.chain.chainmu.Unlock()
 			return nil, fmt.Errorf("state root for head block %d not available", headNum)
 		}
 		solidified := b.fastSolidifiedBlockNum(headNum)
 		return &archiveStateSession{
-			headNum:    headNum,
-			headHash:   head.Hash(),
-			headBlock:  head,
-			headRoot:   root,
-			solidified: solidified,
-			kv:         b.chain.buffer,
-			txRangeKV:  b.chain.buffer,
-			chainView:  b.chain.chaindb,
-			release:    func() { b.chain.chainmu.Unlock() },
+			headNum:     headNum,
+			headHash:    head.Hash(),
+			headBlock:   head,
+			headRoot:    root,
+			solidified:  solidified,
+			kv:          b.chain.buffer,
+			txRangeKV:   b.chain.buffer,
+			chainView:   b.chain.chaindb,
+			coldHistory: readerColdHistory,
+			release: func() {
+				if releaseCold != nil {
+					releaseCold()
+				}
+				b.chain.chainmu.Unlock()
+			},
 		}, nil
 	}
 	current, root, _, err := b.headBlockAndStateRootWithSeqStrict()
 	if err != nil {
 		return nil, err
 	}
+	readerColdHistory, releaseCold, coldErr := pinCold()
+	if coldErr != nil {
+		return nil, coldErr
+	}
 	return &archiveStateSession{
-		headNum:   current.Number(),
-		headHash:  current.Hash(),
-		headBlock: current,
-		headRoot:  root,
-		release:   func() {},
+		headNum:     current.Number(),
+		headHash:    current.Hash(),
+		headBlock:   current,
+		headRoot:    root,
+		coldHistory: readerColdHistory,
+		release: func() {
+			if releaseCold != nil {
+				releaseCold()
+			}
+		},
 	}, nil
 }
 
@@ -11839,7 +11905,8 @@ func wrapEmptyCodeSentinelHistoryDB(base rawdb.StateKVHistoryReader) rawdb.State
 // rawdb.StateCodeKey(backendEmptyCodeHash) without touching session.reader's cache.
 func (b *TronBackend) readHistoricalAccountAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) (*types.Account, error) {
 	acc, err := session.reader.AccountAt(addr, blockNum)
-	if err == nil || err.Error() != fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, blockNum) {
+	var missingCodeErr *state.StateCodeMissingError
+	if err == nil || !errors.Is(err, state.ErrStateCodeMissing) || !errors.As(err, &missingCodeErr) || missingCodeErr.Hash != backendEmptyCodeHash || missingCodeErr.BlockNum != blockNum {
 		return acc, err
 	}
 	ctx := session.ctx

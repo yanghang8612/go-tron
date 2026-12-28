@@ -11,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
 
 // ErrCallTraceIndexUnavailableCode is the JSON-RPC error code returned when
@@ -95,13 +96,57 @@ func (b *TronBackend) pinCallTraceJournalSnapshot() (*blockbuffer.CallTraceBuffe
 	return snap, head, true, release
 }
 
-func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) {
-	ctSnap, pinnedHead, hasPinned, release := b.pinCallTraceJournalSnapshot()
-	defer release()
-	return b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned)
+// pinCallTraceReadViews pins BOTH the committed blockbuffer/ArchiveJournal
+// CallTrace view (strictly FIRST) and any pinnable cold *snapshots.Manager
+// read lease (strictly SECOND) so concurrent ManifestPublisher.Publish ->
+// ReclaimCallTraceUpTo never opens a visibility gap and ColdMaintenanceWorker
+// retired-file pruning never unlinks a cold .cti/.ctr file mid-iteration.
+func (b *TronBackend) pinCallTraceReadViews(ctx context.Context) (*blockbuffer.CallTraceBufferSnapshot, uint64, bool, rawdb.CallTraceColdReader, func(), error) {
+	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	var coldReader rawdb.CallTraceColdReader
+	if b != nil && b.chain != nil && b.chain.chaindb != nil {
+		coldReader = b.chain.chaindb.CallTraceColdReader()
+	}
+	if coldManager, ok := coldReader.(*snapshots.Manager); ok && coldManager != nil {
+		var (
+			pinned      *snapshots.Manager
+			releaseCold func()
+		)
+		err := retryHistoryReadLeaseBusy(ctx, historyReadLeaseRetryBudget, func() error {
+			var pinErr error
+			pinned, releaseCold, pinErr = coldManager.PinHistoryReadView()
+			return pinErr
+		})
+		if err != nil {
+			releaseCT()
+			return nil, 0, false, nil, func() {}, err
+		}
+		if pinned != nil {
+			pinned.SetColdRangeCache(b.archiveColdRangeCache())
+			coldReader = pinned
+		} else {
+			coldReader = nil
+		}
+		return ctSnap, pinnedHead, hasPinned, coldReader, func() {
+			if releaseCold != nil {
+				releaseCold()
+			}
+			releaseCT()
+		}, nil
+	}
+	return ctSnap, pinnedHead, hasPinned, coldReader, releaseCT, nil
 }
 
-func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool) (resolvedCallTraceBounds, error) {
+func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) {
+	ctSnap, pinnedHead, hasPinned, coldReader, release, err := b.pinCallTraceReadViews(context.Background())
+	if err != nil {
+		return resolvedCallTraceBounds{}, err
+	}
+	defer release()
+	return b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned, coldReader)
+}
+
+func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool, coldReader rawdb.CallTraceColdReader) (resolvedCallTraceBounds, error) {
 	var out resolvedCallTraceBounds
 	if b == nil || b.chain == nil {
 		return out, &CallTraceIndexDisabledError{}
@@ -113,8 +158,11 @@ func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.Cal
 		out.head = cur.Number()
 	}
 
-	if cold := b.chain.chaindb.CallTraceColdReader(); cold != nil {
-		cf, ct, hasCold, err := cold.CallTraceColdCoverage()
+	if coldReader == nil && b.chain.chaindb != nil {
+		coldReader = b.chain.chaindb.CallTraceColdReader()
+	}
+	if coldReader != nil {
+		cf, ct, hasCold, err := coldReader.CallTraceColdCoverage()
 		if err != nil {
 			return out, fmt.Errorf("calltrace: verify cold coverage: %w", err)
 		}
@@ -205,14 +253,19 @@ func (b *TronBackend) CallTraceCoverage() (rawdb.CallTraceCoverage, error) {
 //  2. Index disabled (no cold & capture off)   -> -32012
 //  3. Incomplete coverage / cold-hot gap       -> -32012
 func (b *TronBackend) validateCallTraceQueryRange(fromBlock, toBlock uint64) (resolvedCallTraceBounds, error) {
-	return b.validateCallTraceQueryRangeWithSnapshot(nil, 0, false, fromBlock, toBlock)
+	ctSnap, pinnedHead, hasPinned, coldReader, release, err := b.pinCallTraceReadViews(context.Background())
+	if err != nil {
+		return resolvedCallTraceBounds{}, err
+	}
+	defer release()
+	return b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, coldReader, fromBlock, toBlock)
 }
 
-func (b *TronBackend) validateCallTraceQueryRangeWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool, fromBlock, toBlock uint64) (resolvedCallTraceBounds, error) {
+func (b *TronBackend) validateCallTraceQueryRangeWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool, coldReader rawdb.CallTraceColdReader, fromBlock, toBlock uint64) (resolvedCallTraceBounds, error) {
 	if err := b.checkBlockRangeNotExpired(fromBlock, toBlock); err != nil {
 		return resolvedCallTraceBounds{}, err
 	}
-	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinnedHead)
+	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinnedHead, coldReader)
 	if err != nil {
 		return bounds, err
 	}
@@ -291,7 +344,10 @@ func (b *TronBackend) IterateAddressCallTraces(
 	if toBlock < fromBlock {
 		return nil
 	}
-	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	ctSnap, pinnedHead, hasPinned, coldReader, releaseCT, err := b.pinCallTraceReadViews(ctx)
+	if err != nil {
+		return err
+	}
 	defer releaseCT()
 	var (
 		pinnedHot  callTraceHotPostingSource
@@ -301,17 +357,18 @@ func (b *TronBackend) IterateAddressCallTraces(
 		pinnedHot, releaseHot = b.pinCallTraceHotPostingSource()
 		defer releaseHot()
 	}
-	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, fromBlock, toBlock)
+	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, coldReader, fromBlock, toBlock)
 	if err != nil {
 		return err
 	}
-	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
+	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, coldReader, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
 }
 
 func (b *TronBackend) iterateAddressCallTracesUnchecked(
 	ctx context.Context,
 	bounds resolvedCallTraceBounds,
 	ctSnap *blockbuffer.CallTraceBufferSnapshot,
+	coldReader rawdb.CallTraceColdReader,
 	addr tcommon.AccountID,
 	fromBlock, toBlock uint64,
 	roleFilter rawdb.CallTraceRole,
@@ -320,7 +377,7 @@ func (b *TronBackend) iterateAddressCallTracesUnchecked(
 	useCursor bool,
 	fn func(rawdb.CallTraceHit) (bool, error),
 ) error {
-	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, nil, ctSnap, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
+	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, nil, ctSnap, coldReader, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
 }
 
 func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
@@ -328,6 +385,7 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 	bounds resolvedCallTraceBounds,
 	pinnedHot callTraceHotPostingSource,
 	ctSnap *blockbuffer.CallTraceBufferSnapshot,
+	coldReader rawdb.CallTraceColdReader,
 	addr tcommon.AccountID,
 	fromBlock, toBlock uint64,
 	roleFilter rawdb.CallTraceRole,
@@ -432,7 +490,9 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 		}
 	}
 
-	coldReader := b.chain.chaindb.CallTraceColdReader()
+	if coldReader == nil && b.chain.chaindb != nil {
+		coldReader = b.chain.chaindb.CallTraceColdReader()
+	}
 	stopped := false
 	wrapFn := func(h rawdb.CallTraceHit) (bool, error) {
 		cont, err := fn(h)
@@ -482,25 +542,26 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 // transaction (CallTraceRoleCreate) for addr across cold .ctr/.cti + hot storage.
 // Returns (hit, found, indexedAvailable, err).
 func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.AccountID) (rawdb.CallTraceHit, bool, bool, error) {
-	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	ctSnap, pinnedHead, hasPinned, coldReader, releaseCT, err := b.pinCallTraceReadViews(ctx)
+	if err != nil {
+		return rawdb.CallTraceHit{}, false, false, err
+	}
 	defer releaseCT()
-	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned)
+	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned, coldReader)
 	if err != nil {
 		return rawdb.CallTraceHit{}, false, false, err
 	}
 	if !bounds.hasAvail || bounds.hasGap || (bounds.availFrom > 1) {
 		return rawdb.CallTraceHit{}, false, false, nil
 	}
-	// Fast path: cold .ctr routing + .cti RoleCreate lookup.
-	if bounds.hasCold {
-		if cold := b.chain.chaindb.CallTraceColdReader(); cold != nil {
-			hit, found, err := cold.FindColdContractCreation(ctx, addr)
-			if err != nil {
-				return rawdb.CallTraceHit{}, false, bounds.availTo >= bounds.head, err
-			}
-			if found && (bounds.head == 0 || hit.BlockNum <= bounds.head) {
-				return hit, true, true, nil
-			}
+	// Fast path: cold .ctr routing + .cti RoleCreate lookup on pinned read view.
+	if bounds.hasCold && coldReader != nil {
+		hit, found, err := coldReader.FindColdContractCreation(ctx, addr)
+		if err != nil {
+			return rawdb.CallTraceHit{}, false, bounds.availTo >= bounds.head, err
+		}
+		if found && (bounds.head == 0 || hit.BlockNum <= bounds.head) {
+			return hit, true, true, nil
 		}
 	}
 	// Check hot/journal portion after coldTo (or from availFrom if no cold).
@@ -511,7 +572,7 @@ func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.Acc
 	if hotStart <= bounds.availTo {
 		var hit rawdb.CallTraceHit
 		found := false
-		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, ctSnap, addr, hotStart, bounds.availTo, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, ctSnap, coldReader, addr, hotStart, bounds.availTo, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
 			hit = h
 			found = true
 			return false, nil
@@ -608,7 +669,10 @@ func (b *TronBackend) FindCallTraceCandidates(
 	useCursor bool,
 	maxHits int,
 ) ([]rawdb.CallTraceHit, bool, error) {
-	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	ctSnap, pinnedHead, hasPinned, coldReader, releaseCT, err := b.pinCallTraceReadViews(ctx)
+	if err != nil {
+		return nil, false, err
+	}
 	defer releaseCT()
 	var (
 		pinnedHot  callTraceHotPostingSource
@@ -618,7 +682,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 		pinnedHot, releaseHot = b.pinCallTraceHotPostingSource()
 		defer releaseHot()
 	}
-	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, fromBlock, toBlock)
+	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, coldReader, fromBlock, toBlock)
 	if err != nil {
 		return nil, false, err
 	}
@@ -630,7 +694,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 		anyMore := false
 		for _, addr := range addrs {
 			var list []rawdb.CallTraceHit
-			err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, role, desc, cursorTxNum, useCursor, func(h rawdb.CallTraceHit) (bool, error) {
+			err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, coldReader, addr, fromBlock, toBlock, role, desc, cursorTxNum, useCursor, func(h rawdb.CallTraceHit) (bool, error) {
 				if capPerAddr > 0 && len(list) >= capPerAddr {
 					anyMore = true
 					return false, nil
@@ -688,7 +752,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 			fromExhausted := true
 			for _, addr := range fromAddrs {
 				var l []rawdb.CallTraceHit
-				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, fromRole, desc, fromCur, useFromCur, func(h rawdb.CallTraceHit) (bool, error) {
+				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, coldReader, addr, fromBlock, toBlock, fromRole, desc, fromCur, useFromCur, func(h rawdb.CallTraceHit) (bool, error) {
 					if len(l) >= windowSize {
 						fromExhausted = false
 						return false, nil
@@ -734,7 +798,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 			for _, addr := range toAddrs {
 				var l []rawdb.CallTraceHit
 				truncatedThisAddr := false
-				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, toRole, desc, toCur, useToCur, func(h rawdb.CallTraceHit) (bool, error) {
+				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, coldReader, addr, fromBlock, toBlock, toRole, desc, toCur, useToCur, func(h rawdb.CallTraceHit) (bool, error) {
 					if (!desc && h.TxNum > fromLast) || (desc && h.TxNum < fromLast) {
 						toExhausted = false
 						return false, nil

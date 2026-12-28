@@ -85,24 +85,53 @@ func clampNodeDBHandlesForFDLimit(target, fdLimit int) int {
 	return target
 }
 
-func resolveAutoNodeDBHandles(target int) int {
+func resolveExplicitNodeDBHandlesWithLimits(target int, raise func(uint64) (uint64, error), maximum func() (int, error), current func() (int, error), warn func(requested, effective, limit int)) int {
 	if target <= 0 {
-		return minAutoDBHandles
+		return target
 	}
 	wantRaise := uint64(target * 2)
 	if wantRaise < 16384 {
 		wantRaise = 16384
 	}
-	if maxLimit, err := fdlimit.Maximum(); err == nil && maxLimit > 0 {
-		if wantRaise > uint64(maxLimit) {
-			wantRaise = uint64(maxLimit)
+	if maximum != nil && raise != nil {
+		if maxLimit, err := maximum(); err == nil && maxLimit > 0 {
+			if wantRaise > uint64(maxLimit) {
+				wantRaise = uint64(maxLimit)
+			}
+			_, _ = raise(wantRaise)
 		}
-		_, _ = fdlimit.Raise(wantRaise)
 	}
-	if current, err := fdlimit.Current(); err == nil && current > 0 {
-		return clampNodeDBHandlesForFDLimit(target, current)
+	if current != nil {
+		if cur, err := current(); err == nil && cur > 0 {
+			clamped := clampNodeDBHandlesForFDLimit(target, cur)
+			if clamped < target && warn != nil {
+				warn(target, clamped, cur)
+			}
+			return clamped
+		}
 	}
 	return target
+}
+
+func resolveExplicitNodeDBHandles(target int) int {
+	return resolveExplicitNodeDBHandlesWithLimits(
+		target,
+		fdlimit.Raise,
+		fdlimit.Maximum,
+		fdlimit.Current,
+		func(requested, effective, limit int) {
+			nodeLog.Warn("Clamped --db.handles to half of process RLIMIT_NOFILE to prevent EMFILE",
+				"requested", requested,
+				"effective", effective,
+				"rlimitNoFile", limit)
+		},
+	)
+}
+func resolveAutoNodeDBHandles(target int) int {
+	if target <= 0 {
+		return minAutoDBHandles
+	}
+	return resolveExplicitNodeDBHandlesWithLimits(target, fdlimit.Raise, fdlimit.Maximum, fdlimit.Current, nil)
 }
 
 func effectiveNodeDBCacheMiB(ctx *cli.Context) (int, error) {
@@ -180,7 +209,11 @@ func makeNodePebbleConfig(ctx *cli.Context) (int, int, rawdb.PebbleOptions, erro
 	var handles int
 	switch {
 	case ctx.IsSet("db.handles"):
-		handles = ctx.Int("db.handles")
+		requested := ctx.Int("db.handles")
+		if requested <= 0 {
+			return 0, 0, rawdb.PebbleOptions{}, fmt.Errorf("--db.handles must be positive")
+		}
+		handles = resolveExplicitNodeDBHandles(requested)
 	case ctx.Bool("dev"):
 		handles = defaultOfflineDBHandles
 	default:

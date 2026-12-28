@@ -60,8 +60,13 @@ func (idx *pendingTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) {
 	}
 	hashes := make([]tcommon.Hash, 0, len(txs))
 	for _, tx := range txs {
-		if tx != nil {
-			hashes = append(hashes, tx.Hash())
+		if tx == nil {
+			continue
+		}
+		h := tx.Hash()
+		hashes = append(hashes, h)
+		if canon := types.CanonicalJavaTransactionHash(tx); canon != (tcommon.Hash{}) && canon != h {
+			hashes = append(hashes, canon)
 		}
 	}
 	if len(hashes) == 0 {

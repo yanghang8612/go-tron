@@ -3214,7 +3214,6 @@ func TestStorage11_12_Round4_RetiredPruneSingleSnapshotAndABAProtection(t *testi
 func TestStorage11_Round4_StagingVerifierReentryVerifyTailPanicAndPageCache(t *testing.T) {
 	ctx := context.Background()
 
-
 	t.Run("routing_page_cache_evicted_on_EvictPath_and_not_repopulated_after_retire_or_close", func(t *testing.T) {
 		dir := t.TempDir()
 		owner := coldBuilderOwner(0x6d)
@@ -4121,7 +4120,6 @@ func TestStorage11_12_Round6_PendingOutputAndPublicationSafety(t *testing.T) {
 		zeroCache.PruneToManifest(nil)
 	})
 
-
 	// P1-4: Signed catalog publication pins manifest segments against concurrent
 	// complete-manifest replacement + failed-build cleanup until immutable manifest installs.
 	t.Run("signed_catalog_publication_protects_segments_against_concurrent_failed_build_cleanup", func(t *testing.T) {
@@ -4196,7 +4194,6 @@ func (d *panicOnColdGCIteratorDB) NewIterator(prefix, start []byte) ethdb.Iterat
 func TestStorage11_12_Round7_ComprehensiveVerification(t *testing.T) {
 	ctx := context.Background()
 
-
 	// Codex #2 (P1-2): Narrow stale cold-builder / Aggregator.Build [1,2] rejected after wider [1,4] published.
 	t.Run("narrow_history_publication_rejected_after_wider_active_range", func(t *testing.T) {
 		dir := t.TempDir()
@@ -4240,8 +4237,6 @@ func TestStorage11_12_Round7_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("VerifyLoadedManifestFiles failed: %v", err)
 		}
 	})
-
-
 
 	// Codex #9 (P1-4): Pinned history reader survives complete-manifest replacement + duplicate-build failure cleanup.
 	t.Run("pinned_history_reader_survives_complete_manifest_replacement_and_failed_cleanup", func(t *testing.T) {
@@ -4291,7 +4286,6 @@ func TestStorage11_12_Round7_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("pinned reader failed to read P after complete-manifest replacement + cleanup: rows=%d err=%v", len(rows), err)
 		}
 	})
-
 
 	// Codex #11 (P2-4): Concurrent signed-catalog publication vs PrunePublishedSnapshotManifests.
 	t.Run("concurrent_signed_catalog_publication_vs_published_manifest_expiration", func(t *testing.T) {
@@ -4564,7 +4558,6 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("live manifest checksum broken after rejected latest rebuild: %v", err)
 		}
 	})
-
 
 	// P1-4: Concurrent resumable fetches for the same destination serialize
 	// ownership so Fetch B (receiving HTTP 200) can NEVER open/truncate the
@@ -5331,8 +5324,6 @@ func TestStorage11_12_Round9_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
-
 	// P1-G: Root "." directory sync works (is NOT skipped), zero-delete retry
 	// of PrunePublishedSnapshotManifests still enforces published/manifests sync,
 	// and PruneRetired refuses reclamation when published/manifests sync fails.
@@ -5486,7 +5477,6 @@ func TestStorage11_12_Round9_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
 	// P2-B: Identical-byte reuse vs newly created provenance preserves pre-existing
 	// unreferenced files on companion failure AND removes srcTmp on reuse+sync failure.
 	t.Run("p2_b_reuse_vs_create_provenance_and_zero_tmp_leak", func(t *testing.T) {
@@ -5635,8 +5625,6 @@ func TestStorage11_12_Round9_ComprehensiveVerification(t *testing.T) {
 func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 	ctx := context.Background()
 
-
-
 	// P1-3: Missing pending-pinned path rejects equal-size differing-byte
 	// substitution, checksum-less manifest refs reject wildcard repair, and
 	// external inode swap is caught by verifyPhysicalSegmentRefsExist SHA-256 fallback.
@@ -5726,7 +5714,6 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("expected missing checksum-less manifest ref to reject wildcard install, got: %v", err)
 		}
 	})
-
 
 	// P2-1: Compaction pre-rename failure MUST preserve pre-existing reused
 	// output files while reclaiming newly created companion files.
@@ -6050,8 +6037,6 @@ func TestStorage11_12_Round10_ComprehensiveVerification(t *testing.T) {
 		drainAbandonedBuiltOutputs(blDir)
 		drainAbandonedBuiltOutputs(rtDir)
 	})
-
-
 
 	// P2-6: Identical-byte reuse reports SrcConsumed=false and propagates error
 	// when removing srcTmp fails (e.g. non-writable source parent directory).
@@ -6955,7 +6940,6 @@ func TestStorage11_12_Round11_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
 	// P2-1: Identical-byte subsequent adoption bumps outputOwnershipEpoch so
 	// abandoned peer cleanup preserves the file for the adopter, AND public
 	// Aggregator.Integrate verifies physical presence & checksums of built refs.
@@ -7022,9 +7006,6 @@ func TestStorage11_12_Round11_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("expected public Aggregator.Integrate with missing file to fail with errPendingOutputPhysicalCheck, got: %v", err)
 		}
 	})
-
-
-
 
 	// P2-6: Bounded verifiedStat LRU has NO whole-map wipe thrash cliff on cap+1
 	// sequential verification, AND protected manifest cache stays O(1) even with
@@ -7432,7 +7413,6 @@ func TestStorage11_12_Round12_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
 	// R11-P2-03: Same-epoch replacement with shorter coverage or missing manifest
 	// MUST NOT persist stale higher progress or event-log stage rows.
 	t.Run("r11_p2_03_same_epoch_shorter_replacement_and_missing_manifest_stage_revalidation", func(t *testing.T) {
@@ -7695,7 +7675,6 @@ func (m *countingColdGCLeaseManager) WithColdGCLease(id [32]byte, fn func() erro
 func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 	ctx := context.Background()
 
-
 	// R12-P1-02: Retargeting an active tier symlink during sync OR immediately
 	// before unlink MUST NOT allow retired pruning to delete the newly-active file!
 	t.Run("r12_p1_02_tier_retarget_during_sync_and_before_remove_protects_active", func(t *testing.T) {
@@ -7911,8 +7890,6 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
-
 	// R12-P2-02: Interrupted multi-trio V7 migration (post-rename sync failure on
 	// trio #1 leaving bound.ready=false) MUST reconcile staging BEFORE migrating trio #2!
 	// R12-P2-03: Event-stage recovery MUST confirm snapshot root directory
@@ -8007,7 +7984,6 @@ func TestStorage11_12_Round13_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("expected clamp to stop at contiguous 50 even with stale live.Progress=200, got %+v", clamped)
 		}
 	})
-
 
 	// R12-P2-06: Standalone binary latest writer cleans up on post-rename sync
 	// failure, AND an unrelated concurrent beginPendingSnapshotBuild does NOT
@@ -9404,9 +9380,6 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 			t.Fatalf("expected valid 1:1 [1..5] + unindexed [6..20] to persist stage 5, got row=%+v exists=%v err=%v", row, exists, err)
 		}
 	})
-
-
-
 
 	// R13-P2-03: Nested-directory sync failures MUST persist across retries (even
 	// when the unlinked file is already ENOENT), MUST block metadata GC from
@@ -10981,7 +10954,6 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 		})
 	})
 
-
 	// R14-P1-06: installImmutableSnapshotFileWithAuth MUST revalidate destination
 	// absence/identity AND active/published manifest protection immediately before
 	// os.Rename in BOTH fast (missing-file) and differing-byte replace branches!
@@ -11293,9 +11265,6 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
-
-
 	// R14-P2-05: Standalone event-log builders (BuildEventLogV5SegmentFromReader)
 	// MUST retain abandoned-queue capacity slot AND ownership pin through
 	// CheckEventLogSegment failure so concurrent builders cannot overflow capacity
@@ -11381,7 +11350,6 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
 }
 
 type r16CountingKVStore struct {
@@ -11399,7 +11367,6 @@ func (c *r16CountingKVStore) Get(key []byte) ([]byte, error) {
 
 func TestStorage11_12_Round16_ComprehensiveVerification(t *testing.T) {
 	ctx := context.Background()
-
 
 	// R15-P2-01 (Codex + Gemini catch):
 	// (a) Overlapping Cleanup A & Cleanup B: A syncing D then pausing before
@@ -11610,8 +11577,6 @@ func TestStorage11_12_Round16_ComprehensiveVerification(t *testing.T) {
 		}
 	})
 
-
-
 	// R15-P2-05: Exported BuildEventLogV4/V5/V6SegmentFromChain MUST retain outer
 	// pendingOutputScope through replay snapshot close AND final terminal anchor
 	// validation, reclaiming newly created files on failure!
@@ -11814,4 +11779,3 @@ func TestStorage11_12_Round16_ComprehensiveVerification(t *testing.T) {
 	})
 
 }
-

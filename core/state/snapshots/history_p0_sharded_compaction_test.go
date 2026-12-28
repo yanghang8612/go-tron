@@ -294,4 +294,3 @@ func TestIrregularStepCompactionFallbackAndCoarseBudget(t *testing.T) {
 		t.Fatalf("expected skip past oversized [seg-0,seg-1] to [seg-2..seg-5], got %+v", sel)
 	}
 }
-

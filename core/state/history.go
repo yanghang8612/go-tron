@@ -25,8 +25,24 @@ import (
 
 var (
 	ErrStateDomainHistoryUnavailable = errors.New("flat state domain history unavailable")
+	ErrStateCodeMissing              = errors.New("state code is missing")
 	stateHistoryLog                  = gtronlog.NewModule("state/history")
 )
+
+// StateCodeMissingError identifies a missing historical contract bytecode row
+// while matching errors.Is(err, ErrStateCodeMissing).
+type StateCodeMissingError struct {
+	Hash     tcommon.Hash
+	BlockNum uint64
+}
+
+func (e *StateCodeMissingError) Error() string {
+	return fmt.Sprintf("state code %x at block %d is missing", e.Hash, e.BlockNum)
+}
+
+func (e *StateCodeMissingError) Unwrap() error {
+	return ErrStateCodeMissing
+}
 
 func stateDomainHistoryConfig() (snapshots.DomainCfg, error) {
 	cfg, ok := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
@@ -2363,7 +2379,7 @@ func (r *PersistentHistoryReader) readCodeByHashAtBlock(hash tcommon.Hash, block
 	}
 	cold, ok := r.coldHistory.(StateCodeColdHistory)
 	if !ok {
-		return nil, fmt.Errorf("state code %x at block %d is missing", hash, blockNum)
+		return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
 	}
 	txNum, err := r.stateTxNumAtBlockEnd(blockNum)
 	if err != nil {
@@ -2375,7 +2391,7 @@ func (r *PersistentHistoryReader) readCodeByHashAtBlock(hash tcommon.Hash, block
 			return nil, err
 		}
 		if !ok || len(code) == 0 {
-			return nil, fmt.Errorf("state code %x at block %d is missing", hash, blockNum)
+			return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
 		}
 		return append([]byte(nil), code...), nil
 	}
@@ -2384,7 +2400,7 @@ func (r *PersistentHistoryReader) readCodeByHashAtBlock(hash tcommon.Hash, block
 		return nil, err
 	}
 	if !ok || len(code) == 0 {
-		return nil, fmt.Errorf("state code %x at block %d is missing", hash, blockNum)
+		return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
 	}
 	return append([]byte(nil), code...), nil
 }
@@ -3305,6 +3321,12 @@ func (r *PersistentHistoryReader) stateTxNumAtBlockEnd(blockNum uint64) (uint64,
 			return 0, errors.New("state history: invalid stored state tx range")
 		}
 		return row.EndTxNum, nil
+	}
+	if blockNum > 0 {
+		_, coldHasTxRange := r.coldHistory.(StateDomainChangeColdTxRange)
+		if r.hotHistory != nil || coldHasTxRange {
+			return 0, fmt.Errorf("%w: state tx range missing for block %d", ErrStateDomainHistoryUnavailable, blockNum)
+		}
 	}
 	return blockNum, nil
 }

@@ -36,6 +36,8 @@ const (
 
 type txDupPrecheckSlot struct {
 	hash       tcommon.Hash
+	canonHash  tcommon.Hash
+	hasCanon   bool
 	foundBlock uint64
 	state      atomic.Int32
 }
@@ -615,33 +617,72 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerS
 		}
 	}
 	if job.dupSlot != nil && chaindb != nil && (closed == nil || !closed.Load()) {
-		// Store hash into the already heap-allocated precheck slot before
-		// passing a slice into ReadTransactionIndexSinceStrict so the 32-byte
-		// hash never triggers a separate per-tx heap escape. Consumers only
-		// read dupSlot.hash after observing a published terminal state.
-		job.dupSlot.hash = job.tx.Hash()
+		// Store candidate hashes into the already heap-allocated precheck slot
+		// before passing slices into ReadTransactionIndexSinceStrict so the
+		// 32-byte hashes never trigger separate per-tx heap escapes. Consumers
+		// only read dupSlot.{hash,canonHash,hasCanon} after observing a
+		// published terminal state.
+		rawHash, canonHash, hasCanon := txLookupHashes(job.tx)
+		job.dupSlot.hash = rawHash
+		job.dupSlot.canonHash = canonHash
+		job.dupSlot.hasCanon = hasCanon
 		var minBlock uint64
 		if job.blockNum > recentTxWindowBlocks {
 			minBlock = job.blockNum - recentTxWindowBlocks
 		}
+		needRawLookup := true
+		needCanonLookup := hasCanon
 		if txBloom != nil {
-			if covered, mayContain := txBloom.MayContainInWindow(job.dupSlot.hash, minBlock); covered {
-				if !mayContain {
-					txDupBloomHitsCounter.Inc(1)
-					job.dupSlot.state.Store(txDupPrecheckMiss)
-					blockPreprocessTransactionsCounter.Inc(1)
-					return
-				}
+			rawCovered, rawMay := txBloom.MayContainInWindow(job.dupSlot.hash, minBlock)
+			canonCovered, canonMay := true, false
+			if hasCanon {
+				canonCovered, canonMay = txBloom.MayContainInWindow(job.dupSlot.canonHash, minBlock)
+			}
+			if rawCovered && !rawMay {
+				needRawLookup = false
+			}
+			if hasCanon && canonCovered && !canonMay {
+				needCanonLookup = false
+			}
+			if !needRawLookup && !needCanonLookup {
+				txDupBloomHitsCounter.Inc(1)
+				job.dupSlot.state.Store(txDupPrecheckMiss)
+				blockPreprocessTransactionsCounter.Inc(1)
+				return
+			}
+			if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
 				txDupBloomFallthroughCounter.Inc(1)
 			}
 		}
-		num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursorAndChainIndex(chaindb, txCursor, chainIndexView, job.dupSlot.hash[:], minBlock)
-		if err != nil {
+		var (
+			hitFound  bool
+			hitBlock  uint64
+			lookupErr error
+		)
+		if needRawLookup {
+			num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursorAndChainIndex(chaindb, txCursor, chainIndexView, job.dupSlot.hash[:], minBlock)
+			if err != nil {
+				lookupErr = err
+			} else if found {
+				hitFound = true
+				hitBlock = num
+			}
+		}
+		if lookupErr == nil && needCanonLookup && (!hitFound || hitBlock >= job.blockNum) {
+			num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursorAndChainIndex(chaindb, txCursor, chainIndexView, job.dupSlot.canonHash[:], minBlock)
+			if err != nil {
+				lookupErr = err
+			} else if found && (!hitFound || num < hitBlock) {
+				hitFound = true
+				hitBlock = num
+			}
+		}
+		if lookupErr != nil {
 			job.dupSlot.state.Store(txDupPrecheckError)
-		} else if !found {
+		} else if !hitFound {
 			job.dupSlot.state.Store(txDupPrecheckMiss)
 		} else {
-			job.dupSlot.foundBlock = num
+			job.dupSlot.foundBlock = hitBlock
 			job.dupSlot.state.Store(txDupPrecheckHit)
 		}
 	}

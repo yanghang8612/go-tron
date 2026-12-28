@@ -225,10 +225,48 @@ type FlushedBlockFrames struct {
 
 // Journal coordinates the StateHistory and CallTraces append-only journal streams.
 type Journal struct {
-	cfg       Config
-	fs        journalFS
-	state     *stateStream
-	callTrace *callTraceStream
+	cfg           Config
+	fs            journalFS
+	state         *stateStream
+	callTrace     *callTraceStream
+	bulkSyncDepth atomic.Int32
+}
+
+// PushBulkSyncMode forces bulk-sync limits (BulkStateLimits, no live-tip active
+// index / .ctip chunk building) until the returned restore callback is called.
+// Safe for concurrent and nested calls; used by offline full replay paths.
+func (j *Journal) PushBulkSyncMode() func() {
+	if j == nil {
+		return func() {}
+	}
+	j.bulkSyncDepth.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			j.bulkSyncDepth.Add(-1)
+		})
+	}
+}
+
+// HasCallTraceData reports whether any CallTrace extent files (.cjrn) currently
+// exist in the journal's calltrace directory without mutating on-disk state.
+func (j *Journal) HasCallTraceData() (bool, error) {
+	if j == nil || j.callTrace == nil {
+		return false, nil
+	}
+	names, err := j.fs.listFiles(j.callTrace.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, name := range names {
+		if isCallTraceExtentFileName(name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Open opens or initializes an on-disk dual-stream Archive Journal at cfg.Dir.
@@ -264,15 +302,20 @@ func openWithFS(cfg Config, fs journalFS) (*Journal, error) {
 		return nil, err
 	}
 	j := &Journal{cfg: cfg, fs: fs}
+	userSyncActive := cfg.SyncActive
+	streamCfg := cfg
+	streamCfg.SyncActive = func() bool {
+		return j.bulkSyncDepth.Load() > 0 || (userSyncActive != nil && userSyncActive())
+	}
 	if cfg.StateEnabled {
-		st, err := newStateStream(fs, filepath.Join(cfg.Dir, "state"), cfg)
+		st, err := newStateStream(fs, filepath.Join(cfg.Dir, "state"), streamCfg)
 		if err != nil {
 			return nil, err
 		}
 		j.state = st
 	}
 	if cfg.CallTracesEnabled {
-		ct, err := newCallTraceStream(fs, filepath.Join(cfg.Dir, "calltrace"), cfg)
+		ct, err := newCallTraceStream(fs, filepath.Join(cfg.Dir, "calltrace"), streamCfg)
 		if err != nil {
 			if j.state != nil {
 				_ = j.state.Close()
@@ -388,10 +431,10 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 	}
 
 	var (
-		stateCP     stateWriteCheckpoint
-		hasStateCP  bool
-		ctCP        callTraceWriteCheckpoint
-		hasCTCP     bool
+		stateCP    stateWriteCheckpoint
+		hasStateCP bool
+		ctCP       callTraceWriteCheckpoint
+		hasCTCP    bool
 	)
 	if j.state != nil && len(parsedState) > 0 {
 		stateCP = j.state.snapshotWriteCheckpointLocked()

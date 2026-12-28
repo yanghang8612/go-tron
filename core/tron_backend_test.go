@@ -4031,8 +4031,21 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 		sdb.SetCode(contractAddr, []byte{0x00}) // STOP
 	})
 
-	// Also ensure lazy init works cleanly on struct-literal construction.
+	// Also ensure lazy init works cleanly on struct-literal construction when a
+	// pinnable cold snapshot manager is wired (archiveColdCache is allocated
+	// lazily on the first cold history pin).
+	coldDir := t.TempDir()
+	if err := statesnapshots.PublishManifest(coldDir, statesnapshots.NewManifest(0, 0, nil)); err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+	coldMgr, err := statesnapshots.OpenManager(coldDir)
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	defer coldMgr.Close()
+	b.SetStateColdHistory(coldMgr)
 	litBackend := &TronBackend{chain: bc}
+	litBackend.SetStateColdHistory(coldMgr)
 
 	parent := bc.genesisBlock.Hash()
 	var running int64

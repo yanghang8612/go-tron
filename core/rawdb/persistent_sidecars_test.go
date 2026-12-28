@@ -302,7 +302,9 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 
 			// Hot-prefix EstimateDiskUsage must succeed through sidecar wrappers
 			// (previously returned "disk usage estimates unsupported").
-			estimator, ok := wrapped.(interface{ EstimateDiskUsage([]byte, []byte) (uint64, error) })
+			estimator, ok := wrapped.(interface {
+				EstimateDiskUsage([]byte, []byte) (uint64, error)
+			})
 			if !ok {
 				t.Fatal("wrapped sidecar store lost EstimateDiskUsage")
 			}
@@ -317,7 +319,9 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 			// MaintenancePressure on the wrapped hot store itself must remain active
 			// instead of being silently dropped.
 			hotPressure := hot.MaintenancePressure()
-			provider, ok := wrapped.(interface{ MaintenancePressure() maintenance.StoragePressure })
+			provider, ok := wrapped.(interface {
+				MaintenancePressure() maintenance.StoragePressure
+			})
 			if !ok {
 				t.Fatal("wrapped sidecar store lost MaintenancePressure")
 			}

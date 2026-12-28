@@ -22,14 +22,14 @@ const (
 	// keyspace.
 	DefaultLatestBuildBlocks = defaultColdSnapshotBatchBlocks * 8 // 40_000
 
-	busyHistoryCompactionInputBytes         = uint64(256 << 20)
-	busyHistoryCompactionLogicalBytes       = uint64(1024 << 20)
-	busyHistoryCompactionInputRecords       = uint64(8_000_000)
-	busyHistoryCompactionSources            = uint64(16)
-	idleHistoryCompactionMaxInputBytes      = uint64(4 << 30)
-	idleHistoryCompactionMaxInputRecords    = uint64(128_000_000)
-	idleHistoryCompactionMaxSources         = uint64(64)
-	sectionBloomCatchupMaxSections          = uint64(256) // 524,288 blocks per catch-up segment
+	busyHistoryCompactionInputBytes      = uint64(256 << 20)
+	busyHistoryCompactionLogicalBytes    = uint64(1024 << 20)
+	busyHistoryCompactionInputRecords    = uint64(8_000_000)
+	busyHistoryCompactionSources         = uint64(16)
+	idleHistoryCompactionMaxInputBytes   = uint64(4 << 30)
+	idleHistoryCompactionMaxInputRecords = uint64(128_000_000)
+	idleHistoryCompactionMaxSources      = uint64(64)
+	sectionBloomCatchupMaxSections       = uint64(256) // 524,288 blocks per catch-up segment
 )
 
 // ChainSource is the narrow chain surface needed by canonical event-log

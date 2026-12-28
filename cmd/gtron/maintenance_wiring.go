@@ -415,24 +415,158 @@ func findVerifiedRestoredCutBlock(
 	return best, found, nil
 }
 
+// ensureGreenfieldManifestDirSyncedOnStartup guarantees that any prior process's
+// manifest.json rename has durably synced its parent directory strictly BEFORE
+// destructive startup recovery (such as ArchiveJournal.Recover) relies on cold
+// coverage (Codex P0-03).
+func ensureGreenfieldManifestDirSyncedOnStartup(stateSnapshotDir string) error {
+	if strings.TrimSpace(stateSnapshotDir) == "" {
+		return nil
+	}
+	if err := statesnapshots.EnsureManifestDirSynced(stateSnapshotDir); err != nil {
+		return fmt.Errorf("sync pending snapshot manifest dir %q: %w", stateSnapshotDir, err)
+	}
+	if err := statesnapshots.EnsureManifestDirSyncedForce(stateSnapshotDir); err != nil {
+		return fmt.Errorf("sync snapshot manifest dir %q on startup: %w", stateSnapshotDir, err)
+	}
+	return nil
+}
+
+// validateGreenfieldCallTraceStartupCoverage fails closed with an explicit
+// actionable command naming `gtron backfill-call-traces` when
+// --index.call-traces is enabled on an already-synced datadir (durableHead > 0)
+// that has zero cold CallTrace coverage and no CallTrace journal extents
+// (DeepSeek P1-2).
+func validateGreenfieldCallTraceStartupCoverage(
+	chainCfg *params.ChainConfig,
+	db ethdb.KeyValueReader,
+	coldCallTraceCovered uint64,
+	journal *archivejournal.Journal,
+) error {
+	if chainCfg == nil || !chainCfg.CallTracesEnabled || coldCallTraceCovered > 0 || db == nil {
+		return nil
+	}
+	head, hasHead, err := rawdb.ReadStateCommitmentHead(db)
+	if err != nil {
+		return fmt.Errorf("read commitment head for call-trace startup check: %w", err)
+	}
+	if !hasHead || head.BlockNum == 0 {
+		return nil
+	}
+	if journal != nil {
+		hasCTData, err := journal.HasCallTraceData()
+		if err != nil {
+			return fmt.Errorf("inspect call-trace journal extents: %w", err)
+		}
+		if hasCTData {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"--index.call-traces enabled on already-synced datadir at block %d with coldCallTraceCovered=0 and no CallTrace journal data; run 'gtron backfill-call-traces' ('gtron snapshot backfill-call-traces' + 'gtron snapshot import-call-traces') before enabling --index.call-traces",
+		head.BlockNum,
+	)
+}
+
 // resolveGreenfieldColdCoverage resolves verified cold coverage watermarks for
 // ArchiveJournal.Recover(durableHeadNum, coldStateCovered, coldCallTraceCovered)
-// at startup:
-//   - Normal live runs and newly restored datadirs advance verified, synced
-//     StageSnapshotBuild / StageSnapshotCallTraceBuild strictly before
-//     Journal.Reclaim*UpTo.
-//   - Pre-existing snapshot-restored datadirs (without StageSnapshotBuild yet)
-//     fall back cleanly to StageSnapshotInstall (handling BOTH head.TxNum <=
-//     installTx AND head.TxNum > installTx after syncing post-restore blocks
-//     into ArchiveJournal) and verified StageChainBlockExpiry (min(expBlock,
-//     head.BlockNum) plus any verified restored cut tx-range row).
+// at startup, enforcing Codex P0-04 verification against durable commitment
+// HEAD and actual surviving cold snapshot coverage strictly before
+// ArchiveJournal.Recover can unlink any journal extent.
 func resolveGreenfieldColdCoverage(
 	db ethdb.KeyValueStore,
 	chainDB *rawdb.ChainDB,
 	snapMgr *statesnapshots.Manager,
 ) (coldStateCovered, coldCallTraceCovered uint64, err error) {
+	return resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, 0)
+}
+
+func resolveGreenfieldColdCoverageForConfig(
+	db ethdb.KeyValueStore,
+	chainDB *rawdb.ChainDB,
+	snapMgr *statesnapshots.Manager,
+	chainConfig *params.ChainConfig,
+) (coldStateCovered, coldCallTraceCovered uint64, err error) {
+	if chainConfig != nil && !chainConfig.HistoryEnabled {
+		if !chainConfig.CallTracesEnabled {
+			return 0, 0, nil
+		}
+		lookup := func(n uint64) (tcommon.Hash, bool, error) {
+			return rawdb.ReadBlockHashByNumberStrict(chainDB, n)
+		}
+		head, hasHead, headErr := rawdb.ReadStateCommitmentHead(db)
+		if headErr != nil {
+			return 0, 0, fmt.Errorf("read commitment head for cold call-trace coverage: %w", headErr)
+		}
+		ctCov, ctErr := resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead)
+		return 0, ctCov, ctErr
+	}
+	return resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, historyRetentionWindow(chainConfig))
+}
+
+func resolveGreenfieldColdCoverageWithWindow(
+	db ethdb.KeyValueStore,
+	chainDB *rawdb.ChainDB,
+	snapMgr *statesnapshots.Manager,
+	historyWindowBlocks uint64,
+) (coldStateCovered, coldCallTraceCovered uint64, err error) {
 	lookup := func(n uint64) (tcommon.Hash, bool, error) {
 		return rawdb.ReadBlockHashByNumberStrict(chainDB, n)
+	}
+
+	head, hasHead, headErr := rawdb.ReadStateCommitmentHead(db)
+	if headErr != nil {
+		return 0, 0, fmt.Errorf("read commitment head for cold state coverage: %w", headErr)
+	}
+
+	// Resolve verified snapshot-restore ceilings BEFORE validating
+	// StageSnapshotBuild so latest-only or partial-history restored datadirs
+	// (where snapshot restore wrote StageSnapshotBuild = head.BlockNum alongside
+	// StageSnapshotInstall or StageChainBlockExpiry without cold V7 history up
+	// to head.BlockNum) boot cleanly both at the restored cut and after syncing
+	// post-restore blocks, while any stale StageSnapshotBuild exceeding
+	// max(coldTo, restoredCeiling) still fails closed (Codex P0-04).
+	var (
+		restoredInstallBlock uint64
+		restoredExpiryBlock  uint64
+	)
+	if hasHead && head.BlockNum > 0 {
+		installTx, hasInstall, instErr := rawdb.ReadStageProgress(db, rawdb.StageSnapshotInstall)
+		if instErr != nil {
+			return 0, 0, fmt.Errorf("read %s stage: %w", rawdb.StageSnapshotInstall, instErr)
+		}
+		if hasInstall && installTx > 0 {
+			if head.TxNum > 0 && head.TxNum <= installTx {
+				restoredInstallBlock = head.BlockNum
+			} else {
+				cutBlk, okCut, cutErr := findVerifiedRestoredCutBlock(db, head.BlockNum, installTx, lookup)
+				if cutErr != nil {
+					return 0, 0, fmt.Errorf("resolve restored install cut block for tx %d: %w", installTx, cutErr)
+				}
+				if okCut && cutBlk > restoredInstallBlock {
+					restoredInstallBlock = cutBlk
+				}
+			}
+		}
+		expBlock, hasExp, expErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageChainBlockExpiry, lookup)
+		if expErr != nil {
+			return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageChainBlockExpiry, expErr)
+		}
+		if hasExp {
+			if expCov := min(expBlock, head.BlockNum); expCov > restoredExpiryBlock {
+				restoredExpiryBlock = expCov
+			}
+			// Windowed full/minimal restore may expire through WindowTailBlock
+			// while restoring hot blocks through a higher cut block H (leaving
+			// one canonical StateTxRange row at H and no journal files <= H).
+			cutBlk, okCut, cutErr := findVerifiedRestoredCutBlock(db, head.BlockNum, 0, lookup)
+			if cutErr != nil {
+				return 0, 0, fmt.Errorf("resolve windowed restore cut block: %w", cutErr)
+			}
+			if okCut && cutBlk > restoredExpiryBlock {
+				restoredExpiryBlock = cutBlk
+			}
+		}
 	}
 
 	stageStateBlock, hasStageState, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageSnapshotBuild, lookup)
@@ -440,69 +574,95 @@ func resolveGreenfieldColdCoverage(
 		return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageSnapshotBuild, err)
 	}
 	if hasStageState {
+		if hasHead && stageStateBlock > head.BlockNum {
+			return 0, 0, fmt.Errorf(
+				"stale %s stage block %d exceeds durable commitment HEAD %d (refusing ArchiveJournal.Recover to prevent unlinking uncoldified extents)",
+				rawdb.StageSnapshotBuild, stageStateBlock, head.BlockNum,
+			)
+		}
+		if snapMgr != nil && stageStateBlock > 0 {
+			_, coldTo, _, hasCold, covErr := snapMgr.StateHistoryColdBlockCoverage(context.Background())
+			if covErr != nil {
+				return 0, 0, fmt.Errorf("inspect surviving cold state manifest coverage: %w", covErr)
+			}
+			restoredCeiling := restoredInstallBlock
+			if historyWindowBlocks > 0 && restoredExpiryBlock > restoredCeiling {
+				restoredCeiling = restoredExpiryBlock
+			}
+			var maxAllowed uint64
+			if hasCold {
+				maxAllowed = coldTo
+			}
+			if restoredCeiling > maxAllowed {
+				maxAllowed = restoredCeiling
+			}
+			withinRetention := historyWindowBlocks == 0 || !hasHead || head.BlockNum <= historyWindowBlocks || stageStateBlock >= head.BlockNum-historyWindowBlocks
+			if historyWindowBlocks == 0 {
+				if (!hasCold && restoredCeiling == 0) || stageStateBlock > maxAllowed {
+					return 0, 0, fmt.Errorf(
+						"stale %s stage block %d exceeds surviving cold state coverage %d and restored ceiling %d (hasCold=%t; refusing ArchiveJournal.Recover to prevent unlinking uncoldified extents)",
+						rawdb.StageSnapshotBuild, stageStateBlock, coldTo, restoredCeiling, hasCold,
+					)
+				}
+			} else if withinRetention && ((!hasCold && restoredCeiling == 0) || stageStateBlock > maxAllowed) {
+				return 0, 0, fmt.Errorf(
+					"stale %s stage block %d inside active retention window exceeds surviving cold state coverage %d and restored ceiling %d (hasCold=%t; refusing ArchiveJournal.Recover to prevent unlinking uncoldified extents)",
+					rawdb.StageSnapshotBuild, stageStateBlock, coldTo, restoredCeiling, hasCold,
+				)
+			}
+		}
 		coldStateCovered = stageStateBlock
 	} else {
-		head, hasHead, headErr := rawdb.ReadStateCommitmentHead(db)
-		if headErr != nil {
-			return 0, 0, fmt.Errorf("read commitment head for cold state coverage: %w", headErr)
-		}
-		if hasHead && head.BlockNum > 0 {
-			installTx, hasInstall, instErr := rawdb.ReadStageProgress(db, rawdb.StageSnapshotInstall)
-			if instErr != nil {
-				return 0, 0, fmt.Errorf("read %s stage: %w", rawdb.StageSnapshotInstall, instErr)
-			}
-			if hasInstall && installTx > 0 {
-				if head.TxNum > 0 && head.TxNum <= installTx {
-					coldStateCovered = head.BlockNum
-				} else {
-					cutBlk, okCut, cutErr := findVerifiedRestoredCutBlock(db, head.BlockNum, installTx, lookup)
-					if cutErr != nil {
-						return 0, 0, fmt.Errorf("resolve restored install cut block for tx %d: %w", installTx, cutErr)
-					}
-					if okCut && cutBlk > coldStateCovered {
-						coldStateCovered = cutBlk
-					}
-				}
-			}
-			expBlock, hasExp, expErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageChainBlockExpiry, lookup)
-			if expErr != nil {
-				return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageChainBlockExpiry, expErr)
-			}
-			if hasExp {
-				if expCov := min(expBlock, head.BlockNum); expCov > coldStateCovered {
-					coldStateCovered = expCov
-				}
-				// Windowed full/minimal restore may expire through WindowTailBlock
-				// while restoring hot blocks through a higher cut block H (leaving
-				// one canonical StateTxRange row at H and no journal files <= H).
-				cutBlk, okCut, cutErr := findVerifiedRestoredCutBlock(db, head.BlockNum, 0, lookup)
-				if cutErr != nil {
-					return 0, 0, fmt.Errorf("resolve windowed restore cut block: %w", cutErr)
-				}
-				if okCut && cutBlk > coldStateCovered {
-					coldStateCovered = cutBlk
-				}
-			}
-		}
+		coldStateCovered = max(restoredInstallBlock, restoredExpiryBlock)
 	}
 
+	coldCallTraceCovered, err = resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead)
+	if err != nil {
+		return 0, 0, err
+	}
+	return coldStateCovered, coldCallTraceCovered, nil
+}
+
+func resolveGreenfieldColdCallTraceCoverage(
+	db ethdb.KeyValueStore,
+	lookup func(uint64) (tcommon.Hash, bool, error),
+	snapMgr *statesnapshots.Manager,
+	head rawdb.StateCommitmentHead,
+	hasHead bool,
+) (uint64, error) {
+	var coldCallTraceCovered uint64
 	stageCTBlock, hasStageCT, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageSnapshotCallTraceBuild, lookup)
 	if err != nil {
-		return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageSnapshotCallTraceBuild, err)
+		return 0, fmt.Errorf("verify %s stage: %w", rawdb.StageSnapshotCallTraceBuild, err)
 	}
 	if hasStageCT {
+		if hasHead && stageCTBlock > head.BlockNum {
+			return 0, fmt.Errorf(
+				"stale %s stage block %d exceeds durable commitment HEAD %d (refusing ArchiveJournal.Recover to prevent unlinking uncoldified call-trace extents)",
+				rawdb.StageSnapshotCallTraceBuild, stageCTBlock, head.BlockNum,
+			)
+		}
 		coldCallTraceCovered = stageCTBlock
 	}
 	if snapMgr != nil {
 		ctFrom, ctTo, ctOK, ctErr := snapMgr.CallTraceColdCoverage()
 		if ctErr != nil {
-			return 0, 0, fmt.Errorf("inspect cold call-trace manifest coverage: %w", ctErr)
+			return 0, fmt.Errorf("inspect cold call-trace manifest coverage: %w", ctErr)
+		}
+		if hasStageCT && stageCTBlock > 0 && (!ctOK || ctFrom > 1 || stageCTBlock > ctTo) {
+			return 0, fmt.Errorf(
+				"stale %s stage block %d exceeds surviving cold call-trace coverage [%d..%d] (ok=%t)",
+				rawdb.StageSnapshotCallTraceBuild, stageCTBlock, ctFrom, ctTo, ctOK,
+			)
 		}
 		if ctOK && ctFrom <= 1 && ctTo > coldCallTraceCovered {
+			if hasHead && ctTo > head.BlockNum {
+				ctTo = head.BlockNum
+			}
 			coldCallTraceCovered = ctTo
 		}
 	}
-	return coldStateCovered, coldCallTraceCovered, nil
+	return coldCallTraceCovered, nil
 }
 
 // preflightGreenfieldRestartSync fails closed BEFORE RestartSyncFromHeightWithOptions
@@ -715,12 +875,160 @@ func resolveGreenfieldCPUWorkers(override, gomaxprocs int) (syncWorkers, idleWor
 	if gomaxprocs <= 0 {
 		gomaxprocs = runtime.GOMAXPROCS(0)
 	}
-	syncWorkers = clampInt(gomaxprocs-6, 2, maintenance.DefaultSchedulerSyncMaxCPUWorkers)
+	// Reserve 6 cores for foreground on >=10-core hosts; on 6..9-core hosts
+	// keep at least half the cores for foreground while giving Tier-0 up to 3
+	// sync CPU tokens so History + CallTrace + Epoch lanes can run concurrently
+	// without serializing (DeepSeek P2-4 / MiniMax P2-8).
+	syncWorkers = gomaxprocs - 6
+	if floor := min(gomaxprocs/2, 3); syncWorkers < floor {
+		syncWorkers = floor
+	}
+	syncWorkers = clampInt(syncWorkers, 2, maintenance.DefaultSchedulerSyncMaxCPUWorkers)
 	idleWorkers = clampInt(gomaxprocs-2, 2, maintenance.DefaultSchedulerIdleMaxCPUWorkers)
 	if idleWorkers < syncWorkers {
 		idleWorkers = syncWorkers
 	}
 	return syncWorkers, idleWorkers, nil
+}
+
+type tier0LaneBudgets struct {
+	HistoryMemBytes      uint64
+	CallTraceMemBytes    uint64
+	EpochMemBytes        uint64
+	HistoryCPUWorkers    int
+	HistoryMinCPUWorkers int
+	CallTraceCPUWorkers  int
+	CallTraceMinCPU      int
+	EpochCPUWorkers      int
+	EpochMinCPUWorkers   int
+}
+
+// resolveTier0LaneBudgets proportionally scales Tier-0 lane memory
+// (55% / 20% / 20% of effectiveMaxMem, capped at production defaults so the
+// combined sum is always <= effectiveMaxMem) and scales min CPU budgets so the
+// sum of enabled Tier-0 lane minimums fits within syncCPU whenever possible
+// (DeepSeek P2-4, MiniMax P2-8).
+func resolveTier0LaneBudgets(
+	effectiveMaxMem uint64,
+	syncCPU, idleCPU int,
+	hasHistory, hasCallTrace, hasEpoch bool,
+) tier0LaneBudgets {
+	if syncCPU < 1 {
+		syncCPU = 1
+	}
+	if idleCPU < syncCPU {
+		idleCPU = syncCPU
+	}
+	scaleMem := func(defaultBytes uint64, pct uint64) uint64 {
+		if effectiveMaxMem == 0 {
+			return defaultBytes
+		}
+		share := (effectiveMaxMem * pct) / 100
+		if share == 0 {
+			share = 1
+		}
+		return min(defaultBytes, share)
+	}
+	histMem := scaleMem(statesnapshots.DefaultHistoryColdMemoryBytes, 55)
+	ctMem := scaleMem(statesnapshots.DefaultCallTraceColdMemoryBytes, 20)
+	epochMem := scaleMem(512<<20, 20)
+
+	histMinCPU := 1
+	ctMinCPU := 1
+	otherMin := 0
+	if hasHistory {
+		otherMin += histMinCPU
+	}
+	if hasCallTrace {
+		otherMin += ctMinCPU
+	}
+	epochMinCPU := 2
+	if hasEpoch {
+		if syncCPU > otherMin {
+			if avail := syncCPU - otherMin; avail < epochMinCPU {
+				epochMinCPU = avail
+			}
+		} else {
+			epochMinCPU = 1
+		}
+	}
+	epochMinCPU = clampInt(epochMinCPU, 1, syncCPU)
+
+	// Scale desired CPUWorkers proportionally across enabled Tier-0 lanes so
+	// no single lane's elastic Acquire() can consume all syncCPU tokens and
+	// silently serialize sibling Tier-0 lanes on smaller hosts (e.g. 8 vCPU),
+	// while preserving full production defaults (4 / 2 / 4) when syncCPU >= 10.
+	histCPU := statesnapshots.DefaultHistoryColdCPUWorkers
+	ctCPU := statesnapshots.DefaultCallTraceColdCPUWorkers
+	epochCPU := 4
+	enabledDefaults := 0
+	if hasHistory {
+		enabledDefaults += histCPU
+	}
+	if hasCallTrace {
+		enabledDefaults += ctCPU
+	}
+	if hasEpoch {
+		enabledDefaults += epochCPU
+	}
+	if enabledDefaults > syncCPU {
+		// Allocate each enabled lane its minimum first, then distribute any
+		// remaining syncCPU tokens up to each lane's default in round-robin
+		// weight order (History, Epoch, CallTrace).
+		if hasHistory {
+			histCPU = histMinCPU
+		}
+		if hasCallTrace {
+			ctCPU = ctMinCPU
+		}
+		if hasEpoch {
+			epochCPU = epochMinCPU
+		}
+		used := 0
+		if hasHistory {
+			used += histCPU
+		}
+		if hasCallTrace {
+			used += ctCPU
+		}
+		if hasEpoch {
+			used += epochCPU
+		}
+		rem := syncCPU - used
+		for rem > 0 {
+			progressed := false
+			if hasHistory && histCPU < statesnapshots.DefaultHistoryColdCPUWorkers && rem > 0 {
+				histCPU++
+				rem--
+				progressed = true
+			}
+			if hasEpoch && epochCPU < 4 && rem > 0 {
+				epochCPU++
+				rem--
+				progressed = true
+			}
+			if hasCallTrace && ctCPU < statesnapshots.DefaultCallTraceColdCPUWorkers && rem > 0 {
+				ctCPU++
+				rem--
+				progressed = true
+			}
+			if !progressed {
+				break
+			}
+		}
+	}
+
+	return tier0LaneBudgets{
+		HistoryMemBytes:      histMem,
+		CallTraceMemBytes:    ctMem,
+		EpochMemBytes:        epochMem,
+		HistoryCPUWorkers:    clampInt(histCPU, histMinCPU, idleCPU),
+		HistoryMinCPUWorkers: histMinCPU,
+		CallTraceCPUWorkers:  clampInt(ctCPU, ctMinCPU, idleCPU),
+		CallTraceMinCPU:      ctMinCPU,
+		EpochCPUWorkers:      clampInt(epochCPU, epochMinCPU, idleCPU),
+		EpochMinCPUWorkers:   epochMinCPU,
+	}
 }
 
 func clampInt(v, lo, hi int) int {
@@ -1031,6 +1339,23 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 
 	effectiveMaxMem := rt.Scheduler.Stats().MemoryLimitBytes
 
+	hasHistoryLane := cfg.Journal != nil && cfg.StateSnapshotDir != "" && cfg.ChainConfig != nil && cfg.ChainConfig.HistoryEnabled
+	hasCallTraceLane := cfg.Journal != nil && cfg.StateSnapshotDir != "" && cfg.ChainConfig != nil && cfg.ChainConfig.CallTracesEnabled
+	hasEpochLane := cfg.AncientStore != nil && cfg.EpochRunnerConfig.Enabled
+	hasEventLogLane := hasEpochLane && cfg.StateSnapshotDir != "" && shouldBuildEventLogSnapshots(cfg.ChainConfig)
+	tier0Budgets := resolveTier0LaneBudgets(effectiveMaxMem, syncCPU, idleCPU, hasHistoryLane, hasCallTraceLane, hasEpochLane)
+
+	activePublisherLanes := 0
+	if hasHistoryLane {
+		activePublisherLanes++
+	}
+	if hasCallTraceLane {
+		activePublisherLanes++
+	}
+	if hasEventLogLane {
+		activePublisherLanes++
+	}
+
 	// 3. ManifestPublisher (serialized group-commit writer for stateSnapshotDir).
 	if cfg.StateSnapshotDir != "" {
 		if err := os.MkdirAll(cfg.StateSnapshotDir, 0o755); err != nil {
@@ -1038,13 +1363,36 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 			return nil, fmt.Errorf("create snapshot dir %q: %w", cfg.StateSnapshotDir, err)
 		}
 		rt.Publisher = statesnapshots.NewManifestPublisher(statesnapshots.ManifestPublisherConfig{
-			Dir:        cfg.StateSnapshotDir,
-			SyncActive: cfg.SyncActive,
+			Dir:                cfg.StateSnapshotDir,
+			SyncActive:         cfg.SyncActive,
+			BackpressureActive: rt.Backpressure.HoldingFast,
+			CompetingPublishersActive: func() bool {
+				if activePublisherLanes <= 1 {
+					return false
+				}
+				readyLanes := 0
+				if hasHistoryLane {
+					if _, steps := cfg.Journal.StateJournalBacklog(); steps > 0 {
+						readyLanes++
+					}
+				}
+				if hasCallTraceLane {
+					if _, epochs := cfg.Journal.CallTraceJournalBacklog(); epochs > 0 {
+						readyLanes++
+					}
+				}
+				if hasEventLogLane && rt.EpochRunner != nil {
+					if readyEpochs, _ := rt.EpochRunner.ChainEpochBacklog(); readyEpochs > 0 {
+						readyLanes++
+					}
+				}
+				return readyLanes > 1
+			},
 		})
 	}
 
 	// 4. Lane A: HistoryColdWorker (Tier-0 LaneStateHistory).
-	if cfg.Journal != nil && rt.Publisher != nil && cfg.ChainConfig != nil && cfg.ChainConfig.HistoryEnabled {
+	if hasHistoryLane && rt.Publisher != nil {
 		rt.HistoryWorker, err = statesnapshots.NewHistoryColdWorker(statesnapshots.HistoryColdWorkerConfig{
 			Dir:                 cfg.StateSnapshotDir,
 			Journal:             cfg.Journal,
@@ -1052,6 +1400,7 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 			Publisher:           rt.Publisher,
 			Backpressure:        rt.Backpressure,
 			SyncActive:          cfg.SyncActive,
+			SyncChainData:       syncDB,
 			HistoryWindowBlocks: historyRetentionWindow(cfg.ChainConfig),
 			CurrentSolidifiedBlock: func() uint64 {
 				if s := cfg.BlockChain.DynProps().LatestSolidifiedBlockNum(); s > 0 {
@@ -1062,9 +1411,9 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 			OnStageSnapshotBuild: func(toBlock uint64, toBlockHash tcommon.Hash, _ uint64) error {
 				return writeMonotonicVerifiedStageSync(cfg.DB, syncDB, rawdb.StageSnapshotBuild, toBlock, toBlockHash)
 			},
-			MemoryBytes:   clampUint64Max(statesnapshots.DefaultHistoryColdMemoryBytes, effectiveMaxMem),
-			CPUWorkers:    clampInt(statesnapshots.DefaultHistoryColdCPUWorkers, 1, idleCPU),
-			MinCPUWorkers: 1,
+			MemoryBytes:   tier0Budgets.HistoryMemBytes,
+			CPUWorkers:    tier0Budgets.HistoryCPUWorkers,
+			MinCPUWorkers: tier0Budgets.HistoryMinCPUWorkers,
 		})
 		if err != nil {
 			cleanupOnErr()
@@ -1073,20 +1422,21 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 	}
 
 	// 5. Lane B: CallTraceColdWorker (Tier-0 LaneCallTraces).
-	if cfg.Journal != nil && rt.Publisher != nil && cfg.ChainConfig != nil && cfg.ChainConfig.CallTracesEnabled {
+	if hasCallTraceLane && rt.Publisher != nil {
 		rt.CallTraceWorker, err = statesnapshots.NewCallTraceColdWorker(statesnapshots.CallTraceColdWorkerConfig{
-			Dir:          cfg.StateSnapshotDir,
-			Journal:      cfg.Journal,
-			Scheduler:    rt.Scheduler,
-			Publisher:    rt.Publisher,
-			Backpressure: rt.Backpressure,
-			SyncActive:   cfg.SyncActive,
+			Dir:           cfg.StateSnapshotDir,
+			Journal:       cfg.Journal,
+			Scheduler:     rt.Scheduler,
+			Publisher:     rt.Publisher,
+			Backpressure:  rt.Backpressure,
+			SyncActive:    cfg.SyncActive,
+			SyncChainData: syncDB,
 			OnStageCallTraceBuild: func(toBlock uint64, toBlockHash tcommon.Hash) error {
 				return writeMonotonicVerifiedStageSync(cfg.DB, syncDB, rawdb.StageSnapshotCallTraceBuild, toBlock, toBlockHash)
 			},
-			MemoryBytes:   clampUint64Max(statesnapshots.DefaultCallTraceColdMemoryBytes, effectiveMaxMem),
-			CPUWorkers:    clampInt(statesnapshots.DefaultCallTraceColdCPUWorkers, 1, idleCPU),
-			MinCPUWorkers: 1,
+			MemoryBytes:   tier0Budgets.CallTraceMemBytes,
+			CPUWorkers:    tier0Budgets.CallTraceCPUWorkers,
+			MinCPUWorkers: tier0Budgets.CallTraceMinCPU,
 		})
 		if err != nil {
 			cleanupOnErr()
@@ -1095,7 +1445,7 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 	}
 
 	// 6. Lane C + D: EpochRunner (Tier-0 LaneChainEpoch + Tier-1 tx-index merge).
-	if cfg.AncientStore != nil && cfg.EpochRunnerConfig.Enabled {
+	if hasEpochLane {
 		epochCfg := cfg.EpochRunnerConfig
 		archiveEventLogs := shouldBuildEventLogSnapshots(cfg.ChainConfig)
 		epochCfg.BuildEventLogs = archiveEventLogs && rt.Publisher != nil
@@ -1104,9 +1454,9 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 		epochCfg.Scheduler = rt.Scheduler
 		epochCfg.Backpressure = rt.Backpressure
 		epochCfg.SyncActive = cfg.SyncActive
-		epochCfg.EpochMemoryBytes = clampUint64Max(512<<20, effectiveMaxMem)
-		epochCfg.EpochCPUWorkers = clampInt(4, 1, idleCPU)
-		epochCfg.EpochMinCPUWorkers = clampInt(2, 1, syncCPU)
+		epochCfg.EpochMemoryBytes = tier0Budgets.EpochMemBytes
+		epochCfg.EpochCPUWorkers = tier0Budgets.EpochCPUWorkers
+		epochCfg.EpochMinCPUWorkers = tier0Budgets.EpochMinCPUWorkers
 		epochCfg.TxCompactMemoryBytes = clampUint64Max(128<<20, effectiveMaxMem)
 		epochCfg.TxCompactCPUWorkers = 1
 		epochCfg.TxCompactMinCPUWorkers = 1
@@ -1142,6 +1492,7 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 			Publisher:                rt.Publisher,
 			SyncActive:               cfg.SyncActive,
 			TipFence:                 tipFence,
+			VerifyActive:             statesnapshots.NewScopedCachedActiveManifestVerifier(),
 			SyncHistoryMemBytes:      clampUint64Max(statesnapshots.DefaultMaintSyncHistoryMemBytes, effectiveMaxMem),
 			SyncHistoryCPUWorkers:    clampInt(statesnapshots.DefaultMaintSyncHistoryCPUWorkers, 1, syncCPU),
 			IdleHistoryMemBytes:      clampUint64Max(statesnapshots.DefaultMaintIdleHistoryMemBytes, effectiveMaxMem),

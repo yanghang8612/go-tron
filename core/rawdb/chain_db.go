@@ -1012,6 +1012,10 @@ func (r freezerReader) TransactionIndexCoverage() uint64 {
 	return r.f.TransactionIndexCoverage()
 }
 
+func (r freezerReader) V2Coverage() uint64 {
+	return r.f.V2Coverage()
+}
+
 // translateFreezerErr maps the freezer package's internal sentinels to
 // public `core/rawdb` errors. Unknown errors pass through unchanged.
 func translateFreezerErr(err error) error {

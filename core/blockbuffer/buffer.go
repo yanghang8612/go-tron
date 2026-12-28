@@ -3755,20 +3755,26 @@ func (b *Buffer) Flush(w ethdb.KeyValueWriter) error {
 			frames := collectLayerHistoryFrames(b.layers[i : i+1])
 			if journal != nil && len(frames) > 0 {
 				if err := journal.AppendBlockFrames(frames); err != nil {
+					rbErr := journal.RollbackUnpublished()
 					dropPrefix()
-					return fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err)
+					return joinFlushError(fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err), rbErr)
 				}
 				if err := journal.Sync(); err != nil {
+					rbErr := journal.RollbackUnpublished()
 					dropPrefix()
-					return fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err)
+					return joinFlushError(fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err), rbErr)
 				}
 			}
 			if err := flushLayer(l, w); err != nil {
+				var rbErr error
+				if journal != nil && len(frames) > 0 {
+					rbErr = journal.RollbackUnpublished()
+				}
 				if b.baseReadCache != nil {
 					b.baseReadCache.clear()
 				}
 				dropPrefix()
-				return err
+				return joinFlushError(err, rbErr)
 			}
 			if journal != nil && len(frames) > 0 {
 				if err := journal.PublishAppended(); err != nil {
@@ -3992,6 +3998,13 @@ func flushLayersObservedWithStats(layers []*layer, w ethdb.KeyValueWriter, obser
 	return flushLayersObservedWithStatsAndJournal(layers, w, nil, observe, call)
 }
 
+func joinFlushError(primary, rollback error) error {
+	if rollback == nil {
+		return primary
+	}
+	return errors.Join(primary, rollback)
+}
+
 func flushLayersObservedWithStatsAndJournal(layers []*layer, w ethdb.KeyValueWriter, journal *archivejournal.Journal, observe flushGroupObserver, call *flushCallObservation) (int, error) {
 	if len(layers) == 0 {
 		return 0, nil
@@ -4003,14 +4016,20 @@ func flushLayersObservedWithStatsAndJournal(layers []*layer, w ethdb.KeyValueWri
 			frames := collectLayerHistoryFrames(layers[i : i+1])
 			if journal != nil && len(frames) > 0 {
 				if err := journal.AppendBlockFrames(frames); err != nil {
-					return flushed, fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err)
+					rbErr := journal.RollbackUnpublished()
+					return flushed, joinFlushError(fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err), rbErr)
 				}
 				if err := journal.Sync(); err != nil {
-					return flushed, fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err)
+					rbErr := journal.RollbackUnpublished()
+					return flushed, joinFlushError(fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err), rbErr)
 				}
 			}
 			if err := writeLayer(l, w); err != nil {
-				return flushed, err
+				var rbErr error
+				if journal != nil && len(frames) > 0 {
+					rbErr = journal.RollbackUnpublished()
+				}
+				return flushed, joinFlushError(err, rbErr)
 			}
 			if journal != nil && len(frames) > 0 {
 				if err := journal.PublishAppended(); err != nil {
@@ -4077,20 +4096,26 @@ func flushLayersObservedWithStatsAndJournal(layers []*layer, w ethdb.KeyValueWri
 		frames := collectLayerHistoryFrames(layers[start:end])
 		if journal != nil && len(frames) > 0 {
 			if err := journal.AppendBlockFrames(frames); err != nil {
+				rbErr := journal.RollbackUnpublished()
 				closeBatch(batch)
 				returnFlushMergedOps(merged)
-				return flushed, fmt.Errorf("blockbuffer: archivejournal append [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err)
+				return flushed, joinFlushError(fmt.Errorf("blockbuffer: archivejournal append [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err), rbErr)
 			}
 			if err := journal.Sync(); err != nil {
+				rbErr := journal.RollbackUnpublished()
 				closeBatch(batch)
 				returnFlushMergedOps(merged)
-				return flushed, fmt.Errorf("blockbuffer: archivejournal sync [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err)
+				return flushed, joinFlushError(fmt.Errorf("blockbuffer: archivejournal sync [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err), rbErr)
 			}
 		}
 		if err := batch.Write(); err != nil {
+			var rbErr error
+			if journal != nil && len(frames) > 0 {
+				rbErr = journal.RollbackUnpublished()
+			}
 			closeBatch(batch)
 			returnFlushMergedOps(merged)
-			return flushed, err
+			return flushed, joinFlushError(err, rbErr)
 		}
 		if journal != nil && len(frames) > 0 {
 			if err := journal.PublishAppended(); err != nil {

@@ -91,4 +91,3 @@ func TestBudgetedHistoryCompactionRejectsRealHighlyCompressedValues(t *testing.T
 		t.Fatalf("logical/physical accounting: result=%+v err=%v", result, err)
 	}
 }
-

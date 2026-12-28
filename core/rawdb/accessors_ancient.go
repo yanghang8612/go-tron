@@ -247,6 +247,20 @@ func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
 	return maxCov
 }
 
+func (r fallbackAncientReader) V2Coverage() uint64 {
+	var maxCov uint64
+	for _, reader := range r.readers {
+		v2, ok := reader.(interface{ V2Coverage() uint64 })
+		if !ok {
+			continue
+		}
+		if cov := v2.V2Coverage(); cov > maxCov {
+			maxCov = cov
+		}
+	}
+	return maxCov
+}
+
 func (r fallbackAncientReader) TransactionIndexTail() uint64 {
 	var stack [4][2]uint64
 	intervals := stack[:0]

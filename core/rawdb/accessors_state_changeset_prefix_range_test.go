@@ -37,11 +37,11 @@ type errSpyIterator struct {
 	err error
 }
 
-func (e *errSpyIterator) Next() bool     { return false }
-func (e *errSpyIterator) Error() error   { return e.err }
-func (e *errSpyIterator) Key() []byte    { return nil }
-func (e *errSpyIterator) Value() []byte  { return nil }
-func (e *errSpyIterator) Release()       {}
+func (e *errSpyIterator) Next() bool    { return false }
+func (e *errSpyIterator) Error() error  { return e.err }
+func (e *errSpyIterator) Key() []byte   { return nil }
+func (e *errSpyIterator) Value() []byte { return nil }
+func (e *errSpyIterator) Release()      {}
 
 // TestIterateStateDomainChangesByPrefixBlockRangeDoesNotDecodeOutOfRangeBlocks
 // guards against the regression where IterateStateDomainChangeBlocksByPrefix

@@ -112,9 +112,9 @@ func restoreSnapshotWithSSTIngestBound(
 	opts IngestRestoreOptions,
 ) (*RestoreVerifiedSnapshotResult, InFlightMuHashResult, error) {
 	var (
-		binding authenticatedSnapshotRootBinding
+		binding  authenticatedSnapshotRootBinding
 		inFlight InFlightMuHashResult
-		err     error
+		err      error
 	)
 	if rootBinding != nil {
 		binding = *rootBinding
@@ -174,6 +174,29 @@ func restoreSnapshotWithSSTIngestBound(
 		restoredHistory, err = mgr.restoreStateDomainHistoryBoundWithOptions(context.Background(), staged, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL, true, &binding)
 		if err != nil {
 			return nil, inFlight, err
+		}
+		// Ensure the restored cut block always has a canonical StateTxRange
+		// anchor (e.g. latest-only snapshots with no V7 history segments, or
+		// archive snapshots whose latest cut is ahead of VisibleTxEnd) so
+		// post-restore restarts after syncing new blocks can still verify the
+		// exact restored cut height against StageSnapshotInstall.
+		head, ok, headErr := rawdb.ReadStateCommitmentHead(staged)
+		if headErr != nil {
+			return nil, inFlight, headErr
+		}
+		if ok && head.BlockNum > 0 && head.TxNum > 0 {
+			if _, hasRange, rangeErr := rawdb.ReadStateTxRange(staged, head.BlockNum); rangeErr != nil {
+				return nil, inFlight, rangeErr
+			} else if !hasRange {
+				if err := staged.WriteSnapshotTxRange(rawdb.StateTxRange{
+					BlockNum:   head.BlockNum,
+					BlockHash:  head.BlockHash,
+					BeginTxNum: head.TxNum,
+					EndTxNum:   head.TxNum,
+				}); err != nil {
+					return nil, inFlight, err
+				}
+			}
 		}
 	} else {
 		head, ok, headErr := rawdb.ReadStateCommitmentHead(staged)
@@ -958,14 +981,14 @@ func verifyInFlightMuHashBeforeIngest(
 	verifyAgainstManifest bool,
 ) error {
 	var (
-		hasHead       bool
-		expectedHead  rawdb.StateCommitmentHead
-		hasRoot       bool
-		expectedRoot  common.Hash
-		hasLatestCP   bool
-		latestCP      *rawdb.StateCommitmentCheckpoint
-		hasExecCP     bool
-		execCP        executionCheckpoint
+		hasHead         bool
+		expectedHead    rawdb.StateCommitmentHead
+		hasRoot         bool
+		expectedRoot    common.Hash
+		hasLatestCP     bool
+		latestCP        *rawdb.StateCommitmentCheckpoint
+		hasExecCP       bool
+		execCP          executionCheckpoint
 		hasAnyCPDataset bool
 	)
 	for _, meta := range decodedMeta {

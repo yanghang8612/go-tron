@@ -1265,6 +1265,13 @@ func gtron(ctx *cli.Context) error {
 	if err := chainFreezerVerificationCache.LoadError(); err != nil {
 		nodeLog.Warn("Freezer verify cache ignored (rebuilding)", "err", err)
 	}
+	// Codex P0-03: Ensure any prior process's manifest.json rename has durably
+	// synced its directory entry strictly BEFORE opening snapshots or running
+	// destructive startup recovery (ArchiveJournal.Recover).
+	if err := ensureGreenfieldManifestDirSyncedOnStartup(stateSnapshotDir); err != nil {
+		closeStores()
+		return err
+	}
 	stateSnapshotManager, err = statesnapshots.OpenManagerWithChainVerificationCache(stateSnapshotDir, chainFreezerVerificationCache)
 	if err != nil {
 		closeStores()
@@ -1274,76 +1281,190 @@ func gtron(ctx *cli.Context) error {
 	stateSnapshotManager.EnableImmutableReadCache(snapshotHeapBudget.ImmutableReadCache)
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
-	// Setup genesis (idempotent)
-	chainConfig, _, err := core.SetupGenesisBlockWithAncient(db, ancientReader, genesis)
-	if err != nil {
+	// Codex P1-01: Recognize durable reset/replay intent strictly BEFORE
+	// SetupGenesisBlockWithAncient / ArchiveJournal.Recover. Ordinary startup
+	// fails closed without running Journal.Recover; explicit --sync.restart-from
+	// resumes reset+replay cleanly in bulk-sync mode.
+	restorePending, restoreErr := rawdb.StateCommitmentRestoreInProgress(db)
+	if restoreErr != nil {
 		closeStores()
-		return fmt.Errorf("setup genesis: %w", err)
+		return fmt.Errorf("check reset/replay intent marker: %w", restoreErr)
+	}
+	if restorePending && !ctx.IsSet("sync.restart-from") {
+		closeStores()
+		return fmt.Errorf("%w: interrupted state reset/replay detected; re-run with --sync.restart-from <height> or restore from snapshot", rawdb.ErrStateCommitmentHead)
 	}
 
-	// Apply operator-supplied flat temporal-state retention settings
-	// (--prune.mode / [history] in --config). Done after SetupGenesisBlock
-	// because it returns a pointer into genesis.Config we now mutate.
-	// HistoryMode is operator-level (not consensus-relevant) so this
-	// mutation is safe.
-	if err := applyHistoryConfig(ctx, chainConfig); err != nil {
-		closeStores()
-		return err
-	}
-	if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
-		closeStores()
-		return err
-	}
+	var (
+		chainConfig      *params.ChainConfig
+		syncActive       atomicSyncActive
+		journalDir       string
+		bc               *core.BlockChain
+		engine           *dpos.DPoS
+		resumedResetSync bool
+	)
 
-	var syncActive atomicSyncActive
-	var journalDir string
-	journal, journalDir, err = openGreenfieldArchiveJournal(cfg.DataDir, chainConfig, syncActive.Active)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	coldStateCovered, coldCTCovered, err := resolveGreenfieldColdCoverage(db, rawdb.NewChainDB(db, ancientReader), stateSnapshotManager)
-	if err != nil {
-		closeStores()
-		return err
-	}
-	nodeLog.Info("History pipeline configured",
-		"layout", "archive-journal",
-		"mode", chainConfig.EffectiveHistoryMode(),
-		"historyEnabled", chainConfig.HistoryEnabled,
-		"callTraces", chainConfig.CallTracesEnabled,
-		"journalDir", journalDir,
-		"coldStateCovered", coldStateCovered,
-		"coldCallTraceCovered", coldCTCovered)
-
-	// Create blockchain
 	stateDBConfig, err := makeStateDatabaseConfig(ctx)
 	if err != nil {
 		closeStores()
 		return err
 	}
 	sdb := state.NewDatabaseWithConfig(rawdb.WrapKeyValueStore(db), stateDBConfig)
-	bc, err := core.NewBlockChainWithConfig(db, sdb, chainConfig, core.BlockChainConfig{
-		Ancient:              ancientReader,
-		ArchiveJournal:       journal,
-		ColdStateCovered:     coldStateCovered,
-		ColdCallTraceCovered: coldCTCovered,
-	})
-	if err != nil {
-		closeStores()
-		return fmt.Errorf("create blockchain: %w", err)
+
+	wireChainReadersAndConfig := func(chain *core.BlockChain) {
+		chain.SetInternalTransactionPersistence(cfg.SaveInternalTx, cfg.SaveFeaturedInternalTx, cfg.SaveCancelAllUnfreezeV2Details)
+		chain.SetStateLatestCacheSize(latestCacheBytes)
+		if shouldEnableAsyncCommit(ctx) {
+			chain.SetAsyncCommit(true)
+		}
+		engine = dpos.New(chain)
+		chain.SetEngine(engine)
+		chain.SetStateCodeColdHistory(stateSnapshotManager)
+		chain.ChainDB().SetChainIndexReader(stateSnapshotManager)
+		chain.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
+		chain.ChainDB().SetSectionBloomReader(stateSnapshotManager)
+		stateSnapshotManager.SetEventLogCanonicalSource(newGreenfieldSnapshotChainSource(chain))
+		stateSnapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chain.ChainDB()))
+		chain.ChainDB().SetEventLogReader(stateSnapshotManager)
+		chain.ChainDB().SetCallTraceColdReader(stateSnapshotManager)
 	}
-	bc.SetInternalTransactionPersistence(cfg.SaveInternalTx, cfg.SaveFeaturedInternalTx, cfg.SaveCancelAllUnfreezeV2Details)
+
+	if restorePending {
+		if ctx.Bool(syncRestartRequireIncrementalFlag.Name) {
+			closeStores()
+			return errors.New("restart sync: cannot require incremental unwind while an interrupted reset/replay is in progress; re-run --sync.restart-from without --sync.restart-require-incremental")
+		}
+		chainConfig = genesis.Config
+		if err := applyHistoryConfig(ctx, chainConfig); err != nil {
+			closeStores()
+			return err
+		}
+		if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
+			closeStores()
+			return err
+		}
+		// P1-08: Force bulk-sync limits on ArchiveJournal during offline replay.
+		syncActive.Bind(func() bool { return true })
+		journal, journalDir, err = openGreenfieldArchiveJournal(cfg.DataDir, chainConfig, syncActive.Active)
+		if err != nil {
+			closeStores()
+			return err
+		}
+		target := ctx.Uint64("sync.restart-from")
+		var restartAncient rawdb.AncientWriter
+		if ancientStore != nil {
+			restartAncient = ancientStore
+		}
+		lastProgress := uint64(0)
+		nodeLog.Info("Resuming interrupted historical sync reset+replay", "target", target)
+		bc, err = core.ResumeResetReplayFromHeight(
+			db,
+			sdb,
+			genesis,
+			chainConfig,
+			core.BlockChainConfig{
+				Ancient:        ancientReader,
+				ArchiveJournal: journal,
+			},
+			stateSnapshotManager,
+			wireChainReadersAndConfig,
+			restartAncient,
+			target,
+			func(p core.RestartSyncProgress) {
+				switch p.Phase {
+				case "replay":
+					if p.Block == p.Target || p.Block-lastProgress >= 10000 {
+						lastProgress = p.Block
+						nodeLog.Info("Historical sync restart replaying", "block", p.Block, "target", p.Target)
+					}
+				default:
+					nodeLog.Info("Historical sync restart phase", "phase", p.Phase, "block", p.Block, "target", p.Target)
+				}
+			},
+		)
+		syncActive.Bind(nil)
+		if err != nil {
+			closeStores()
+			return err
+		}
+		if err := reconcileStageSnapshotBuildAfterRewind(db, bc.ChainDB(), syncDB, journal, stateSnapshotDir, target); err != nil {
+			closeErr := bc.Close()
+			closeStores()
+			return errors.Join(err, closeErr, storesCloseErr)
+		}
+		nodeLog.Info("Resumed historical sync restart complete", "head", bc.CurrentBlock().Number(), "hash", bc.CurrentBlock().Hash())
+		resumedResetSync = true
+		if ctx.Bool(syncRestartOnlyFlag.Name) {
+			closeErr := bc.Close()
+			closeStores()
+			return errors.Join(closeErr, storesCloseErr)
+		}
+	} else {
+		// Setup genesis (idempotent)
+		chainConfig, _, err = core.SetupGenesisBlockWithAncient(db, ancientReader, genesis)
+		if err != nil {
+			closeStores()
+			return fmt.Errorf("setup genesis: %w", err)
+		}
+
+		// Apply operator-supplied flat temporal-state retention settings
+		// (--prune.mode / [history] in --config). Done after SetupGenesisBlock
+		// because it returns a pointer into genesis.Config we now mutate.
+		// HistoryMode is operator-level (not consensus-relevant) so this
+		// mutation is safe.
+		if err := applyHistoryConfig(ctx, chainConfig); err != nil {
+			closeStores()
+			return err
+		}
+		if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
+			closeStores()
+			return err
+		}
+
+		journal, journalDir, err = openGreenfieldArchiveJournal(cfg.DataDir, chainConfig, syncActive.Active)
+		if err != nil {
+			closeStores()
+			return err
+		}
+		coldStateCovered, coldCTCovered, err := resolveGreenfieldColdCoverageForConfig(db, rawdb.NewChainDB(db, ancientReader), stateSnapshotManager, chainConfig)
+		if err != nil {
+			closeStores()
+			return err
+		}
+		if err := validateGreenfieldCallTraceStartupCoverage(chainConfig, db, coldCTCovered, journal); err != nil {
+			closeStores()
+			return err
+		}
+		nodeLog.Info("History pipeline configured",
+			"layout", "archive-journal",
+			"mode", chainConfig.EffectiveHistoryMode(),
+			"historyEnabled", chainConfig.HistoryEnabled,
+			"callTraces", chainConfig.CallTracesEnabled,
+			"journalDir", journalDir,
+			"coldStateCovered", coldStateCovered,
+			"coldCallTraceCovered", coldCTCovered)
+
+		// Create blockchain
+		bc, err = core.NewBlockChainWithConfig(db, sdb, chainConfig, core.BlockChainConfig{
+			Ancient:              ancientReader,
+			ArchiveJournal:       journal,
+			ColdStateCovered:     coldStateCovered,
+			ColdCallTraceCovered: coldCTCovered,
+		})
+		if err != nil {
+			closeStores()
+			return fmt.Errorf("create blockchain: %w", err)
+		}
+		wireChainReadersAndConfig(bc)
+	}
 	if cfg.SaveFeaturedInternalTx && !cfg.SaveInternalTx {
 		nodeLog.Warn("Featured internal txs need --vm.save-internal-tx")
 	}
 	if cfg.SaveCancelAllUnfreezeV2Details && (!cfg.SaveInternalTx || !cfg.SaveFeaturedInternalTx) {
 		nodeLog.Warn("Cancel-all-unfreeze details need internal+featured txs")
 	}
-	bc.SetStateLatestCacheSize(latestCacheBytes)
 	asyncCommitDepth := 0
 	if shouldEnableAsyncCommit(ctx) {
-		bc.SetAsyncCommit(true)
 		asyncCommitDepth = bc.PipelinedCommitDepth()
 	}
 	nodeLog.Info("Execution & state configured",
@@ -1367,23 +1488,6 @@ func gtron(ctx *cli.Context) error {
 		"saveInternalTx", cfg.SaveInternalTx,
 		"saveFeaturedInternalTx", cfg.SaveFeaturedInternalTx,
 		"saveCancelAllUnfreezeV2Details", cfg.SaveCancelAllUnfreezeV2Details)
-	// Create DPoS engine and wire it into the chain for header verification
-	// in applyBlock (signature recovery, scheduled-witness match, post-fork
-	// timestamp alignment). Without SetEngine, applyBlock skips verification —
-	// fine for tests but not for production. Wire it and the read-only cold
-	// snapshot readers before --sync.restart-from so offline rewind/replay
-	// enforces identical DPoS verification and cold-reader coverage as live sync.
-	engine := dpos.New(bc)
-	bc.SetEngine(engine)
-
-	bc.SetStateCodeColdHistory(stateSnapshotManager)
-	bc.ChainDB().SetChainIndexReader(stateSnapshotManager)
-	bc.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
-	bc.ChainDB().SetSectionBloomReader(stateSnapshotManager)
-	stateSnapshotManager.SetEventLogCanonicalSource(newGreenfieldSnapshotChainSource(bc))
-	stateSnapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
-	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
-	bc.ChainDB().SetCallTraceColdReader(stateSnapshotManager)
 	if manifest := stateSnapshotManager.Manifest(); manifest != nil {
 		nodeLog.Info("State snapshots loaded",
 			"segments", len(manifest.Segments),
@@ -1392,7 +1496,7 @@ func gtron(ctx *cli.Context) error {
 			"dir", stateSnapshotDir)
 	}
 
-	if ctx.IsSet("sync.restart-from") {
+	if ctx.IsSet("sync.restart-from") && !resumedResetSync {
 		target := ctx.Uint64("sync.restart-from")
 		if err := preflightGreenfieldRestartSync(db, chainConfig, journal, stateSnapshotManager, target); err != nil {
 			closeErr := bc.Close()
@@ -1405,7 +1509,9 @@ func gtron(ctx *cli.Context) error {
 		}
 		lastProgress := uint64(0)
 		nodeLog.Info("Historical sync restart requested", "target", target, "head", bc.CurrentBlock().Number())
-		if err := bc.RestartSyncFromHeightWithOptions(target, genesis, restartAncient, func(p core.RestartSyncProgress) {
+		// P1-08: Enable bulk-sync limits on ArchiveJournal before offline full replay.
+		syncActive.Bind(func() bool { return true })
+		restartErr := bc.RestartSyncFromHeightWithOptions(target, genesis, restartAncient, func(p core.RestartSyncProgress) {
 			switch p.Phase {
 			case "replay":
 				if p.Block == p.Target || p.Block-lastProgress >= 10000 {
@@ -1415,14 +1521,16 @@ func gtron(ctx *cli.Context) error {
 			default:
 				nodeLog.Info("Historical sync restart phase", "phase", p.Phase, "block", p.Block, "target", p.Target)
 			}
-		}, core.RestartSyncOptions{RequireIncremental: ctx.Bool(syncRestartRequireIncrementalFlag.Name)}); err != nil {
+		}, core.RestartSyncOptions{RequireIncremental: ctx.Bool(syncRestartRequireIncrementalFlag.Name)})
+		syncActive.Bind(nil)
+		if restartErr != nil {
 			// A failed --sync.restart-from leaves a partial materialized image.
 			// Drain in-flight async commit/flush workers scheduled by earlier
 			// replayed blocks before closing Pebble, without calling bc.Close so
 			// no additional partial buffer state or head update is flushed; the
 			// operator re-runs the command.
 			drainAndCloseRestartFailure(bc.WaitForCommitSettled, bc.WaitForFlushSettled, closeStores)
-			return err
+			return restartErr
 		}
 		if err := reconcileStageSnapshotBuildAfterRewind(db, bc.ChainDB(), syncDB, journal, stateSnapshotDir, target); err != nil {
 			closeErr := bc.Close()
@@ -1445,6 +1553,8 @@ func gtron(ctx *cli.Context) error {
 	backend.SetConstantCallTimeout(time.Duration(cfg.ConstantCallTimeoutMs) * time.Millisecond)
 	backend.SetStateColdHistory(stateSnapshotManager)
 	if ctx.IsSet(syncReplayStoredToFlag.Name) {
+		syncActive.Bind(func() bool { return true })
+		defer syncActive.Bind(nil)
 		return runStoredReplay(ctx, bc, chainConfig.HistoryEnabled, func() error {
 			closeStores()
 			return storesCloseErr

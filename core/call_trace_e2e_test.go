@@ -36,7 +36,7 @@ func buildPrecompileCallerBytecode() []byte {
 		0x50,       // POP
 		0x60, 0x20, // PUSH1 32
 		0x60, 0x00, // PUSH1 0
-		0xf3,       // RETURN
+		0xf3, // RETURN
 	}
 }
 

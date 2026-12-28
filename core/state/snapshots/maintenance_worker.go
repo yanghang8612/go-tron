@@ -1259,9 +1259,9 @@ type scopedVerifiedIdentity struct {
 // modification invalidates the cached fingerprint and triggers full re-verification.
 func NewScopedCachedActiveManifestVerifier() ActiveManifestVerifier {
 	var (
-		mu              sync.Mutex
-		verified        = make(map[string]scopedVerifiedIdentity)
-		evCachesByDir   = make(map[string]*ChainFreezerVerificationCache)
+		mu            sync.Mutex
+		verified      = make(map[string]scopedVerifiedIdentity)
+		evCachesByDir = make(map[string]*ChainFreezerVerificationCache)
 	)
 
 	statIdentity := func(dir string, ref SegmentRef) (scopedVerifiedIdentity, error) {

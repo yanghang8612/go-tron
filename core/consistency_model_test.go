@@ -177,11 +177,11 @@ func makeModelCounterDeployTx(owner tcommon.Address, name string, salt int64) *t
 	csc := &contractpb.CreateSmartContract{
 		OwnerAddress: owner.Bytes(),
 		NewContract: &contractpb.SmartContract{
-			OriginAddress:               owner.Bytes(),
-			Name:                        name,
-			Bytecode:                    creation,
+			OriginAddress:              owner.Bytes(),
+			Name:                       name,
+			Bytecode:                   creation,
 			ConsumeUserResourcePercent: 100,
-			OriginEnergyLimit:           10_000_000,
+			OriginEnergyLimit:          10_000_000,
 		},
 	}
 	param, _ := anypb.New(csc)

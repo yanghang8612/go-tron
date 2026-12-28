@@ -1123,6 +1123,67 @@ func TestPersistentHistoryReaderCodeAtSurfacesMissingHistoricalCodeRow(t *testin
 		!strings.Contains(err.Error(), "is missing") {
 		t.Fatalf("CodeAt missing historical code row error = %v, want block-scoped missing state code context", err)
 	}
+	if !errors.Is(err, ErrStateCodeMissing) {
+		t.Fatalf("CodeAt missing historical code row error = %v, want errors.Is(ErrStateCodeMissing)", err)
+	}
+}
+
+type emptyColdTxRangeStub struct {
+	keyedColdHistoryStub
+}
+
+func (*emptyColdTxRangeStub) StateTxRangeForBlock(uint64) (*rawdb.StateTxRange, bool, error) {
+	return nil, false, nil
+}
+
+type emptyHotStateHistoryStub struct{}
+
+func (emptyHotStateHistoryStub) Bounds() (uint64, uint64, bool) { return 0, 0, false }
+func (emptyHotStateHistoryStub) ReadStateTxRange(uint64) (*rawdb.StateTxRange, bool, error) {
+	return nil, false, nil
+}
+func (emptyHotStateHistoryStub) FirstChangeByKey(context.Context, uint64, uint64, uint64, uint64, rawdb.StateFlatDomain, tcommon.Address, uint64, kvdomains.KVDomain, []byte) (*rawdb.StateDomainChange, error) {
+	return nil, nil
+}
+func (emptyHotStateHistoryStub) FirstChangesByKeys(context.Context, uint64, uint64, uint64, uint64, tcommon.Address, uint64, kvdomains.KVDomain, [][]byte) (map[string]*rawdb.StateDomainChange, error) {
+	return nil, nil
+}
+func (emptyHotStateHistoryStub) FirstChangesByPrefix(context.Context, uint64, uint64, uint64, uint64, tcommon.Address, uint64, kvdomains.KVDomain, []byte, func([]byte) bool) (map[string]*rawdb.StateDomainChange, error) {
+	return nil, nil
+}
+func (emptyHotStateHistoryStub) FirstChangesByDomains(context.Context, uint64, uint64, uint64, uint64, tcommon.Address, uint64, []kvdomains.KVDomain, func(kvdomains.KVDomain, []byte) bool) (map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, error) {
+	return nil, nil
+}
+func (emptyHotStateHistoryStub) IterateChangesByKey(context.Context, uint64, uint64, uint64, uint64, rawdb.StateFlatDomain, tcommon.Address, uint64, kvdomains.KVDomain, []byte, func(*rawdb.StateDomainChange) (bool, error)) error {
+	return nil
+}
+func (emptyHotStateHistoryStub) IterateChangesByPrefix(context.Context, uint64, uint64, uint64, uint64, tcommon.Address, uint64, kvdomains.KVDomain, []byte, func(*rawdb.StateDomainChange) (bool, error)) error {
+	return nil
+}
+
+// TestStateTxNumAtBlockEnd_FailsClosedWithHotOrColdTxRange verifies Kimi P2-3:
+// missing StateTxRange for blockNum > 0 fails closed with
+// ErrStateDomainHistoryUnavailable whenever hotHistory != nil or coldHistory
+// supports StateTxRange (e.g. *snapshots.Manager), while blockNum == 0 returns 0.
+func TestStateTxNumAtBlockEnd_FailsClosedWithHotOrColdTxRange(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+
+	rHot := NewPersistentHistoryReader(db, nil, 10)
+	rHot.SetHotHistoryReader(emptyHotStateHistoryStub{})
+	if tx0, err := rHot.stateTxNumAtBlockEnd(0); err != nil || tx0 != 0 {
+		t.Fatalf("hotHistory block 0 = (%d, %v), want (0, nil)", tx0, err)
+	}
+	if _, err := rHot.stateTxNumAtBlockEnd(5); !errors.Is(err, ErrStateDomainHistoryUnavailable) {
+		t.Fatalf("hotHistory missing block 5 err = %v, want ErrStateDomainHistoryUnavailable", err)
+	}
+
+	rCold := NewPersistentHistoryReaderWithColdHistory(db, nil, 10, &emptyColdTxRangeStub{})
+	if tx0, err := rCold.stateTxNumAtBlockEnd(0); err != nil || tx0 != 0 {
+		t.Fatalf("coldHistory block 0 = (%d, %v), want (0, nil)", tx0, err)
+	}
+	if _, err := rCold.stateTxNumAtBlockEnd(5); !errors.Is(err, ErrStateDomainHistoryUnavailable) {
+		t.Fatalf("coldHistory missing block 5 err = %v, want ErrStateDomainHistoryUnavailable", err)
+	}
 }
 
 func TestPersistentHistoryReaderHeadCodeSurfacesMissingCodeRowWithoutLiveState(t *testing.T) {

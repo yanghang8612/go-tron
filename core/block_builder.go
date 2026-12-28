@@ -298,8 +298,13 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 				"block", blockNum, "packed", len(appliedTxProtos))
 			break
 		}
-		txHash := tx.Hash()
-		if _, dup := seenTxIDs[txHash]; dup || bc.HasTransaction(txHash) {
+		txHash, canonHash, hasCanon := txLookupHashes(tx)
+		_, dupRaw := seenTxIDs[txHash]
+		dupCanon := false
+		if hasCanon {
+			_, dupCanon = seenTxIDs[canonHash]
+		}
+		if dupRaw || dupCanon || bc.HasTransactionTx(tx) {
 			failedTxIDs = append(failedTxIDs, txHash)
 			continue
 		}
@@ -413,6 +418,9 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		}
 		appliedTxProtos = append(appliedTxProtos, txPB)
 		seenTxIDs[txHash] = struct{}{}
+		if hasCanon {
+			seenTxIDs[canonHash] = struct{}{}
+		}
 		currentSize += int64(protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(txPB)))
 		if hasPQSignature {
 			pqTxCount++

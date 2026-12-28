@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -682,25 +683,104 @@ func TestSystemdServiceGreenfieldDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	body := string(raw)
-	if strings.Contains(body, "--history.cross-block-dedup") {
-		t.Fatal("gtron.service must not contain retired --history.cross-block-dedup")
+
+	// Parse systemd unit sections strictly ignoring # and ; comment lines and
+	// joining `\` line continuations on ExecStart so commented hints can NEVER
+	// falsely satisfy active flag assertions.
+	sections := map[string][]string{}
+	var curSection string
+	var execStartParts []string
+	inExecStart := false
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			curSection = trimmed
+			inExecStart = false
+			continue
+		}
+		if inExecStart {
+			cont := strings.HasSuffix(trimmed, `\`)
+			part := strings.TrimSpace(strings.TrimSuffix(trimmed, `\`))
+			if part != "" {
+				execStartParts = append(execStartParts, strings.Fields(part)...)
+			}
+			inExecStart = cont
+			continue
+		}
+		if curSection == "[Service]" && strings.HasPrefix(trimmed, "ExecStart=") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "ExecStart="))
+			cont := strings.HasSuffix(val, `\`)
+			val = strings.TrimSpace(strings.TrimSuffix(val, `\`))
+			if val != "" {
+				execStartParts = append(execStartParts, strings.Fields(val)...)
+			}
+			inExecStart = cont
+			continue
+		}
+		sections[curSection] = append(sections[curSection], trimmed)
 	}
-	for _, want := range []string{
+
+	// Kimi P2-8: StartLimitInterval / StartLimitBurst MUST live in [Unit], NOT [Service].
+	for _, wantUnit := range []string{"StartLimitInterval=300", "StartLimitBurst=5"} {
+		if !slices.Contains(sections["[Unit]"], wantUnit) {
+			t.Fatalf("[Unit] missing %q (got %v)", wantUnit, sections["[Unit]"])
+		}
+		if slices.Contains(sections["[Service]"], wantUnit) {
+			t.Fatalf("[Service] must not contain %q (must be in [Unit])", wantUnit)
+		}
+	}
+
+	// Active [Service] directives (excluding comments).
+	for _, wantSvc := range []string{
 		"Environment=GOMEMLIMIT=20GiB",
 		"Environment=GOGC=100",
 		"Environment=MALLOC_ARENA_MAX=4",
 		"Environment=GTRON_ASYNC_COMMIT_DEPTH=4",
-		"--prune.mode archive",
-		"--db.cache 8192",
-		"--db.handles 8192",
-		"--index.call-traces",
 		"LimitNOFILE=131072",
 		"MemoryMax=40G",
 		"TimeoutStopSec=600",
 	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("gtron.service missing required directive/flag %q", want)
+		if !slices.Contains(sections["[Service]"], wantSvc) {
+			t.Fatalf("[Service] missing active directive %q (got %v)", wantSvc, sections["[Service]"])
+		}
+	}
+
+	// Active ExecStart arguments ONLY (comments stripped!).
+	if len(execStartParts) == 0 {
+		t.Fatal("failed to parse active ExecStart arguments from gtron.service")
+	}
+	hasFlag := func(flagName string) bool {
+		return slices.Contains(execStartParts, flagName)
+	}
+	hasFlagVal := func(flagName, wantVal string) bool {
+		for i := 0; i+1 < len(execStartParts); i++ {
+			if execStartParts[i] == flagName && execStartParts[i+1] == wantVal {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasFlagVal("--prune.mode", "archive") {
+		t.Fatalf("active ExecStart missing --prune.mode archive: %v", execStartParts)
+	}
+	if !hasFlag("--index.call-traces") {
+		t.Fatalf("active ExecStart missing --index.call-traces: %v", execStartParts)
+	}
+	if !hasFlagVal("--db.cache", "8192") {
+		t.Fatalf("active ExecStart missing --db.cache 8192: %v", execStartParts)
+	}
+	if !hasFlagVal("--db.handles", "8192") {
+		t.Fatalf("active ExecStart missing --db.handles 8192: %v", execStartParts)
+	}
+	if hasFlag("--history.cross-block-dedup") {
+		t.Fatalf("active ExecStart must not contain retired --history.cross-block-dedup: %v", execStartParts)
+	}
+	for _, arg := range execStartParts {
+		if strings.Contains(arg, "<YOUR_EXTERNAL_IP>") {
+			t.Fatalf("active ExecStart must not contain unexpanded placeholder %q", arg)
 		}
 	}
 }
@@ -1233,4 +1313,965 @@ func TestGreenfieldRejectsUnsupportedRuntimeSnapshotFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCodexP004_AtomicStageSnapshotBuildRewindAndStartupGuard verifies Codex
+// P0-04 end-to-end:
+//  1. Incremental rewind 10->4 (cold [1,4],[5,8], StageSnapshotBuild=8)
+//     reconciles StageSnapshotBuild to 4 atomically INSIDE incrementalUnwindTo
+//     strictly BEFORE DeleteStateCommitmentUnwindCleanup (even without calling
+//     cmd/gtron's external reconcileStageSnapshotBuildAfterRewind).
+//  2. Resuming & flushing blocks 5..6 and restarting preserves blocks 5..6 in
+//     ArchiveJournal (NOT unlinked!).
+//  3. Startup resolveGreenfieldColdCoverage fails closed if a stale
+//     StageSnapshotBuild > durableHead OR > surviving cold coverage exists on
+//     disk, strictly BEFORE ArchiveJournal.Recover can unlink blocks 5..6!
+func TestCodexP004_AtomicStageSnapshotBuildRewindAndStartupGuard(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := chainDataDir(dataDir)
+	snapDir := stateSnapshotsDir(dataDir)
+
+	db, syncDB, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
+	genesis := makeDevGenesis(witnessAddr, false, 21600000)
+	emptyTxRoot, err := types.TransactionMerkleRoot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chainCfg, _, err := core.SetupGenesisBlock(db, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainCfg.HistoryMode = params.HistoryModeArchive
+	chainCfg.HistoryEnabled = true
+
+	openJ := func() *archivejournal.Journal {
+		j, err := archivejournal.Open(archivejournal.Config{
+			Dir:          journalDataDir(dataDir),
+			StateEnabled: true,
+			BulkStateLimits: archivejournal.StateSealLimits{
+				MaxBlocks:           4,
+				MaxTxNums:           100_000,
+				MaxLogicalPrevBytes: 16 << 20,
+				MaxRecords:          100_000,
+				MaxFileBytes:        16 << 20,
+			},
+			LiveTipStateLimits: archivejournal.StateSealLimits{
+				MaxBlocks:           4,
+				MaxTxNums:           100_000,
+				MaxLogicalPrevBytes: 16 << 20,
+				MaxRecords:          100_000,
+				MaxFileBytes:        16 << 20,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	makeSignedBlock := func(n int64, parentHash tcommon.Hash) *types.Block {
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         n,
+					Timestamp:      n * params.BlockProducedInterval,
+					ParentHash:     parentHash.Bytes(),
+					WitnessAddress: witnessAddr.Bytes(),
+					TxTrieRoot:     emptyTxRoot.Bytes(),
+				},
+			},
+		})
+		if err := core.SignBlock(blk, key); err != nil {
+			t.Fatal(err)
+		}
+		return blk
+	}
+
+	j := openJ()
+	bc, err := core.NewBlockChainWithConfig(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), chainCfg, core.BlockChainConfig{
+		ArchiveJournal: j,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc.SetEngine(dpos.New(bc))
+	bc.SetFlushSolidifiedOnClose(true)
+
+	snapMgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc.SetStateCodeColdHistory(snapMgr)
+
+	// Insert blocks 1..10: [1,4] sealed, [5,8] sealed, [9,10] active.
+	parent := bc.CurrentBlock()
+	hashes := map[uint64]tcommon.Hash{0: parent.Hash()}
+	for n := int64(1); n <= 10; n++ {
+		blk := makeSignedBlock(n, parent.Hash())
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatal(err)
+		}
+		hashes[uint64(n)] = blk.Hash()
+		parent = blk
+	}
+	bc.WaitForCommitSettled()
+	bc.WaitForFlushSettled()
+
+	// Coldify [1,4] and [5,8] -> StageSnapshotBuild=8.
+	pub := statesnapshots.NewManifestPublisher(statesnapshots.ManifestPublisherConfig{
+		Dir:            snapDir,
+		CoalesceWindow: -1,
+	})
+	if err := pub.Start(); err != nil {
+		t.Fatal(err)
+	}
+	hw, err := statesnapshots.NewHistoryColdWorker(statesnapshots.HistoryColdWorkerConfig{
+		Dir:           snapDir,
+		Journal:       j,
+		Publisher:     pub,
+		SyncChainData: syncDB,
+		OnStageSnapshotBuild: func(toBlock uint64, toBlockHash tcommon.Hash, _ uint64) error {
+			return writeMonotonicVerifiedStageSync(db, syncDB, rawdb.StageSnapshotBuild, toBlock, toBlockHash)
+		},
+		DisableLiveTipSeals: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if progressed, err := hw.StepOnce(context.Background()); err != nil || !progressed {
+			t.Fatalf("StepOnce[%d] = (%v, %v)", i, progressed, err)
+		}
+	}
+	if err := pub.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental rewind 10 -> 4, DELIBERATELY SKIPPING external
+	// reconcileStageSnapshotBuildAfterRewind (simulating crash right after
+	// RestartSyncFromHeightWithOptions returns!).
+	if err := bc.RestartSyncFromHeightWithOptions(4, genesis, nil, nil, core.RestartSyncOptions{RequireIncremental: true}); err != nil {
+		t.Fatalf("incremental rewind 10->4: %v", err)
+	}
+	// Verify StageSnapshotBuild was ALREADY reconciled to 4 atomically inside incrementalUnwindTo!
+	sbRow, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotBuild)
+	if err != nil || !ok || sbRow.BlockNum != 4 || sbRow.BlockHash != hashes[4] {
+		t.Fatalf("StageSnapshotBuild immediately after incrementalUnwindTo = (%+v, %v, %v), want block 4", sbRow, ok, err)
+	}
+
+	// Resume & flush blocks 5..6 into ArchiveJournal!
+	parent = bc.CurrentBlock()
+	for n := int64(5); n <= 6; n++ {
+		blk := makeSignedBlock(n, parent.Hash())
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("resume InsertBlock(%d): %v", n, err)
+		}
+		hashes[uint64(n)] = blk.Hash()
+		parent = blk
+	}
+	if err := bc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapMgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart at HEAD=6 -> blocks 5..6 MUST NOT be unlinked and MUST remain readable!
+	db2, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	snapMgr2, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapMgr2.Close()
+	j2 := openJ()
+	defer j2.Close()
+
+	stCov, ctCov, err := resolveGreenfieldColdCoverage(db2, rawdb.NewChainDB(db2, rawdb.NoopAncient{}), snapMgr2)
+	if err != nil || stCov != 4 || ctCov != 0 {
+		t.Fatalf("resolveGreenfieldColdCoverage after resume = (%d, %d, %v), want (4, 0, nil)", stCov, ctCov, err)
+	}
+	bc2, err := core.NewBlockChainWithConfig(db2, state.NewDatabase(rawdb.WrapKeyValueStore(db2)), chainCfg, core.BlockChainConfig{
+		ArchiveJournal:       j2,
+		ColdStateCovered:     stCov,
+		ColdCallTraceCovered: ctCov,
+	})
+	if err != nil {
+		t.Fatalf("reopen after resume 5..6: %v", err)
+	}
+	defer bc2.Close()
+
+	sv, rel := j2.PinStateView(6)
+	jFrom, jTo, jOK := sv.Bounds()
+	rel()
+	if !jOK || jFrom != 5 || jTo != 6 {
+		t.Fatalf("blocks 5..6 unlinked or missing after restart! bounds=(%d..%d, ok=%v), want (5..6, true)", jFrom, jTo, jOK)
+	}
+
+	// Startup defense-in-depth: if StageSnapshotBuild were stale at 6 (pointing
+	// at canonical block 6, <= HEAD=6, yet surviving cold only covers [1,4]!),
+	// resolveGreenfieldColdCoverage MUST fail closed BEFORE Journal.Recover!
+	if err := rawdb.WriteStageProgressWithHash(db2, rawdb.StageSnapshotBuild, 6, hashes[6]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveGreenfieldColdCoverage(db2, rawdb.NewChainDB(db2, rawdb.NoopAncient{}), snapMgr2); err == nil || !strings.Contains(err.Error(), "exceeds surviving cold state coverage") {
+		t.Fatalf("expected startup guard to reject stale StageSnapshotBuild=6 > coldTo=4, got err=%v", err)
+	}
+	// Restore valid StageSnapshotBuild=4 before deferred Close.
+	if err := rawdb.WriteStageProgressWithHash(db2, rawdb.StageSnapshotBuild, 4, hashes[4]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTier0ProportionalScalingAt8GiB8vCPU verifies DeepSeek P2-4 and MiniMax
+// P2-8: on an 8 GiB GOMEMLIMIT / 8 vCPU host, Tier-0 lane memory budgets scale
+// proportionally (55%/20%/20%, sum <= effectiveMaxMem) and min CPU budgets sum
+// <= syncCPU so all three Tier-0 lanes can acquire leases concurrently without
+// silently serializing!
+func TestTier0ProportionalScalingAt8GiB8vCPU(t *testing.T) {
+	syncCPU, idleCPU, err := resolveGreenfieldCPUWorkers(0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncCPU < 3 || idleCPU < 6 {
+		t.Fatalf("8 vCPU workers = (sync=%d, idle=%d), want sync>=3 idle>=6", syncCPU, idleCPU)
+	}
+	// GOMEMLIMIT = 8 GiB -> auto scheduler limit = 8 GiB / 6 = 1365 MiB.
+	effectiveMaxMem := uint64(8<<30) / 6
+	b := resolveTier0LaneBudgets(effectiveMaxMem, syncCPU, idleCPU, true, true, true)
+	totalMem := b.HistoryMemBytes + b.CallTraceMemBytes + b.EpochMemBytes
+	if totalMem > effectiveMaxMem {
+		t.Fatalf("Tier-0 memory sum %d exceeds effectiveMaxMem %d (hist=%d ct=%d epoch=%d)",
+			totalMem, effectiveMaxMem, b.HistoryMemBytes, b.CallTraceMemBytes, b.EpochMemBytes)
+	}
+	if b.HistoryMemBytes == 0 || b.CallTraceMemBytes == 0 || b.EpochMemBytes == 0 {
+		t.Fatalf("Tier-0 memory budgets must all be non-zero: %+v", b)
+	}
+	totalMinCPU := b.HistoryMinCPUWorkers + b.CallTraceMinCPU + b.EpochMinCPUWorkers
+	if totalMinCPU > syncCPU {
+		t.Fatalf("Tier-0 min CPU sum %d exceeds syncCPU %d (hist=%d ct=%d epoch=%d)",
+			totalMinCPU, syncCPU, b.HistoryMinCPUWorkers, b.CallTraceMinCPU, b.EpochMinCPUWorkers)
+	}
+
+	// Prove ALL THREE Tier-0 lanes can acquire concurrent leases from ResourceScheduler!
+	sched := maintenance.NewResourceScheduler(maintenance.SchedulerConfig{
+		MaxMemoryBytes:    effectiveMaxMem,
+		SyncMaxCPUWorkers: syncCPU,
+		IdleMaxCPUWorkers: idleCPU,
+		SyncActive:        func() bool { return true },
+	})
+	defer sched.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	lHist, err := sched.Acquire(ctx, maintenance.ResourceRequest{
+		Lane:          maintenance.LaneStateHistory,
+		MemoryBytes:   b.HistoryMemBytes,
+		CPUWorkers:    b.HistoryCPUWorkers,
+		MinCPUWorkers: b.HistoryMinCPUWorkers,
+	})
+	if err != nil {
+		t.Fatalf("Acquire(LaneStateHistory): %v", err)
+	}
+	defer lHist.Release()
+
+	lCT, err := sched.Acquire(ctx, maintenance.ResourceRequest{
+		Lane:          maintenance.LaneCallTraces,
+		MemoryBytes:   b.CallTraceMemBytes,
+		CPUWorkers:    b.CallTraceCPUWorkers,
+		MinCPUWorkers: b.CallTraceMinCPU,
+	})
+	if err != nil {
+		t.Fatalf("Acquire(LaneCallTraces) concurrently with History: %v", err)
+	}
+	defer lCT.Release()
+
+	lEpoch, err := sched.Acquire(ctx, maintenance.ResourceRequest{
+		Lane:          maintenance.LaneChainEpoch,
+		MemoryBytes:   b.EpochMemBytes,
+		CPUWorkers:    b.EpochCPUWorkers,
+		MinCPUWorkers: b.EpochMinCPUWorkers,
+	})
+	if err != nil {
+		t.Fatalf("Acquire(LaneChainEpoch) concurrently with History+CallTraces: %v", err)
+	}
+	defer lEpoch.Release()
+}
+
+// TestDeepSeekP12_CallTracesEnabledOnAlreadySyncedDatadirRequiresBackfill verifies
+// that enabling --index.call-traces on an already-synced datadir with
+// coldCallTraceCovered == 0 && durableHead > 0 (and no CallTrace journal data)
+// emits an explicit actionable error naming `gtron backfill-call-traces`.
+func TestDeepSeekP12_CallTracesEnabledOnAlreadySyncedDatadirRequiresBackfill(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+
+	head := rawdb.NewStateCommitmentHead()
+	head.BlockNum = 500
+	head.BlockHash = tcommon.Hash{0x55}
+	head.TxNum = 1000
+	if err := rawdb.WriteStateCommitmentHead(db, head); err != nil {
+		t.Fatal(err)
+	}
+
+	jDir := t.TempDir()
+	j, err := archivejournal.Open(archivejournal.Config{
+		Dir:               jDir,
+		StateEnabled:      true,
+		CallTracesEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	cfg := &params.ChainConfig{HistoryEnabled: true, CallTracesEnabled: true}
+	err = validateGreenfieldCallTraceStartupCoverage(cfg, db, 0, j)
+	if err == nil || !strings.Contains(err.Error(), "gtron backfill-call-traces") {
+		t.Fatalf("validateGreenfieldCallTraceStartupCoverage = %v, want actionable error naming 'gtron backfill-call-traces'", err)
+	}
+
+	// If coldCallTraceCovered > 0, startup is allowed.
+	if err := validateGreenfieldCallTraceStartupCoverage(cfg, db, 500, j); err != nil {
+		t.Fatalf("expected startup to succeed with coldCallTraceCovered=500, got %v", err)
+	}
+
+	// If CallTrace journal has extents (synced with --index.call-traces from #0), startup is allowed.
+	ctFrame, err := archivejournal.EncodeCallTraceBlockFrame(&rawdb.CallTraceBlockRecord{BlockNum: 1}, tcommon.Hash{0x01}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.AppendBlockFrames([]archivejournal.FlushedBlockFrames{{BlockNum: 1, CallTraceFrame: ctFrame}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.PublishAppended(); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateGreenfieldCallTraceStartupCoverage(cfg, db, 0, j); err != nil {
+		t.Fatalf("expected startup to succeed when CallTrace journal has data, got %v", err)
+	}
+}
+
+// TestCodexP110_SnapshotBuildLatestOnGreenfieldJournalDatadir verifies Codex
+// P1-10: offline `gtron snapshot build-latest` succeeds on a freshly imported
+// greenfield ArchiveJournal-backed datadir with ZERO hot state-tx-range-v1-*
+// rows in chaindata/ Pebble, resolving the execution checkpoint via the
+// read-only ArchiveJournal ExecutionCheckpointTxRangeResolver!
+func TestCodexP110_SnapshotBuildLatestOnGreenfieldJournalDatadir(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := chainDataDir(dataDir)
+	snapDir := stateSnapshotsDir(dataDir)
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
+	genesisPath := filepath.Join(t.TempDir(), "genesis.json")
+	encoded, err := json.Marshal(genesisFile{
+		ChainID:    1999,
+		P2PVersion: 1999,
+		ParentHash: strings.Repeat("0", 64),
+		Accounts:   []genesisFileAccount{{Address: witnessAddr.Hex(), Balance: "99000000000000000"}},
+		Witnesses:  []genesisFileWitness{{Address: witnessAddr.Hex(), VoteCount: 1000, URL: "http://witness.test"}},
+		DynamicProperties: map[string]int64{
+			"maintenance_time_interval": 21600000,
+			"next_maintenance_time":     21600000,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(genesisPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := loadGenesisFile(genesisPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePagedDelegationLayout(db); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	chainCfg, _, err := core.SetupGenesisBlock(db, genesis)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	chainCfg.HistoryMode = params.HistoryModeArchive
+	chainCfg.HistoryEnabled = true
+
+	j, _, err := openGreenfieldArchiveJournal(dataDir, chainCfg, nil)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	bc, err := core.NewBlockChainWithConfig(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), chainCfg, core.BlockChainConfig{
+		ArchiveJournal: j,
+	})
+	if err != nil {
+		_ = j.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	bc.SetEngine(dpos.New(bc))
+	bc.SetFlushSolidifiedOnClose(true)
+
+	emptyTxRoot, err := types.TransactionMerkleRoot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := bc.CurrentBlock()
+	for n := int64(1); n <= 3; n++ {
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         n,
+					Timestamp:      n * params.BlockProducedInterval,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: witnessAddr.Bytes(),
+					TxTrieRoot:     emptyTxRoot.Bytes(),
+				},
+			},
+		})
+		if err := core.SignBlock(blk, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatal(err)
+		}
+		parent = blk
+	}
+	if err := bc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Confirm ZERO hot state-tx-range-v1-* row exists in chaindata/ Pebble for head #3!
+	if _, ok, err := rawdb.ReadStateTxRange(db, 3); err != nil || ok {
+		_ = db.Close()
+		t.Fatalf("expected zero hot state-tx-range row in greenfield chaindata, got ok=%v err=%v", ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run offline `gtron snapshot build-latest` against the greenfield datadir!
+	ctx := storedReplayTestContext(t,
+		"--datadir", dataDir,
+		"--genesis", genesisPath,
+		"--snapshot.dir", snapDir,
+	)
+	if err := snapshotBuildLatestCmd(ctx); err != nil {
+		t.Fatalf("snapshotBuildLatestCmd on greenfield journal datadir failed: %v", err)
+	}
+	manifest, err := statesnapshots.LoadProductionManifestReadOnly(snapDir)
+	if err != nil {
+		t.Fatalf("load manifest after build-latest: %v", err)
+	}
+	hasExecCheckpoint := false
+	for _, seg := range manifest.Segments {
+		if seg.NormalizedDataset() == statesnapshots.SegmentDatasetExecutionCheckpoint {
+			hasExecCheckpoint = true
+			break
+		}
+	}
+	if !hasExecCheckpoint {
+		t.Fatalf("expected execution-checkpoint segment in manifest after build-latest, got %+v", manifest.Segments)
+	}
+}
+
+// TestCodexP208_StoredReplayStateTxRangeFallsBackToColdV7 verifies Codex P2-08:
+// storedReplayReadStateTxRange and storedReplayParentTxNum resolve a coldified
+// checkpoint block's StateTxRange from Cold V7 after its journal extent has
+// been reclaimed.
+func TestCodexP208_StoredReplayStateTxRangeFallsBackToColdV7(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := chainDataDir(dataDir)
+	snapDir := stateSnapshotsDir(dataDir)
+
+	db, syncDB, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
+	genesis := makeDevGenesis(witnessAddr, false, 21600000)
+	chainCfg, _, err := core.SetupGenesisBlock(db, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainCfg.HistoryMode = params.HistoryModeArchive
+	chainCfg.HistoryEnabled = true
+
+	j, err := archivejournal.Open(archivejournal.Config{
+		Dir:          journalDataDir(dataDir),
+		StateEnabled: true,
+		BulkStateLimits: archivejournal.StateSealLimits{
+			MaxBlocks:           4,
+			MaxTxNums:           100_000,
+			MaxLogicalPrevBytes: 16 << 20,
+			MaxRecords:          100_000,
+			MaxFileBytes:        16 << 20,
+		},
+		LiveTipStateLimits: archivejournal.StateSealLimits{
+			MaxBlocks:           4,
+			MaxTxNums:           100_000,
+			MaxLogicalPrevBytes: 16 << 20,
+			MaxRecords:          100_000,
+			MaxFileBytes:        16 << 20,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	bc, err := core.NewBlockChainWithConfig(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), chainCfg, core.BlockChainConfig{
+		ArchiveJournal: j,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	bc.SetEngine(dpos.New(bc))
+	bc.SetFlushSolidifiedOnClose(true)
+
+	snapMgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapMgr.Close()
+	bc.SetStateCodeColdHistory(snapMgr)
+
+	emptyTxRoot, err := types.TransactionMerkleRoot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := bc.CurrentBlock()
+	for n := int64(1); n <= 4; n++ {
+		blk := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         n,
+					Timestamp:      n * params.BlockProducedInterval,
+					ParentHash:     parent.Hash().Bytes(),
+					WitnessAddress: witnessAddr.Bytes(),
+					TxTrieRoot:     emptyTxRoot.Bytes(),
+				},
+			},
+		})
+		if err := core.SignBlock(blk, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatal(err)
+		}
+		parent = blk
+	}
+	bc.WaitForCommitSettled()
+	bc.WaitForFlushSettled()
+
+	// Coldify [1..4] and reclaim journal extent so block 4 exists ONLY in Cold V7!
+	pub := statesnapshots.NewManifestPublisher(statesnapshots.ManifestPublisherConfig{
+		Dir:            snapDir,
+		CoalesceWindow: -1,
+	})
+	if err := pub.Start(); err != nil {
+		t.Fatal(err)
+	}
+	hw, err := statesnapshots.NewHistoryColdWorker(statesnapshots.HistoryColdWorkerConfig{
+		Dir:           snapDir,
+		Journal:       j,
+		Publisher:     pub,
+		SyncChainData: syncDB,
+		OnStageSnapshotBuild: func(toBlock uint64, toBlockHash tcommon.Hash, _ uint64) error {
+			return writeMonotonicVerifiedStageSync(db, syncDB, rawdb.StageSnapshotBuild, toBlock, toBlockHash)
+		},
+		DisableLiveTipSeals: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progressed, err := hw.StepOnce(context.Background()); err != nil || !progressed {
+		t.Fatalf("StepOnce([1..4]) = (%v, %v)", progressed, err)
+	}
+	if err := pub.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm journal no longer has block 4 and hot chaindata has no StateTxRange row.
+	sv, rel := j.PinStateView(4)
+	_, inJournal, _ := sv.ReadStateTxRange(4)
+	rel()
+	if inJournal {
+		t.Fatal("expected block 4 to be reclaimed from ArchiveJournal")
+	}
+	if _, inHot, _ := rawdb.ReadStateTxRange(db, 4); inHot {
+		t.Fatal("expected block 4 to have no hot StateTxRange row")
+	}
+
+	// storedReplayReadStateTxRange and storedReplayParentTxNum MUST resolve block 4 from Cold V7!
+	gotRange, ok, err := storedReplayReadStateTxRange(bc, bc.ChainDB(), 4)
+	if err != nil || !ok || gotRange == nil || gotRange.BlockNum != 4 || gotRange.BlockHash != parent.Hash() {
+		t.Fatalf("storedReplayReadStateTxRange(4) = (%+v, %v, %v), want block 4 from Cold V7", gotRange, ok, err)
+	}
+	endTx, err := storedReplayParentTxNum(bc, bc.ChainDB(), parent)
+	if err != nil || endTx != gotRange.EndTxNum {
+		t.Fatalf("storedReplayParentTxNum(4) = (%d, %v), want (%d, nil)", endTx, err, gotRange.EndTxNum)
+	}
+}
+
+// TestResolveGreenfieldColdCoverage_RestoredArchiveAndRollingGuards covers:
+//
+//	(a) Latest-only snapshot-restored archive datadir (StageSnapshotInstall +
+//	    StageSnapshotBuild = cut + empty/latest-only manifest with !hasCold)
+//	    boots cleanly both at the restored cut and after syncing post-restore
+//	    journal blocks, and retains StageSnapshotBuild across incremental rewind.
+//	(b) Stale StageSnapshotBuild > max(coldTo, restoredInstallBlock) still fails
+//	    closed (preserving Codex P0-04).
+//	(c) Rolling full mode inside active retention window with !hasCold and stale
+//	    StageSnapshotBuild > 0 (no restore install/expiry ceiling) fails closed.
+//	(d) Windowed full restore (StageChainBlockExpiry + cut StateTxRange +
+//	    StageSnapshotBuild = cut + !hasCold) boots cleanly while stale
+//	    StageSnapshotBuild > cut fails closed.
+func TestResolveGreenfieldColdCoverage_RestoredArchiveAndRollingGuards(t *testing.T) {
+	t.Run("latest_only_restored_archive_boots_at_cut_post_sync_and_rewind", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := chainDataDir(dataDir)
+		snapDir := stateSnapshotsDir(dataDir)
+
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
+		genesis := makeDevGenesis(witnessAddr, false, 21600000)
+		emptyTxRoot, err := types.TransactionMerkleRoot(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: Seed blocks 1..3 simulating a latest-only snapshot restore at
+		// cut block 3: chaindata has StageSnapshotInstall=head3.TxNum,
+		// StageSnapshotBuild=3, and canonical StateTxRange[3], while manifest
+		// has NO V7 history segments (!hasCold, coldTo=0).
+		db, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chainCfg, _, err := core.SetupGenesisBlock(db, genesis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chainCfg.HistoryMode = params.HistoryModeArchive
+		chainCfg.HistoryEnabled = true
+
+		bc, err := core.NewBlockChainWithConfig(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), chainCfg, core.BlockChainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc.SetEngine(dpos.New(bc))
+		bc.SetFlushSolidifiedOnClose(true)
+
+		parent := bc.CurrentBlock()
+		hashes := make(map[uint64]tcommon.Hash)
+		for n := int64(1); n <= 3; n++ {
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         n,
+						Timestamp:      n * params.BlockProducedInterval,
+						ParentHash:     parent.Hash().Bytes(),
+						WitnessAddress: witnessAddr.Bytes(),
+						TxTrieRoot:     emptyTxRoot.Bytes(),
+					},
+				},
+			})
+			if err := core.SignBlock(blk, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := bc.InsertBlock(blk); err != nil {
+				t.Fatal(err)
+			}
+			hashes[uint64(n)] = blk.Hash()
+			parent = blk
+		}
+		if err := bc.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		head3, ok, err := rawdb.ReadStateCommitmentHead(db)
+		if err != nil || !ok || head3.BlockNum != 3 {
+			t.Fatalf("head3 = (%+v, %v, %v)", head3, ok, err)
+		}
+		if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotInstall, head3.TxNum); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, 3, head3.BlockHash); err != nil {
+			t.Fatal(err)
+		}
+		// Build a real latest-only manifest (SegmentLatest segments only -> !hasCold, coldTo=0).
+		if err := os.MkdirAll(snapDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		roDB := readOnlyAggregatorDB{KeyValueReader: db, Iteratee: db}
+		if _, err := statesnapshots.NewAggregator(snapDir).BuildLatestContext(context.Background(), roDB, statesnapshots.AggregatorBuildOptions{
+			FromTxNum: 1,
+			ToTxNum:   head3.TxNum,
+		}); err != nil {
+			t.Fatalf("BuildLatestContext: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 2: Boot #1 at the restored cut (head=3, StageSnapshotBuild=3, !hasCold).
+		db2, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapMgr2, err := statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stCov, ctCov, err := resolveGreenfieldColdCoverageWithWindow(db2, rawdb.NewChainDB(db2, rawdb.NoopAncient{}), snapMgr2, 0)
+		if err != nil || stCov != 3 || ctCov != 0 {
+			t.Fatalf("boot 1 at restored cut = (%d, %d, %v), want (3, 0, nil)", stCov, ctCov, err)
+		}
+
+		j2, err := archivejournal.Open(archivejournal.Config{
+			Dir:          journalDataDir(dataDir),
+			StateEnabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc2, err := core.NewBlockChainWithConfig(db2, state.NewDatabase(rawdb.WrapKeyValueStore(db2)), chainCfg, core.BlockChainConfig{
+			ArchiveJournal:       j2,
+			ColdStateCovered:     stCov,
+			ColdCallTraceCovered: ctCov,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc2.SetEngine(dpos.New(bc2))
+		bc2.SetStateCodeColdHistory(snapMgr2)
+		bc2.SetFlushSolidifiedOnClose(true)
+
+		// Sync post-restore blocks 4..6 into ArchiveJournal (without coldifying).
+		for n := int64(4); n <= 6; n++ {
+			blk := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader: &corepb.BlockHeader{
+					RawData: &corepb.BlockHeaderRaw{
+						Number:         n,
+						Timestamp:      n * params.BlockProducedInterval,
+						ParentHash:     parent.Hash().Bytes(),
+						WitnessAddress: witnessAddr.Bytes(),
+						TxTrieRoot:     emptyTxRoot.Bytes(),
+					},
+				},
+			})
+			if err := core.SignBlock(blk, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := bc2.InsertBlock(blk); err != nil {
+				t.Fatal(err)
+			}
+			hashes[uint64(n)] = blk.Hash()
+			parent = blk
+		}
+		bc2.WaitForCommitSettled()
+		bc2.WaitForFlushSettled()
+
+		// Also verify incremental rewind 6 -> 4 keeps StageSnapshotBuild = 3 (matching restored cut)!
+		if err := bc2.RestartSyncFromHeightWithOptions(4, genesis, nil, nil, core.RestartSyncOptions{RequireIncremental: true}); err != nil {
+			t.Fatalf("incremental rewind 6->4 on restored latest-only archive datadir: %v", err)
+		}
+		sbRow, ok, err := rawdb.ReadStageProgressRow(db2, rawdb.StageSnapshotBuild)
+		if err != nil || !ok || sbRow.BlockNum != 3 || sbRow.BlockHash != hashes[3] {
+			t.Fatalf("StageSnapshotBuild after rewind 6->4 = (%+v, %v, %v), want block 3", sbRow, ok, err)
+		}
+		if err := bc2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := j2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 3: Boot #2 after syncing & rewinding to block 4 (head=4 > cut=3,
+		// head.TxNum > installTx, StageSnapshotBuild=3, !hasCold) MUST boot cleanly!
+		db3, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), dataDir, dbPath, 32, 32, rawdb.DefaultPebbleOptions(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db3.Close()
+		snapMgr3, err := statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stCov3, ctCov3, err := resolveGreenfieldColdCoverageWithWindow(db3, rawdb.NewChainDB(db3, rawdb.NoopAncient{}), snapMgr3, 0)
+		if err != nil || stCov3 != 3 || ctCov3 != 0 {
+			t.Fatalf("boot 2 post-sync restored datadir = (%d, %d, %v), want (3, 0, nil)", stCov3, ctCov3, err)
+		}
+
+		// Verify rewinding all the way back to the restored cut 4 -> 3 (empty journal)
+		// also keeps StageSnapshotBuild = 3 and remains consistent with startup!
+		j3, err := archivejournal.Open(archivejournal.Config{
+			Dir:          journalDataDir(dataDir),
+			StateEnabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc3, err := core.NewBlockChainWithConfig(db3, state.NewDatabase(rawdb.WrapKeyValueStore(db3)), chainCfg, core.BlockChainConfig{
+			ArchiveJournal:       j3,
+			ColdStateCovered:     stCov3,
+			ColdCallTraceCovered: ctCov3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bc3.SetEngine(dpos.New(bc3))
+		bc3.SetStateCodeColdHistory(snapMgr3)
+		bc3.SetFlushSolidifiedOnClose(true)
+		if err := bc3.RestartSyncFromHeightWithOptions(3, genesis, nil, nil, core.RestartSyncOptions{RequireIncremental: true}); err != nil {
+			t.Fatalf("incremental rewind 4->3 to restored cut: %v", err)
+		}
+		sbRow3, ok, err := rawdb.ReadStageProgressRow(db3, rawdb.StageSnapshotBuild)
+		if err != nil || !ok || sbRow3.BlockNum != 3 || sbRow3.BlockHash != hashes[3] {
+			t.Fatalf("StageSnapshotBuild after rewind 4->3 = (%+v, %v, %v), want block 3", sbRow3, ok, err)
+		}
+		if err := bc3.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := j3.Close(); err != nil {
+			t.Fatal(err)
+		}
+		stCovAtCut, ctCovAtCut, err := resolveGreenfieldColdCoverageWithWindow(db3, rawdb.NewChainDB(db3, rawdb.NoopAncient{}), snapMgr3, 0)
+		if err != nil || stCovAtCut != 3 || ctCovAtCut != 0 {
+			t.Fatalf("post-rewind-to-cut coverage = (%d, %d, %v), want (3, 0, nil)", stCovAtCut, ctCovAtCut, err)
+		}
+
+		// (b) Stale StageSnapshotBuild=4 > max(coldTo=0, restoredInstallBlock=3) MUST fail closed!
+		// Advance commitment HEAD back to 4 (simulating a stale stage ahead of cut 3 with no cold V7).
+		head4 := head3
+		head4.BlockNum = 4
+		head4.BlockHash = hashes[4]
+		head4.TxNum = head3.TxNum + 10
+		if err := rawdb.WriteStateCommitmentHead(db3, head4); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db3, rawdb.StageSnapshotBuild, 4, hashes[4]); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveGreenfieldColdCoverageWithWindow(db3, rawdb.NewChainDB(db3, rawdb.NoopAncient{}), snapMgr3, 0); err == nil {
+			t.Fatal("expected stale StageSnapshotBuild=4 > max(coldTo=0, restoredInstallBlock=3) to fail closed")
+		}
+		// Restore valid StageSnapshotBuild=3.
+		if err := rawdb.WriteStageProgressWithHash(db3, rawdb.StageSnapshotBuild, 3, hashes[3]); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("rolling_full_inside_retention_without_cold_or_restore_fails_closed", func(t *testing.T) {
+		db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		snapDir := t.TempDir()
+		if err := statesnapshots.PublishManifest(snapDir, statesnapshots.NewManifest(0, 0, nil)); err != nil {
+			t.Fatal(err)
+		}
+		snapMgr, err := statesnapshots.OpenManager(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blk5 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 5, Timestamp: 15000}},
+		})
+		blk8 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 8, Timestamp: 24000}},
+		})
+		blk10 := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: 30000}},
+		})
+		for _, blk := range []*types.Block{blk5, blk8, blk10} {
+			if err := rawdb.WriteBlock(db, blk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		head := rawdb.NewStateCommitmentHead()
+		head.BlockNum = 10
+		head.BlockHash = blk10.Hash()
+		head.TxNum = 100
+		if err := rawdb.WriteStateCommitmentHead(db, head); err != nil {
+			t.Fatal(err)
+		}
+		// Stale StageSnapshotBuild=8 inside active retention window (head=10, window=100)
+		// with !hasCold and NO StageSnapshotInstall / NO StageChainBlockExpiry -> MUST fail closed!
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, 8, blk8.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		chainDB := rawdb.NewChainDB(db, rawdb.NoopAncient{})
+		if _, _, err := resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, 100); err == nil {
+			t.Fatal("expected rolling full mode inside retention window with !hasCold and stale StageSnapshotBuild=8 (no restore) to fail closed")
+		}
+
+		// (d) Windowed full restore at cut 8 (StageChainBlockExpiry=5 + canonical StateTxRange[8])
+		// MUST allow StageSnapshotBuild=8 while rejecting stale StageSnapshotBuild=10!
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageChainBlockExpiry, 5, blk5.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateTxRange(db, 8, blk8.Hash(), 80, 80); err != nil {
+			t.Fatal(err)
+		}
+		stCov, ctCov, err := resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, 100)
+		if err != nil || stCov != 8 || ctCov != 0 {
+			t.Fatalf("windowed full restore coverage = (%d, %d, %v), want (8, 0, nil)", stCov, ctCov, err)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, 10, blk10.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, 100); err == nil {
+			t.Fatal("expected windowed full restore with stale StageSnapshotBuild=10 > cut=8 to fail closed")
+		}
+	})
 }

@@ -192,7 +192,7 @@ const (
 )
 
 const (
-	maxDeferredSyncStartups        = maxParallelSyncPeers * 2
+	maxDeferredSyncStartups       = maxParallelSyncPeers * 2
 	maxRetiredIndeterminateHedges = 256
 )
 
@@ -260,17 +260,17 @@ type SyncService struct {
 	activeHedges               map[uint64]*syncHedgeBatch
 	retiredIndeterminateHedges map[tcommon.Hash]retiredIndeterminateHedge
 	nextHedgeID                uint64
-	hedgeTimer         *time.Timer
-	hedgeTimerDeadline time.Time
-	hedgeSeq           uint64
+	hedgeTimer                 *time.Timer
+	hedgeTimerDeadline         time.Time
+	hedgeSeq                   uint64
 
 	scheduler          atomic.Pointer[tsync.PeerScheduler]
 	observedBlockBytes atomic.Int64
 	hedgesTriggered    atomic.Uint64
-	hedgesWon        atomic.Uint64
-	hedgesRejected   atomic.Uint64
-	lateHedgeMu      sync.Mutex
-	lateHedgeAllowed map[lateSyncDupKey]time.Time
+	hedgesWon          atomic.Uint64
+	hedgesRejected     atomic.Uint64
+	lateHedgeMu        sync.Mutex
+	lateHedgeAllowed   map[lateSyncDupKey]time.Time
 
 	blockBuffer  map[uint64]syncdl.BufferedBlock
 	bufferedHash map[tcommon.Hash]struct{}
@@ -511,14 +511,14 @@ type pendingChainProbe struct {
 
 var (
 	signatureLookaheadBatchesCounter      = metrics.NewRegisteredCounter("sync/signature_lookahead/batches", nil)
-	signatureLookaheadDecodeNanosCounter      = metrics.NewRegisteredCounter("sync/signature_lookahead/decode_nanos", nil)
-	signatureLookaheadReusedCounter           = metrics.NewRegisteredCounter("sync/signature_lookahead/reused", nil)
-	signatureLookaheadDiscardedCounter        = metrics.NewRegisteredCounter("sync/signature_lookahead/discarded", nil)
-	signatureLookaheadMismatchedCounter       = metrics.NewRegisteredCounter("sync/signature_lookahead/mismatched", nil)
-	signatureLookaheadReadyCounter            = metrics.NewRegisteredCounter("sync/signature_lookahead/ready_at_import", nil)
-	signatureLookaheadPendingCounter          = metrics.NewRegisteredCounter("sync/signature_lookahead/pending_at_import", nil)
-	signatureLookaheadLeadNanosCounter        = metrics.NewRegisteredCounter("sync/signature_lookahead/lead_nanos", nil)
-	signatureLookaheadOverlapNanosCounter     = metrics.NewRegisteredCounter("sync/signature_lookahead/overlap_after_import_start_nanos", nil)
+	signatureLookaheadDecodeNanosCounter  = metrics.NewRegisteredCounter("sync/signature_lookahead/decode_nanos", nil)
+	signatureLookaheadReusedCounter       = metrics.NewRegisteredCounter("sync/signature_lookahead/reused", nil)
+	signatureLookaheadDiscardedCounter    = metrics.NewRegisteredCounter("sync/signature_lookahead/discarded", nil)
+	signatureLookaheadMismatchedCounter   = metrics.NewRegisteredCounter("sync/signature_lookahead/mismatched", nil)
+	signatureLookaheadReadyCounter        = metrics.NewRegisteredCounter("sync/signature_lookahead/ready_at_import", nil)
+	signatureLookaheadPendingCounter      = metrics.NewRegisteredCounter("sync/signature_lookahead/pending_at_import", nil)
+	signatureLookaheadLeadNanosCounter    = metrics.NewRegisteredCounter("sync/signature_lookahead/lead_nanos", nil)
+	signatureLookaheadOverlapNanosCounter = metrics.NewRegisteredCounter("sync/signature_lookahead/overlap_after_import_start_nanos", nil)
 	// Duplicate counters count observations at each filter, not unique blocks
 	// or requests sent on the wire; repeated scheduler checks can count again.
 	importOwnedBlocksGauge          = metrics.NewRegisteredGauge("sync/import/owned_blocks", nil)

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus"
@@ -85,6 +86,10 @@ func (bc *BlockChain) replayStoredBlocksToHeight(height uint64, batchSize uint64
 	}
 	if err := preflightStoredReplayRange(bc.chaindb, current, height, target.Hash()); err != nil {
 		return fmt.Errorf("stored replay: preflight: %w", err)
+	}
+	if bc.archiveJournal != nil {
+		popBulk := bc.archiveJournal.PushBulkSyncMode()
+		defer popBulk()
 	}
 
 	type loadedBatch struct {
@@ -305,6 +310,17 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 
 	materializedHead := current.Number()
 
+	// P1-02: Same-height restart is an explicit no-op (never fall through to
+	// destructive reset+replay or reject RequireIncremental when HEAD is
+	// already at the requested canonical target).
+	if height == materializedHead {
+		if target.Hash() != current.Hash() {
+			return fmt.Errorf("restart sync: canonical block %d hash mismatch: have %x want %x", height, target.Hash(), current.Hash())
+		}
+		emit("done", height)
+		return nil
+	}
+
 	// Fast incremental path: skip reset+replay when changesets cover the full
 	// (height, materializedHead] window.
 	if bc.canIncrementalUnwind(height, materializedHead) {
@@ -339,18 +355,60 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		return fmt.Errorf("restart sync: preflight stored blocks: %w", err)
 	}
 	scratchGenesisDB := rawdb.NewMemoryDatabase()
-	preGenesisBlock, _, _, preGenesisErr := genesisBlockAndStateRoot(genesis, state.NewDatabase(rawdb.WrapKeyValueStore(scratchGenesisDB)))
-	_ = scratchGenesisDB.Close()
+	defer scratchGenesisDB.Close()
+	genesisBlock, genesisRoot, genesisDP, preGenesisErr := genesisBlockAndStateRoot(genesis, state.NewDatabase(rawdb.WrapKeyValueStore(scratchGenesisDB)))
 	if preGenesisErr != nil {
 		return fmt.Errorf("restart sync: rebuild genesis state: %w", preGenesisErr)
 	}
-	if bc.genesisBlock != nil && preGenesisBlock.Hash() != bc.genesisBlock.Hash() {
+	if bc.genesisBlock != nil && genesisBlock.Hash() != bc.genesisBlock.Hash() {
 		return errors.New("restart sync: genesis hash mismatch after rebuild")
 	}
+	if err := writeGenesisMaterializedState(scratchGenesisDB, genesis, genesisBlock, genesisRoot, genesisDP); err != nil {
+		return fmt.Errorf("restart sync: stage genesis state: %w", err)
+	}
+	if err := rawdb.WriteCanonicalStageProgressWithHash(scratchGenesisDB, 0, genesisBlock.Hash()); err != nil {
+		return fmt.Errorf("restart sync: stage genesis canonical progress: %w", err)
+	}
+
+	// P1-02: Identify authenticated retained cold state/call-trace prefixes
+	// <= height BEFORE resetting mutable state so full replay suppresses
+	// journal recapture on blocks already covered by surviving cold segments
+	// and never generates partially overlapping extents that stall ColdWorkers.
+	retainedStateTo, retainedCTTo, err := bc.authenticatedRetainedColdPrefixLocked(height)
+	if err != nil {
+		return fmt.Errorf("restart sync: verify retained cold prefix: %w", err)
+	}
+
 	bc.buffer.Discard()
+
+	// P1-01: Persist durable reset/replay intent strictly BEFORE resetting
+	// ArchiveJournal, truncating ancient, or resetting mutable state. Keep the
+	// marker durable across the entire reset+replay and clear it ONLY after
+	// replay, flush, cold rewind, and stage reconciliation are synced on disk.
+	if err := rawdb.WriteStateCommitmentRestoreMarker(bc.db); err != nil {
+		return fmt.Errorf("restart sync: write reset intent marker: %w", err)
+	}
+	if err := syncKeyValueStore(bc.db); err != nil {
+		return fmt.Errorf("restart sync: sync reset intent marker: %w", err)
+	}
+	if bc.resetReplayTestHook != nil {
+		if err := bc.resetReplayTestHook("after_intent"); err != nil {
+			return err
+		}
+	}
+
 	if bc.archiveJournal != nil {
+		// P1-08: Force bulk-sync limits (no live-tip activeIndex / .ctip chunks)
+		// throughout offline full replay.
+		popBulk := bc.archiveJournal.PushBulkSyncMode()
+		defer popBulk()
 		if err := bc.archiveJournal.Reset(); err != nil {
 			return fmt.Errorf("restart sync: reset archive journal: %w", err)
+		}
+		if bc.resetReplayTestHook != nil {
+			if err := bc.resetReplayTestHook("after_journal_reset"); err != nil {
+				return err
+			}
 		}
 	}
 	if ancient != nil {
@@ -361,23 +419,42 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 			return fmt.Errorf("restart sync: sync ancient truncate: %w", err)
 		}
 	}
-	if err := rawdb.ResetMutableState(bc.db); err != nil {
+	if err := rawdb.ResetMutableStateKeepingRestoreMarker(bc.db); err != nil {
 		return fmt.Errorf("restart sync: reset mutable state: %w", err)
+	}
+	if bc.resetReplayTestHook != nil {
+		if err := bc.resetReplayTestHook("after_reset_mutable"); err != nil {
+			return err
+		}
 	}
 
 	emit("genesis", 0)
-	genesisBlock, genesisRoot, genesisDP, err := genesisBlockAndStateRoot(genesis, bc.stateDB)
-	if err != nil {
-		return fmt.Errorf("restart sync: rebuild genesis state: %w", err)
-	}
-	if bc.genesisBlock != nil && genesisBlock.Hash() != bc.genesisBlock.Hash() {
-		return errors.New("restart sync: genesis hash mismatch after rebuild")
-	}
-	if err := writeGenesisMaterializedState(bc.db, genesis, genesisBlock, genesisRoot, genesisDP); err != nil {
+	if err := copyScratchGenesisToDB(bc.db, scratchGenesisDB); err != nil {
 		return fmt.Errorf("restart sync: write genesis state: %w", err)
 	}
 	if err := bc.resetRuntimeStateLocked(genesisBlock, genesisRoot); err != nil {
 		return err
+	}
+
+	return bc.replayFromGenesisAndFinalizeLocked(height, target, retainedStateTo, retainedCTTo, emit)
+}
+
+func (bc *BlockChain) replayFromGenesisAndFinalizeLocked(
+	height uint64,
+	target *types.Block,
+	retainedStateTo uint64,
+	retainedCTTo uint64,
+	emit func(string, uint64),
+) error {
+	if bc.archiveJournal != nil {
+		prevState := bc.replaySuppressJournalStateThrough
+		prevCT := bc.replaySuppressJournalCallTraceThrough
+		bc.replaySuppressJournalStateThrough = retainedStateTo
+		bc.replaySuppressJournalCallTraceThrough = retainedCTTo
+		defer func() {
+			bc.replaySuppressJournalStateThrough = prevState
+			bc.replaySuppressJournalCallTraceThrough = prevCT
+		}()
 	}
 
 	for start := uint64(1); start <= height; {
@@ -465,14 +542,545 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if err := bc.resetRuntimeStateLocked(final, bc.HeadStateRoot()); err != nil {
 		return err
 	}
+	var (
+		finalTxNum    uint64
+		hasFinalTxNum bool
+	)
+	if height == 0 {
+		hasFinalTxNum = true
+	} else if head, ok, err := rawdb.ReadStateCommitmentHead(bc.db); err == nil && ok && head.BlockNum == height {
+		finalTxNum = head.TxNum
+		hasFinalTxNum = true
+	}
+	if err := bc.rewindColdSnapshotsToWithTxNum(height, finalTxNum, hasFinalTxNum); err != nil {
+		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
+	}
+	if err := bc.reconcileColdBuildStagesLocked(height, final.Hash()); err != nil {
+		return fmt.Errorf("restart sync: reconcile cold build stages to %d: %w", height, err)
+	}
 	if err := syncKeyValueStore(bc.db); err != nil {
 		return fmt.Errorf("restart sync: sync rewind completion: %w", err)
 	}
-	if err := bc.rewindColdSnapshotsTo(height); err != nil {
-		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
+	if err := rawdb.DeleteStateCommitmentRestoreMarker(bc.db); err != nil {
+		return fmt.Errorf("restart sync: clear reset intent marker: %w", err)
+	}
+	if err := syncKeyValueStore(bc.db); err != nil {
+		return fmt.Errorf("restart sync: sync clear reset intent marker: %w", err)
 	}
 	emit("done", height)
 	return nil
+}
+
+// ResumeResetReplayFromHeight recovers a database whose previous offline
+// reset+replay crashed while StateCommitmentRestoreInProgress was active.
+// Callers invoke this strictly BEFORE ordinary ArchiveJournal.Recover when
+// --sync.restart-from is provided on startup. It verifies all stored blocks
+// [0..height], resets ArchiveJournal and mutable state while keeping the
+// durable restore marker set, replays [1..height] in bulk-sync mode while
+// honoring authenticated retained cold prefixes, reconciles cold build stages,
+// and clears the restore marker only after durable completion.
+func ResumeResetReplayFromHeight(
+	db ethdb.KeyValueStore,
+	stateDB *state.Database,
+	genesis *params.Genesis,
+	chainCfg *params.ChainConfig,
+	cfg BlockChainConfig,
+	snapMgr *snapshots.Manager,
+	wireChain func(*BlockChain),
+	ancient rawdb.AncientWriter,
+	height uint64,
+	progressFn func(RestartSyncProgress),
+) (*BlockChain, error) {
+	if db == nil || stateDB == nil {
+		return nil, errors.New("resume reset replay: db and stateDB are required")
+	}
+	if genesis == nil || genesis.Config == nil {
+		return nil, errors.New("resume reset replay: genesis with chain config is required")
+	}
+	if chainCfg == nil {
+		chainCfg = genesis.Config
+	}
+	pending, err := rawdb.StateCommitmentRestoreInProgress(db)
+	if err != nil {
+		return nil, fmt.Errorf("resume reset replay: read restore marker: %w", err)
+	}
+	if !pending {
+		return nil, errors.New("resume reset replay: no pending reset/replay intent marker")
+	}
+
+	chainDB := rawdb.NewChainDB(db, cfg.Ancient)
+	var lowestBlock uint64
+	if tailer, ok := cfg.Ancient.(rawdb.AncientTailReader); ok {
+		if tail, tailErr := tailer.Tail(); tailErr == nil && tail > 0 {
+			lowestBlock = tail
+		}
+	}
+	if err := preflightRestartSyncAncientBounds(lowestBlock, ancient, height); err != nil {
+		return nil, fmt.Errorf("resume reset replay: %w", err)
+	}
+	target, err := readRestartSyncBlock(chainDB, height, fmt.Sprintf("canonical block %d not found", height))
+	if err != nil {
+		return nil, fmt.Errorf("resume reset replay: %w", err)
+	}
+	if _, err := preflightRestartSyncBlocks(chainDB, height, target.Hash()); err != nil {
+		return nil, fmt.Errorf("resume reset replay: preflight stored blocks: %w", err)
+	}
+
+	storedGenesis, err := readRestartSyncBlock(chainDB, 0, "genesis block 0 not found")
+	if err != nil {
+		return nil, fmt.Errorf("resume reset replay: %w", err)
+	}
+	scratchGenesisDB := rawdb.NewMemoryDatabase()
+	defer scratchGenesisDB.Close()
+	genesisBlock, genesisRoot, genesisDP, preGenesisErr := genesisBlockAndStateRoot(genesis, state.NewDatabase(rawdb.WrapKeyValueStore(scratchGenesisDB)))
+	if preGenesisErr != nil {
+		return nil, fmt.Errorf("resume reset replay: rebuild genesis state: %w", preGenesisErr)
+	}
+	if genesisBlock.Hash() != storedGenesis.Hash() {
+		return nil, errors.New("resume reset replay: genesis hash mismatch after rebuild")
+	}
+	if err := writeGenesisMaterializedState(scratchGenesisDB, genesis, genesisBlock, genesisRoot, genesisDP); err != nil {
+		return nil, fmt.Errorf("resume reset replay: stage genesis state: %w", err)
+	}
+	if err := rawdb.WriteCanonicalStageProgressWithHash(scratchGenesisDB, 0, genesisBlock.Hash()); err != nil {
+		return nil, fmt.Errorf("resume reset replay: stage genesis canonical progress: %w", err)
+	}
+
+	emit := func(phase string, block uint64) {
+		if progressFn != nil {
+			progressFn(RestartSyncProgress{Phase: phase, Block: block, Target: height})
+		}
+	}
+	emit("reset", 0)
+
+	if cfg.ArchiveJournal != nil {
+		popBulk := cfg.ArchiveJournal.PushBulkSyncMode()
+		defer popBulk()
+		if err := cfg.ArchiveJournal.Reset(); err != nil {
+			return nil, fmt.Errorf("resume reset replay: reset archive journal: %w", err)
+		}
+	}
+	if ancient != nil {
+		if _, err := ancient.TruncateHead(height + 1); err != nil {
+			return nil, fmt.Errorf("resume reset replay: truncate ancient head to %d: %w", height+1, err)
+		}
+		if err := ancient.Sync(); err != nil {
+			return nil, fmt.Errorf("resume reset replay: sync ancient truncate: %w", err)
+		}
+	}
+	if err := rawdb.ResetMutableStateKeepingRestoreMarker(db); err != nil {
+		return nil, fmt.Errorf("resume reset replay: reset mutable state: %w", err)
+	}
+
+	emit("genesis", 0)
+	if err := copyScratchGenesisToDB(db, scratchGenesisDB); err != nil {
+		return nil, fmt.Errorf("resume reset replay: write genesis state: %w", err)
+	}
+
+	resumeCfg := cfg
+	resumeCfg.allowRestoreInProgress = true
+	bc, err := NewBlockChainWithConfig(db, stateDB, chainCfg, resumeCfg)
+	if err != nil {
+		return nil, fmt.Errorf("resume reset replay: open genesis blockchain: %w", err)
+	}
+	if snapMgr != nil {
+		bc.SetStateCodeColdHistory(snapMgr)
+		bc.ChainDB().SetCallTraceColdReader(snapMgr)
+	}
+	if wireChain != nil {
+		wireChain(bc)
+	}
+
+	bc.chainmu.Lock()
+	bc.archiveSnapshotMu.Lock()
+	retainedStateTo, retainedCTTo, prefixErr := bc.authenticatedRetainedColdPrefixLocked(height)
+	if prefixErr != nil {
+		bc.archiveSnapshotMu.Unlock()
+		bc.chainmu.Unlock()
+		_ = bc.Close()
+		return nil, fmt.Errorf("resume reset replay: verify retained cold prefix: %w", prefixErr)
+	}
+	replayErr := bc.replayFromGenesisAndFinalizeLocked(height, target, retainedStateTo, retainedCTTo, emit)
+	bc.archiveSnapshotMu.Unlock()
+	bc.chainmu.Unlock()
+	if replayErr != nil {
+		bc.WaitForCommitSettled()
+		bc.WaitForFlushSettled()
+		return nil, replayErr
+	}
+	return bc, nil
+}
+
+// authenticatedRetainedColdPrefixLocked computes the longest contiguous cold
+// state-history and CallTrace prefixes starting at block <= 1 whose active
+// segments end at <= height and match canonical stored block hashes. Full
+// replay suppresses ArchiveJournal recapture on these blocks so replay never
+// creates partially overlapping journal extents that stall ColdWorkers.
+func (bc *BlockChain) authenticatedRetainedColdPrefixLocked(height uint64) (stateCovered, callTraceCovered uint64, err error) {
+	if bc == nil || bc.archiveJournal == nil || height == 0 {
+		return 0, 0, nil
+	}
+	snapMgr := bc.rewindSnapshotManager()
+	if snapMgr == nil {
+		return 0, 0, nil
+	}
+
+	if bc.config != nil && bc.config.HistoryEnabled {
+		coldTo, coldEndTx, spans, ok, covErr := snapMgr.StateHistoryColdRetainedPrefix(context.Background(), height)
+		if covErr != nil {
+			return 0, 0, covErr
+		}
+		if ok && coldTo > 0 && coldEndTx > 0 {
+			verified := true
+			if covTx, hasCov, err := snapMgr.CoveredStateDomainChangeTxRange(1, coldEndTx); err != nil {
+				return 0, 0, err
+			} else if !hasCov || covTx < coldEndTx {
+				verified = false
+			}
+			for _, sp := range spans {
+				if !verified {
+					break
+				}
+				for _, blkNum := range []uint64{sp.FirstBlock, sp.LastBlock} {
+					if blkNum == 0 {
+						continue
+					}
+					tr, hasTr, trErr := snapMgr.StateTxRangeForBlockContext(context.Background(), blkNum)
+					if trErr != nil {
+						return 0, 0, trErr
+					}
+					if !hasTr || tr == nil {
+						verified = false
+						break
+					}
+					canonHash, hasCanon, hErr := rawdb.ReadBlockHashByNumberStrict(bc.chaindb, blkNum)
+					if hErr != nil {
+						return 0, 0, hErr
+					}
+					if !hasCanon || canonHash != tr.BlockHash {
+						verified = false
+						break
+					}
+				}
+			}
+			if verified {
+				stateCovered = coldTo
+			}
+		}
+	}
+
+	if bc.config != nil && bc.config.CallTracesEnabled {
+		if manifest := snapMgr.Manifest(); manifest != nil {
+			type ctSpan struct{ from, to uint64 }
+			var ctSpans []ctSpan
+			for _, seg := range manifest.Segments {
+				if seg.Kind != snapshots.SegmentCallTraceIndex || seg.NormalizedDataset() != snapshots.SegmentDatasetCallTraces {
+					continue
+				}
+				if seg.ToTxNum > height {
+					continue
+				}
+				ctSpans = append(ctSpans, ctSpan{from: seg.FromTxNum, to: seg.ToTxNum})
+			}
+			sort.Slice(ctSpans, func(i, j int) bool {
+				if ctSpans[i].from != ctSpans[j].from {
+					return ctSpans[i].from < ctSpans[j].from
+				}
+				return ctSpans[i].to > ctSpans[j].to
+			})
+			var curTo uint64
+			hasPrefix := false
+			for _, sp := range ctSpans {
+				if !hasPrefix {
+					if sp.from > 1 {
+						break
+					}
+					curTo = sp.to
+					hasPrefix = true
+					continue
+				}
+				if sp.from > curTo+1 {
+					break
+				}
+				if sp.to > curTo {
+					curTo = sp.to
+				}
+			}
+			if hasPrefix {
+				callTraceCovered = curTo
+			}
+		}
+	}
+
+	return stateCovered, callTraceCovered, nil
+}
+
+// reconcileColdBuildStagesLocked aligns rawdb.StageSnapshotBuild and
+// rawdb.StageSnapshotCallTraceBuild with the rewound target height, surviving
+// ArchiveJournal bounds, and actual surviving cold snapshot coverage, syncing
+// chaindata WAL before returning. Called inside incrementalUnwindTo strictly
+// BEFORE DeleteStateCommitmentUnwindCleanup (Codex P0-04) and at the end of
+// full replay strictly BEFORE DeleteStateCommitmentRestoreMarker.
+func (bc *BlockChain) reconcileColdBuildStagesLocked(height uint64, targetHash tcommon.Hash) error {
+	if bc == nil || bc.db == nil {
+		return nil
+	}
+	lookupHash := func(blockNum uint64) (tcommon.Hash, bool, error) {
+		if blockNum == height && targetHash != (tcommon.Hash{}) {
+			return targetHash, true, nil
+		}
+		return rawdb.ReadBlockHashByNumberStrict(bc.chaindb, blockNum)
+	}
+	writeOrDeleteStage := func(stage rawdb.StageID, wantBlock uint64, wantPresent bool) error {
+		if !wantPresent || wantBlock == 0 {
+			if err := rawdb.DeleteStageProgress(bc.db, stage); err != nil {
+				return fmt.Errorf("delete %s after rewind to %d: %w", stage, height, err)
+			}
+			return nil
+		}
+		hash, ok, err := lookupHash(wantBlock)
+		if err != nil {
+			return fmt.Errorf("lookup canonical hash for %s block %d: %w", stage, wantBlock, err)
+		}
+		if !ok {
+			return fmt.Errorf("canonical block %d missing while reconciling %s after rewind to %d", wantBlock, stage, height)
+		}
+		if err := rawdb.WriteStageProgressWithHash(bc.db, stage, wantBlock, hash); err != nil {
+			return fmt.Errorf("write %s block %d after rewind to %d: %w", stage, wantBlock, height, err)
+		}
+		return nil
+	}
+
+	snapMgr := bc.rewindSnapshotManager()
+
+	// 1. Reconcile StageSnapshotBuild.
+	stateRow, hasStateRow, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageSnapshotBuild)
+	if err != nil {
+		return fmt.Errorf("read %s after rewind to %d: %w", rawdb.StageSnapshotBuild, height, err)
+	}
+	if height == 0 {
+		if hasStateRow {
+			if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, 0, false); err != nil {
+				return err
+			}
+		}
+	} else if bc.archiveJournal != nil {
+		sv, release := bc.archiveJournal.PinStateView(height)
+		jFrom, _, jHas := sv.Bounds()
+		release()
+		var maxCoverage uint64
+		if snapMgr != nil {
+			_, coldTo, _, hasCold, err := snapMgr.StateHistoryColdBlockCoverage(context.Background())
+			if err != nil {
+				return fmt.Errorf("inspect surviving cold state coverage after rewind to %d: %w", height, err)
+			}
+			if hasCold {
+				maxCoverage = coldTo
+			}
+		}
+		isArchiveMode := bc.config == nil || bc.config.EffectiveHistoryMode() == params.HistoryModeArchive
+		var historyWindowBlocks uint64
+		if bc.config != nil && bc.config.HistoryEnabled && !isArchiveMode {
+			historyWindowBlocks = bc.config.EffectiveHistoryPruneWindow()
+		}
+		restoredCeiling, rcErr := bc.resolveRewindRestoredStateCeilingLocked(height, lookupHash, isArchiveMode)
+		if rcErr != nil {
+			return rcErr
+		}
+		if restoredCeiling > maxCoverage {
+			maxCoverage = restoredCeiling
+		}
+		switch {
+		case jHas && jFrom <= 1:
+			if hasStateRow {
+				if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, 0, false); err != nil {
+					return err
+				}
+			}
+		case jHas && jFrom > 1:
+			desired := min(jFrom-1, height)
+			if snapMgr != nil {
+				withinRetention := isArchiveMode || historyWindowBlocks == 0 || height <= historyWindowBlocks || desired >= height-historyWindowBlocks
+				if withinRetention && desired > maxCoverage {
+					desired = maxCoverage
+				}
+			}
+			if desired == 0 {
+				if hasStateRow {
+					if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, 0, false); err != nil {
+						return err
+					}
+				}
+			} else if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, desired, true); err != nil {
+				return err
+			}
+		default:
+			// Journal is empty through height: retain StageSnapshotBuild only
+			// up to surviving cold coverage / verified restore ceiling (or
+			// clamped stage strictly outside retention in rolling prune).
+			var desired uint64
+			if snapMgr != nil {
+				if maxCoverage > 0 {
+					desired = min(height, maxCoverage)
+				}
+				if !isArchiveMode && hasStateRow {
+					clamped := min(stateRow.BlockNum, height)
+					outsideRetention := historyWindowBlocks > 0 && height > historyWindowBlocks && clamped < height-historyWindowBlocks
+					if outsideRetention && clamped > desired {
+						desired = clamped
+					}
+				}
+			} else if hasStateRow {
+				desired = min(stateRow.BlockNum, height)
+			}
+			if desired == 0 {
+				if hasStateRow {
+					if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, 0, false); err != nil {
+						return err
+					}
+				}
+			} else if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, desired, true); err != nil {
+				return err
+			}
+		}
+	} else if hasStateRow && stateRow.BlockNum > height {
+		if err := writeOrDeleteStage(rawdb.StageSnapshotBuild, height, true); err != nil {
+			return err
+		}
+	}
+
+	// 2. Reconcile StageSnapshotCallTraceBuild.
+	ctRow, hasCTRow, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageSnapshotCallTraceBuild)
+	if err != nil {
+		return fmt.Errorf("read %s after rewind to %d: %w", rawdb.StageSnapshotCallTraceBuild, height, err)
+	}
+	if height == 0 {
+		if hasCTRow {
+			if err := writeOrDeleteStage(rawdb.StageSnapshotCallTraceBuild, 0, false); err != nil {
+				return err
+			}
+		}
+	} else if snapMgr != nil {
+		ctFrom, ctTo, ctOK, ctErr := snapMgr.CallTraceColdCoverage()
+		if ctErr != nil {
+			return fmt.Errorf("inspect surviving cold call-trace coverage after rewind to %d: %w", height, ctErr)
+		}
+		if ctOK && ctFrom <= 1 && ctTo > 0 {
+			if err := writeOrDeleteStage(rawdb.StageSnapshotCallTraceBuild, min(height, ctTo), true); err != nil {
+				return err
+			}
+		} else if hasCTRow {
+			if err := writeOrDeleteStage(rawdb.StageSnapshotCallTraceBuild, 0, false); err != nil {
+				return err
+			}
+		}
+	} else if hasCTRow && ctRow.BlockNum > height {
+		if err := writeOrDeleteStage(rawdb.StageSnapshotCallTraceBuild, height, true); err != nil {
+			return err
+		}
+	}
+
+	if err := syncKeyValueStore(bc.db); err != nil {
+		return fmt.Errorf("sync reconciled cold build stages after rewind to %d: %w", height, err)
+	}
+	return nil
+}
+
+// resolveRewindRestoredStateCeilingLocked mirrors startup cold-coverage
+// verification for snapshot-restored datadirs so incremental rewind does not
+// drop a valid restored StageSnapshotBuild ceiling when cold V7 history is
+// absent (latest-only / windowed restore) or trails behind the restored cut.
+func (bc *BlockChain) resolveRewindRestoredStateCeilingLocked(
+	height uint64,
+	lookupHash func(uint64) (tcommon.Hash, bool, error),
+	isArchiveMode bool,
+) (uint64, error) {
+	if bc == nil || bc.db == nil || height == 0 {
+		return 0, nil
+	}
+	head, hasHead, err := rawdb.ReadStateCommitmentHead(bc.db)
+	if err != nil {
+		return 0, fmt.Errorf("read commitment head while reconciling %s: %w", rawdb.StageSnapshotBuild, err)
+	}
+	var restoredCeiling uint64
+	installTx, hasInstall, err := rawdb.ReadStageProgress(bc.db, rawdb.StageSnapshotInstall)
+	if err != nil {
+		return 0, fmt.Errorf("read %s while reconciling %s: %w", rawdb.StageSnapshotInstall, rawdb.StageSnapshotBuild, err)
+	}
+	if hasInstall && installTx > 0 {
+		if hasHead && head.BlockNum == height && head.TxNum > 0 && head.TxNum <= installTx {
+			restoredCeiling = height
+		} else {
+			var bestCut uint64
+			if itErr := rawdb.IterateStateTxRangesByBlockRange(bc.db, 1, height, func(tr *rawdb.StateTxRange) (bool, error) {
+				if tr == nil || tr.BlockNum == 0 || tr.BlockNum > height || tr.EndTxNum != installTx {
+					return true, nil
+				}
+				canonHash, ok, hErr := lookupHash(tr.BlockNum)
+				if hErr != nil {
+					return false, hErr
+				}
+				if ok && canonHash == tr.BlockHash && tr.BlockNum > bestCut {
+					bestCut = tr.BlockNum
+				}
+				return true, nil
+			}); itErr != nil {
+				return 0, fmt.Errorf("scan restored install cut while reconciling %s: %w", rawdb.StageSnapshotBuild, itErr)
+			}
+			if bestCut > restoredCeiling {
+				restoredCeiling = bestCut
+			}
+		}
+	}
+	if !isArchiveMode {
+		expBlock, hasExp, expErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(bc.db, rawdb.StageChainBlockExpiry, lookupHash)
+		if expErr != nil {
+			return 0, fmt.Errorf("verify %s while reconciling %s: %w", rawdb.StageChainBlockExpiry, rawdb.StageSnapshotBuild, expErr)
+		}
+		if hasExp {
+			if expCov := min(expBlock, height); expCov > restoredCeiling {
+				restoredCeiling = expCov
+			}
+			var bestCut uint64
+			if itErr := rawdb.IterateStateTxRangesByBlockRange(bc.db, 1, height, func(tr *rawdb.StateTxRange) (bool, error) {
+				if tr == nil || tr.BlockNum == 0 || tr.BlockNum > height {
+					return true, nil
+				}
+				canonHash, ok, hErr := lookupHash(tr.BlockNum)
+				if hErr != nil {
+					return false, hErr
+				}
+				if ok && canonHash == tr.BlockHash && tr.BlockNum > bestCut {
+					bestCut = tr.BlockNum
+				}
+				return true, nil
+			}); itErr != nil {
+				return 0, fmt.Errorf("scan windowed restore cut while reconciling %s: %w", rawdb.StageSnapshotBuild, itErr)
+			}
+			if bestCut > restoredCeiling {
+				restoredCeiling = bestCut
+			}
+		}
+	}
+	return restoredCeiling, nil
+}
+
+func copyScratchGenesisToDB(dst ethdb.KeyValueStore, scratch ethdb.Iteratee) error {
+	batch := dst.NewBatch()
+	defer batch.Close()
+	it := scratch.NewIterator(nil, nil)
+	for it.Next() {
+		if err := batch.Put(it.Key(), it.Value()); err != nil {
+			it.Release()
+			return err
+		}
+	}
+	err := it.Error()
+	it.Release()
+	if err != nil {
+		return err
+	}
+	return batch.Write()
 }
 
 func preflightStoredReplayRange(db *rawdb.ChainDB, current *types.Block, targetHeight uint64, targetHash tcommon.Hash) error {
@@ -604,6 +1212,7 @@ type chainBlockHistorySource struct {
 	buffer  *blockbuffer.Buffer
 	sv      *archivejournal.StateView
 	snapMgr rewindColdHistoryReader
+	hotDB   ethdb.KeyValueReader
 }
 
 func (bc *BlockChain) openStateBlockHistorySource(maxBlock uint64) (*chainBlockHistorySource, func()) {
@@ -619,6 +1228,7 @@ func (bc *BlockChain) openStateBlockHistorySource(maxBlock uint64) (*chainBlockH
 		buffer:  bc.buffer,
 		sv:      sv,
 		snapMgr: coldSrc,
+		hotDB:   bc.db,
 	}, release
 }
 
@@ -642,6 +1252,13 @@ func (s *chainBlockHistorySource) ReadStateTxRange(blockNum uint64) (*rawdb.Stat
 	}
 	if s.snapMgr != nil {
 		if tr, ok, err := s.snapMgr.StateTxRangeForBlockContext(context.Background(), blockNum); err != nil {
+			return nil, false, err
+		} else if ok && tr != nil {
+			return tr, true, nil
+		}
+	}
+	if s.hotDB != nil {
+		if tr, ok, err := rawdb.ReadStateTxRange(s.hotDB, blockNum); err != nil {
 			return nil, false, err
 		} else if ok && tr != nil {
 			return tr, true, nil
@@ -1460,6 +2077,15 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 	}
 
+	// Codex P0-04: Reconcile StageSnapshotBuild & StageSnapshotCallTraceBuild
+	// against target height, surviving ArchiveJournal bounds, and surviving cold
+	// coverage STRICTLY BEFORE clearing StateCommitmentUnwindCleanup so a crash
+	// after cleanup removal can never leave a stale StageSnapshotBuild > target
+	// that causes Journal.Recover to unlink newly re-synced journal extents.
+	if err := bc.reconcileColdBuildStagesLocked(height, target.Hash()); err != nil {
+		return fmt.Errorf("reconcile cold build stages to %d: %w", height, err)
+	}
+
 	// Current rewards, counters, DP mirrors and stage cut were published above.
 	// Remaining orphan history/body cleanup is restart-safe at the target HEAD.
 	emit("flush", height)
@@ -1467,6 +2093,9 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return err
 	}
 	if err := rawdb.DeleteStateCommitmentUnwindCleanup(bc.db); err != nil {
+		return err
+	}
+	if err := syncKeyValueStore(bc.db); err != nil {
 		return err
 	}
 	if err := bc.resetRuntimeStateLocked(target, expectedRoot); err != nil {

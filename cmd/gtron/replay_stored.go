@@ -354,7 +354,25 @@ func storedReplayReadStateTxRange(bc *core.BlockChain, chain *rawdb.ChainDB, blo
 			return rng, ok, err
 		}
 	}
-	return rawdb.ReadStateTxRange(chain, blockNum)
+	if rng, ok, err := rawdb.ReadStateTxRange(chain, blockNum); err != nil || ok {
+		return rng, ok, err
+	}
+	if bc != nil {
+		if rng, ok, err := bc.ColdStateTxRangeForBlock(blockNum); err != nil || ok {
+			return rng, ok, err
+		}
+	}
+	if chain != nil {
+		type coldStateTxRangeReader interface {
+			StateTxRangeForBlock(blockNum uint64) (*rawdb.StateTxRange, bool, error)
+		}
+		if cold, ok := chain.CallTraceColdReader().(coldStateTxRangeReader); ok && cold != nil {
+			if rng, found, err := cold.StateTxRangeForBlock(blockNum); err != nil || found {
+				return rng, found, err
+			}
+		}
+	}
+	return nil, false, nil
 }
 
 func storedReplayIterateBlockChanges(bc *core.BlockChain, chain *rawdb.ChainDB, blockNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {

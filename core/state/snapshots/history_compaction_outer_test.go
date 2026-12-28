@@ -9,7 +9,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
 )
 
 func TestHistoryCompactionOuterPhaseAccounting(t *testing.T) {

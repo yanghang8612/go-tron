@@ -261,4 +261,3 @@ func TestRetiredMetadataSweepCursorBoundedAndMutationSafe(t *testing.T) {
 		t.Fatalf("manifest mutation was permanently skipped: %+v", m.Retired)
 	}
 }
-

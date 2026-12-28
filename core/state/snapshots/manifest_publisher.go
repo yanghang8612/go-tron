@@ -93,8 +93,8 @@ type ManifestMutation struct {
 
 // ManifestPublisherConfig configures a per-directory ManifestPublisher.
 type ManifestPublisherConfig struct {
-	Dir              string
-	SyncActive       func() bool
+	Dir        string
+	SyncActive func() bool
 	// BackpressureActive, when non-nil and returning true, bypasses the
 	// CoalesceWindow so Tier-0 lanes flush immediately and release foreground
 	// backpressure without sleeping 250ms.

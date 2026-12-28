@@ -30,10 +30,10 @@ func TestCallTraceColdSegment3TierBigChunkRoutingAndMerge(t *testing.T) {
 		t.Fatalf("PublishManifest base: %v", err)
 	}
 
-	inlineAddr := testCTAddr(0x01)   // Tier 0: count = 1
-	packedAddr := testCTAddr(0x02)   // Tier 1: count = 200
-	hotspotAddr := testCTAddr(0x03)  // Tier 2: count = 9000 (> 4096 BigChunk!)
-	createdAddr := testCTAddr(0x44)  // Committed contract creation at block 12
+	inlineAddr := testCTAddr(0x01)  // Tier 0: count = 1
+	packedAddr := testCTAddr(0x02)  // Tier 1: count = 200
+	hotspotAddr := testCTAddr(0x03) // Tier 2: count = 9000 (> 4096 BigChunk!)
+	createdAddr := testCTAddr(0x44) // Committed contract creation at block 12
 	bn128Addr := common.PrecompileAccountID(0x06)
 	pqAddr := common.PrecompileAccountID(0x02000016)
 
@@ -508,9 +508,9 @@ func TestCallTraceMergeMultiFramePackedAndBlockTxParity(t *testing.T) {
 	// packed posting streams span multiple 16 KiB packed frames, crossing frame
 	// boundaries and exercising ctiKeyCursor's 1-frame cache + scratch buffers.
 	const (
-		numSegs       = 3
-		blocksPerSeg  = 40
-		addrCount     = 700
+		numSegs      = 3
+		blocksPerSeg = 40
+		addrCount    = 700
 	)
 	var (
 		refs          []SegmentRef

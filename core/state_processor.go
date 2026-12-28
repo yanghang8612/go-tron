@@ -1014,10 +1014,11 @@ type processBlockOptions struct {
 	saveFeaturedInternalTx         bool
 	saveCancelAllUnfreezeV2Details bool
 	storageLearner                 *state.StateReadAhead
-	// txExists reports whether txHash was already committed in an earlier
-	// canonical block (java-tron Manager.validateDup). Consulted only when
-	// validateEnvelope is true. Any storage/corruption error fails closed.
-	txExists           func(tcommon.Hash) (bool, error)
+	// txExists reports whether tx (matching either its wire hash or canonical
+	// Java hash) was already committed in an earlier canonical block (java-tron
+	// Manager.validateDup). Consulted only when validateEnvelope is true. Any
+	// storage/corruption error fails closed.
+	txExists           func(*types.Transaction) (bool, error)
 	precompileHook     func(txIndex int, tx *types.Transaction, ev vm.PrecompileCallEvent)
 	callTraceCollector *calltrace.BlockCollector
 	// ctx enables cooperative cancellation between transactions during trace
@@ -1233,14 +1234,19 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 		options.timing.observeTransactionType(tx.ContractType())
 		if validateEnvelope {
-			dupHash := tx.Hash()
+			dupHash, canonHash, hasCanon := txLookupHashes(tx)
 			if seenTxIDs != nil {
 				if _, dup := seenTxIDs[dupHash]; dup {
 					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
 				}
+				if hasCanon {
+					if _, dup := seenTxIDs[canonHash]; dup {
+						return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+					}
+				}
 			}
 			if options.txExists != nil {
-				exists, err := options.txExists(dupHash)
+				exists, err := options.txExists(tx)
 				if err != nil {
 					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: check duplicate transaction: %w", i, err)
 				}
@@ -1250,6 +1256,9 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			}
 			if seenTxIDs != nil {
 				seenTxIDs[dupHash] = struct{}{}
+				if hasCanon {
+					seenTxIDs[canonHash] = struct{}{}
+				}
 			}
 		}
 		domainChangeMark := statedb.DomainChangeJournalMark()

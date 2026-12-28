@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
 )
 
 func budgetTestLeaves(costs ...historyCompactionInputCost) ([]historyCompactionCandidate, func(historyCompactionCandidate) (historyCompactionInputCost, error)) {
@@ -191,4 +190,3 @@ func TestBudgetedHistoryCompactionRealFilesAndIntegrity(t *testing.T) {
 		})
 	}
 }
-

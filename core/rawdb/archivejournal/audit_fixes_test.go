@@ -39,16 +39,16 @@ func (c *countingExtentFile) WriteAt(p []byte, off int64) (int, error) {
 	return c.inner.WriteAt(p, off)
 }
 
-func (c *countingExtentFile) Truncate(size int64) error     { return c.inner.Truncate(size) }
-func (c *countingExtentFile) Sync() error                   { return c.inner.Sync() }
-func (c *countingExtentFile) CloseWrite() error             { return c.inner.CloseWrite() }
-func (c *countingExtentFile) Close() error                  { return c.inner.Close() }
-func (c *countingExtentFile) StatSize() (int64, error)      { return c.inner.StatSize() }
-func (c *countingExtentFile) OSFile() *os.File              { return c.inner.OSFile() }
-func (c *countingExtentFile) MarkSealed() error             { return c.inner.MarkSealed() }
-func (c *countingExtentFile) MarkUnsealed() error           { return c.inner.MarkUnsealed() }
-func (c *countingExtentFile) PinReadFD() (*os.File, error)  { return c.inner.PinReadFD() }
-func (c *countingExtentFile) UnpinReadFD()                  { c.inner.UnpinReadFD() }
+func (c *countingExtentFile) Truncate(size int64) error    { return c.inner.Truncate(size) }
+func (c *countingExtentFile) Sync() error                  { return c.inner.Sync() }
+func (c *countingExtentFile) CloseWrite() error            { return c.inner.CloseWrite() }
+func (c *countingExtentFile) Close() error                 { return c.inner.Close() }
+func (c *countingExtentFile) StatSize() (int64, error)     { return c.inner.StatSize() }
+func (c *countingExtentFile) OSFile() *os.File             { return c.inner.OSFile() }
+func (c *countingExtentFile) MarkSealed() error            { return c.inner.MarkSealed() }
+func (c *countingExtentFile) MarkUnsealed() error          { return c.inner.MarkUnsealed() }
+func (c *countingExtentFile) PinReadFD() (*os.File, error) { return c.inner.PinReadFD() }
+func (c *countingExtentFile) UnpinReadFD()                 { c.inner.UnpinReadFD() }
 
 type faultInjectFS struct {
 	inner     journalFS
@@ -56,8 +56,8 @@ type faultInjectFS struct {
 	failWrite func(path string, off int64) error
 }
 
-func (f *faultInjectFS) isMemory() bool               { return f.inner.isMemory() }
-func (f *faultInjectFS) ensureDir(dir string) error   { return f.inner.ensureDir(dir) }
+func (f *faultInjectFS) isMemory() bool             { return f.inner.isMemory() }
+func (f *faultInjectFS) ensureDir(dir string) error { return f.inner.ensureDir(dir) }
 func (f *faultInjectFS) listFiles(dir string) ([]string, error) {
 	return f.inner.listFiles(dir)
 }

@@ -578,3 +578,167 @@ func TestLayerHistoryDataLazyDecodeAndByteCharge(t *testing.T) {
 		t.Fatalf("desc cursor hits = %+v, want strictly descending below %d", descHits, ascHits[4].TxNum)
 	}
 }
+
+type nonBatchFailWriter struct {
+	ethdb.KeyValueReader
+	put func([]byte, []byte) error
+	del func([]byte) error
+}
+
+func (w *nonBatchFailWriter) Put(k, v []byte) error { return w.put(k, v) }
+func (w *nonBatchFailWriter) Delete(k []byte) error { return w.del(k) }
+
+// TestBlockBufferFlushTransientWriteErrorRollsBackUnpublishedJournal verifies
+// DeepSeek P2-3 / MiniMax P2-3 / Kimi P2-4: if chaindata batch.Write() or
+// non-batcher Put() fails after journal.AppendBlockFrames + journal.Sync(),
+// blockbuffer calls journal.RollbackUnpublished() so a subsequent retry never
+// fails with archivejournal.ErrNonMonotonicBlock.
+func TestBlockBufferFlushTransientWriteErrorRollsBackUnpublishedJournal(t *testing.T) {
+	owner := tcommon.Address{0x41, 0x77}
+	ctAddr := owner.AccountID()
+
+	t.Run("batcher_FlushUpTo", func(t *testing.T) {
+		jDir := t.TempDir()
+		journal, err := archivejournal.Open(archivejournal.Config{
+			Dir:               jDir,
+			StateEnabled:      true,
+			CallTracesEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		defer journal.Close()
+
+		base := rawdb.NewMemoryDatabase()
+		defer base.Close()
+		var failNext atomic.Bool
+		injected := errors.New("transient chaindata batch write error")
+		store := &hookKVStore{
+			KeyValueStore: base,
+			onBatchWrite: func() error {
+				if failNext.Swap(false) {
+					return injected
+				}
+				return nil
+			},
+		}
+
+		buf := New(store)
+		buf.SetArchiveJournal(journal)
+
+		// Block 1 flushes cleanly.
+		lh1 := makeTestLayerHistory(t, 1, owner, []byte("v1"), ctAddr)
+		buf.BeginBlock(lh1.BlockHash, 1)
+		_ = buf.Put([]byte("k1"), []byte("v1"))
+		if err := buf.SetActiveHistoryData(lh1); err != nil {
+			t.Fatal(err)
+		}
+		buf.CommitBlock()
+		if err := buf.FlushUpTo(1, store); err != nil {
+			t.Fatalf("FlushUpTo(1): %v", err)
+		}
+
+		// Block 2 encounters a transient chaindata batch.Write() failure AFTER
+		// journal.AppendBlockFrames + journal.Sync() succeeded.
+		lh2 := makeTestLayerHistory(t, 2, owner, []byte("v2"), ctAddr)
+		buf.BeginBlock(lh2.BlockHash, 2)
+		_ = buf.Put([]byte("k2"), []byte("v2"))
+		if err := buf.SetActiveHistoryData(lh2); err != nil {
+			t.Fatal(err)
+		}
+		buf.CommitBlock()
+
+		failNext.Store(true)
+		if err := buf.FlushUpTo(2, store); !errors.Is(err, injected) {
+			t.Fatalf("FlushUpTo(2) under fault = %v, want %v", err, injected)
+		}
+
+		// Retry after fault clears: MUST succeed with zero ErrNonMonotonicBlock!
+		if err := buf.FlushUpTo(2, store); err != nil {
+			t.Fatalf("FlushUpTo(2) retry after RollbackUnpublished failed: %v", err)
+		}
+
+		sv, rel := journal.PinStateView(2)
+		defer rel()
+		from, to, ok := sv.Bounds()
+		if !ok || from != 1 || to != 2 {
+			t.Fatalf("journal state bounds after retry = (%d..%d, %v), want (1..2, true)", from, to, ok)
+		}
+		cv, relCT := journal.PinCallTraceView(2)
+		defer relCT()
+		cFrom, cTo, cOK := cv.Bounds()
+		if !cOK || cFrom != 1 || cTo != 2 {
+			t.Fatalf("journal calltrace bounds after retry = (%d..%d, %v), want (1..2, true)", cFrom, cTo, cOK)
+		}
+	})
+
+	t.Run("non_batcher_FlushUpTo_and_Flush", func(t *testing.T) {
+		jDir := t.TempDir()
+		journal, err := archivejournal.Open(archivejournal.Config{
+			Dir:               jDir,
+			StateEnabled:      true,
+			CallTracesEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("open journal: %v", err)
+		}
+		defer journal.Close()
+
+		base := rawdb.NewMemoryDatabase()
+		defer base.Close()
+		var failNext atomic.Bool
+		injected := errors.New("transient non-batch Put error")
+		nbWriter := &nonBatchFailWriter{
+			KeyValueReader: base,
+			put: func(k, v []byte) error {
+				if failNext.Swap(false) {
+					return injected
+				}
+				return base.Put(k, v)
+			},
+			del: base.Delete,
+		}
+
+		buf := New(base)
+		buf.SetArchiveJournal(journal)
+
+		lh1 := makeTestLayerHistory(t, 1, owner, []byte("nb1"), ctAddr)
+		buf.BeginBlock(lh1.BlockHash, 1)
+		_ = buf.Put([]byte("nbk1"), []byte("nbv1"))
+		if err := buf.SetActiveHistoryData(lh1); err != nil {
+			t.Fatal(err)
+		}
+		buf.CommitBlock()
+
+		failNext.Store(true)
+		if err := buf.FlushUpTo(1, nbWriter); !errors.Is(err, injected) {
+			t.Fatalf("non-batcher FlushUpTo(1) under fault = %v, want %v", err, injected)
+		}
+		if err := buf.FlushUpTo(1, nbWriter); err != nil {
+			t.Fatalf("non-batcher FlushUpTo(1) retry failed: %v", err)
+		}
+
+		lh2 := makeTestLayerHistory(t, 2, owner, []byte("nb2"), ctAddr)
+		buf.BeginBlock(lh2.BlockHash, 2)
+		_ = buf.Put([]byte("nbk2"), []byte("nbv2"))
+		if err := buf.SetActiveHistoryData(lh2); err != nil {
+			t.Fatal(err)
+		}
+		buf.CommitBlock()
+
+		failNext.Store(true)
+		if err := buf.Flush(nbWriter); !errors.Is(err, injected) {
+			t.Fatalf("non-batcher Flush(2) under fault = %v, want %v", err, injected)
+		}
+		if err := buf.Flush(nbWriter); err != nil {
+			t.Fatalf("non-batcher Flush(2) retry failed: %v", err)
+		}
+
+		sv, rel := journal.PinStateView(2)
+		defer rel()
+		from, to, ok := sv.Bounds()
+		if !ok || from != 1 || to != 2 {
+			t.Fatalf("journal state bounds after non-batcher retries = (%d..%d, %v), want (1..2, true)", from, to, ok)
+		}
+	})
+}

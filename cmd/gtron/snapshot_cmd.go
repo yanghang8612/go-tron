@@ -22,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/core"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	statepruning "github.com/tronprotocol/go-tron/core/state/pruning"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -922,6 +923,15 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			if err := rawdb.WriteStageProgressWithHash(guarded, rawdb.StageSnapshotBuild, head.BlockNum, head.BlockHash); err != nil {
 				return err
 			}
+			// Keep StageSnapshotInstall aligned with the restored latest cut for
+			// archive/latest restores (never full/minimal/blocks profiles) so
+			// startup validation recognizes the restored cut even when cold V7
+			// history segments are absent or trail behind LatestStateTxNum.
+			if head.TxNum > 0 && (profile == statesnapshots.FetchProfileAll || profile == statesnapshots.FetchProfileLatest) {
+				if err := rawdb.WriteStageProgress(guarded, rawdb.StageSnapshotInstall, head.TxNum); err != nil {
+					return err
+				}
+			}
 		}
 		return guarded.err
 	}
@@ -1057,7 +1067,11 @@ func snapshotBuildLatestCmd(ctx *cli.Context) error {
 	}
 	defer func() { _ = snapLock.Close() }()
 	roDB := readOnlyAggregatorDB{KeyValueReader: db, Iteratee: db}
-	result, err := statesnapshots.NewAggregator(dir).BuildLatestContext(context.Background(), roDB, statesnapshots.AggregatorBuildOptions{
+	journalDir := journalDataDir(cfg.DataDir)
+	buildCtx := statesnapshots.WithExecutionCheckpointTxRangeResolver(context.Background(), func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+		return archivejournal.ReadStateTxRangeReadOnly(journalDir, blockNum)
+	})
+	result, err := statesnapshots.NewAggregator(dir).BuildLatestContext(buildCtx, roDB, statesnapshots.AggregatorBuildOptions{
 		FromTxNum: 1,
 		ToTxNum:   head.TxNum,
 	})

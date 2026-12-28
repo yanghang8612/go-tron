@@ -3,17 +3,17 @@ Description=gtron mainnet archive node
 After=network-online.target
 Wants=network-online.target
 
+# Bound repeated startup failures instead of continuously reopening a damaged
+# or incompatible database.
+StartLimitInterval=300
+StartLimitBurst=5
+
 [Service]
 Type=simple
 User=java-tron
 Group=java-tron
 WorkingDirectory=/data/gtron/main
 UMask=0027
-
-# Bound repeated startup failures instead of continuously reopening a damaged
-# or incompatible database. systemd 219 (CentOS 7) accepts these in [Service].
-StartLimitInterval=300
-StartLimitBurst=5
 
 Environment=TZ=Asia/Shanghai
 Environment=ZCASH_PARAMS_DIR=/data/gtron/params
@@ -40,13 +40,15 @@ Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 #     cold builders (History V7+V13, CallTraces .cti, and single-pass 65k Chain
 #     Epoch Finalizer producing Event-Log V8+V3, Ancient V2, and tx-index V4)
 #     under a shared ResourceScheduler + closed-loop BackpressureController.
-#   - Add --index.call-traces to enable Erigon-style unified CallTraces (.cti)
-#     indexing for trace_filter, ots_*, and gtron_getPrecompileCalls.
+#   - --index.call-traces enables Erigon-style unified CallTraces (.cti)
+#     indexing from genesis for trace_filter, ots_*, and gtron_getPrecompileCalls.
+#   - Optional: append `--external.ip <YOUR_EXTERNAL_IP>` if auto-detection is
+#     unavailable behind NAT.
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode archive \
+    --index.call-traces \
     --p2p.port 18890 \
-    --external.ip <YOUR_EXTERNAL_IP> \
     --http.addr 127.0.0.1 \
     --http.port 8090 \
     --jsonrpc.addr 127.0.0.1 \
@@ -81,8 +83,9 @@ TimeoutStopSec=600
 KillSignal=SIGTERM
 
 LimitNOFILE=131072
-# Use MemoryMax on systemd >= 231 (cgroup v2); keep MemoryLimit only on legacy CentOS 7 (systemd 219).
+# Use MemoryMax on systemd >= 231 (cgroup v2); uncomment MemoryLimit only on legacy CentOS 7 (systemd 219).
 MemoryMax=40G
+# MemoryLimit=40G
 NoNewPrivileges=true
 PrivateTmp=true
 
