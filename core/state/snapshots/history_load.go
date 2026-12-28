@@ -687,8 +687,12 @@ func (r *Runner) recordHistoryWork(result *PassResult) {
 	}
 	r.historyLoad.historyFailureBlocks, r.historyLoad.historyFailureTxNums = 0, 0
 	work, metadata, measurement := historyDensityWork(result)
+	histBytes := segmentRefsSize(result.Segments)
+	if result.historyIndependentEventPair && result.historyStateBuiltBytes > 0 {
+		histBytes = result.historyStateBuiltBytes
+	}
 	r.historyLoad.history = historyWorkSample{blocks: result.HistoryBatchBlocks, txnums: result.HistoryBatchTxNums,
-		bytes: segmentRefsSize(result.Segments), work: work}
+		bytes: histBytes, work: work}
 	r.historyLoad.metric("density_work", int64(work))
 	r.historyLoad.metric("density_metadata_work", int64(metadata))
 	gcWork := time.Duration(0)
@@ -718,13 +722,18 @@ func (r *Runner) recordEventWork(result *PassResult) {
 	if !result.HistoryEventAttempted {
 		return
 	}
-	if !result.DerivedSidecarCatchup {
+	eventPublished := result.DerivedSidecarCatchup || (result.Built && result.EventLogBuilt)
+	if !eventPublished {
 		r.historyLoad.eventFailureBlocks = max(uint64(1), result.historyEventBatchBlocks/2)
 		return
 	}
 	r.historyLoad.eventFailureBlocks = 0
+	evBytes := result.historyEventBuiltBytes
+	if evBytes == 0 {
+		evBytes = segmentRefsSize(result.Segments)
+	}
 	r.historyLoad.event = historyWorkSample{blocks: result.historyEventBatchBlocks,
-		bytes: segmentRefsSize(result.Segments), work: eventDensityWork(result)}
+		bytes: evBytes, work: eventDensityWork(result)}
 }
 
 func saturatingHistoryBudgetSum(a, b uint64) uint64 {

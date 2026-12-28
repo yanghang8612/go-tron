@@ -19,9 +19,22 @@ func historyDensityWork(result *PassResult) (work, metadata time.Duration, measu
 	if result == nil {
 		return 0, 0, 0
 	}
-	work = historyWorkDurationSum(result.BuildDuration, result.BeforeMergeDuration)
+	buildDuration := result.BuildDuration
+	if result.historyIndependentEventPair && result.HistoryDuration > 0 && result.EventLogDuration > result.HistoryDuration && buildDuration > 0 {
+		// In independent-frontier parallel builds, EventLogDuration reflects an
+		// unrelated frontier range sized by its own controller. Exclude any
+		// excess event-only wait tail from state-history density estimation so
+		// independent event latency cannot shrink state-history batches toward
+		// 1 block. Full wall time still feeds global throughput recovery.
+		excessEvent := result.EventLogDuration - result.HistoryDuration
+		floor := max(time.Nanosecond, result.HistoryMetadataDuration)
+		if buildDuration > floor {
+			buildDuration -= min(excessEvent, buildDuration-floor)
+		}
+	}
+	work = historyWorkDurationSum(buildDuration, result.BeforeMergeDuration)
 	for _, phase := range []struct{ total, metadata, gc time.Duration }{
-		{result.BuildDuration, result.HistoryMetadataDuration, 0},
+		{buildDuration, result.HistoryMetadataDuration, 0},
 		{result.BeforeMergeDuration, result.BeforeMergeMetadataDuration, result.BeforeMergeHistoryGCDuration},
 	} {
 		if phase.total < 0 || phase.metadata < 0 || phase.gc < 0 || phase.metadata > phase.total || phase.gc > phase.total-phase.metadata {
@@ -39,7 +52,7 @@ func historyDensityWork(result *PassResult) (work, metadata time.Duration, measu
 		return work, 0, 0
 	}
 	// Subtract before adding to avoid two saturated totals hiding real row work.
-	work = historyWorkDurationSum(result.BuildDuration-result.HistoryMetadataDuration,
+	work = historyWorkDurationSum(buildDuration-result.HistoryMetadataDuration,
 		result.BeforeMergeDuration-result.BeforeMergeMetadataDuration-result.BeforeMergeHistoryGCDuration)
 	// A timer-resolution-sized batch is still an observation; zero would reset
 	// the controller to its initial configured/4 batch and bypass bounded growth.

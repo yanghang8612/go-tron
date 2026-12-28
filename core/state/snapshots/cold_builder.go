@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ const (
 	forcedBusyRecoveryWorkMultiplier     = int64(4)
 	coldSnapshotDutyCyclePPM             = uint64(1_000_000)
 	defaultSyncEventLogMinUncappedBlocks = uint64(4096)
+	maxConsecutiveSyncEventOnlyPasses    = uint64(2)
 )
 
 // DefaultLatestBuildBlocks is the default latest-snapshot build cadence
@@ -358,32 +360,35 @@ type PassResult struct {
 	// HistoryMinRecovery is the importer-only recovery window selected after a
 	// forced-busy build. It is used by the next admission and for duty-cycle
 	// observability.
-	HistoryMinRecovery         time.Duration
-	HistoryMaintenanceDuration time.Duration
-	HistoryRecoveryCost        time.Duration
-	HistoryLoadDeferred        bool
-	HistoryEventAttempted      bool
-	historyWasSyncing          bool
-	historyEventBatchBlocks    uint64
-	historyCompletionPending   bool
-	historyMaintenanceID       uint64
-	LatestBuilt                bool
-	LatestDeferred             bool
-	Compaction                 HistoryCompactionResult
-	FromTxNum                  uint64
-	ToTxNum                    uint64
-	FromBlock                  uint64
-	ToBlock                    uint64
-	CutoffBlock                uint64
-	EligibleCutoffBlock        uint64
-	PublishedBlock             uint64
-	SolidifiedBlock            uint64
-	PreviousVisibleTx          uint64
-	Segment                    SegmentRef
-	Segments                   []SegmentRef
-	SectionBloomBuilt          bool
-	BalanceTraceBuilt          bool
-	EventLogBuilt              bool
+	HistoryMinRecovery          time.Duration
+	HistoryMaintenanceDuration  time.Duration
+	HistoryRecoveryCost         time.Duration
+	HistoryLoadDeferred         bool
+	HistoryEventAttempted       bool
+	historyWasSyncing           bool
+	historyEventBatchBlocks     uint64
+	historyEventBuiltBytes      uint64
+	historyStateBuiltBytes      uint64
+	historyIndependentEventPair bool
+	historyCompletionPending    bool
+	historyMaintenanceID        uint64
+	LatestBuilt                 bool
+	LatestDeferred              bool
+	Compaction                  HistoryCompactionResult
+	FromTxNum                   uint64
+	ToTxNum                     uint64
+	FromBlock                   uint64
+	ToBlock                     uint64
+	CutoffBlock                 uint64
+	EligibleCutoffBlock         uint64
+	PublishedBlock              uint64
+	SolidifiedBlock             uint64
+	PreviousVisibleTx           uint64
+	Segment                     SegmentRef
+	Segments                    []SegmentRef
+	SectionBloomBuilt           bool
+	BalanceTraceBuilt           bool
+	EventLogBuilt               bool
 	// DerivedSidecarCatchup reports that this pass published at least one
 	// sidecar independently of a new state-history segment. Pending requests an
 	// immediate bounded follow-up; Deferred records that sync or resource
@@ -779,24 +784,26 @@ type Runner struct {
 	lastForcedDebtGrowth     atomic.Int64
 	lastForcedBusyAttemptAt  atomic.Int64
 
-	lastForcedAttemptRecovery     atomic.Int64
-	historyNotBefore              atomic.Int64
-	lastMaintenanceDuration       atomic.Int64
-	maintenanceSerial             uint64 // guarded by passMu
-	completedMaintenanceID        uint64 // guarded by passMu
-	pendingMaintenanceID          uint64 // guarded by passMu; blocks new passes during outer work
-	historyLoad                   historyLoadState
-	historyEventMetrics           historyEventBuildMetrics
-	historyReadMetrics            historyReadExecutionMetrics
-	busyHistoryObservationPending atomic.Uint64 // generation; zero means canceled/consumed
-	busyHistoryObservationSerial  uint64        // guarded by passMu
-	historyObservationRecovery    bool          // guarded by passMu
-	recoveryWindow                historyRecoveryWindow
-	nextBusyHistoryObservation    time.Time // guarded by passMu; observation cadence only
-	busyHistoryObservationMetrics busyHistoryObservationMetrics
-	historyRecoveryMetrics        historyRecoveryObservationMetrics
-	compactionBudget              historyCompactionBudgetState
-	retiredMetadataCursor         retiredMetadataSweepCursor // guarded by passMu
+	lastForcedAttemptRecovery      atomic.Int64
+	historyNotBefore               atomic.Int64
+	lastMaintenanceDuration        atomic.Int64
+	maintenanceSerial              uint64 // guarded by passMu
+	completedMaintenanceID         uint64 // guarded by passMu
+	pendingMaintenanceID           uint64 // guarded by passMu; blocks new passes during outer work
+	historyLoad                    historyLoadState
+	historyEventMetrics            historyEventBuildMetrics
+	historyReadMetrics             historyReadExecutionMetrics
+	busyHistoryObservationPending  atomic.Uint64 // generation; zero means canceled/consumed
+	busyHistoryObservationSerial   uint64        // guarded by passMu
+	historyObservationRecovery     bool          // guarded by passMu
+	recoveryWindow                 historyRecoveryWindow
+	nextBusyHistoryObservation     time.Time // guarded by passMu; observation cadence only
+	busyHistoryObservationMetrics  busyHistoryObservationMetrics
+	historyRecoveryMetrics         historyRecoveryObservationMetrics
+	compactionBudget               historyCompactionBudgetState
+	retiredMetadataCursor          retiredMetadataSweepCursor // guarded by passMu
+	consecutiveSyncEventOnlyPasses uint64                     // guarded by passMu
+	yieldNextPassToSyncEvent       bool                       // guarded by passMu
 
 	lastSuccessfulForcedAt        atomic.Int64
 	lastSuccessfulForcedLag       atomic.Uint64
@@ -1174,17 +1181,44 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 	spaceDeferred := r.historySpaceDeferred(pressure)
 	prioritizeMerge := !spaceDeferred && r.shouldPrioritizePendingCompaction(time.Now())
 	// Direct V2 receipt publication is hard-bound to event-log coverage. Give
-	// an existing event-log gap first admission to the shared heavy-work gate;
-	// otherwise a successful history build installs a cooldown before the
-	// dependent sidecar can ever run while continuous sync keeps history ready.
+	// an existing event-log gap first admission to the shared heavy-work gate,
+	// except under EventLogIndependentFrontier when either:
+	//  1. parallel history+event-log admission is healthy (build both disjoint
+	//     ranges concurrently under one lease), or
+	//  2. serial event-only catch-up has already taken maxConsecutiveSyncEventOnlyPasses
+	//     consecutive passes while state-history backlog requires a fair turn.
+	// In both cases, if history has nothing ready to attempt, we fall back
+	// immediately to event-only catch-up in this same pass.
+	wantSyncEventPreempt := err == nil && !spaceDeferred && !prioritizeMerge && !r.historyLoad.hard &&
+		(r.historySyncBudgetActive() || r.cfg.EventLogIndependentFrontier) && r.syncEventLogCatchupEnabled()
+	preferHistoryTurn := false
+	if wantSyncEventPreempt && r.cfg.EventLogIndependentFrontier {
+		if r.yieldNextPassToSyncEvent {
+			// Keep yieldNextPassToSyncEvent armed until event-log actually
+			// receives an admission or confirms no event gap remains, so a
+			// cooldown/gate deferral never drops the promised event turn.
+		} else if r.cfg.DeferDerivedSidecarsWhileSyncing && r.cfg.HistorySharedReadWorkers == 0 && r.parallelHistoryEventReady(true, false, time.Now()) {
+			preferHistoryTurn = true
+		} else if r.consecutiveSyncEventOnlyPasses >= maxConsecutiveSyncEventOnlyPasses && r.historyBacklogNeedsFairTurn(pressure) {
+			preferHistoryTurn = true
+		}
+	}
 	syncCriticalAttempted := false
-	if err == nil && !spaceDeferred && !prioritizeMerge && !r.historyLoad.hard && (r.historySyncBudgetActive() || r.cfg.EventLogIndependentFrontier) && r.syncEventLogCatchupEnabled() {
+	if wantSyncEventPreempt && !preferHistoryTurn {
 		syncCriticalAttempted, err = r.derivedSidecarCatchupPass(ctx, &result, true)
 		// Preserve an already admitted sidecar pass even if sync status changed
 		// while planning it. A later history result must not overwrite its work.
 		syncCriticalAttempted = syncCriticalAttempted || result.HistoryEventAttempted || result.DerivedSidecarCatchup
 		if err == nil {
 			err = ctx.Err()
+		}
+		if result.HistoryEventAttempted || result.EventLogBuilt || !syncCriticalAttempted {
+			r.yieldNextPassToSyncEvent = false
+		}
+		if result.EventLogBuilt {
+			r.consecutiveSyncEventOnlyPasses++
+		} else if !syncCriticalAttempted {
+			r.consecutiveSyncEventOnlyPasses = 0
 		}
 	}
 	historyPassRan := false
@@ -1207,9 +1241,55 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 			phaseStart := time.Now()
 			result, err = r.onePassWithPressureContext(ctx, pressure)
 			result.BuildDuration = subtractYieldWait(coldSnapshotPhaseDuration(phaseStart), result.yieldWaitDuration)
+			if result.HistoryBuildAttempted {
+				r.consecutiveSyncEventOnlyPasses = 0
+				if preferHistoryTurn && !result.EventLogBuilt && r.cfg.EventLogIndependentFrontier {
+					// History ran solo while event preemption was deferred
+					// (e.g. HistoryModerateL0 disabled parallel pairing): hand
+					// the next pass back to sync-critical event-log catch-up
+					// so direct V2 handoff is never starved either.
+					r.yieldNextPassToSyncEvent = true
+				}
+			} else if err != nil && preferHistoryTurn && r.cfg.EventLogIndependentFrontier && ctx.Err() == nil && !result.HistoryLoadDeferred {
+				// A history preflight failure (e.g. staged history source error)
+				// must not indefinitely starve an independent healthy event source.
+				r.yieldNextPassToSyncEvent = true
+			}
 		}
 		if err == nil {
 			err = ctx.Err()
+		}
+		// Allow in-pass fallback to sync-critical event-log catch-up when
+		// history did not attempt a build and is not blocked by shared heavy-
+		// work/load/recovery gates. History-only rate limits (e.g. balanced-mode
+		// CatchupBuildMinInterval) must not stall independent event catch-up.
+		sharedRecoveryActive := result.HistoryRateLimited && r.throughputCatchup() && r.historyNotBefore.Load() > time.Now().UnixNano()
+		if err == nil && preferHistoryTurn && !result.HistoryBuildAttempted && !result.HistoryGateDeferred && !result.HistoryLoadDeferred && !sharedRecoveryActive {
+			fallbackResult := PassResult{}
+			fallbackClaimed, fbErr := r.derivedSidecarCatchupPass(ctx, &fallbackResult, true)
+			fallbackClaimed = fallbackClaimed || fallbackResult.HistoryEventAttempted || fallbackResult.DerivedSidecarCatchup
+			if fbErr != nil {
+				r.persistProbedHistoryWatermarks(result)
+				r.cancelResultBusyHistoryObservation(&result)
+				result = fallbackResult
+				err = fbErr
+			} else if fallbackClaimed && (!result.HistoryRateLimited || fallbackResult.HistoryEventAttempted || fallbackResult.EventLogBuilt) {
+				r.persistProbedHistoryWatermarks(result)
+				r.cancelResultBusyHistoryObservation(&result)
+				result = fallbackResult
+				historyPassRan = false
+				syncCriticalAttempted = true
+				if result.EventLogBuilt {
+					r.consecutiveSyncEventOnlyPasses = 1
+				} else {
+					r.consecutiveSyncEventOnlyPasses = 0
+				}
+			} else if !fallbackClaimed {
+				r.consecutiveSyncEventOnlyPasses = 0
+			}
+			if err == nil {
+				err = ctx.Err()
+			}
 		}
 	}
 	result.HistoryPressure = pressure
@@ -1804,14 +1884,22 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	var chainDB *rawdb.ChainDB
 	var displacedEventAll []SegmentRef
 	var displacedEventProofs []*eventLogMergeSourceProof
+	eventRange := coldSidecarBlockRange{from: startBlock, to: cutoffBlock}
+	var (
+		eventAnchor          common.Hash
+		eventTargetCapped    bool
+		independentEventPair bool
+	)
 	defer func() {
 		closeEventLogMergeSourceProofs(displacedEventProofs)
 	}()
 	planDerived := func(syncActive bool) (derived, events bool) {
 		derived = !(r.cfg.DeferDerivedSidecarsWhileSyncing && syncActive && r.derivedSidecarsConfigured())
-		// The independent cursor owns event coverage. Rebuilding a shorter
-		// state-history range could retire a wider prepared event ref and lose
-		// its suffix, even though both files were individually valid.
+		// In serial/coupled mode, EventLogIndependentFrontier keeps event
+		// ownership on its independent frontier cursor rather than slicing by
+		// state-history [startBlock, cutoffBlock]. When parallel admission is
+		// ready below, independent-frontier events are planned over their own
+		// frontier range and built concurrently with state history.
 		events = !r.cfg.EventLogIndependentFrontier && r.cfg.BuildEventLogs && (derived || (syncActive && r.syncEventLogCatchupEnabled()))
 		return derived, events
 	}
@@ -1831,7 +1919,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if events {
 			closeEventLogMergeSourceProofs(displacedEventProofs)
 			displacedEventProofs = nil
-			displacedEventAll = eventLogRefsInRange(productionManifest, startBlock, cutoffBlock)
+			displacedEventAll = eventLogRefsInRange(productionManifest, eventRange.from, eventRange.to)
 			if len(displacedEventAll) > 0 {
 				var prepErr error
 				displacedEventProofs, prepErr = verifyEventLogSourcesBeforeV8Build(ctx, r.cfg.Dir, displacedEventAll)
@@ -1862,10 +1950,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	eventCtx := ctx
 	historyWaited := func() time.Duration { return 0 }
 	eventWaited := func() time.Duration { return 0 }
-	eventWorkers := 0
-	if result.historyWasSyncing {
-		eventWorkers = min(eventLogPayloadWorkers(), 2)
-	} else if r.cfg.HeavyWorkGate != nil {
+	if !result.historyWasSyncing && r.cfg.HeavyWorkGate != nil {
 		// Give history and event-log builds independent yield accumulators so
 		// parallel execution can never double-count overlapping pauses.
 		historyCtx, historyWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
@@ -1901,9 +1986,17 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		return built, err
 	}
 	buildEvents := func() ([]SegmentRef, error) {
-		return buildEventLogPairFromChainContextWithScope(eventCtx, chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{
+		workers := 0
+		if result.historyWasSyncing {
+			if result.HistoryEventParallel {
+				workers = min(eventLogPayloadWorkers(), 3)
+			} else {
+				workers = min(eventLogPayloadWorkers(), 2)
+			}
+		}
+		return buildEventLogPairFromChainContextWithScope(eventCtx, chainDB, r.cfg.Dir, eventRange.from, eventRange.to, EventLogBuildOptions{
 			ETL:     r.cfg.ETL,
-			Workers: eventWorkers,
+			Workers: workers,
 		}, pendingScope)
 	}
 	historyBuildStarted := time.Now()
@@ -1944,10 +2037,38 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	defer buildProgress.Stop()
 	var historyOutput, eventOutput coldSnapshotBuildOutput
 	plannedDerived, plannedEvents := planDerived(r.historySyncBudgetActive())
+	canParallelIndependent := !result.HistoryModerateL0 && readOptions.Workers == 0 &&
+		r.cfg.EventLogIndependentFrontier && !plannedDerived && r.syncEventLogCatchupEnabled()
+	runParallel := false
+	if canParallelIndependent {
+		if r.parallelHistoryEventReady(true, false, time.Now()) {
+			planManifest := productionManifest
+			if planManifest == nil {
+				planManifest = &Manifest{}
+			}
+			if err := r.reconcileEventLogBuildStageWithHint(planManifest, true, 0); err != nil {
+				return result, err
+			}
+			evPlan, evPlanErr := r.derivedSidecarCatchupPlan(planManifest, result.PublishedBlock, true)
+			if evPlanErr != nil {
+				return result, evPlanErr
+			}
+			if evPlan.event != nil && !evPlan.targetDeferred {
+				plannedEvents = true
+				independentEventPair = true
+				eventRange = *evPlan.event
+				eventAnchor = evPlan.eventAnchor
+				eventTargetCapped = evPlan.eventTargetCapped
+				runParallel = true
+			}
+		}
+	} else if !result.HistoryModerateL0 && readOptions.Workers == 0 && r.parallelHistoryEventReady(plannedEvents, plannedDerived, time.Now()) {
+		runParallel = true
+	}
 	// The selected cache-only reader has one consumer and one codec worker.
 	// It can share the admitted pair budget; speculative read pools and the
 	// reference-container codec topology still build separately.
-	if !result.HistoryModerateL0 && readOptions.Workers == 0 && r.parallelHistoryEventReady(plannedEvents, plannedDerived, time.Now()) {
+	if runParallel {
 		// Only an admitted pair plans derived work before history. Serial work
 		// retains its post-history sync observation and does not require a
 		// ChainDB when history fails or yields no output.
@@ -1958,6 +2079,11 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			return result, err
 		}
 		result.HistoryEventParallel = true
+		result.historyIndependentEventPair = independentEventPair
+		if independentEventPair && r.throughputCatchup() {
+			result.HistoryEventAttempted = true
+			result.historyEventBatchBlocks = eventRange.to - eventRange.from + 1
+		}
 		buildProgress.SetPhase("history+event-log")
 		historyOutput, eventOutput, err = buildHistoryEventFiles(ctx, buildHistory, buildEvents)
 	} else {
@@ -1994,6 +2120,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	}
 	historyRefs := len(refs)
 	historyBytes := segmentRefsSize(refs)
+	result.historyStateBuiltBytes = historyBytes
 	coldSnapshotLog.Debug("History cold snapshot history files built",
 		"dataset", r.cfg.HistoryDataset,
 		"fromTx", fromTxNum,
@@ -2055,6 +2182,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		if err != nil {
 			return result, err
 		}
+		result.historyEventBuiltBytes = segmentRefsSize(eventRefs)
 		refs = append(refs, eventRefs...)
 		// Keep the lookup sidecar aligned with this immutable event segment.
 		// Existing adjacent indexes remain active in the manifest; rebuilding a
@@ -2088,6 +2216,11 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			return result, err
 		}
 	}
+	if eventLogBuilt && independentEventPair {
+		if err := r.verifyIndependentEventSource(db, eventRange, eventAnchor); err != nil {
+			return result, err
+		}
+	}
 	// Existing builders finish their bounded work before returning cancellation.
 	// Never publish after observing parent cancellation, even if both files exist.
 	if err := ctx.Err(); err != nil {
@@ -2098,12 +2231,12 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	metadataStarted = time.Now()
 	validate := func(current *Manifest) error {
 		if eventLogBuilt {
-			if err := validateEventLogRewriteTarget(current, startBlock, cutoffBlock); err != nil {
+			if err := validateEventLogRewriteTarget(current, eventRange.from, eventRange.to); err != nil {
 				return err
 			}
-			curDisplaced := eventLogRefsInRange(current, startBlock, cutoffBlock)
+			curDisplaced := eventLogRefsInRange(current, eventRange.from, eventRange.to)
 			if !slices.Equal(curDisplaced, displacedEventAll) {
-				return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", startBlock, cutoffBlock)
+				return fmt.Errorf("snapshots: active event-log refs in [%d,%d] changed concurrently before publication", eventRange.from, eventRange.to)
 			}
 		}
 		if current != nil && historyCfg.Dataset == SegmentDatasetStateDomainChange && historyStagingColdRetentionActive(r.cfg.Dir) {
@@ -2134,19 +2267,13 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 	if eventLogBuilt {
 		eventRefs := []SegmentRef{eventLogRef, eventLogIndexRef}
 		if err := requireBuiltSegmentsActive(manifest, eventRefs); err != nil {
-			return result, fmt.Errorf("snapshots: authenticate cold-builder event-log range [%d,%d]: %w", startBlock, cutoffBlock, err)
+			return result, fmt.Errorf("snapshots: authenticate cold-builder event-log range [%d,%d]: %w", eventRange.from, eventRange.to, err)
 		}
 		if err := r.cfg.ColdChainVerificationCache.recordTrustedEventLogs(r.cfg.Dir, eventLogIndexRef, []SegmentRef{eventLogRef}); err != nil {
-			return result, fmt.Errorf("snapshots: record trusted cold-builder event-log range [%d,%d]: %w", startBlock, cutoffBlock, err)
+			return result, fmt.Errorf("snapshots: record trusted cold-builder event-log range [%d,%d]: %w", eventRange.from, eventRange.to, err)
 		}
 	}
-	if r.derivedSidecarsConfigured() {
-		plan, planErr := r.derivedSidecarCatchupPlan(manifest, cutoffBlock, false)
-		if planErr != nil {
-			return result, planErr
-		}
-		result.DerivedSidecarsPending = plan.pending()
-	}
+	eventStageCurrent := !eventLogBuilt
 	if writer, ok := db.(ethdb.KeyValueWriter); ok {
 		if err := func() error {
 			manifestProgressStageWriteMu.Lock()
@@ -2199,7 +2326,9 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 						}
 						isNoOpEv := hasExistingEv && (existingEv.BlockNum > eventRow.BlockNum ||
 							(existingEv.BlockNum == eventRow.BlockNum && existingEv.HasBlockHash == eventRow.HasBlockHash && existingEv.BlockHash == eventRow.BlockHash))
-						if !isNoOpEv {
+						if isNoOpEv {
+							eventStageCurrent = true
+						} else {
 							// Authenticate ALL supporting event refs covering
 							// [1..eventRow.BlockNum] on current, reusing exact
 							// previously authenticated anchored refs at or below
@@ -2236,6 +2365,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 									return err
 								}
 								r.recordVerifiedEventLogPrefix(eventRow.BlockNum, collectEventLogRefsUpTo(current, eventRow.BlockNum))
+								eventStageCurrent = true
 							}
 						}
 					}
@@ -2245,6 +2375,18 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			return writeManifestProgressStagesLocked(writer, progressToWrite)
 		}(); err != nil {
 			return result, err
+		}
+	} else {
+		eventStageCurrent = true
+	}
+	if r.derivedSidecarsConfigured() {
+		plan, planErr := r.derivedSidecarCatchupPlan(manifest, cutoffBlock, false)
+		if planErr != nil {
+			return result, planErr
+		}
+		result.DerivedSidecarsPending = plan.pending()
+		if independentEventPair && eventLogBuilt && eventStageCurrent && eventTargetCapped && !plan.targetDeferred && plan.event == nil {
+			result.EventLogFreezerHandoff = true
 		}
 	}
 	result.Built = true
@@ -3042,6 +3184,64 @@ func (r *Runner) syncEventLogMinUncappedBlocks() uint64 {
 	return min(defaultSyncEventLogMinUncappedBlocks, r.cfg.SyncEventLogCatchupBlocks/16)
 }
 
+func (r *Runner) persistProbedHistoryWatermarks(probed PassResult) {
+	if r == nil || probed.SolidifiedBlock == 0 {
+		return
+	}
+	r.lastSolidified.Store(probed.SolidifiedBlock)
+	r.lastCutoffBlock.Store(probed.CutoffBlock)
+	r.lastEligibleCutoff.Store(probed.EligibleCutoffBlock)
+	published := r.lastPublishedBlock.Load()
+	if probed.PublishedBlock > 0 {
+		published = probed.PublishedBlock
+		r.lastPublishedBlock.Store(published)
+	}
+	var lag uint64
+	if probed.EligibleCutoffBlock > published {
+		lag = probed.EligibleCutoffBlock - published
+	}
+	r.lastLagBlocks.Store(lag)
+}
+
+func (r *Runner) syncEventLogWorkers(now time.Time) int {
+	maxWorkers := 2
+	if r != nil && runtime.GOMAXPROCS(0) >= 8 && r.historyLoad.cpuBurstReady(now) &&
+		r.cfg.ParallelHistoryEventReady != nil && r.cfg.ParallelHistoryEventReady() {
+		maxWorkers = 4
+	}
+	return min(eventLogPayloadWorkers(), maxWorkers)
+}
+
+func (r *Runner) historyBacklogNeedsFairTurn(pressure HistoryPressure) bool {
+	if r == nil {
+		return false
+	}
+	if r.historyPressureActive(pressure) {
+		return true
+	}
+	maxDeferred := r.cfg.MaxDeferredHistoryBlocks
+	if maxDeferred == 0 {
+		maxDeferred = r.cfg.HistoryWindow
+	}
+	if r.lastLagBlocks.Load() > maxDeferred {
+		return true
+	}
+	// Before the first history pass updates lastLagBlocks (e.g. immediately
+	// after node restart), estimate lag from solidified - HistoryWindow -
+	// lastPublishedBlock so a large cold-history backlog cannot remain starved
+	// behind event-log catch-up.
+	if r.chain != nil {
+		if solid := r.chain.LatestSolidifiedBlockNum(); solid > 0 && uint64(solid) > r.cfg.HistoryWindow {
+			cutoff := uint64(solid) - r.cfg.HistoryWindow
+			published := r.lastPublishedBlock.Load()
+			if cutoff > published && cutoff-published > maxDeferred {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // derivedSidecarCatchupPass publishes at most one bounded missing range per
 // configured sidecar family. State-derived sidecars use hash-bound
 // StageSnapshotBuild; opted-in freezer event work instead uses solid/Finish and
@@ -3152,10 +3352,10 @@ func (r *Runner) derivedSidecarCatchupPass(ctx context.Context, result *PassResu
 	eventWaited := func() time.Duration { return 0 }
 	eventWorkers := 0
 	if syncActive {
-		// Cap background Zstd payload concurrency during bulk sync so
-		// foreground import keeps CPU/GC headroom without throttling
-		// sync-critical EventLog V8 below segment arrival rate.
-		eventWorkers = min(eventLogPayloadWorkers(), 2)
+		// Scale background Zstd payload concurrency with proven CPU/storage
+		// headroom during bulk sync so sync-critical EventLog V8 keeps pace
+		// with segment arrival without starving foreground import.
+		eventWorkers = r.syncEventLogWorkers(time.Now())
 	} else if r.cfg.HeavyWorkGate != nil {
 		eventCtx, eventWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
 	}
@@ -3851,7 +4051,7 @@ func (r *Runner) recordPass(result PassResult, start time.Time, passErr error) {
 	if result.DerivedSidecarCatchup {
 		r.derivedSidecarCatchups.Add(1)
 	}
-	if result.EventLogFreezerHandoff {
+	if passErr == nil && result.EventLogFreezerHandoff {
 		r.eventLogFreezerHandoffs.Add(1)
 	}
 	if result.LatestDeferred {
