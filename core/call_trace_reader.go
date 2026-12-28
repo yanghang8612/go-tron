@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
@@ -63,6 +64,8 @@ type resolvedCallTraceBounds struct {
 	coldTo       uint64
 	hasHot       bool
 	hotFrom      uint64
+	hotTo        uint64
+	hasHotTo     bool
 	indexedHotTo uint64
 	head         uint64
 	availFrom    uint64
@@ -71,13 +74,42 @@ type resolvedCallTraceBounds struct {
 	hasGap       bool
 }
 
+// pinCallTraceJournalSnapshot pins both the committed blockbuffer CallTrace
+// layers and the ArchiveJournal CallTraceView (including .ctip chunks and
+// active live-tip map) atomically under Buffer.flushMu. Callers MUST pin this
+// BEFORE inspecting cold coverage so ManifestPublisher.Publish -> ReclaimCallTraceUpTo
+// never opens a visibility gap.
+func (b *TronBackend) pinCallTraceJournalSnapshot() (*blockbuffer.CallTraceBufferSnapshot, uint64, bool, func()) {
+	if b == nil || b.chain == nil || b.chain.ArchiveJournal() == nil || b.chain.buffer == nil {
+		return nil, 0, false, func() {}
+	}
+	b.chain.archiveSnapshotMu.RLock()
+	var head uint64
+	if cur := b.chain.archiveHead.Load(); cur != nil {
+		head = cur.Number()
+	} else if cur := b.chain.CurrentBlock(); cur != nil {
+		head = cur.Number()
+	}
+	snap, release := b.chain.buffer.PinCallTraceSnapshot(head)
+	b.chain.archiveSnapshotMu.RUnlock()
+	return snap, head, true, release
+}
+
 func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) {
+	ctSnap, pinnedHead, hasPinned, release := b.pinCallTraceJournalSnapshot()
+	defer release()
+	return b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned)
+}
+
+func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool) (resolvedCallTraceBounds, error) {
 	var out resolvedCallTraceBounds
 	if b == nil || b.chain == nil {
 		return out, &CallTraceIndexDisabledError{}
 	}
 	out.enabled = b.chain.CallTracesEnabled()
-	if cur := b.chain.CurrentBlock(); cur != nil {
+	if hasPinnedHead {
+		out.head = pinnedHead
+	} else if cur := b.chain.CurrentBlock(); cur != nil {
 		out.head = cur.Number()
 	}
 
@@ -98,15 +130,29 @@ func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) 
 		out.coldTo = ct
 	}
 
-	if hotMeta, hasHot, err := rawdb.ReadCallTraceHotCoverage(b.chain.buffer); err != nil {
-		return out, fmt.Errorf("calltrace: read hot coverage: %w", err)
-	} else if hasHot {
-		out.hasHot = true
-		out.hotFrom = hotMeta.FromBlock
+	if ctSnap != nil {
+		if hf, ht, hasHot := ctSnap.Bounds(); hasHot {
+			out.hasHot = true
+			out.hotFrom = hf
+			out.hotTo = ht
+			out.hasHotTo = true
+		}
+	} else {
+		if hotMeta, hasHot, err := rawdb.ReadCallTraceHotCoverage(b.chain.buffer); err != nil {
+			return out, fmt.Errorf("calltrace: read hot coverage: %w", err)
+		} else if hasHot {
+			out.hasHot = true
+			out.hotFrom = hotMeta.FromBlock
+		}
+
+		if stageRow, ok, err := rawdb.ReadStageProgressRow(b.chain.buffer, rawdb.StageCallTraceIndex); err == nil && ok {
+			out.indexedHotTo = stageRow.BlockNum
+		}
 	}
 
-	if stageRow, ok, err := rawdb.ReadStageProgressRow(b.chain.buffer, rawdb.StageCallTraceIndex); err == nil && ok {
-		out.indexedHotTo = stageRow.BlockNum
+	hotEnd := out.head
+	if out.hasHotTo {
+		hotEnd = out.hotTo
 	}
 
 	switch {
@@ -118,7 +164,7 @@ func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) 
 		if out.hotFrom < out.availFrom {
 			out.availFrom = out.hotFrom
 		}
-		out.availTo = out.head
+		out.availTo = hotEnd
 		if out.coldTo > out.availTo {
 			out.availTo = out.coldTo
 		}
@@ -129,7 +175,7 @@ func (b *TronBackend) resolveCallTraceBounds() (resolvedCallTraceBounds, error) 
 		out.hasAvail = true
 	case out.hasHot:
 		out.availFrom = out.hotFrom
-		out.availTo = out.head
+		out.availTo = hotEnd
 		out.hasAvail = true
 	case out.enabled && out.head == 0:
 		out.availFrom = 0
@@ -159,10 +205,14 @@ func (b *TronBackend) CallTraceCoverage() (rawdb.CallTraceCoverage, error) {
 //  2. Index disabled (no cold & capture off)   -> -32012
 //  3. Incomplete coverage / cold-hot gap       -> -32012
 func (b *TronBackend) validateCallTraceQueryRange(fromBlock, toBlock uint64) (resolvedCallTraceBounds, error) {
+	return b.validateCallTraceQueryRangeWithSnapshot(nil, 0, false, fromBlock, toBlock)
+}
+
+func (b *TronBackend) validateCallTraceQueryRangeWithSnapshot(ctSnap *blockbuffer.CallTraceBufferSnapshot, pinnedHead uint64, hasPinnedHead bool, fromBlock, toBlock uint64) (resolvedCallTraceBounds, error) {
 	if err := b.checkBlockRangeNotExpired(fromBlock, toBlock); err != nil {
 		return resolvedCallTraceBounds{}, err
 	}
-	bounds, err := b.resolveCallTraceBounds()
+	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinnedHead)
 	if err != nil {
 		return bounds, err
 	}
@@ -241,18 +291,27 @@ func (b *TronBackend) IterateAddressCallTraces(
 	if toBlock < fromBlock {
 		return nil
 	}
-	pinnedHot, releaseHot := b.pinCallTraceHotPostingSource()
-	defer releaseHot()
-	bounds, err := b.validateCallTraceQueryRange(fromBlock, toBlock)
+	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	defer releaseCT()
+	var (
+		pinnedHot  callTraceHotPostingSource
+		releaseHot func()
+	)
+	if ctSnap == nil {
+		pinnedHot, releaseHot = b.pinCallTraceHotPostingSource()
+		defer releaseHot()
+	}
+	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, fromBlock, toBlock)
 	if err != nil {
 		return err
 	}
-	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
+	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
 }
 
 func (b *TronBackend) iterateAddressCallTracesUnchecked(
 	ctx context.Context,
 	bounds resolvedCallTraceBounds,
+	ctSnap *blockbuffer.CallTraceBufferSnapshot,
 	addr tcommon.AccountID,
 	fromBlock, toBlock uint64,
 	roleFilter rawdb.CallTraceRole,
@@ -261,13 +320,14 @@ func (b *TronBackend) iterateAddressCallTracesUnchecked(
 	useCursor bool,
 	fn func(rawdb.CallTraceHit) (bool, error),
 ) error {
-	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, nil, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
+	return b.iterateAddressCallTracesWithSnapshot(ctx, bounds, nil, ctSnap, addr, fromBlock, toBlock, roleFilter, desc, cursorTxNum, useCursor, fn)
 }
 
 func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 	ctx context.Context,
 	bounds resolvedCallTraceBounds,
 	pinnedHot callTraceHotPostingSource,
+	ctSnap *blockbuffer.CallTraceBufferSnapshot,
 	addr tcommon.AccountID,
 	fromBlock, toBlock uint64,
 	roleFilter rawdb.CallTraceRole,
@@ -280,9 +340,9 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 		return nil
 	}
 	// Partition [fromBlock, toBlock] into non-overlapping sub-ranges across
-	// any hot prefix (< coldFrom), cold [coldS, coldE], hotIndexed, and hotTail.
+	// any hot prefix (< coldFrom), cold [coldS, coldE], and hot/journal tail.
 	type segRange struct {
-		kind int // 0=cold, 1=hotPosting, 2=hotTail
+		kind int // 0=cold, 1=hotPosting, 2=hotTail, 3=journal+buffer
 		from uint64
 		to   uint64
 	}
@@ -291,20 +351,29 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 	cursor := fromBlock
 	if bounds.hasHot && bounds.hasCold && bounds.coldFrom > 0 && cursor < bounds.coldFrom {
 		prefixEnd := min(toBlock, bounds.coldFrom-1)
-		if bounds.indexedHotTo >= cursor {
-			s := max(cursor, bounds.hotFrom)
-			e := min(prefixEnd, bounds.indexedHotTo)
-			if s <= e {
-				ranges = append(ranges, segRange{kind: 1, from: s, to: e})
-				cursor = e + 1
-			}
-		}
-		if cursor <= prefixEnd {
+		if ctSnap != nil {
 			s := max(cursor, bounds.hotFrom)
 			e := prefixEnd
 			if s <= e {
-				ranges = append(ranges, segRange{kind: 2, from: s, to: e})
+				ranges = append(ranges, segRange{kind: 3, from: s, to: e})
 				cursor = e + 1
+			}
+		} else {
+			if bounds.indexedHotTo >= cursor {
+				s := max(cursor, bounds.hotFrom)
+				e := min(prefixEnd, bounds.indexedHotTo)
+				if s <= e {
+					ranges = append(ranges, segRange{kind: 1, from: s, to: e})
+					cursor = e + 1
+				}
+			}
+			if cursor <= prefixEnd {
+				s := max(cursor, bounds.hotFrom)
+				e := prefixEnd
+				if s <= e {
+					ranges = append(ranges, segRange{kind: 2, from: s, to: e})
+					cursor = e + 1
+				}
 			}
 		}
 	}
@@ -317,19 +386,27 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 		}
 	}
 	if cursor <= toBlock && bounds.hasHot {
-		if bounds.indexedHotTo >= cursor {
-			s := max(cursor, bounds.hotFrom)
-			e := min(toBlock, bounds.indexedHotTo)
-			if s <= e {
-				ranges = append(ranges, segRange{kind: 1, from: s, to: e})
-				cursor = e + 1
-			}
-		}
-		if cursor <= toBlock {
+		if ctSnap != nil {
 			s := max(cursor, bounds.hotFrom)
 			e := toBlock
 			if s <= e {
-				ranges = append(ranges, segRange{kind: 2, from: s, to: e})
+				ranges = append(ranges, segRange{kind: 3, from: s, to: e})
+			}
+		} else {
+			if bounds.indexedHotTo >= cursor {
+				s := max(cursor, bounds.hotFrom)
+				e := min(toBlock, bounds.indexedHotTo)
+				if s <= e {
+					ranges = append(ranges, segRange{kind: 1, from: s, to: e})
+					cursor = e + 1
+				}
+			}
+			if cursor <= toBlock {
+				s := max(cursor, bounds.hotFrom)
+				e := toBlock
+				if s <= e {
+					ranges = append(ranges, segRange{kind: 2, from: s, to: e})
+				}
 			}
 		}
 	}
@@ -340,14 +417,17 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 		}
 	}
 
-	hotPostingReader := callTraceHotPostingSource(b.chain.db)
-	if pinnedHot != nil {
-		hotPostingReader = pinnedHot
-	} else {
-		if snapshotter, ok := b.chain.db.(pointread.KeyValueSnapshotter); ok {
-			if snap, err := snapshotter.NewKeyValueSnapshot(); err == nil && snap != nil {
-				defer snap.Close()
-				hotPostingReader = snap
+	var hotPostingReader callTraceHotPostingSource
+	if ctSnap == nil {
+		hotPostingReader = callTraceHotPostingSource(b.chain.db)
+		if pinnedHot != nil {
+			hotPostingReader = pinnedHot
+		} else {
+			if snapshotter, ok := b.chain.db.(pointread.KeyValueSnapshotter); ok {
+				if snap, err := snapshotter.NewKeyValueSnapshot(); err == nil && snap != nil {
+					defer snap.Close()
+					hotPostingReader = snap
+				}
 			}
 		}
 	}
@@ -387,6 +467,12 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 			if err := rawdb.IterateUnindexedCallTraceBlocks(ctx, b.chain.buffer, addr, r.from, r.to, roleFilter, desc, cursorTxNum, useCursor, b.chain.resolveCallTraceBlockBeginTxNum, wrapFn); err != nil {
 				return err
 			}
+		case 3:
+			if ctSnap != nil {
+				if err := ctSnap.IterateAddressCallTraces(ctx, addr, r.from, r.to, roleFilter, desc, cursorTxNum, useCursor, wrapFn); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -396,7 +482,9 @@ func (b *TronBackend) iterateAddressCallTracesWithSnapshot(
 // transaction (CallTraceRoleCreate) for addr across cold .ctr/.cti + hot storage.
 // Returns (hit, found, indexedAvailable, err).
 func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.AccountID) (rawdb.CallTraceHit, bool, bool, error) {
-	bounds, err := b.resolveCallTraceBounds()
+	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	defer releaseCT()
+	bounds, err := b.resolveCallTraceBoundsWithSnapshot(ctSnap, pinnedHead, hasPinned)
 	if err != nil {
 		return rawdb.CallTraceHit{}, false, false, err
 	}
@@ -415,7 +503,7 @@ func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.Acc
 			}
 		}
 	}
-	// Check hot portion after coldTo (or from availFrom if no cold).
+	// Check hot/journal portion after coldTo (or from availFrom if no cold).
 	hotStart := bounds.availFrom
 	if bounds.hasCold && bounds.coldTo+1 > hotStart {
 		hotStart = bounds.coldTo + 1
@@ -423,7 +511,7 @@ func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.Acc
 	if hotStart <= bounds.availTo {
 		var hit rawdb.CallTraceHit
 		found := false
-		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, addr, hotStart, bounds.availTo, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, ctSnap, addr, hotStart, bounds.availTo, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
 			hit = h
 			found = true
 			return false, nil
@@ -520,9 +608,17 @@ func (b *TronBackend) FindCallTraceCandidates(
 	useCursor bool,
 	maxHits int,
 ) ([]rawdb.CallTraceHit, bool, error) {
-	pinnedHot, releaseHot := b.pinCallTraceHotPostingSource()
-	defer releaseHot()
-	bounds, err := b.validateCallTraceQueryRange(fromBlock, toBlock)
+	ctSnap, pinnedHead, hasPinned, releaseCT := b.pinCallTraceJournalSnapshot()
+	defer releaseCT()
+	var (
+		pinnedHot  callTraceHotPostingSource
+		releaseHot func()
+	)
+	if ctSnap == nil {
+		pinnedHot, releaseHot = b.pinCallTraceHotPostingSource()
+		defer releaseHot()
+	}
+	bounds, err := b.validateCallTraceQueryRangeWithSnapshot(ctSnap, pinnedHead, hasPinned, fromBlock, toBlock)
 	if err != nil {
 		return nil, false, err
 	}
@@ -534,7 +630,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 		anyMore := false
 		for _, addr := range addrs {
 			var list []rawdb.CallTraceHit
-			err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, addr, fromBlock, toBlock, role, desc, cursorTxNum, useCursor, func(h rawdb.CallTraceHit) (bool, error) {
+			err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, role, desc, cursorTxNum, useCursor, func(h rawdb.CallTraceHit) (bool, error) {
 				if capPerAddr > 0 && len(list) >= capPerAddr {
 					anyMore = true
 					return false, nil
@@ -592,7 +688,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 			fromExhausted := true
 			for _, addr := range fromAddrs {
 				var l []rawdb.CallTraceHit
-				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, addr, fromBlock, toBlock, fromRole, desc, fromCur, useFromCur, func(h rawdb.CallTraceHit) (bool, error) {
+				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, fromRole, desc, fromCur, useFromCur, func(h rawdb.CallTraceHit) (bool, error) {
 					if len(l) >= windowSize {
 						fromExhausted = false
 						return false, nil
@@ -638,7 +734,7 @@ func (b *TronBackend) FindCallTraceCandidates(
 			for _, addr := range toAddrs {
 				var l []rawdb.CallTraceHit
 				truncatedThisAddr := false
-				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, addr, fromBlock, toBlock, toRole, desc, toCur, useToCur, func(h rawdb.CallTraceHit) (bool, error) {
+				err := b.iterateAddressCallTracesWithSnapshot(ctx, bounds, pinnedHot, ctSnap, addr, fromBlock, toBlock, toRole, desc, toCur, useToCur, func(h rawdb.CallTraceHit) (bool, error) {
 					if (!desc && h.TxNum > fromLast) || (desc && h.TxNum < fromLast) {
 						toExhausted = false
 						return false, nil

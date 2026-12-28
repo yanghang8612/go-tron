@@ -73,6 +73,7 @@ func resolveCommitPipelineDepth() int {
 // of a LATER block — see commitAsync. blockData aliases the staged layer value;
 // both the worker and buffer only read it.
 type deferredHistoryFlush struct {
+	txRange       *rawdb.StateTxRange
 	changes       []*rawdb.StateDomainChange
 	cfg           state.StateDomainChangePublicationConfig
 	release       func()
@@ -84,27 +85,27 @@ type deferredHistoryFlush struct {
 }
 
 type commitJob struct {
-	plan               *canonicalBlockExecution
-	block              *types.Block
-	blockData          []byte
-	captured           *state.CapturedCommit
-	layer              blockbuffer.InflightHandle
-	index              blockbuffer.LayerView
-	dynProps           *state.DynamicProperties
-	cycleRewards       cycleRewardAccumulatorSnapshot
-	txInfos            []*corepb.TransactionInfo
-	txInfoBatch        *transactionInfoBatch
-	txInfoBatchPool    *transactionInfoBatchPool
-	balanceTrace       *blockBalanceTraceData
-	deferredHistory    *deferredHistoryFlush
-	deferredCallTrace  *rawdb.CallTraceBlockRecord
-	wasMaintenance     bool
-	maintOldWitnesses  []tcommon.Address
-	maintNewWitnesses  []tcommon.Address
-	hasPendingPrev     bool
-	pendingPrev        []tcommon.Address
-	pbftBlockEpoch     int64
-	pbftMaintEpoch     int64
+	plan              *canonicalBlockExecution
+	block             *types.Block
+	blockData         []byte
+	captured          *state.CapturedCommit
+	layer             blockbuffer.InflightHandle
+	index             blockbuffer.LayerView
+	dynProps          *state.DynamicProperties
+	cycleRewards      cycleRewardAccumulatorSnapshot
+	txInfos           []*corepb.TransactionInfo
+	txInfoBatch       *transactionInfoBatch
+	txInfoBatchPool   *transactionInfoBatchPool
+	balanceTrace      *blockBalanceTraceData
+	deferredHistory   *deferredHistoryFlush
+	deferredCallTrace *rawdb.CallTraceBlockRecord
+	wasMaintenance    bool
+	maintOldWitnesses []tcommon.Address
+	maintNewWitnesses []tcommon.Address
+	hasPendingPrev    bool
+	pendingPrev       []tcommon.Address
+	pbftBlockEpoch    int64
+	pbftMaintEpoch    int64
 	isForkSwitch      bool
 	suppressHooks     bool
 	holdsCommitSlot   bool
@@ -300,24 +301,24 @@ func (bc *BlockChain) commitAsync(
 	//      - cycleRewards: a deep snapshot of the pending accumulator.
 	//    block / blockData / root / txInfos are immutable.
 	job := &commitJob{
-		plan:               plan,
-		block:              block,
-		blockData:          blockData,
-		captured:           captured,
-		layer:              hN,
-		dynProps:           bc.copyDynPropsForCommit(dynProps),
-		cycleRewards:       bc.cycleRewards.Snapshot(),
-		txInfos:            txInfos,
-		balanceTrace:       balanceTrace,
-		deferredHistory:    deferredHistory,
-		deferredCallTrace:  deferredCallTrace,
-		wasMaintenance:     wasMaintenanceBlock,
-		maintOldWitnesses:  maintOldWitnesses,
-		maintNewWitnesses:  maintNewWitnesses,
-		hasPendingPrev:     hasPendingPrev,
-		pendingPrev:        pendingPrevWitnesses,
-		pbftBlockEpoch:     pbftBlockEpoch,
-		pbftMaintEpoch:     pbftMaintEpoch,
+		plan:              plan,
+		block:             block,
+		blockData:         blockData,
+		captured:          captured,
+		layer:             hN,
+		dynProps:          bc.copyDynPropsForCommit(dynProps),
+		cycleRewards:      bc.cycleRewards.Snapshot(),
+		txInfos:           txInfos,
+		balanceTrace:      balanceTrace,
+		deferredHistory:   deferredHistory,
+		deferredCallTrace: deferredCallTrace,
+		wasMaintenance:    wasMaintenanceBlock,
+		maintOldWitnesses: maintOldWitnesses,
+		maintNewWitnesses: maintNewWitnesses,
+		hasPendingPrev:    hasPendingPrev,
+		pendingPrev:       pendingPrevWitnesses,
+		pbftBlockEpoch:    pbftBlockEpoch,
+		pbftMaintEpoch:    pbftMaintEpoch,
 		isForkSwitch:      plan.isForkSwitch,
 		suppressHooks:     bc.suppressReplayHooks,
 		telemetry:         stats,
@@ -333,11 +334,15 @@ func (bc *BlockChain) commitAsync(
 	plan.pipeline.SetWriter(&job.index)
 
 	// 5. Hand the fold + publish tail to the ordered commit scheduler. Record
-	//    pendingTxIndex, permUpdatedOwners, and KhaosDB window only after
-	//    CommitStateCapture and NewestInflight have succeeded so a foreground
-	//    commit error never leaks partial mutations into those caches.
+	//    unfrozenTxIndex / pendingTxIndex, permUpdatedOwners, and KhaosDB window
+	//    only after CommitStateCapture and NewestInflight have succeeded so a
+	//    foreground commit error never leaks partial mutations into those caches.
 	bc.recentTxBloom.AddBlock(block.Number(), block.Transactions())
-	bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.AddBlock(block.Number(), block.Transactions())
+	} else {
+		bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
+	}
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
 	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
 	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
@@ -613,7 +618,7 @@ func (bc *BlockChain) discardCommitJob(job *commitJob) {
 	defer bc.commitPending.done()
 	defer bc.releaseCommitSlot(job)
 	if job != nil && job.block != nil {
-		bc.pendingTxIndex.RemoveBlock(job.block.Number())
+		bc.removeTxIndexBlock(job.block.Number())
 	}
 	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
 		bc.khaosDB.SetCanonicalHead(cur)
@@ -637,7 +642,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	}
 	if errPtr := bc.commitErr.Load(); errPtr != nil {
 		if job != nil && job.block != nil {
-			bc.pendingTxIndex.RemoveBlock(job.block.Number())
+			bc.removeTxIndexBlock(job.block.Number())
 		}
 		bc.buffer.DiscardInflight(job.layer)
 		return
@@ -654,51 +659,79 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		bc.failCommit(job, fmt.Errorf("async commit finish state block %d: %w", job.block.Number(), err))
 		return
 	}
-	if h := job.deferredHistory; h != nil {
-		layerWriter := &asyncCommitHistoryLayerWriter{
-			LayerView: index,
-			buffer:    bc.buffer,
-			layer:     job.layer,
-		}
-		var stageWriter ethdb.KeyValueWriter = layerWriter
-		if h.stagingHasher != nil {
-			stageWriter = &historyStagingLayerWriter{
-				asyncCommitHistoryLayerWriter: layerWriter,
-				hasher:                        h.stagingHasher,
-			}
-		}
-		if h.hasChanges {
-			runner := state.NewStateDomainChangeRunner(stageWriter, h.cfg)
-			if err := runner.PublishStateDomainChangeBlock(h.changes); err != nil {
-				bc.failCommit(job, fmt.Errorf("async commit flush domain changes block %d: %w", job.block.Number(), err))
-				return
-			}
-		}
-		if h.stagingHasher != nil {
-			complete, err := h.stagingHasher.Finish(job.block.Hash(), h.stagingEpoch, h.beginTxNum, h.endTxNum)
-			if err != nil {
-				bc.failCommit(job, fmt.Errorf("async commit history staging finish block %d: %w", job.block.Number(), err))
-				return
-			}
-			if err := rawdb.WriteHistoryStagingBlockComplete(index, complete); err != nil {
-				bc.failCommit(job, fmt.Errorf("async commit history staging complete block %d: %w", job.block.Number(), err))
-				return
-			}
-		}
-	}
-	if job.deferredCallTrace != nil {
-		if bc.commitTailTestHook != nil {
+	if bc.archiveJournal != nil {
+		if job.deferredCallTrace != nil && bc.commitTailTestHook != nil {
 			if err := bc.commitTailTestHook("calltrace", job); err != nil {
 				bc.failCommit(job, err)
 				return
 			}
 		}
-		// Write CallTraces through the bare LayerView (never stageWriter) so
-		// CallTraces never enter the history-staging block hash and always
-		// route via DirectHistoryStore into history/ on flush.
-		if err := bc.stageCallTrace(index, job.deferredCallTrace, job.block.Hash()); err != nil {
-			bc.failCommit(job, fmt.Errorf("async commit calltrace block %d: %w", job.block.Number(), err))
-			return
+		var (
+			stateRange *rawdb.StateTxRange
+			changes    []*rawdb.StateDomainChange
+		)
+		if h := job.deferredHistory; h != nil {
+			stateRange = h.txRange
+			changes = h.changes
+		}
+		if stateRange != nil || job.deferredCallTrace != nil {
+			layerHist, err := buildLayerHistoryData(job.block, stateRange, changes, job.deferredCallTrace, bc.resolveCallTraceBeginTxNumForJournal)
+			if err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit archive journal encode block %d: %w", job.block.Number(), err))
+				return
+			}
+			if err := bc.buffer.SetInflightHistoryData(job.layer, layerHist); err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit attach layer history block %d: %w", job.block.Number(), err))
+				return
+			}
+		}
+	} else {
+		if h := job.deferredHistory; h != nil {
+			layerWriter := &asyncCommitHistoryLayerWriter{
+				LayerView: index,
+				buffer:    bc.buffer,
+				layer:     job.layer,
+			}
+			var stageWriter ethdb.KeyValueWriter = layerWriter
+			if h.stagingHasher != nil {
+				stageWriter = &historyStagingLayerWriter{
+					asyncCommitHistoryLayerWriter: layerWriter,
+					hasher:                        h.stagingHasher,
+				}
+			}
+			if h.hasChanges {
+				runner := state.NewStateDomainChangeRunner(stageWriter, h.cfg)
+				if err := runner.PublishStateDomainChangeBlock(h.changes); err != nil {
+					bc.failCommit(job, fmt.Errorf("async commit flush domain changes block %d: %w", job.block.Number(), err))
+					return
+				}
+			}
+			if h.stagingHasher != nil {
+				complete, err := h.stagingHasher.Finish(job.block.Hash(), h.stagingEpoch, h.beginTxNum, h.endTxNum)
+				if err != nil {
+					bc.failCommit(job, fmt.Errorf("async commit history staging finish block %d: %w", job.block.Number(), err))
+					return
+				}
+				if err := rawdb.WriteHistoryStagingBlockComplete(index, complete); err != nil {
+					bc.failCommit(job, fmt.Errorf("async commit history staging complete block %d: %w", job.block.Number(), err))
+					return
+				}
+			}
+		}
+		if job.deferredCallTrace != nil {
+			if bc.commitTailTestHook != nil {
+				if err := bc.commitTailTestHook("calltrace", job); err != nil {
+					bc.failCommit(job, err)
+					return
+				}
+			}
+			// Write CallTraces through the bare LayerView (never stageWriter) so
+			// CallTraces never enter the history-staging block hash and always
+			// route via DirectHistoryStore into history/ on flush.
+			if err := bc.stageCallTrace(index, job.deferredCallTrace, job.block.Hash()); err != nil {
+				bc.failCommit(job, fmt.Errorf("async commit calltrace block %d: %w", job.block.Number(), err))
+				return
+			}
 		}
 	}
 	job.deferredStateCommit += time.Since(phaseStarted)
@@ -721,7 +754,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		bc.failCommit(job, fmt.Errorf("async commit metadata block %d: %w", job.block.Number(), err))
 		return
 	}
-	if !job.plan.deferTransactionLookup {
+	if bc.loadUnfrozenTxIndex() == nil && !job.plan.deferTransactionLookup {
 		// Only prune all earlier pendingTxIndex heights when durable
 		// StageTxLookup is confirmed contiguous up through job.block.Number();
 		// during an async fork switch after deferred-TxLookup sync, removing
@@ -753,17 +786,19 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		bc.failCommit(job, fmt.Errorf("async commit stage finish block %d: %w", job.block.Number(), err))
 		return
 	}
-	if bc.commitTailTestHook != nil {
-		if err := bc.commitTailTestHook("lookup", job); err != nil {
-			bc.failCommit(job, err)
+	if bc.loadUnfrozenTxIndex() == nil {
+		if bc.commitTailTestHook != nil {
+			if err := bc.commitTailTestHook("lookup", job); err != nil {
+				bc.failCommit(job, err)
+				return
+			}
+		}
+		if err := job.plan.AdvanceTransactionLookupStage(bc.buffer, index, job.block); err != nil {
+			bc.failCommit(job, fmt.Errorf("async commit tx lookup stage block %d: %w", job.block.Number(), err))
 			return
 		}
 	}
-	if err := job.plan.AdvanceTransactionLookupStage(bc.buffer, index, job.block); err != nil {
-		bc.failCommit(job, fmt.Errorf("async commit tx lookup stage block %d: %w", job.block.Number(), err))
-		return
-	}
-	if bc.config != nil && bc.config.HistoryEnabled {
+	if bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil {
 		if bc.commitTailTestHook != nil {
 			if err := bc.commitTailTestHook("history", job); err != nil {
 				bc.failCommit(job, err)
@@ -831,7 +866,7 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 func (bc *BlockChain) failCommit(job *commitJob, err error) {
 	bc.commitErr.CompareAndSwap(nil, &err)
 	if job != nil && job.block != nil {
-		bc.pendingTxIndex.RemoveBlock(job.block.Number())
+		bc.removeTxIndexBlock(job.block.Number())
 	}
 	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
 		bc.khaosDB.SetCanonicalHead(cur)

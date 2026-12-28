@@ -603,6 +603,7 @@ func (b *TronBackend) openPinnedHeadSession(ctx context.Context) (*archiveStateS
 				kv:         snapshot,
 				txRangeKV:  snapshot,
 				chainView:  chainView,
+				hotHistory: snapshot.HotHistory(),
 				release:    func() { _ = snapshot.Close() },
 			}, nil
 		}
@@ -4732,12 +4733,41 @@ func (b *TronBackend) lookupPendingTransaction(txHash tcommon.Hash) (*types.Tran
 	if b.beforePendingTxLookupHook != nil {
 		b.beforePendingTxLookupHook()
 	}
+	head := b.chain.CurrentBlock()
+	if head == nil {
+		return nil, nil, 0, false, nil
+	}
+	if idx := b.chain.loadUnfrozenTxIndex(); idx != nil {
+		var stackBuf [4]UnfrozenTxLocation
+		cands := idx.LookupCandidates(txHash, 0, head.Number(), stackBuf[:0])
+		for _, loc := range cands {
+			if loc.BlockNum > head.Number() {
+				continue
+			}
+			block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, loc.BlockNum)
+			if err != nil {
+				return nil, nil, 0, false, err
+			}
+			if !hasBlock || block == nil {
+				continue
+			}
+			txs := block.Transactions()
+			if int(loc.TxIndex) < len(txs) {
+				if cand := txs[loc.TxIndex]; cand != nil && types.CanonicalJavaTransactionHash(cand) == txHash {
+					return types.NormalizeJavaTransaction(cand), block, int(loc.TxIndex), true, nil
+				}
+			}
+			if tx, txIndex, found := findTransactionInCanonicalBlock(block, txHash); found {
+				return tx, block, txIndex, true, nil
+			}
+		}
+		return nil, nil, 0, false, nil
+	}
 	blockNum, ok := b.chain.pendingTxIndex.Lookup(txHash)
 	if !ok {
 		return nil, nil, 0, false, nil
 	}
-	head := b.chain.CurrentBlock()
-	if head == nil || blockNum > head.Number() {
+	if blockNum > head.Number() {
 		return nil, nil, 0, false, nil
 	}
 	block, hasBlock, err := rawdb.ReadBlockStrict(b.chain.chaindb, blockNum)
@@ -5016,7 +5046,7 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 }
 
 func (b *TronBackend) lookupTransactionByHashStrict(txHash tcommon.Hash) (*corepb.Transaction, *types.Block, int, bool, error) {
-	gen := b.chain.pendingTxIndex.PruneGeneration()
+	gen := b.chain.txIndexGeneration()
 	tx, block, idx, ok, err := b.readDurableTransactionByHashStrict(txHash)
 	if err != nil || ok {
 		return tx, block, idx, ok, err
@@ -5028,14 +5058,14 @@ func (b *TronBackend) lookupTransactionByHashStrict(txHash tcommon.Hash) (*corep
 	if found {
 		return pendingTx.Proto(), pendingBlock, pendingIdx, true, nil
 	}
-	if b.chain.pendingTxIndex.PruneGeneration() != gen {
+	if b.chain.txIndexGeneration() != gen {
 		return b.readDurableTransactionByHashStrict(txHash)
 	}
 	return nil, nil, 0, false, nil
 }
 
 func (b *TronBackend) lookupTransactionInfoStrict(txHash tcommon.Hash) (*corepb.TransactionInfo, bool, error) {
-	gen := b.chain.pendingTxIndex.PruneGeneration()
+	gen := b.chain.txIndexGeneration()
 	info, ok, err := b.readDurableTransactionInfoStrict(txHash)
 	if err != nil || ok {
 		return info, ok, err
@@ -5047,7 +5077,7 @@ func (b *TronBackend) lookupTransactionInfoStrict(txHash tcommon.Hash) (*corepb.
 	if found {
 		return info, true, nil
 	}
-	if b.chain.pendingTxIndex.PruneGeneration() != gen {
+	if b.chain.txIndexGeneration() != gen {
 		return b.readDurableTransactionInfoStrict(txHash)
 	}
 	return nil, false, nil
@@ -5065,7 +5095,7 @@ func (b *TronBackend) GetTransactionByID(txHash tcommon.Hash) (*corepb.Transacti
 }
 
 func (b *TronBackend) GetTransactionBlockNumByID(txHash tcommon.Hash) (uint64, bool, error) {
-	gen := b.chain.pendingTxIndex.PruneGeneration()
+	gen := b.chain.txIndexGeneration()
 	blockNum, ok, err := rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
 	if err != nil || ok {
 		return blockNum, ok, err
@@ -5077,7 +5107,7 @@ func (b *TronBackend) GetTransactionBlockNumByID(txHash tcommon.Hash) (uint64, b
 	if found {
 		return block.Number(), true, nil
 	}
-	if b.chain.pendingTxIndex.PruneGeneration() != gen {
+	if b.chain.txIndexGeneration() != gen {
 		return rawdb.ReadTransactionIndexStrict(b.chain.chaindb, txHash[:])
 	}
 	return 0, false, nil
@@ -7457,9 +7487,15 @@ func (b *TronBackend) readDirectionalDelegationIndexAtSession(ctx context.Contex
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	hotCache, _ := b.archiveCaches()
-	historyDB2 := rawdb.WithStateHistoryQueryTailCacheWithHotCache(childCtx, baseHistoryDB, hotCache, session.solidified)
+	var historyDB2 rawdb.StateKVHistoryReader = baseHistoryDB
+	if session.hotHistory == nil {
+		hotCache, _ := b.archiveCaches()
+		historyDB2 = rawdb.WithStateHistoryQueryTailCacheWithHotCache(childCtx, baseHistoryDB, hotCache, session.solidified)
+	}
 	reader2 := state.NewPersistentHistoryReaderWithColdHistory(historyDB2, nil, session.headNum, session.coldHistory)
+	if session.hotHistory != nil {
+		reader2.SetHotHistoryReader(session.hotHistory)
+	}
 	reader2.SetContext(childCtx)
 	if err := reader2.SetHotHistoryBlockRange(blockNum, session.headNum); err != nil {
 		return nil, nil, err
@@ -11342,7 +11378,54 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 	var historyView *rawdb.HistoryStagingView
 	readerColdHistory := b.stateColdHistory
 	var releaseDirectCold func()
+	var hotHistory state.HotStateHistoryReader
+	var releaseHot func()
 	var snapshotErr error
+	pinNonMVCCArchiveViews := func(targetHead uint64) error {
+		var (
+			newHot     state.HotStateHistoryReader
+			newRelHot  func()
+			newCold    = b.stateColdHistory
+			newRelCold func()
+		)
+		if b.chain.ArchiveJournal() != nil && b.chain.buffer != nil {
+			// Pin ArchiveJournal + blockbuffer STRICTLY BEFORE pinning cold
+			// manifest so concurrent ManifestPublisher.Publish -> ReclaimStateUpTo
+			// can never open a visibility gap (#10 §2.2).
+			hh, rel := b.chain.buffer.NewHotHistoryView(targetHead)
+			if hh != nil {
+				newHot = hh
+				newRelHot = rel
+			}
+		}
+		if coldManager, ok := b.stateColdHistory.(*snapshots.Manager); ok && coldManager != nil {
+			pinned, release, err := coldManager.PinHistoryReadView()
+			if err != nil {
+				if newRelHot != nil {
+					newRelHot()
+				}
+				return err
+			}
+			if pinned != nil {
+				_, coldCache := b.archiveCaches()
+				pinned.SetColdRangeCache(coldCache)
+			}
+			newCold, newRelCold = pinned, release
+		}
+		oldRelHot := releaseHot
+		oldRelCold := releaseDirectCold
+		hotHistory = newHot
+		releaseHot = newRelHot
+		readerColdHistory = newCold
+		releaseDirectCold = newRelCold
+		if oldRelHot != nil {
+			oldRelHot()
+		}
+		if oldRelCold != nil {
+			oldRelCold()
+		}
+		return nil
+	}
 	if manager := b.chain.historyStaging.Load(); manager != nil {
 		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
 		if !ok || coldManager == nil {
@@ -11378,7 +11461,12 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		}
 	} else {
 		snapshot, snapshotErr = b.chain.buffer.NewReadSnapshotThrough(headNum)
-		if snapshotErr == nil || errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+		if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+			if err := pinNonMVCCArchiveViews(headNum); err != nil {
+				b.chain.chainmu.Unlock()
+				return nil, err
+			}
+		} else if snapshotErr == nil {
 			if coldManager, ok := b.stateColdHistory.(*snapshots.Manager); ok && coldManager != nil {
 				// Keep the fixed KV sequence before pinning the cold manifest.
 				// Ordinary publication is durable before history KV pruning.
@@ -11408,6 +11496,9 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		} else if snapshot != nil {
 			_ = snapshot.Close()
 		}
+		if releaseHot != nil {
+			releaseHot()
+		}
 		if releaseDirectCold != nil {
 			releaseDirectCold()
 		}
@@ -11422,8 +11513,19 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 			b.chain.chainmu.Unlock()
 			return nil, fmt.Errorf("settle archive state snapshot: %w", *errPtr)
 		}
-		head = b.chain.archiveReadableHead()
-		headNum = head.Number()
+		newHead := b.chain.archiveReadableHead()
+		if newHead != nil && newHead.Number() != headNum {
+			head = newHead
+			headNum = head.Number()
+			// Re-pin BOTH HotHistory AND ColdManifest in strict order
+			// (HotHistory first, ColdManifest second) so no concurrent cold
+			// publish + journal reclaim between the two pins can open a gap.
+			if err := pinNonMVCCArchiveViews(headNum); err != nil {
+				closeSnapshot()
+				b.chain.chainmu.Unlock()
+				return nil, err
+			}
+		}
 	}
 	var (
 		chainView *rawdb.ChainDB
@@ -11485,14 +11587,22 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		} else {
 			historyDB = snapshot
 		}
+		if hh := snapshot.HotHistory(); hh != nil {
+			hotHistory = hh
+		}
 		live.SetStateCodeReader(snapshot)
 		live.SetAccountKVIndexStore(snapshot)
 		b.chain.chainmu.Unlock()
 		release = closeSnapshot
 	}
-	hotCache, _ := b.archiveCaches()
-	historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, solidified)
+	if hotHistory == nil {
+		hotCache, _ := b.archiveCaches()
+		historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, solidified)
+	}
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
+	if hotHistory != nil {
+		reader.SetHotHistoryReader(hotHistory)
+	}
 	reader.SetContext(ctx)
 	return &archiveStateSession{
 		reader:      reader,
@@ -11508,6 +11618,7 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		txRangeKV:   txRangeKV,
 		chainView:   chainView,
 		coldHistory: readerColdHistory,
+		hotHistory:  hotHistory,
 		release:     release,
 	}, nil
 }
@@ -11598,9 +11709,20 @@ func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requi
 	solidified := b.fastSolidifiedBlockNum(headNum)
 	b.chain.archiveSnapshotMu.RUnlock()
 
-	hotCache, _ := b.archiveCaches()
-	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, solidified)
+	var (
+		hotHistory state.HotStateHistoryReader
+		historyDB  rawdb.StateKVHistoryReader = snapshot
+	)
+	if hh := snapshot.HotHistory(); hh != nil {
+		hotHistory = hh
+	} else {
+		hotCache, _ := b.archiveCaches()
+		historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, solidified)
+	}
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
+	if hotHistory != nil {
+		reader.SetHotHistoryReader(hotHistory)
+	}
 	reader.SetContext(ctx)
 	return &archiveStateSession{
 		reader:      reader,
@@ -11616,6 +11738,7 @@ func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requi
 		txRangeKV:   snapshot,
 		chainView:   chainView,
 		coldHistory: readerColdHistory,
+		hotHistory:  hotHistory,
 		release:     closeSnapshot,
 	}, true, nil
 }
@@ -11707,7 +11830,22 @@ type archiveStateSession struct {
 	txRangeKV   ethdb.KeyValueReader
 	chainView   *rawdb.ChainDB
 	coldHistory state.StateDomainChangeColdHistory
+	hotHistory  state.HotStateHistoryReader
 	release     func()
+}
+
+func attachSessionHotHistory(session *archiveStateSession) {
+	if session == nil || session.hotHistory != nil {
+		return
+	}
+	if snap, ok := session.kv.(*blockbuffer.ReadSnapshot); ok {
+		if hh := snap.HotHistory(); hh != nil {
+			session.hotHistory = hh
+			if session.reader != nil && session.reader.HotHistoryReader() == nil {
+				session.reader.SetHotHistoryReader(hh)
+			}
+		}
+	}
 }
 
 type emptyCodeSentinelHistoryDB struct {
@@ -11872,6 +12010,9 @@ func (b *TronBackend) readHistoricalAccountAt(session *archiveStateSession, addr
 	}
 	ephemeralDB := wrapEmptyCodeSentinelHistoryDB(historyDB)
 	ephemeral := state.NewPersistentHistoryReaderWithColdHistory(ephemeralDB, live, session.headNum, session.coldHistory)
+	if session.hotHistory != nil {
+		ephemeral.SetHotHistoryReader(session.hotHistory)
+	}
 	ephemeral.SetContext(ctx)
 	if rangeErr := ephemeral.SetHotHistoryBlockRange(blockNum, session.headNum); rangeErr != nil {
 		return nil, rangeErr
@@ -12066,8 +12207,36 @@ func (s *archiveStateSession) readColdTxRange(b *TronBackend, num uint64) (*rawd
 }
 
 func (s *archiveStateSession) txRangeForBlock(b *TronBackend, num uint64) (*rawdb.StateTxRange, bool, error) {
+	attachSessionHotHistory(s)
 	if s != nil && s.reader != nil {
 		return s.reader.StateTxRangeForBlock(num)
+	}
+	if s != nil && s.hotHistory != nil {
+		if row, ok, err := s.hotHistory.ReadStateTxRange(num); err != nil {
+			return nil, false, err
+		} else if ok {
+			return row, true, nil
+		}
+		return s.readColdTxRange(b, num)
+	}
+	if b != nil && b.chain != nil && b.chain.archiveJournal != nil {
+		if b.chain.buffer != nil {
+			if lh, ok := b.chain.buffer.LayerHistoryByBlock(num); ok && lh.HasState() {
+				if row, ok := lh.TxRange(); ok {
+					return row, true, nil
+				}
+			}
+		}
+		sv, release := b.chain.archiveJournal.PinStateView(num)
+		row, ok, err := sv.ReadStateTxRange(num)
+		release()
+		if err != nil {
+			return nil, false, err
+		}
+		if ok && row != nil {
+			return row, true, nil
+		}
+		return s.readColdTxRange(b, num)
 	}
 	if kv := s.txRangeReader(b); kv != nil {
 		if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(kv, num); err != nil {
@@ -12191,6 +12360,7 @@ func (b *TronBackend) archiveStateAt(blockNum uint64, contexts ...context.Contex
 		if session, handled, err := b.archiveStateFromBatch(ctx, batch, blockNum); err != nil {
 			return nil, err
 		} else if handled {
+			attachSessionHotHistory(session)
 			session.ctx = ctx
 			if expected == nil && !hasExp {
 				return session, nil
@@ -12236,6 +12406,7 @@ func (b *TronBackend) requireArchive(blockNum, headNum uint64) error {
 }
 
 func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveStateSession) error {
+	attachSessionHotHistory(session)
 	headNum := session.headNum
 	if blockNum > headNum {
 		return fmt.Errorf("block %d is beyond current head %d", blockNum, headNum)
@@ -12250,6 +12421,21 @@ func (b *TronBackend) requireArchiveInSession(blockNum uint64, session *archiveS
 
 	lowestHotBlock := func() uint64 {
 		if session.effectiveColdHistory(b) != nil {
+			return 0
+		}
+		if session.hotHistory != nil {
+			if from, _, ok := session.hotHistory.Bounds(); ok {
+				return from
+			}
+			return 0
+		}
+		if b != nil && b.chain != nil && b.chain.archiveJournal != nil && b.chain.buffer != nil {
+			hv, release := b.chain.buffer.NewHotHistoryView(headNum)
+			from, _, ok := hv.Bounds()
+			release()
+			if ok {
+				return from
+			}
 			return 0
 		}
 		iter, ok := session.txRangeReader(b).(ethdb.Iteratee)
@@ -12513,7 +12699,7 @@ func (b *TronBackend) GetTransactionInfo(hash tcommon.Hash) (*corepb.Transaction
 // block-local index, and per-block receipt slice in a single block +
 // TransactionRet read when canonical coverage is available.
 func (b *TronBackend) GetTransactionReceiptData(hash tcommon.Hash) (*corepb.TransactionInfo, *corepb.Transaction, *types.Block, int, []*corepb.TransactionInfo, error) {
-	gen := b.chain.pendingTxIndex.PruneGeneration()
+	gen := b.chain.txIndexGeneration()
 	info, tx, block, idx, blockInfos, ok, err := b.readDurableTransactionReceiptDataStrict(hash)
 	if err != nil {
 		return nil, nil, nil, 0, nil, err
@@ -12523,7 +12709,7 @@ func (b *TronBackend) GetTransactionReceiptData(hash tcommon.Hash) (*corepb.Tran
 		if err != nil {
 			return nil, nil, nil, 0, nil, err
 		}
-		if !ok && b.chain.pendingTxIndex.PruneGeneration() != gen {
+		if !ok && b.chain.txIndexGeneration() != gen {
 			info, tx, block, idx, blockInfos, ok, err = b.readDurableTransactionReceiptDataStrict(hash)
 			if err != nil {
 				return nil, nil, nil, 0, nil, err

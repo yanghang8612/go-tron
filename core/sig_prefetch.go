@@ -286,11 +286,34 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 	return startBlockSignaturePrewarmFull(blocks, engine, false, nil, chaindb, pendingIdx, closed)
 }
 
+type txDupGenReader interface {
+	txDupGeneration() uint64
+}
+
+func (idx *pendingTxIndex) txDupGeneration() uint64  { return idx.PruneGeneration() }
+func (idx *UnfrozenTxIndex) txDupGeneration() uint64 { return idx.Generation() }
+
+type chainTxDupGenReader struct {
+	bc *BlockChain
+}
+
+func (r chainTxDupGenReader) txDupGeneration() uint64 {
+	return r.bc.txIndexGeneration()
+}
+
 func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, closed *atomic.Bool) *SignaturePrewarmRun {
 	return startBlockSignaturePrewarmWithBloom(blocks, engine, strictEcdsa, signerSrc, chaindb, pendingIdx, nil, closed)
 }
 
 func startBlockSignaturePrewarmWithBloom(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, txBloom *recentTxBloom, closed *atomic.Bool) *SignaturePrewarmRun {
+	var genSrc txDupGenReader
+	if pendingIdx != nil {
+		genSrc = pendingIdx
+	}
+	return startBlockSignaturePrewarmWithGenSource(blocks, engine, strictEcdsa, signerSrc, chaindb, genSrc, txBloom, closed)
+}
+
+func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, genSrc txDupGenReader, txBloom *recentTxBloom, closed *atomic.Bool) *SignaturePrewarmRun {
 	if ParallelSigVerifyMinTxs <= 0 || len(blocks) == 0 {
 		return nil
 	}
@@ -328,9 +351,9 @@ func startBlockSignaturePrewarmWithBloom(blocks []*types.Block, engine headerSig
 		txDupBlocks []blockTxDupPrecheck
 		dupOffset   int
 	)
-	enableDupPrecheck := chaindb != nil && pendingIdx != nil && (closed == nil || !closed.Load())
+	enableDupPrecheck := chaindb != nil && genSrc != nil && (closed == nil || !closed.Load())
 	if enableDupPrecheck {
-		txDupGen = pendingIdx.PruneGeneration()
+		txDupGen = genSrc.txDupGeneration()
 		allDupSlots = make([]txDupPrecheckSlot, totalTx)
 		txDupBlocks = make([]blockTxDupPrecheck, 0, len(blocks))
 	}
@@ -506,6 +529,9 @@ func (bc *BlockChain) startSignaturePrewarmWithModeAndDupPrecheck(blocks []*type
 		return nil
 	}
 	signerSrc := bc.signerCacheSource()
+	if enableDupPrecheck && bc.loadUnfrozenTxIndex() != nil {
+		return startBlockSignaturePrewarmWithGenSource(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, bc.chaindb, chainTxDupGenReader{bc: bc}, &bc.recentTxBloom, &bc.closed)
+	}
 	if enableDupPrecheck && bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
 		return startBlockSignaturePrewarmWithBloom(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, bc.chaindb, &bc.pendingTxIndex, &bc.recentTxBloom, &bc.closed)
 	}

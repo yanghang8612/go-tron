@@ -24,6 +24,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -197,6 +198,30 @@ func traceBlockApplied(block *types.Block, stats *applyStats, total time.Duratio
 	)
 }
 
+// Compile-time guarantee that blockbuffer.HotHistoryView implements
+// state.HotStateHistoryReader for zero-gap [blockbuffer -> ArchiveJournal] reads.
+var _ state.HotStateHistoryReader = (*blockbuffer.HotHistoryView)(nil)
+
+// BlockChainConfig configures optional Phase 2 direct-to-cold storage and
+// maintenance hooks attached to BlockChain at construction time.
+type BlockChainConfig struct {
+	Ancient              rawdb.AncientReader
+	ArchiveJournal       *archivejournal.Journal
+	ColdStateCovered     uint64
+	ColdCallTraceCovered uint64
+	OnSolidifiedFlushed  func(flushedUpTo uint64)
+}
+
+func hasAttachedAncient(ancient rawdb.AncientReader) bool {
+	if ancient == nil {
+		return false
+	}
+	if _, isNoop := ancient.(rawdb.NoopAncient); isNoop {
+		return false
+	}
+	return true
+}
+
 // BlockChain manages the canonical chain and provides block insertion.
 //
 // db vs chaindb split (freezer slice-2): every WRITE goes through bc.db
@@ -295,6 +320,12 @@ type BlockChain struct {
 	// paths are never recycled because their ownership may remain external.
 	dynPropsCacheMu             sync.RWMutex
 	pendingTxIndex              pendingTxIndex
+	unfrozenTxIndex             atomic.Pointer[UnfrozenTxIndex]
+	unfrozenTxIndexEpoch        atomic.Uint64
+	unfrozenChainBytes          atomic.Uint64
+	archiveJournal              *archivejournal.Journal
+	onSolidifiedFlushedMu       sync.RWMutex
+	onSolidifiedFlushedHooks    []func(uint64)
 	recentTxBloom               recentTxBloom
 	nonDeferredTxLookupMaxBlock atomic.Uint64
 	permUpdatedOwners           permUpdatedOwnerSet
@@ -641,6 +672,13 @@ func NewBlockChain(db ethdb.KeyValueStore, stateDB *state.Database, config *para
 // reader. Production startup passes the freezer reader here so block and
 // transaction-info accessors can transparently fall through to frozen data.
 func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, config *params.ChainConfig, ancient rawdb.AncientReader) (*BlockChain, error) {
+	return NewBlockChainWithConfig(db, stateDB, config, BlockChainConfig{Ancient: ancient})
+}
+
+// NewBlockChainWithConfig creates a BlockChain with optional direct-to-cold
+// ArchiveJournal, ancient freezer reader, and solidified-flush callbacks.
+func NewBlockChainWithConfig(db ethdb.KeyValueStore, stateDB *state.Database, config *params.ChainConfig, cfg BlockChainConfig) (*BlockChain, error) {
+	ancient := cfg.Ancient
 	if ancient == nil {
 		ancient = rawdb.NoopAncient{}
 	}
@@ -648,6 +686,9 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	chaindb := rawdb.NewChainDB(db, ancient)
 	buffer := blockbuffer.New(db)
 	buffer.SetBlockHashReader(chainDBBlockHashReader{db: chaindb})
+	if cfg.ArchiveJournal != nil {
+		buffer.SetArchiveJournal(cfg.ArchiveJournal)
+	}
 	// Resolve the async-commit pipeline depth ONCE here. The handoff remains
 	// unbuffered because the ordered scheduler owns the D-1 pending slots itself;
 	// a second buffered queue would exceed the blockbuffer's D in-flight bound.
@@ -659,6 +700,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		config:            config,
 		buffer:            buffer,
 		sidecars:          sidecars,
+		archiveJournal:    cfg.ArchiveJournal,
 		flushQueue:        make(chan uint64, flushQueueCap),
 		flushExpedite:     make(chan struct{}, 1),
 		flushPending:      newFlushBarrier(),
@@ -676,6 +718,13 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 		versionPassCache:  forks.NewVersionPassCache(),
 		oldRewardVICache:  state.NewOldRewardVICache(),
 		readAheadCaches:   state.NewReadAheadSharedCaches(),
+	}
+	if cfg.OnSolidifiedFlushed != nil {
+		bc.onSolidifiedFlushedHooks = append(bc.onSolidifiedFlushedHooks, cfg.OnSolidifiedFlushed)
+	}
+	buffer.SetOnSolidifiedFlushed(bc.handleSolidifiedFlushed)
+	if hasAttachedAncient(ancient) {
+		bc.unfrozenTxIndex.Store(NewUnfrozenTxIndex(bc.ancientTxIndexCoverage()))
 	}
 	bc.stateForkStatsStore.cache = bc.forkStatsCache
 	var err error
@@ -721,7 +770,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	// flush to head) or crashed (last async flush to a solidified block).
 	// Block bodies written ahead of the flushed head are harmless orphans that
 	// re-sync re-applies. No startup state rebuild is required.
-	head, err := loadStoredHeadBlock(chaindb, bc.genesisBlock)
+	head, err := loadStoredHeadBlockWithJournal(chaindb, bc.genesisBlock, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -733,18 +782,31 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	if err := bc.ensureCanonicalStageHead(head); err != nil {
 		return nil, err
 	}
-	if err := bc.ensureTransactionLookupStageLocked(); err != nil {
-		return nil, err
-	}
-	if err := bc.hydratePendingTxIndexLocked(); err != nil {
-		return nil, err
+	// Seed the dynprops cache before hydrating UnfrozenTxIndex so hydration can
+	// incrementally seal pointer-free 4,096-block slabs up to solidified without
+	// accumulating millions of pointer map entries on startup heap.
+	bc.storeDynPropsCache(state.LoadDynamicProperties(buffer, bc.sysKVAt(bc.HeadStateRoot())))
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		var solid uint64
+		if dp := bc.cachedDynProps(); dp != nil && dp.LatestSolidifiedBlockNum() > 0 {
+			solid = uint64(dp.LatestSolidifiedBlockNum())
+			if solid > head.Number() {
+				solid = head.Number()
+			}
+		}
+		if err := bc.hydrateUnfrozenTxIndexIntoLocked(idx, solid); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := bc.ensureTransactionLookupStageLocked(); err != nil {
+			return nil, err
+		}
+		if err := bc.hydratePendingTxIndexLocked(); err != nil {
+			return nil, err
+		}
 	}
 	bc.recentTxBloom.ResetAfter(head.Number())
-
-	// Seed the dynprops cache now that the head is known: rooted keys load from
-	// the system-KV at the head root, derived keys from the buffer.
-	bc.storeDynPropsCache(state.LoadDynamicProperties(buffer, bc.sysKVAt(bc.HeadStateRoot())))
-	if bc.config != nil && bc.config.HistoryEnabled {
+	if bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil {
 		if err := bc.ensureStateHistoryIndexStageLocked(); err != nil {
 			return nil, err
 		}
@@ -821,6 +883,10 @@ func (bc *BlockChain) ensureCanonicalStageHead(head *types.Block) error {
 }
 
 func loadStoredHeadBlock(chaindb *rawdb.ChainDB, genesis *types.Block) (*types.Block, error) {
+	return loadStoredHeadBlockWithJournal(chaindb, genesis, BlockChainConfig{})
+}
+
+func loadStoredHeadBlockWithJournal(chaindb *rawdb.ChainDB, genesis *types.Block, cfg BlockChainConfig) (*types.Block, error) {
 	if pending, err := rawdb.StateCommitmentUnwindCleanupPending(chaindb); err != nil {
 		return nil, err
 	} else if pending {
@@ -876,6 +942,37 @@ func loadStoredHeadBlock(chaindb *rawdb.ChainDB, genesis *types.Block) (*types.B
 	if block.ParentHash() != head.ParentHash {
 		return nil, fmt.Errorf("durable commitment HEAD parent mismatch")
 	}
+	if block.Hash() != headHash {
+		return nil, fmt.Errorf("stored head block %d hash mismatch: have %x want %x", num, block.Hash(), headHash)
+	}
+	if cfg.ArchiveJournal != nil {
+		if err := cfg.ArchiveJournal.Recover(num, cfg.ColdStateCovered, cfg.ColdCallTraceCovered); err != nil {
+			return nil, fmt.Errorf("recover archive journal at head %d: %w", num, err)
+		}
+		var (
+			tr       *rawdb.StateTxRange
+			hasRange bool
+		)
+		sv, release := cfg.ArchiveJournal.PinStateView(num)
+		tr, hasRange, err = sv.ReadStateTxRange(num)
+		release()
+		if err != nil {
+			return nil, err
+		}
+		if !hasRange {
+			tr, hasRange, err = rawdb.ReadStateTxRange(chaindb, num)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if hasRange && (tr.BlockHash != head.BlockHash || tr.EndTxNum != head.TxNum) {
+			return nil, fmt.Errorf("durable commitment HEAD transaction cut mismatch")
+		}
+		if !hasRange && head.TxNum != 0 && num > cfg.ColdStateCovered {
+			return nil, fmt.Errorf("durable commitment HEAD transaction cut missing")
+		}
+		return block, nil
+	}
 	tr, hasRange, err := rawdb.ReadStateTxRange(chaindb, num)
 	if err != nil {
 		return nil, err
@@ -885,9 +982,6 @@ func loadStoredHeadBlock(chaindb *rawdb.ChainDB, genesis *types.Block) (*types.B
 	}
 	if !hasRange && head.TxNum != 0 {
 		return nil, fmt.Errorf("durable commitment HEAD transaction cut missing")
-	}
-	if block.Hash() != headHash {
-		return nil, fmt.Errorf("stored head block %d hash mismatch: have %x want %x", num, block.Hash(), headHash)
 	}
 	return block, nil
 }
@@ -1256,7 +1350,7 @@ func (bc *BlockChain) insertBlocksLockedWithOptionsPrewarmed(blocks []*types.Blo
 }
 
 func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun, forceSync bool) (err error) {
-	if deferTransactionLookup && bc.config != nil && bc.config.HistoryEnabled {
+	if deferTransactionLookup && bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil {
 		if err := bc.ensureStateHistoryIndexStageLocked(); err != nil {
 			return err
 		}
@@ -1301,7 +1395,7 @@ func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, hook Sta
 			bc.WaitForCommitSettled()
 			if errPtr := bc.commitErr.Load(); errPtr != nil {
 				if cur := bc.CurrentBlock(); cur != nil {
-					bc.pendingTxIndex.RewindAfter(cur.Number())
+					bc.rewindTxIndexAfter(cur.Number())
 					bc.recentTxBloom.RewindAfter(cur.Number())
 					bc.khaosDB.SetCanonicalHead(cur)
 				}
@@ -1776,7 +1870,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 					return
 				}
 				if cur := bc.CurrentBlock(); cur != nil {
-					bc.pendingTxIndex.RewindAfter(cur.Number())
+					bc.rewindTxIndexAfter(cur.Number())
 					bc.recentTxBloom.RewindAfter(cur.Number())
 					bc.khaosDB.SetCanonicalHead(cur)
 				}
@@ -1901,8 +1995,10 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	var domainChangeStage *state.DomainChangeStage
 	var historyStagingHasher *rawdb.HistoryStagingBlockHasher
 	if historyEnabled {
-		stageWriter := ethdb.KeyValueWriter(bc.buffer)
-		if bc.historyStaging.Load() != nil {
+		var stageWriter ethdb.KeyValueWriter = bc.buffer
+		if bc.archiveJournal != nil {
+			stageWriter = state.NewArchiveJournalCaptureWriter(block.Number())
+		} else if bc.historyStaging.Load() != nil {
 			historyStagingHasher = rawdb.NewHistoryStagingBlockHasher(block.Number())
 			stageWriter = &historyStagingRecordingWriter{Buffer: bc.buffer, hasher: historyStagingHasher}
 		}
@@ -2254,12 +2350,27 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	// and publish previousActiveWitnesses atomically with head promotion.
 	asyncCommitPath := bc.asyncCommit && plan.commit != nil && !plan.forceSync && !hasPendingActive
 	var deferredCallTrace *rawdb.CallTraceBlockRecord
+	var syncCallTrace *rawdb.CallTraceBlockRecord
 	if callTraceBlockCollector != nil {
 		rawCallTrace := callTraceBlockCollector.TakeRawRecord()
 		// Keep fork-switch CallTraces synchronous so any staging error aborts
 		// cleanly before commitAsync and triggers restoreOldBranch.
 		if asyncCommitPath && !plan.isForkSwitch {
 			deferredCallTrace = rawCallTrace
+		} else if bc.archiveJournal != nil {
+			if asyncCommitPath {
+				// Fork-switch on async commit: pre-validate CallTrace beginTxNum
+				// synchronously so any error aborts before commitAsync, then hand
+				// off to the async commit worker to attach alongside StateFrame.
+				if plan.txRange == nil {
+					if _, err := bc.resolveCallTraceBeginTxNumForJournal(rawCallTrace.BlockNum); err != nil {
+						return fmt.Errorf("resolve calltrace begin txNum block %d: %w", rawCallTrace.BlockNum, err)
+					}
+				}
+				deferredCallTrace = rawCallTrace
+			} else {
+				syncCallTrace = rawCallTrace
+			}
 		} else {
 			if err := bc.stageCallTrace(bc.buffer, rawCallTrace, block.Hash()); err != nil {
 				return err
@@ -2279,7 +2390,55 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			deferredHist.release()
 		}
 	}()
-	if domainChangeStage != nil {
+	if bc.archiveJournal != nil {
+		if asyncCommitPath {
+			if domainChangeStage != nil {
+				changes, pubCfg, releaseArena, ok, collectErr := domainChangeStage.CollectFinal()
+				if collectErr != nil {
+					return fmt.Errorf("collect block-final domain changes: %w", collectErr)
+				}
+				if !ok {
+					return fmt.Errorf("collect block-final domain changes: archive journal stage cannot use custom publisher")
+				}
+				deferredHist = &deferredHistoryFlush{
+					txRange:    plan.txRange,
+					changes:    changes,
+					cfg:        pubCfg,
+					release:    releaseArena,
+					hasChanges: len(changes) > 0,
+				}
+			}
+		} else {
+			var (
+				changes      []*rawdb.StateDomainChange
+				releaseArena func()
+				stateRange   *rawdb.StateTxRange
+			)
+			if domainChangeStage != nil {
+				var ok bool
+				changes, _, releaseArena, ok, err = domainChangeStage.CollectFinal()
+				if err != nil {
+					return fmt.Errorf("collect block-final domain changes: %w", err)
+				}
+				if !ok {
+					return fmt.Errorf("collect block-final domain changes: archive journal stage cannot use custom publisher")
+				}
+				if releaseArena != nil {
+					defer releaseArena()
+				}
+				stateRange = plan.txRange
+			}
+			if stateRange != nil || syncCallTrace != nil {
+				layerHist, err := buildLayerHistoryData(block, stateRange, changes, syncCallTrace, bc.resolveCallTraceBeginTxNumForJournal)
+				if err != nil {
+					return fmt.Errorf("encode archive journal block %d: %w", block.Number(), err)
+				}
+				if err := bc.buffer.SetActiveHistoryData(layerHist); err != nil {
+					return fmt.Errorf("attach layer history block %d: %w", block.Number(), err)
+				}
+			}
+		}
+	} else if domainChangeStage != nil {
 		deferrable := false
 		if asyncCommitPath {
 			changes, pubCfg, releaseArena, ok, collectErr := domainChangeStage.CollectFinal()
@@ -2289,6 +2448,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 			if ok {
 				deferrable = true
 				deferredHist = &deferredHistoryFlush{
+					txRange:    plan.txRange,
 					changes:    changes,
 					cfg:        pubCfg,
 					release:    releaseArena,
@@ -2434,10 +2594,12 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if err := stagePipeline.Advance(rawdb.StageFinish); err != nil {
 		return err
 	}
-	if err := plan.AdvanceTransactionLookupStage(bc.buffer, bc.buffer, block); err != nil {
-		return err
+	if bc.loadUnfrozenTxIndex() == nil {
+		if err := plan.AdvanceTransactionLookupStage(bc.buffer, bc.buffer, block); err != nil {
+			return err
+		}
 	}
-	if historyEnabled {
+	if historyEnabled && bc.archiveJournal == nil {
 		if err := plan.AdvanceStateHistoryIndexStage(bc.buffer, bc.buffer, block); err != nil {
 			return err
 		}
@@ -2474,7 +2636,9 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	bc.buffer.CommitBlock()
 	published = true
 	bc.recentTxBloom.AddBlock(block.Number(), block.Transactions())
-	if plan.deferTransactionLookup {
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.AddBlock(block.Number(), block.Transactions())
+	} else if plan.deferTransactionLookup {
 		bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
 	} else {
 		bc.noteNonDeferredTxLookupBlock(block.Number())
@@ -2556,6 +2720,16 @@ func (bc *BlockChain) newStateTxRangeAllocator(parentBlockNum uint64) (*stateTxR
 	if bc.stateTxRangeSeedHook != nil {
 		bc.stateTxRangeSeedHook(parentBlockNum)
 	}
+	if bc.archiveJournal != nil {
+		parentEndTxNum, err := bc.resolveParentEndTxNumForJournal(parentBlockNum)
+		if err != nil {
+			return nil, fmt.Errorf("read state tx range seed at block %d: %w", parentBlockNum, err)
+		}
+		return &stateTxRangeAllocator{
+			enabled:        true,
+			parentEndTxNum: parentEndTxNum,
+		}, nil
+	}
 	parentEndTxNum, err := snapshots.StateDomainHistoryTxNumAtBlockEnd(bc.buffer, parentBlockNum)
 	if err != nil {
 		return nil, fmt.Errorf("read state tx range seed at block %d: %w", parentBlockNum, err)
@@ -2564,6 +2738,51 @@ func (bc *BlockChain) newStateTxRangeAllocator(parentBlockNum uint64) (*stateTxR
 		enabled:        true,
 		parentEndTxNum: parentEndTxNum,
 	}, nil
+}
+
+func (bc *BlockChain) resolveParentEndTxNumForJournal(parentBlockNum uint64) (uint64, error) {
+	if parentBlockNum == 0 {
+		if h, ok := bc.buffer.LayerHistoryByBlock(0); ok && h.HasState() {
+			return h.EndTxNum, nil
+		}
+		if bc.archiveJournal != nil {
+			sv, release := bc.archiveJournal.PinStateView(0)
+			row, ok, err := sv.ReadStateTxRange(0)
+			release()
+			if err != nil {
+				return 0, err
+			}
+			if ok && row != nil {
+				return row.EndTxNum, nil
+			}
+		}
+		return 0, nil
+	}
+	if h, ok := bc.buffer.LayerHistoryByBlock(parentBlockNum); ok && h.HasState() {
+		return h.EndTxNum, nil
+	}
+	if bc.archiveJournal != nil {
+		sv, release := bc.archiveJournal.PinStateView(parentBlockNum)
+		row, ok, err := sv.ReadStateTxRange(parentBlockNum)
+		release()
+		if err != nil {
+			return 0, err
+		}
+		if ok && row != nil {
+			return row.EndTxNum, nil
+		}
+	}
+	if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+		if coldRow, ok, err := snapMgr.StateTxRangeForBlock(parentBlockNum); err != nil {
+			return 0, err
+		} else if ok && coldRow != nil {
+			return coldRow.EndTxNum, nil
+		}
+	}
+	if head, hasHead, headErr := rawdb.ReadStateCommitmentHead(bc.buffer); headErr == nil && hasHead && head.BlockNum == parentBlockNum {
+		return head.TxNum, nil
+	}
+	return snapshots.StateDomainHistoryTxNumAtBlockEnd(bc.buffer, parentBlockNum)
 }
 
 func (a *stateTxRangeAllocator) next(block *types.Block) (*rawdb.StateTxRange, error) {
@@ -2638,7 +2857,8 @@ func blockMetadataBatchSizeHint(block *types.Block, blockData []byte, txInfos []
 }
 
 func (bc *BlockChain) writeBlockMetadataBatch(block *types.Block, blockData []byte, stateRoot tcommon.Hash, txInfos []*corepb.TransactionInfo, balanceTrace *blockBalanceTraceData, writeTransactionLookup bool) (PersistStats, error) {
-	batch := bc.db.NewBatchWithSize(blockMetadataBatchSizeHint(block, blockData, txInfos, balanceTrace, writeTransactionLookup))
+	writeHotTxLookup := writeTransactionLookup && bc.loadUnfrozenTxIndex() == nil && !rawdb.HasAncientTransactionIndex(bc.chaindb, block.Number())
+	batch := bc.db.NewBatchWithSize(blockMetadataBatchSizeHint(block, blockData, txInfos, balanceTrace, writeHotTxLookup))
 	defer batch.Close()
 	// The always-present batch shape is one state-root row, three block rows
 	// (body plus two indexes), and one per-block receipt row.
@@ -2659,7 +2879,7 @@ func (bc *BlockChain) writeBlockMetadataBatch(block *types.Block, blockData []by
 	if err := rawdb.WriteCompactTransactionInfosByBlock(batch, block.Number(), txInfos); err != nil {
 		return PersistStats{}, fmt.Errorf("write block tx infos: %w", err)
 	}
-	if writeTransactionLookup && !rawdb.HasAncientTransactionIndex(bc.chaindb, block.Number()) {
+	if writeHotTxLookup {
 		txs := block.Transactions()
 		if len(txs) > 0 {
 			if err := rawdb.WriteTransactionIndices(batch, txs, block.Number()); err != nil {
@@ -2693,6 +2913,7 @@ func (bc *BlockChain) writeBlockMetadataBatch(block *types.Block, blockData []by
 	if err := batch.Write(); err != nil {
 		return PersistStats{}, fmt.Errorf("write block metadata batch: %w", err)
 	}
+	bc.unfrozenChainBytes.Add(stats.MetadataBytes)
 	return stats, nil
 }
 
@@ -3737,7 +3958,7 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	bc.clearRewardAccountCache()
 	bc.clearWitnessBlockCache()
 	bc.clearForkStatsCache()
-	bc.pendingTxIndex.RewindAfter(lcaBlock.Number())
+	bc.rewindTxIndexAfter(lcaBlock.Number())
 	bc.recentTxBloom.RewindAfter(lcaBlock.Number())
 	bc.permUpdatedOwners.RecordDroppedBlocks(lcaBlock.Number(), dropBlocks)
 	bc.proposalCache.reset()
@@ -3756,7 +3977,9 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	}
 	// Invalidate any signature-lookahead prefetch that captured pruneGen after
 	// RewindAfter(lca) while orphaned tx-* rows were still readable on disk.
-	bc.pendingTxIndex.BumpPruneGeneration()
+	if bc.loadUnfrozenTxIndex() == nil {
+		bc.pendingTxIndex.BumpPruneGeneration()
+	}
 	if dp := bc.cachedDynProps(); dp != nil && dp.NextMaintenanceTime() > 0 {
 		if _, err := rawdb.DeleteSrSignDataAbove(bc.db, bc.db, dp.NextMaintenanceTime()); err != nil {
 			return nil, fmt.Errorf("delete orphaned PBFT SRL sign data above %d: %w", dp.NextMaintenanceTime(), err)
@@ -3772,11 +3995,15 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	if err := rawdb.ClampLatestPbftBlockNum(bc.db, bc.db, int64(lcaBlock.Number())); err != nil {
 		return nil, fmt.Errorf("clamp PBFT block num to LCA %d: %w", lcaBlock.Number(), err)
 	}
-	if err := bc.rewindTransactionLookupStageLocked(lcaBlock.Number(), lcaBlock.Hash()); err != nil {
-		return nil, fmt.Errorf("rewind tx lookup stage progress to LCA %d: %w", lcaBlock.Number(), err)
+	if bc.loadUnfrozenTxIndex() == nil {
+		if err := bc.rewindTransactionLookupStageLocked(lcaBlock.Number(), lcaBlock.Hash()); err != nil {
+			return nil, fmt.Errorf("rewind tx lookup stage progress to LCA %d: %w", lcaBlock.Number(), err)
+		}
 	}
-	if err := bc.rewindStateHistoryIndexStageLocked(lcaBlock.Number(), lcaBlock.Hash()); err != nil {
-		return nil, fmt.Errorf("rewind state history index stage progress to LCA %d: %w", lcaBlock.Number(), err)
+	if bc.archiveJournal == nil {
+		if err := bc.rewindStateHistoryIndexStageLocked(lcaBlock.Number(), lcaBlock.Hash()); err != nil {
+			return nil, fmt.Errorf("rewind state history index stage progress to LCA %d: %w", lcaBlock.Number(), err)
+		}
 	}
 	return lcaBlock, nil
 }
@@ -3842,6 +4069,49 @@ func (bc *BlockChain) accountTraceOwnersAtBlock(block *types.Block) (map[tcommon
 	}
 	blockNum := block.Number()
 	blockHash := block.Hash()
+	if bc.archiveJournal != nil {
+		if h, ok := bc.buffer.LayerHistoryByBlock(blockNum); ok && h.HasState() {
+			if h.BlockNum != blockNum || h.BlockHash != blockHash {
+				return nil, fmt.Errorf("layer history belongs to block %d (%x), want %d (%x)", h.BlockNum, h.BlockHash, blockNum, blockHash)
+			}
+			if err := h.IterateStateChanges(func(change *rawdb.StateDomainChange) (bool, error) {
+				if change.BlockNum != blockNum {
+					return false, fmt.Errorf("state change belongs to block %d, want %d", change.BlockNum, blockNum)
+				}
+				if change.FlatDomain == rawdb.StateFlatDomainAccountLatest {
+					owners[change.Owner] = struct{}{}
+				}
+				return true, nil
+			}); err != nil {
+				return nil, fmt.Errorf("read layer state changes for block %d: %w", blockNum, err)
+			}
+			return owners, nil
+		}
+		sv, release := bc.archiveJournal.PinStateView(blockNum)
+		defer release()
+		txRange, ok, err := sv.ReadStateTxRange(blockNum)
+		if err != nil {
+			return nil, fmt.Errorf("read journal state tx range for block %d: %w", blockNum, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("missing journal state tx range for block %d", blockNum)
+		}
+		if txRange.BlockNum != blockNum || txRange.BlockHash != blockHash {
+			return nil, fmt.Errorf("journal state tx range belongs to block %d (%x), want %d (%x)", txRange.BlockNum, txRange.BlockHash, blockNum, blockHash)
+		}
+		if err := sv.IterateBlockChanges(blockNum, func(change *rawdb.StateDomainChange) (bool, error) {
+			if change.BlockNum != blockNum {
+				return false, fmt.Errorf("state change belongs to block %d, want %d", change.BlockNum, blockNum)
+			}
+			if change.FlatDomain == rawdb.StateFlatDomainAccountLatest {
+				owners[change.Owner] = struct{}{}
+			}
+			return true, nil
+		}); err != nil {
+			return nil, fmt.Errorf("read journal state changes for block %d: %w", blockNum, err)
+		}
+		return owners, nil
+	}
 	txRange, ok, err := rawdb.ReadStateTxRange(bc.buffer, blockNum)
 	if err != nil {
 		return nil, fmt.Errorf("read state tx range for block %d: %w", blockNum, err)
@@ -4507,35 +4777,42 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 			deletedPbftBlockSigns++
 		}
 	}
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.RewindAfter(headNum)
+	}
 	deletedOrphanedHistory := 0
-	if n, err := rawdb.CleanupOrphanedStateHistoryAbove(bc.db, headNum); err != nil {
-		return fmt.Errorf("cleanup orphaned state history above %d: %w", headNum, err)
-	} else {
-		deletedOrphanedHistory = n
-	}
-	cleanedOrphanedCallTraces, err := rawdb.CleanupOrphanedCallTracesAbove(bc.db, headNum)
-	if err != nil {
-		return fmt.Errorf("cleanup orphaned call traces above %d: %w", headNum, err)
-	}
+	var cleanedOrphanedCallTraces bool
 	clampedDerivedStages := 0
-	for _, stage := range []rawdb.StageID{rawdb.StageStateHistoryIndex, rawdb.StageCallTraceIndex} {
-		row, present, sErr := rawdb.ReadStageProgressRow(bc.db, stage)
-		if sErr != nil {
-			return fmt.Errorf("read %s stage progress during post-head cleanup: %w", stage, sErr)
+	if bc.archiveJournal == nil {
+		if n, err := rawdb.CleanupOrphanedStateHistoryAbove(bc.db, headNum); err != nil {
+			return fmt.Errorf("cleanup orphaned state history above %d: %w", headNum, err)
+		} else {
+			deletedOrphanedHistory = n
 		}
-		if present && row.BlockNum > headNum {
-			headHash, hasHeadHash, hErr := rawdb.ReadBlockHashByNumberStrict(bc.chaindb, headNum)
-			if hErr != nil {
-				return fmt.Errorf("read head hash %d for %s clamp: %w", headNum, stage, hErr)
+		var err error
+		cleanedOrphanedCallTraces, err = rawdb.CleanupOrphanedCallTracesAbove(bc.db, headNum)
+		if err != nil {
+			return fmt.Errorf("cleanup orphaned call traces above %d: %w", headNum, err)
+		}
+		for _, stage := range []rawdb.StageID{rawdb.StageStateHistoryIndex, rawdb.StageCallTraceIndex} {
+			row, present, sErr := rawdb.ReadStageProgressRow(bc.db, stage)
+			if sErr != nil {
+				return fmt.Errorf("read %s stage progress during post-head cleanup: %w", stage, sErr)
 			}
-			if hasHeadHash && headHash != (tcommon.Hash{}) {
-				if err := rawdb.WriteStageProgressWithHash(batch, stage, headNum, headHash); err != nil {
+			if present && row.BlockNum > headNum {
+				headHash, hasHeadHash, hErr := rawdb.ReadBlockHashByNumberStrict(bc.chaindb, headNum)
+				if hErr != nil {
+					return fmt.Errorf("read head hash %d for %s clamp: %w", headNum, stage, hErr)
+				}
+				if hasHeadHash && headHash != (tcommon.Hash{}) {
+					if err := rawdb.WriteStageProgressWithHash(batch, stage, headNum, headHash); err != nil {
+						return fmt.Errorf("clamp %s above %d: %w", stage, headNum, err)
+					}
+				} else if err := rawdb.WriteStageProgress(batch, stage, headNum); err != nil {
 					return fmt.Errorf("clamp %s above %d: %w", stage, headNum, err)
 				}
-			} else if err := rawdb.WriteStageProgress(batch, stage, headNum); err != nil {
-				return fmt.Errorf("clamp %s above %d: %w", stage, headNum, err)
+				clampedDerivedStages++
 			}
-			clampedDerivedStages++
 		}
 	}
 	if len(orphanNums) == 0 && deletedAccountTraces == 0 && deletedPbftBlockSigns == 0 && deletedOrphanedHistory == 0 && !cleanedOrphanedCallTraces && clampedDerivedStages == 0 {
@@ -5004,7 +5281,11 @@ func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64)
 	if bc == nil || blockNum == 0 {
 		return false, nil
 	}
-	if bc.pendingTxIndex.HasBefore(txHash, blockNum) {
+	if bc.loadUnfrozenTxIndex() != nil {
+		if found, err := bc.hasUnfrozenTransactionBefore(txHash, blockNum); err != nil || found {
+			return found, err
+		}
+	} else if bc.pendingTxIndex.HasBefore(txHash, blockNum) {
 		return true, nil
 	}
 	if bc.chaindb == nil {
@@ -5016,6 +5297,32 @@ func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64)
 func (bc *BlockChain) hasTransactionBeforeWithPrecheck(txHash tcommon.Hash, blockNum uint64, deferTxLookup bool, precheckGen uint64, slot *txDupPrecheckSlot) (bool, error) {
 	if bc == nil || blockNum == 0 {
 		return false, nil
+	}
+	if bc.loadUnfrozenTxIndex() != nil {
+		if found, err := bc.hasUnfrozenTransactionBefore(txHash, blockNum); err != nil || found {
+			return found, err
+		}
+		if bc.chaindb == nil {
+			return false, nil
+		}
+		if slot != nil && bc.txIndexGeneration() == precheckGen {
+			switch slot.state.Load() {
+			case txDupPrecheckMiss:
+				if slot.hash == txHash {
+					txDupPrecheckHitsCounter.Inc(1)
+					return false, nil
+				}
+			case txDupPrecheckHit:
+				if slot.hash == txHash {
+					txDupPrecheckHitsCounter.Inc(1)
+					return slot.foundBlock < blockNum, nil
+				}
+			}
+		}
+		if slot != nil {
+			txDupPrecheckFallbacksCounter.Inc(1)
+		}
+		return bc.hasTransactionInChainDBBefore(txHash, blockNum)
 	}
 	if bc.pendingTxIndex.HasBefore(txHash, blockNum) {
 		return true, nil
@@ -5041,6 +5348,396 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheck(txHash tcommon.Hash, bloc
 		txDupPrecheckFallbacksCounter.Inc(1)
 	}
 	return bc.hasTransactionInChainDBBefore(txHash, blockNum)
+}
+
+// ArchiveJournal returns the attached dual-stream ArchiveJournal, or nil in
+// legacy hot-Pebble history mode.
+func (bc *BlockChain) ArchiveJournal() *archivejournal.Journal {
+	if bc == nil {
+		return nil
+	}
+	return bc.archiveJournal
+}
+
+func (bc *BlockChain) loadUnfrozenTxIndex() *UnfrozenTxIndex {
+	if bc == nil {
+		return nil
+	}
+	return bc.unfrozenTxIndex.Load()
+}
+
+// setUnfrozenTxIndex atomically replaces the active UnfrozenTxIndex while
+// advancing unfrozenTxIndexEpoch through an odd->even seqlock transition so
+// concurrent txIndexGeneration() readers never observe a generation regression
+// or a race.
+func (bc *BlockChain) setUnfrozenTxIndex(idx *UnfrozenTxIndex) {
+	if bc == nil {
+		return
+	}
+	bc.unfrozenTxIndexEpoch.Add(1)
+	bc.unfrozenTxIndex.Store(idx)
+	bc.unfrozenTxIndexEpoch.Add(1)
+}
+
+// UnfrozenTxIndex returns the in-memory pointer-free unfrozen transaction index
+// when an ancient store is attached, or nil when freezer is disabled.
+func (bc *BlockChain) UnfrozenTxIndex() *UnfrozenTxIndex {
+	return bc.loadUnfrozenTxIndex()
+}
+
+// UnfrozenChainBytes returns the lock-free approximate byte backlog of unfrozen
+// hot chain metadata (b-/tib-/bh-/bsr-) for EpochRunner.ChainEpochBacklog().
+func (bc *BlockChain) UnfrozenChainBytes() uint64 {
+	if bc == nil {
+		return 0
+	}
+	return bc.unfrozenChainBytes.Load()
+}
+
+// OnEpochFrozen notifies BlockChain after a 65,536-block chain epoch has been
+// durably published to Ancient V2 + tx-index V4 (and reclaimed from chaindata).
+// It advances UnfrozenTxIndex coverage and subtracts reclaimedChainBytes from
+// unfrozenChainBytes with saturation at zero.
+func (bc *BlockChain) OnEpochFrozen(newTxIndexCoverage, reclaimedChainBytes uint64) {
+	if bc == nil {
+		return
+	}
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.AdvanceFrozenCoverage(newTxIndexCoverage)
+	}
+	if reclaimedChainBytes > 0 {
+		for {
+			cur := bc.unfrozenChainBytes.Load()
+			var next uint64
+			if cur > reclaimedChainBytes {
+				next = cur - reclaimedChainBytes
+			}
+			if bc.unfrozenChainBytes.CompareAndSwap(cur, next) {
+				break
+			}
+		}
+	}
+}
+
+// AddOnSolidifiedFlushed registers a callback invoked after blockbuffer
+// FlushUpTo/Flush durably persists solidified layers up to flushedUpTo.
+func (bc *BlockChain) AddOnSolidifiedFlushed(fn func(flushedUpTo uint64)) {
+	if bc == nil || fn == nil {
+		return
+	}
+	bc.onSolidifiedFlushedMu.Lock()
+	bc.onSolidifiedFlushedHooks = append(bc.onSolidifiedFlushedHooks, fn)
+	bc.onSolidifiedFlushedMu.Unlock()
+}
+
+func (bc *BlockChain) handleSolidifiedFlushed(flushedUpTo uint64) {
+	if bc == nil {
+		return
+	}
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.SealUpTo(flushedUpTo)
+	}
+	bc.onSolidifiedFlushedMu.RLock()
+	hooks := append(([]func(uint64))(nil), bc.onSolidifiedFlushedHooks...)
+	bc.onSolidifiedFlushedMu.RUnlock()
+	for _, fn := range hooks {
+		if fn != nil {
+			fn(flushedUpTo)
+		}
+	}
+}
+
+func (bc *BlockChain) ancientTxIndexCoverage() uint64 {
+	if bc == nil || bc.chaindb == nil || bc.chaindb.AncientReader == nil {
+		return 0
+	}
+	if idx, ok := bc.chaindb.AncientReader.(rawdb.AncientTransactionIndexReader); ok {
+		return idx.TransactionIndexCoverage()
+	}
+	return 0
+}
+
+func (bc *BlockChain) ancientFrozenBlocksCoverage() uint64 {
+	if bc == nil || bc.chaindb == nil || bc.chaindb.AncientReader == nil {
+		return 0
+	}
+	if v2, ok := bc.chaindb.AncientReader.(interface{ V2Coverage() uint64 }); ok {
+		if cov := v2.V2Coverage(); cov > 0 {
+			return cov
+		}
+	}
+	if cnt, err := bc.chaindb.AncientReader.AncientCount(rawdb.AncientBlocksTable); err == nil {
+		return cnt
+	}
+	return 0
+}
+
+func (bc *BlockChain) hydrateUnfrozenTxIndexIntoLocked(idx *UnfrozenTxIndex, solid uint64) error {
+	if bc == nil || idx == nil || bc.chaindb == nil {
+		return nil
+	}
+	head := bc.CurrentBlock()
+	if head == nil || head.Number() == 0 {
+		bc.unfrozenChainBytes.Store(0)
+		return nil
+	}
+	if solid > head.Number() {
+		solid = head.Number()
+	}
+	frozenTxCov := idx.FrozenCoverage()
+	frozenBlkCov := bc.ancientFrozenBlocksCoverage()
+	lowest := bc.LowestBlockNum()
+
+	startTx := max(uint64(1), frozenTxCov, lowest)
+	startBytes := max(uint64(1), frozenBlkCov, lowest)
+	start := min(startTx, startBytes)
+	if start > head.Number() {
+		bc.unfrozenChainBytes.Store(0)
+		return nil
+	}
+	var approxUnfrozenBytes uint64
+	for n := start; n <= head.Number(); n++ {
+		rawBlk, found, err := rawdb.ReadBlockRawStrict(bc.chaindb, n)
+		if err != nil {
+			return fmt.Errorf("hydrate unfrozen tx index block %d: %w", n, err)
+		}
+		if !found {
+			return fmt.Errorf("hydrate unfrozen tx index: missing canonical block %d", n)
+		}
+		if n >= startBytes {
+			approxUnfrozenBytes += uint64(len(rawBlk)) + 96
+		}
+		if n >= startTx {
+			blk, err := types.UnmarshalBlock(rawBlk)
+			if err != nil {
+				return fmt.Errorf("hydrate unfrozen tx index decode block %d: %w", n, err)
+			}
+			if n >= startBytes {
+				approxUnfrozenBytes += uint64(len(blk.Transactions())) * 128
+			}
+			idx.AddBlock(n, blk.Transactions())
+			if n <= solid && (n+1)%unfrozenSubEpochBlocks == 0 {
+				idx.SealUpTo(n)
+			}
+		}
+	}
+	if solid > 0 {
+		idx.SealUpTo(solid)
+	}
+	bc.unfrozenChainBytes.Store(approxUnfrozenBytes)
+	return nil
+}
+
+func (bc *BlockChain) recomputeUnfrozenChainBytesLocked() error {
+	if bc == nil || bc.loadUnfrozenTxIndex() == nil || bc.chaindb == nil {
+		return nil
+	}
+	head := bc.CurrentBlock()
+	if head == nil || head.Number() == 0 {
+		bc.unfrozenChainBytes.Store(0)
+		return nil
+	}
+	startBytes := max(uint64(1), bc.ancientFrozenBlocksCoverage(), bc.LowestBlockNum())
+	if startBytes > head.Number() {
+		bc.unfrozenChainBytes.Store(0)
+		return nil
+	}
+	var approxUnfrozenBytes uint64
+	for n := startBytes; n <= head.Number(); n++ {
+		rawBlk, found, err := rawdb.ReadBlockRawStrict(bc.chaindb, n)
+		if err != nil {
+			return fmt.Errorf("recompute unfrozen chain bytes block %d: %w", n, err)
+		}
+		if !found {
+			return fmt.Errorf("recompute unfrozen chain bytes: missing canonical block %d", n)
+		}
+		approxUnfrozenBytes += uint64(len(rawBlk)) + 96
+	}
+	bc.unfrozenChainBytes.Store(approxUnfrozenBytes)
+	return nil
+}
+
+func (bc *BlockChain) txIndexGeneration() uint64 {
+	if bc == nil {
+		return 0
+	}
+	for {
+		e1 := bc.unfrozenTxIndexEpoch.Load()
+		idx := bc.unfrozenTxIndex.Load()
+		if idx == nil {
+			if e1 == bc.unfrozenTxIndexEpoch.Load() && (e1&1) == 0 {
+				return bc.pendingTxIndex.PruneGeneration()
+			}
+			continue
+		}
+		gen := idx.Generation()
+		e2 := bc.unfrozenTxIndexEpoch.Load()
+		if e1 == e2 && (e1&1) == 0 {
+			return ((e1 >> 1) << 32) | (gen & 0xffffffff)
+		}
+	}
+}
+
+func (bc *BlockChain) rewindTxIndexAfter(keepBlock uint64) {
+	if bc == nil {
+		return
+	}
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.RewindAfter(keepBlock)
+		return
+	}
+	bc.pendingTxIndex.RewindAfter(keepBlock)
+}
+
+func (bc *BlockChain) removeTxIndexBlock(blockNum uint64) {
+	if bc == nil {
+		return
+	}
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		idx.RemoveBlock(blockNum)
+		return
+	}
+	bc.pendingTxIndex.RemoveBlock(blockNum)
+}
+
+func (bc *BlockChain) readBlockForTxVerify(blockNum uint64) (*types.Block, bool, error) {
+	if bc == nil {
+		return nil, false, nil
+	}
+	if bc.buffer != nil {
+		if data, present, err := bc.buffer.GetWithPresence(rawdb.BlockStorageKey(blockNum)); err != nil {
+			return nil, false, err
+		} else if present && len(data) > 0 {
+			blk, err := types.UnmarshalBlock(data)
+			if err != nil {
+				return nil, false, fmt.Errorf("decode buffered block %d: %w", blockNum, err)
+			}
+			if blk.Number() != blockNum {
+				return nil, false, fmt.Errorf("buffered block row %d contains block number %d", blockNum, blk.Number())
+			}
+			return blk, true, nil
+		}
+	}
+	if bc.chaindb == nil {
+		return nil, false, nil
+	}
+	return rawdb.ReadBlockStrict(bc.chaindb, blockNum)
+}
+
+func (bc *BlockChain) hasUnfrozenTransactionBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {
+	idx := bc.loadUnfrozenTxIndex()
+	if bc == nil || idx == nil || blockNum == 0 {
+		return false, nil
+	}
+	var stackBuf [4]UnfrozenTxLocation
+	cands := idx.LookupCandidates(txHash, 0, blockNum-1, stackBuf[:0])
+	if len(cands) == 0 {
+		return false, nil
+	}
+	for _, loc := range cands {
+		blk, ok, err := bc.readBlockForTxVerify(loc.BlockNum)
+		if err != nil {
+			return false, err
+		}
+		if !ok || blk == nil {
+			continue
+		}
+		txs := blk.Transactions()
+		if int(loc.TxIndex) < len(txs) {
+			if cand := txs[loc.TxIndex]; cand != nil && (cand.Hash() == txHash || types.CanonicalJavaTransactionHash(cand) == txHash) {
+				return true, nil
+			}
+		}
+		for _, cand := range txs {
+			if cand != nil && (cand.Hash() == txHash || types.CanonicalJavaTransactionHash(cand) == txHash) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (bc *BlockChain) resolveCallTraceBeginTxNumForJournal(blockNum uint64) (uint64, error) {
+	if bc == nil {
+		return blockNum << 20, nil
+	}
+	if bc.config != nil && bc.config.HistoryEnabled {
+		if h, ok := bc.buffer.LayerHistoryByBlock(blockNum); ok && h.HasState() {
+			return h.BeginTxNum, nil
+		}
+		if bc.archiveJournal != nil {
+			sv, release := bc.archiveJournal.PinStateView(blockNum)
+			row, ok, err := sv.ReadStateTxRange(blockNum)
+			release()
+			if err != nil {
+				return 0, err
+			}
+			if ok && row != nil {
+				return row.BeginTxNum, nil
+			}
+		}
+		return bc.resolveCallTraceBlockBeginTxNum(blockNum)
+	}
+	return blockNum << 20, nil
+}
+
+func buildLayerHistoryData(
+	block *types.Block,
+	txRange *rawdb.StateTxRange,
+	changes []*rawdb.StateDomainChange,
+	callTrace *rawdb.CallTraceBlockRecord,
+	resolveCTBeginTx func(uint64) (uint64, error),
+) (*blockbuffer.LayerHistoryData, error) {
+	if block == nil || (txRange == nil && callTrace == nil) {
+		return nil, nil
+	}
+	h := &blockbuffer.LayerHistoryData{
+		BlockNum:  block.Number(),
+		BlockHash: block.Hash(),
+	}
+	if txRange != nil {
+		frame, err := archivejournal.EncodeStateBlockFrame(txRange, changes)
+		if err != nil {
+			return nil, fmt.Errorf("encode state block frame %d: %w", block.Number(), err)
+		}
+		var prevBytes uint64
+		for _, c := range changes {
+			if c != nil {
+				prevBytes += uint64(len(c.Prev))
+			}
+		}
+		h.BeginTxNum = txRange.BeginTxNum
+		h.EndTxNum = txRange.EndTxNum
+		h.StateFrame = frame
+		h.StateRowCount = uint32(len(changes))
+		h.LogicalPrevBytes = prevBytes
+	}
+	if callTrace != nil {
+		callTrace.Entries = rawdb.NormalizeCallTraceBlockEntries(callTrace.Entries)
+		var (
+			ctBeginTx uint64
+			err       error
+		)
+		if txRange != nil {
+			ctBeginTx = txRange.BeginTxNum
+		} else if resolveCTBeginTx != nil {
+			ctBeginTx, err = resolveCTBeginTx(callTrace.BlockNum)
+			if err != nil {
+				return nil, fmt.Errorf("resolve calltrace begin txNum block %d: %w", callTrace.BlockNum, err)
+			}
+		} else {
+			ctBeginTx = callTrace.BlockNum << 20
+		}
+		ctFrame, err := archivejournal.EncodeNormalizedCallTraceBlockFrame(callTrace, block.Hash(), ctBeginTx)
+		if err != nil {
+			return nil, fmt.Errorf("encode calltrace block frame %d: %w", block.Number(), err)
+		}
+		h.CallTraceFrame = ctFrame
+		h.CallTraceBeginTx = ctBeginTx
+		h.CallTraceRec = callTrace
+		h.CallTraceCount = uint32(len(callTrace.Entries))
+	}
+	return h, nil
 }
 
 func (bc *BlockChain) hasTransactionInChainDBBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {

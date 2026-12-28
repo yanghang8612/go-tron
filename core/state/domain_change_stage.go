@@ -749,3 +749,22 @@ func (r StateDomainChangeRunner) PublishStateDomainChangeBlock(changes []*rawdb.
 	_, err := r.publishBlock(changes)
 	return err
 }
+
+// noopHistoryKVWriter is a non-zero-sized per-block no-op KeyValueWriter used
+// when ArchiveJournal owns state history persistence so StateDB captures exact
+// in-memory StateDomainChange deltas (via DomainChangeStage.CollectFinal)
+// without writing state-tx-range-v1-* or state-changeset-v2-* rows into
+// blockbuffer shards or Pebble. Having a non-zero field guarantees distinct
+// heap pointer identities across blocks under compareKVWriters.
+type noopHistoryKVWriter struct {
+	blockNum uint64
+}
+
+func (*noopHistoryKVWriter) Put([]byte, []byte) error { return nil }
+func (*noopHistoryKVWriter) Delete([]byte) error      { return nil }
+
+// NewArchiveJournalCaptureWriter returns a unique per-block no-op writer for
+// DomainChangeStage when ArchiveJournal owns durable history persistence.
+func NewArchiveJournalCaptureWriter(blockNum uint64) ethdb.KeyValueWriter {
+	return &noopHistoryKVWriter{blockNum: blockNum}
+}

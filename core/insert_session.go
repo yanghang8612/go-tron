@@ -162,7 +162,7 @@ func (s *InsertSession) InsertBlocksWithStageHookPrewarmed(blocks []*types.Block
 	defer sigPrewarm.Wait()
 	prevPrewarm := s.executor.txDupPrewarm
 	prevPrewarmCursor := s.executor.txDupPrewarmCursor
-	if s.executor.deferTransactionLookup {
+	if s.executor.deferTransactionLookup || s.bc.loadUnfrozenTxIndex() != nil {
 		s.executor.txDupPrewarm = sigPrewarm
 	} else {
 		s.executor.txDupPrewarm = nil
@@ -214,7 +214,7 @@ func (s *InsertSession) prepareInsertLocked() error {
 	if s.bc.closed.Load() {
 		return ErrBlockChainClosed
 	}
-	if s.executor.deferStateHistoryIndex && !s.historyIndexReady {
+	if s.executor.deferStateHistoryIndex && !s.historyIndexReady && s.bc.archiveJournal == nil {
 		if err := s.bc.ensureStateHistoryIndexStageLocked(); err != nil {
 			return err
 		}
@@ -299,7 +299,7 @@ func (s *InsertSession) finishLocked() (err error) {
 	s.bc.WaitForCommitSettled()
 	if errPtr := s.bc.commitErr.Load(); errPtr != nil {
 		if cur := s.bc.CurrentBlock(); cur != nil {
-			s.bc.pendingTxIndex.RewindAfter(cur.Number())
+			s.bc.rewindTxIndexAfter(cur.Number())
 			s.bc.recentTxBloom.RewindAfter(cur.Number())
 			s.bc.khaosDB.SetCanonicalHead(cur)
 		}

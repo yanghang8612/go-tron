@@ -461,7 +461,15 @@ func (r *PersistentHistoryReader) executePrefetchFirstBatch(cold stateDomainChan
 		for j, i := range indices {
 			keys[j] = pending[i].Key
 		}
-		hot, err := rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, r.hotHistoryFromBlock, group.headBlock, target, group.headTx, group.owner, group.generation, group.domain, keys)
+		var (
+			hot map[string]*rawdb.StateDomainChange
+			err error
+		)
+		if r.hotHistory != nil {
+			hot, err = r.hotHistory.FirstChangesByKeys(r.ctx, r.hotHistoryFromBlock, group.headBlock, target, group.headTx, group.owner, group.generation, group.domain, keys)
+		} else {
+			hot, err = rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, r.hotHistoryFromBlock, group.headBlock, target, group.headTx, group.owner, group.generation, group.domain, keys)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -560,7 +568,9 @@ func (r *PersistentHistoryReader) PrefetchExecutionWithOptionsAt(block uint64, c
 	}
 	// Plan hot-tail batching even when no cold segment overlaps [target, head],
 	// because hot-history eth_call still reads SystemAccountAddress + contracts.
-	rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+	if r.hotHistory == nil {
+		rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+	}
 
 	// Planning pays for itself only if this span can visit a cold segment.
 	// A manifest is merely a cost hint here: skipping optional prefetch does
@@ -690,7 +700,9 @@ func (r *PersistentHistoryReader) PrefetchBlockTraceAt(parentBlock uint64, block
 	for _, t := range targets {
 		addAccount(t.address)
 	}
-	rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+	if r.hotHistory == nil {
+		rawdb.PlanStateHistoryQueryTailOwners(r.db, accounts)
+	}
 
 	// Only run cold multi-key prefetch when a cold history segment overlaps.
 	if view, ok := r.coldHistory.(interface{ Manifest() *snapshots.Manifest }); ok {

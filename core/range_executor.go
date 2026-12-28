@@ -390,7 +390,7 @@ func newCanonicalRangeExecutorWithOptions(bc *BlockChain, allowSharedCommit bool
 		allowSharedCommit:      allowSharedCommit,
 		stageHook:              hook,
 		deferTransactionLookup: deferTransactionLookup,
-		deferStateHistoryIndex: deferTransactionLookup && bc != nil && bc.config != nil && bc.config.HistoryEnabled,
+		deferStateHistoryIndex: deferTransactionLookup && bc != nil && bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil,
 		txInfoBatches:          txInfoBatches,
 	}
 }
@@ -462,7 +462,7 @@ func (e *canonicalRangeExecutor) Apply(block *types.Block) error {
 		isForkSwitch:           e.isForkSwitch,
 		forceSync:              e.forceSync,
 	}
-	if e.deferTransactionLookup && e.txDupPrewarm != nil {
+	if (e.deferTransactionLookup || bc.loadUnfrozenTxIndex() != nil) && e.txDupPrewarm != nil {
 		plan.txDupPrecheck, plan.txDupPrecheckGen = e.txDupPrewarm.txDupForBlock(block, &e.txDupPrewarmCursor)
 	}
 	defer func() {

@@ -5,12 +5,32 @@ import (
 )
 
 // StateUnwindStore is the database surface required by CollectStateUnwind:
-// it must support latest-domain row reads/writes (to restore pre-images) and
-// changeset iteration (to discover which rows were touched). StateKVLatestStore
-// (= stateKVLatestStore) already embeds ethdb.KeyValueReader/Writer/Iteratee,
-// so it satisfies both requirements; CollectStateUnwind accepts that interface
-// directly.
+// it must support latest-domain row reads/writes (to restore pre-images).
+// When db also implements StateBlockHistorySource (for example, wrapping an
+// ArchiveJournal / blockbuffer / cold-snapshot source), CollectStateUnwind
+// reads per-block changes from that source instead of iterating Pebble
+// state-changeset-v2-* rows.
 type StateUnwindStore = StateKVLatestStore
+
+// StateBlockHistorySource supplies per-block chronological StateDomainChange
+// mutations and StateTxRange metadata for inverse-delta state unwinding
+// without reading history/ Pebble.
+type StateBlockHistorySource interface {
+	ReadStateTxRange(blockNum uint64) (*StateTxRange, bool, error)
+	IterateBlockStateChanges(blockNum uint64, fn func(*StateDomainChange) (bool, error)) error
+}
+
+type rawdbBlockHistorySource struct {
+	db StateUnwindStore
+}
+
+func (s rawdbBlockHistorySource) ReadStateTxRange(blockNum uint64) (*StateTxRange, bool, error) {
+	return ReadStateTxRange(s.db, blockNum)
+}
+
+func (s rawdbBlockHistorySource) IterateBlockStateChanges(blockNum uint64, fn func(*StateDomainChange) (bool, error)) error {
+	return IterateStateDomainChanges(s.db, blockNum, fn)
+}
 
 // CollectStateUnwind rolls back the three latest-domain tables (account-latest,
 // KV-latest, KV-generation) from the current tip down to the END of toBlock, by
@@ -24,16 +44,27 @@ type StateUnwindStore = StateKVLatestStore
 // pruned the returned delta is incomplete, which the caller detects when the
 // re-folded root fails to match the target block's persisted anchor.
 //
-// Memory aliasing: IterateStateDomainChanges already calls cloneStateDomainChange
-// on every yielded row, so each *StateDomainChange callback argument is a freshly
-// allocated struct with owned Key/Prev/Next slices. CollectStateUnwind stores the
-// pointer directly without additional copying.
+// If db implements StateBlockHistorySource, per-block mutations are read from
+// that source (e.g., ArchiveJournal / blockbuffer / Cold V7) instead of Pebble.
 func CollectStateUnwind(db StateUnwindStore, fromBlock, toBlock uint64) ([]StateCommitmentUpdate, error) {
+	if src, ok := db.(StateBlockHistorySource); ok {
+		return CollectStateUnwindFromSource(db, src, fromBlock, toBlock)
+	}
+	return CollectStateUnwindFromSource(db, rawdbBlockHistorySource{db: db}, fromBlock, toBlock)
+}
+
+// CollectStateUnwindFromSource rolls back the latest-domain tables in db from
+// fromBlock down to the END of toBlock by reading chronological per-block
+// mutations from src.
+func CollectStateUnwindFromSource(db StateUnwindStore, src StateBlockHistorySource, fromBlock, toBlock uint64) ([]StateCommitmentUpdate, error) {
 	if fromBlock < toBlock {
 		return nil, fmt.Errorf("rawdb: unwind fromBlock %d < toBlock %d", fromBlock, toBlock)
 	}
 	if fromBlock == toBlock {
 		return nil, nil
+	}
+	if src == nil {
+		return nil, fmt.Errorf("rawdb: nil StateBlockHistorySource for unwind [%d,%d]", toBlock+1, fromBlock)
 	}
 
 	// For each commitment key, record the chronologically earliest change in
@@ -43,7 +74,10 @@ func CollectStateUnwind(db StateUnwindStore, fromBlock, toBlock uint64) ([]State
 	order := make([]string, 0)
 
 	for blockNum := toBlock + 1; blockNum <= fromBlock; blockNum++ {
-		if err := IterateStateDomainChanges(db, blockNum, func(c *StateDomainChange) (bool, error) {
+		if err := src.IterateBlockStateChanges(blockNum, func(c *StateDomainChange) (bool, error) {
+			if c == nil {
+				return true, nil
+			}
 			key, err := stateDomainChangeLatestKey(c)
 			if err != nil {
 				return false, err
@@ -53,7 +87,7 @@ func CollectStateUnwind(db StateUnwindStore, fromBlock, toBlock uint64) ([]State
 				// Earliest already recorded; ascending block+seq means we saw it first.
 				return true, nil
 			}
-			seen[sk] = c
+			seen[sk] = cloneStateDomainChange(c)
 			order = append(order, sk)
 			return true, nil
 		}); err != nil {

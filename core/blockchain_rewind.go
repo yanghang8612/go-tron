@@ -15,6 +15,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -321,8 +322,10 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	// Fast incremental path: skip reset+replay when changesets cover the full
 	// (height, materializedHead] window.
 	if !pendingReset && bc.canIncrementalUnwind(height, materializedHead) {
-		if err := bc.rewindColdSnapshotsToWithTxNum(height, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
-			return fmt.Errorf("restart sync: pre-unwind cold snapshots to %d: %w", height, err)
+		if bc.archiveJournal == nil {
+			if err := bc.rewindColdSnapshotsToWithTxNum(height, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
+				return fmt.Errorf("restart sync: pre-unwind cold snapshots to %d: %w", height, err)
+			}
 		}
 		if err := bc.incrementalUnwindTo(target, materializedHead, ancient, emit); err != nil {
 			return fmt.Errorf("restart sync: incremental unwind to %d: %w", height, err)
@@ -330,7 +333,7 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		if err := syncKeyValueStore(bc.db); err != nil {
 			return fmt.Errorf("restart sync: sync rewind completion: %w", err)
 		}
-		if err := bc.rewindColdSnapshotsTo(height); err != nil {
+		if err := bc.rewindColdSnapshotsToWithTxNum(height, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
 			return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
 		}
 		emit("done", height)
@@ -384,6 +387,11 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		defer bc.historyStagingReplayEpoch.Store(0)
 	}
 	bc.buffer.Discard()
+	if bc.archiveJournal != nil {
+		if err := bc.archiveJournal.Reset(); err != nil {
+			return fmt.Errorf("restart sync: reset archive journal: %w", err)
+		}
+	}
 	if ancient != nil {
 		if _, err := ancient.TruncateHead(height + 1); err != nil {
 			return fmt.Errorf("restart sync: truncate ancient head to %d: %w", height+1, err)
@@ -480,10 +488,12 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if err := rewindCanonicalStagePipeline(bc.db, height, final.Hash()); err != nil {
 		return fmt.Errorf("restart sync: rewind canonical stage progress: %w", err)
 	}
-	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, height, final.Hash()); err != nil {
-		return fmt.Errorf("restart sync: write tx lookup stage progress: %w", err)
+	if bc.loadUnfrozenTxIndex() == nil {
+		if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, height, final.Hash()); err != nil {
+			return fmt.Errorf("restart sync: write tx lookup stage progress: %w", err)
+		}
 	}
-	if bc.config != nil && bc.config.HistoryEnabled {
+	if bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil {
 		if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageStateHistoryIndex, height, final.Hash()); err != nil {
 			return fmt.Errorf("restart sync: write state history index stage progress: %w", err)
 		}
@@ -674,9 +684,214 @@ func (bc *BlockChain) verifyHistoryStagingReplayCompletion(height uint64, target
 // reset+replay because maintenance flushes and resets the accumulator.
 //
 // This is a pure optimization gate: false forces the always-correct reset+replay.
+type rewindColdHistoryReader interface {
+	StateTxRangeForBlockContext(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error)
+	CoveredStateDomainChangeTxRange(fromTxNum, toTxNum uint64) (uint64, bool, error)
+	IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error
+}
+
+type chainBlockHistorySource struct {
+	buffer  *blockbuffer.Buffer
+	sv      *archivejournal.StateView
+	snapMgr rewindColdHistoryReader
+}
+
+func (bc *BlockChain) openStateBlockHistorySource(maxBlock uint64) (*chainBlockHistorySource, func()) {
+	if bc == nil || bc.archiveJournal == nil {
+		return nil, func() {}
+	}
+	sv, release := bc.archiveJournal.PinStateView(maxBlock)
+	var coldSrc rewindColdHistoryReader
+	if mgr := bc.rewindSnapshotManager(); mgr != nil {
+		coldSrc = mgr
+	}
+	return &chainBlockHistorySource{
+		buffer:  bc.buffer,
+		sv:      sv,
+		snapMgr: coldSrc,
+	}, release
+}
+
+func (s *chainBlockHistorySource) ReadStateTxRange(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if s == nil {
+		return nil, false, nil
+	}
+	if s.buffer != nil {
+		if lh, ok := s.buffer.LayerHistoryByBlock(blockNum); ok && lh.HasState() {
+			if tr, ok := lh.TxRange(); ok {
+				return tr, true, nil
+			}
+		}
+	}
+	if s.sv != nil {
+		if tr, ok, err := s.sv.ReadStateTxRange(blockNum); err != nil {
+			return nil, false, err
+		} else if ok && tr != nil {
+			return tr, true, nil
+		}
+	}
+	if s.snapMgr != nil {
+		if tr, ok, err := s.snapMgr.StateTxRangeForBlockContext(context.Background(), blockNum); err != nil {
+			return nil, false, err
+		} else if ok && tr != nil {
+			return tr, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (s *chainBlockHistorySource) IterateBlockStateChanges(blockNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if s == nil {
+		return fmt.Errorf("unwind history: nil state block history source")
+	}
+	if s.buffer != nil {
+		if lh, ok := s.buffer.LayerHistoryByBlock(blockNum); ok && lh.HasState() {
+			return lh.IterateStateChanges(fn)
+		}
+	}
+	if s.sv != nil {
+		if _, ok, err := s.sv.ReadStateTxRange(blockNum); err != nil {
+			return err
+		} else if ok {
+			return s.sv.IterateBlockChanges(blockNum, fn)
+		}
+	}
+	if s.snapMgr != nil {
+		tr, ok, err := s.snapMgr.StateTxRangeForBlockContext(context.Background(), blockNum)
+		if err != nil {
+			return err
+		}
+		if !ok || tr == nil {
+			return fmt.Errorf("unwind history: block %d state tx range missing in journal and cold snapshots", blockNum)
+		}
+		if tr.BeginTxNum == 0 || tr.EndTxNum < tr.BeginTxNum {
+			return nil
+		}
+		covered, hasCov, err := s.snapMgr.CoveredStateDomainChangeTxRange(tr.BeginTxNum, tr.EndTxNum)
+		if err != nil {
+			return err
+		}
+		if !hasCov || covered < tr.EndTxNum {
+			return fmt.Errorf("unwind history: cold snapshot state coverage %d < block %d end tx %d", covered, blockNum, tr.EndTxNum)
+		}
+		return s.snapMgr.IterateStateDomainChanges(tr.BeginTxNum, tr.EndTxNum, func(ch *rawdb.StateDomainChange) (bool, error) {
+			if ch == nil || ch.BlockNum != blockNum {
+				return true, nil
+			}
+			return fn(ch)
+		})
+	}
+	return fmt.Errorf("unwind history: block %d missing from state history source", blockNum)
+}
+
+func (s *chainBlockHistorySource) hasCoverage(fromBlock, toBlock uint64) bool {
+	if s == nil || fromBlock > toBlock {
+		return false
+	}
+	// Peel off top blocks covered by unsolidified blockbuffer layers.
+	remEnd := toBlock
+	if s.buffer != nil {
+		for remEnd >= fromBlock {
+			lh, ok := s.buffer.LayerHistoryByBlock(remEnd)
+			if !ok || !lh.HasState() {
+				break
+			}
+			if remEnd == 0 {
+				return true
+			}
+			remEnd--
+		}
+		if remEnd < fromBlock {
+			return true
+		}
+	}
+	// Peel off contiguous range covered by pinned ArchiveJournal StateView.
+	if s.sv != nil {
+		jFrom, jTo, ok := s.sv.Bounds()
+		if ok && remEnd <= jTo && remEnd >= jFrom {
+			startCheck := max(fromBlock, jFrom)
+			for n := startCheck; n <= remEnd; n++ {
+				if _, ok, err := s.sv.ReadStateTxRange(n); err != nil || !ok {
+					return false
+				}
+			}
+			if startCheck == fromBlock {
+				return true
+			}
+			remEnd = startCheck - 1
+		}
+	}
+	// Remaining bottom prefix [fromBlock, remEnd] must be covered by Cold V7.
+	if s.snapMgr == nil {
+		return false
+	}
+	firstTr, ok1, err1 := s.snapMgr.StateTxRangeForBlockContext(context.Background(), fromBlock)
+	if err1 != nil || !ok1 || firstTr == nil {
+		return false
+	}
+	lastTr, ok2, err2 := s.snapMgr.StateTxRangeForBlockContext(context.Background(), remEnd)
+	if err2 != nil || !ok2 || lastTr == nil {
+		return false
+	}
+	if lastTr.EndTxNum == 0 {
+		return true
+	}
+	startTx := firstTr.BeginTxNum
+	if startTx == 0 {
+		// Scan forward in [fromBlock+1, remEnd] for the first non-empty block
+		// with BeginTxNum > 0 rather than skipping cold coverage verification.
+		foundStart := false
+		for n := fromBlock + 1; n <= remEnd; n++ {
+			tr, ok, err := s.snapMgr.StateTxRangeForBlockContext(context.Background(), n)
+			if err != nil || !ok || tr == nil {
+				return false
+			}
+			if tr.BeginTxNum > 0 {
+				startTx = tr.BeginTxNum
+				foundStart = true
+				break
+			}
+		}
+		if !foundStart {
+			return false
+		}
+	}
+	if lastTr.EndTxNum < startTx {
+		return false
+	}
+	covered, hasCov, err := s.snapMgr.CoveredStateDomainChangeTxRange(startTx, lastTr.EndTxNum)
+	return err == nil && hasCov && covered >= lastTr.EndTxNum
+}
+
+type unwindHistoryStore struct {
+	*blockbuffer.Buffer
+	src rawdb.StateBlockHistorySource
+}
+
+func (u unwindHistoryStore) ReadStateTxRange(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	return u.src.ReadStateTxRange(blockNum)
+}
+
+func (u unwindHistoryStore) IterateBlockStateChanges(blockNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	return u.src.IterateBlockStateChanges(blockNum, fn)
+}
+
 func (bc *BlockChain) canIncrementalUnwind(height, currentHead uint64) bool {
 	if height >= currentHead {
 		return false // nothing to unwind, or invalid
+	}
+	if bc.archiveJournal != nil {
+		src, release := bc.openStateBlockHistorySource(currentHead)
+		defer release()
+		if height > 0 {
+			if _, ok, err := src.ReadStateTxRange(height); err != nil || !ok {
+				return false
+			}
+		}
+		if !src.hasCoverage(height+1, currentHead) {
+			return false
+		}
+		return bc.canIncrementalUnwindCycleRewards(height, currentHead)
 	}
 	// A route and tx-range alone cannot distinguish a legal zero-change block
 	// from a missing/pruned payload. The staging manager requires an atomic
@@ -713,6 +928,14 @@ func (bc *BlockChain) canIncrementalUnwind(height, currentHead uint64) bool {
 // walkUnwindStates builds historical latest views by applying owned before-images
 // to one disposable overlay. A root alone is not an historical state reader.
 func (bc *BlockChain) walkUnwindStates(height, currentHead uint64, visit func(uint64, *types.Block, *state.StateDB, *blockbuffer.Buffer) error) error {
+	var (
+		histSrc     *chainBlockHistorySource
+		releaseHist = func() {}
+	)
+	if bc.archiveJournal != nil {
+		histSrc, releaseHist = bc.openStateBlockHistorySource(currentHead)
+	}
+	defer releaseHist()
 	view := blockbuffer.New(bc.buffer)
 	view.SetBaseReadCacheSize(0)
 	view.BeginBlock(tcommon.Hash{}, currentHead)
@@ -741,7 +964,12 @@ func (bc *BlockChain) walkUnwindStates(height, currentHead uint64, visit func(ui
 		if n == height {
 			return nil
 		}
-		if _, err = rawdb.CollectStateUnwind(view, n, n-1); err != nil {
+		if histSrc != nil {
+			_, err = rawdb.CollectStateUnwindFromSource(view, histSrc, n, n-1)
+		} else {
+			_, err = rawdb.CollectStateUnwind(view, n, n-1)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -771,6 +999,14 @@ func (bc *BlockChain) resolveRewindTargetTxNum(height uint64) (uint64, bool) {
 	}
 	if head, ok, err := rawdb.ReadStateCommitmentHead(bc.db); err == nil && ok && head.BlockNum == height {
 		return head.TxNum, true
+	}
+	if bc.archiveJournal != nil {
+		src, release := bc.openStateBlockHistorySource(height)
+		tr, ok, err := src.ReadStateTxRange(height)
+		release()
+		if err == nil && ok && tr != nil {
+			return tr.EndTxNum, true
+		}
 	}
 	if txRow, ok, err := rawdb.ReadStateTxRange(bc.db, height); err == nil && ok {
 		return txRow.EndTxNum, true
@@ -985,17 +1221,44 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return rawdb.ErrStateCommitmentHead
 	}
 	targetTx := uint64(0)
-	if tr, present, err := rawdb.ReadStateTxRange(bc.db, height); err != nil {
-		return err
-	} else if present {
-		targetTx = tr.EndTxNum
+	hasTargetTx := height == 0
+	var (
+		histSrc     *chainBlockHistorySource
+		releaseHist = func() {}
+	)
+	if bc.archiveJournal != nil {
+		histSrc, releaseHist = bc.openStateBlockHistorySource(currentHead)
+		if height > 0 {
+			if tr, present, err := histSrc.ReadStateTxRange(height); err != nil {
+				releaseHist()
+				return err
+			} else if present && tr != nil {
+				targetTx = tr.EndTxNum
+				hasTargetTx = true
+			}
+		}
+	} else {
+		if tr, present, err := rawdb.ReadStateTxRange(bc.db, height); err != nil {
+			return err
+		} else if present {
+			targetTx = tr.EndTxNum
+			hasTargetTx = true
+		}
 	}
 	transition := blockbuffer.New(bc.db)
 	transition.SetBaseReadCacheSize(0)
 	transition.BeginBlock(target.Hash(), height)
-	if _, err = domains.UnwindMuHashCommitment(transition, domains.CommitmentIdentity{BlockNum: head.BlockNum, BlockHash: head.BlockHash, ParentHash: head.ParentHash, TxNum: head.TxNum}, domains.CommitmentIdentity{BlockNum: height, BlockHash: target.Hash(), ParentHash: target.ParentHash(), TxNum: targetTx}, expectedRoot); err != nil {
+	var unwindStore rawdb.StateUnwindStore = transition
+	if histSrc != nil {
+		unwindStore = unwindHistoryStore{Buffer: transition, src: histSrc}
+	}
+	if _, err = domains.UnwindMuHashCommitment(unwindStore, domains.CommitmentIdentity{BlockNum: head.BlockNum, BlockHash: head.BlockHash, ParentHash: head.ParentHash, TxNum: head.TxNum}, domains.CommitmentIdentity{BlockNum: height, BlockHash: target.Hash(), ParentHash: target.ParentHash(), TxNum: targetTx}, expectedRoot); err != nil {
+		releaseHist()
 		return fmt.Errorf("commitment unwind %d->%d: %w", currentHead, height, err)
 	}
+	// Release pinned ArchiveJournal StateView before any TruncateTo below so
+	// truncated/unlinked extents have zero active reader refcounts.
+	releaseHist()
 	rawdb.WriteHeadBlockHash(transition, target.Hash())
 	if err = rawdb.WriteCanonicalStageProgressWithHash(transition, height, target.Hash()); err != nil {
 		return err
@@ -1175,6 +1438,17 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 			return fmt.Errorf("sync ancient truncate: %w", err)
 		}
 	}
+	if bc.archiveJournal != nil {
+		if err := bc.archiveJournal.TruncateTo(height); err != nil {
+			return fmt.Errorf("truncate archive journal to %d: %w", height, err)
+		}
+		// Rewind cold manifest strictly BEFORE clearing StateCommitmentUnwindCleanup
+		// so a crash between TruncateTo and cold manifest rewind never leaves
+		// stale cold segments > height without the fail-closed cleanup marker.
+		if err := bc.rewindColdSnapshotsToWithTxNum(height, targetTx, hasTargetTx); err != nil {
+			return fmt.Errorf("rewind cold snapshots to %d: %w", height, err)
+		}
+	}
 
 	// 5. Delete flat block-keyed data + changesets for orphan blocks, matching
 	//    cleanupOrphanedMetadataAboveHead so no stale bh-/bnh-/atrace-/hsc-
@@ -1241,15 +1515,17 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		if err := rawdb.DeleteTransactionInfosByBlock(batch, b.Number()); err != nil {
 			return fmt.Errorf("delete tx infos by block %d: %w", b.Number(), err)
 		}
-		// Per-tx tx-info (ti-) and tx-index (tx-) for each transaction
+		// Per-tx tx-info (ti-) and legacy tx-index (tx-) for each transaction
 		var txKeyBuf [64]byte
 		for _, tx := range b.Transactions() {
 			h := tx.Hash()
 			if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], h[:]); err != nil {
 				return fmt.Errorf("delete tx info %x: %w", h, err)
 			}
-			if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], h[:]); err != nil {
-				return fmt.Errorf("delete tx index %x: %w", h, err)
+			if bc.loadUnfrozenTxIndex() == nil {
+				if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], h[:]); err != nil {
+					return fmt.Errorf("delete tx index %x: %w", h, err)
+				}
 			}
 		}
 	}
@@ -1263,47 +1539,45 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		return fmt.Errorf("sync flat-delete batch before history cleanup: %w", err)
 	}
 
-	// 6. Truncate any packed/singleton posting frames referencing orphan blocks
-	//    above height before deleting the authoritative orphan changesets, then
-	//    delete changeset + tx-range rows for orphan blocks through the registered
-	//    StateDomainChange history-domain hooks (not direct rawdb), so the rewind
-	//    path dispatches through the DomainRegistry like the pruner does
-	//    (erigon gap #9). These are outside the batch above because the registered
-	//    block deleter uses its own iteration loop which does not compose with a
-	//    batch.
-	if len(orphans) > 0 {
-		orphanNums := make([]uint64, len(orphans))
-		for i, b := range orphans {
-			orphanNums[i] = b.Number()
+	// 6. When ArchiveJournal is NOT attached, truncate legacy Pebble
+	//    postings/changesets/tx-ranges/call-traces. When ArchiveJournal IS
+	//    attached, ArchiveJournal.TruncateTo(height) already unwound both
+	//    State and CallTrace streams in O(1) with zero Pebble history rows.
+	if bc.archiveJournal == nil {
+		if len(orphans) > 0 {
+			orphanNums := make([]uint64, len(orphans))
+			for i, b := range orphans {
+				orphanNums[i] = b.Number()
+			}
+			orphanPostingHashes, err := rawdb.CollectStateChangePostingHashesForBlocks(bc.db, orphanNums)
+			if err != nil {
+				return fmt.Errorf("collect orphan state change posting hashes %d..%d: %w", height+1, currentHead, err)
+			}
+			if err := rawdb.TruncateStateChangePostingsAbove(bc.db, height, currentHead, orphanPostingHashes); err != nil {
+				return fmt.Errorf("truncate state change postings above %d: %w", height, err)
+			}
 		}
-		orphanPostingHashes, err := rawdb.CollectStateChangePostingHashesForBlocks(bc.db, orphanNums)
-		if err != nil {
-			return fmt.Errorf("collect orphan state change posting hashes %d..%d: %w", height+1, currentHead, err)
+		histCfg, ok := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
+		if !ok || histCfg.DeleteHotHistoryBlock == nil || histCfg.DeleteHotHistoryTxRange == nil {
+			return errors.New("incremental unwind: StateDomainChange history-domain delete hooks unavailable")
 		}
-		if err := rawdb.TruncateStateChangePostingsAbove(bc.db, height, currentHead, orphanPostingHashes); err != nil {
-			return fmt.Errorf("truncate state change postings above %d: %w", height, err)
+		for _, b := range orphans {
+			if err := histCfg.DeleteHotHistoryBlock(bc.db, b.Number()); err != nil {
+				return fmt.Errorf("delete state domain changes %d: %w", b.Number(), err)
+			}
+			if err := histCfg.DeleteHotHistoryTxRange(bc.db, b.Number()); err != nil {
+				return fmt.Errorf("delete state tx range %d: %w", b.Number(), err)
+			}
 		}
-	}
-	histCfg, ok := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
-	if !ok || histCfg.DeleteHotHistoryBlock == nil || histCfg.DeleteHotHistoryTxRange == nil {
-		return errors.New("incremental unwind: StateDomainChange history-domain delete hooks unavailable")
-	}
-	for _, b := range orphans {
-		if err := histCfg.DeleteHotHistoryBlock(bc.db, b.Number()); err != nil {
-			return fmt.Errorf("delete state domain changes %d: %w", b.Number(), err)
+		if currentHead > height {
+			if err := rawdb.DeleteCallTraceBlocksRangeIfPresent(bc.db, height+1, currentHead+1); err != nil {
+				return fmt.Errorf("delete orphan call-trace blocks [%d,%d]: %w", height+1, currentHead, err)
+			}
 		}
-		if err := histCfg.DeleteHotHistoryTxRange(bc.db, b.Number()); err != nil {
-			return fmt.Errorf("delete state tx range %d: %w", b.Number(), err)
-		}
-	}
-	if currentHead > height {
-		if err := rawdb.DeleteCallTraceBlocksRangeIfPresent(bc.db, height+1, currentHead+1); err != nil {
-			return fmt.Errorf("delete orphan call-trace blocks [%d,%d]: %w", height+1, currentHead, err)
-		}
-	}
-	if needDeleteCallTracePostings {
-		if err := rawdb.DeleteCallTracePostingsFromEpoch(bc.db, callTraceRewindEpoch); err != nil {
-			return fmt.Errorf("delete orphan call-trace postings from epoch %d: %w", callTraceRewindEpoch, err)
+		if needDeleteCallTracePostings {
+			if err := rawdb.DeleteCallTracePostingsFromEpoch(bc.db, callTraceRewindEpoch); err != nil {
+				return fmt.Errorf("delete orphan call-trace postings from epoch %d: %w", callTraceRewindEpoch, err)
+			}
 		}
 	}
 
@@ -1477,9 +1751,6 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.pendingTxIndex.Reset()
 	bc.recentTxBloom.ResetAfter(head.Number())
 	bc.nonDeferredTxLookupMaxBlock.Store(0)
-	if err := bc.hydratePendingTxIndexLocked(); err != nil {
-		return fmt.Errorf("hydrate pending tx index after reset: %w", err)
-	}
 	bc.permUpdatedOwners.Reset()
 	bc.archiveHead.Store(head)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
@@ -1488,6 +1759,38 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	bc.previousActiveWitnesses.Store([]tcommon.Address(nil))
 	bc.reloadActiveWitnesses(root)
 	bc.storeDynPropsCache(state.LoadDynamicProperties(bc.buffer, bc.sysKVAt(root)))
+	if idx := bc.loadUnfrozenTxIndex(); idx != nil {
+		var solid uint64
+		if dp := bc.cachedDynProps(); dp != nil && dp.LatestSolidifiedBlockNum() > 0 {
+			solid = uint64(dp.LatestSolidifiedBlockNum())
+			if solid > head.Number() {
+				solid = head.Number()
+			}
+		}
+		idx.RewindAfter(head.Number())
+		ancientCov := bc.ancientTxIndexCoverage()
+		if ancientCov < idx.FrozenCoverage() {
+			// Hydrate a fresh private UnfrozenTxIndex with incremental 4,096-block
+			// sealing, then swap it atomically via setUnfrozenTxIndex so concurrent
+			// readers never observe a race, partial hydration, or generation drop.
+			newIdx := NewUnfrozenTxIndex(ancientCov)
+			if err := bc.hydrateUnfrozenTxIndexIntoLocked(newIdx, solid); err != nil {
+				return fmt.Errorf("hydrate unfrozen tx index after reset: %w", err)
+			}
+			bc.setUnfrozenTxIndex(newIdx)
+		} else {
+			if err := bc.recomputeUnfrozenChainBytesLocked(); err != nil {
+				return fmt.Errorf("recompute unfrozen chain bytes after reset: %w", err)
+			}
+			if solid > 0 {
+				idx.SealUpTo(solid)
+			}
+		}
+	} else {
+		if err := bc.hydratePendingTxIndexLocked(); err != nil {
+			return fmt.Errorf("hydrate pending tx index after reset: %w", err)
+		}
+	}
 	if err := bc.reloadCycleRewardsFromBuffer(); err != nil {
 		return fmt.Errorf("reload cycle reward pending accumulator: %w", err)
 	}

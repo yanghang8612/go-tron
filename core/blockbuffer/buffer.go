@@ -39,6 +39,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/types"
 )
 
@@ -262,8 +263,11 @@ type layer struct {
 	prefixSnapMu sync.Mutex
 	prefixSchema atomic.Pointer[string]
 	prefixSnap   atomic.Pointer[layerPrefixBucketSnapshot]
-	approxBytes  atomic.Int64
-	shards       [layerShardCount]layerShard
+	// history holds pre-encoded ArchiveJournal frames and unsolidified RPC/rewind
+	// metadata when ArchiveJournal is attached (immutable once committed).
+	history     atomic.Pointer[LayerHistoryData]
+	approxBytes atomic.Int64
+	shards      [layerShardCount]layerShard
 }
 
 func (l *layer) clearEmpty() {
@@ -953,9 +957,11 @@ type Buffer struct {
 	// maxInflight bounds how many layers may be in flight at once. Zero is
 	// treated as 1 (single-active, the default). BeginBlock panics past it,
 	// preserving the legacy double-Begin guard in the default configuration.
-	maxInflight    int
-	committedBytes int64 // guarded by mu; exact sum of l.approxBytes for l in layers
-	bufferedBytes  atomic.Int64
+	maxInflight         int
+	committedBytes      int64 // guarded by mu; exact sum of l.approxBytes for l in layers
+	bufferedBytes       atomic.Int64
+	journal             atomic.Pointer[archivejournal.Journal]
+	onSolidifiedFlushed atomic.Pointer[func(uint64)]
 }
 
 // ReadSnapshot pins both halves of one logical Buffer view: the immutable
@@ -970,11 +976,15 @@ type Buffer struct {
 // overlay; advertising explicit failure is safer than accidentally mutating a
 // snapshot if that invariant ever changes.
 type ReadSnapshot struct {
-	view         *bufferReadView
-	base         pointread.KeyValueSnapshot
-	cacheVersion uint64
-	historyOnly  bool
-	closed       atomic.Bool
+	view              *bufferReadView
+	base              pointread.KeyValueSnapshot
+	cacheVersion      uint64
+	historyOnly       bool
+	hasArchiveJournal bool
+	stateView         *archivejournal.StateView
+	releaseStateView  func()
+	hotHistory        *HotHistoryView
+	closed            atomic.Bool
 }
 
 var _ ethdb.KeyValueReader = (*ReadSnapshot)(nil)
@@ -1059,9 +1069,18 @@ func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, b
 	if bounded.baseReadCache != nil {
 		cacheVersion = bounded.baseReadCache.version.Load()
 	}
+	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, bounded.layers, &maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
-	return &ReadSnapshot{view: bounded, base: base, cacheVersion: cacheVersion}, maxBlock, nil
+	return &ReadSnapshot{
+		view:              bounded,
+		base:              base,
+		cacheVersion:      cacheVersion,
+		hasArchiveJournal: hasJ,
+		stateView:         sv,
+		releaseStateView:  relSV,
+		hotHistory:        hv,
+	}, maxBlock, nil
 }
 
 type baseReaderIteratee interface {
@@ -1114,12 +1133,17 @@ func (b *Buffer) NewCommittedReadViewThroughDynamic(resolveMaxBlock func() (uint
 	if bounded.baseReadCache != nil {
 		cacheVersion = bounded.baseReadCache.version.Load()
 	}
+	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, bounded.layers, &maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
 	return &ReadSnapshot{
-		view:         bounded,
-		base:         noopCloseBaseSnapshot{baseReaderIteratee: ri},
-		cacheVersion: cacheVersion,
+		view:              bounded,
+		base:              noopCloseBaseSnapshot{baseReaderIteratee: ri},
+		cacheVersion:      cacheVersion,
+		hasArchiveJournal: hasJ,
+		stateView:         sv,
+		releaseStateView:  relSV,
+		hotHistory:        hv,
 	}, maxBlock, nil
 }
 
@@ -1185,9 +1209,19 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try, historyOnly bool) (*
 	if view.baseReadCache != nil {
 		cacheVersion = view.baseReadCache.version.Load()
 	}
+	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, view.layers, maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
-	return &ReadSnapshot{view: view, base: base, cacheVersion: cacheVersion, historyOnly: historyOnly}, nil
+	return &ReadSnapshot{
+		view:              view,
+		base:              base,
+		cacheVersion:      cacheVersion,
+		historyOnly:       historyOnly,
+		hasArchiveJournal: hasJ,
+		stateView:         sv,
+		releaseStateView:  relSV,
+		hotHistory:        hv,
+	}, nil
 }
 
 func (s *ReadSnapshot) GetWithPresence(key []byte) ([]byte, bool, error) {
@@ -1381,6 +1415,12 @@ func (s *ReadSnapshot) Close() error {
 	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	if s.releaseStateView != nil {
+		s.releaseStateView()
+		s.releaseStateView = nil
+	}
+	s.stateView = nil
+	s.hotHistory = nil
 	var err error
 	if s.base != nil {
 		err = s.base.Close()
@@ -2586,6 +2626,11 @@ func (b *Buffer) CommitBlock() {
 func (b *Buffer) promoteOldestInflightLocked() {
 	l := b.inflight[0]
 	l.buildBloom()
+	if h := l.history.Load(); h != nil {
+		if charge := h.byteCharge(); charge > 0 {
+			l.approxBytes.Add(charge)
+		}
+	}
 	if len(b.inflight) == 1 {
 		b.inflight = nil
 	} else {
@@ -3701,29 +3746,80 @@ func (b *Buffer) Flush(w ethdb.KeyValueWriter) error {
 	// Serialize against FlushUpTo via flushMu. This path keeps b.mu for the
 	// whole drain (it's the unused nuclear shutdown helper, not the hot
 	// async path), but must not interleave with a concurrent FlushUpTo.
-	b.flushMu.Lock()
-	defer b.flushMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, l := range b.layers {
-		if err := flushLayer(l, w); err != nil {
-			if b.baseReadCache != nil {
-				b.baseReadCache.clear()
+	var (
+		flushedAny  bool
+		flushedUpTo uint64
+	)
+	err := func() error {
+		b.flushMu.Lock()
+		defer b.flushMu.Unlock()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		journal := b.journal.Load()
+		flushedCount := 0
+		dropPrefix := func() {
+			if flushedCount == 0 {
+				return
 			}
-			return err
+			for i := 0; i < flushedCount; i++ {
+				b.layers[i].state = layerDetached
+			}
+			rem := len(b.layers) - flushedCount
+			if rem == 0 {
+				b.layers = nil
+				b.committedBytes = 0
+			} else {
+				remaining := make([]*layer, rem)
+				copy(remaining, b.layers[flushedCount:])
+				b.layers = remaining
+				var bytesLeft int64
+				for _, l := range b.layers {
+					bytesLeft += l.approxBytes.Load()
+				}
+				b.committedBytes = bytesLeft
+			}
+			b.publishReadViewLocked()
 		}
-		if b.baseReadCache != nil {
-			b.baseReadCache.advanceVersion()
+		for i, l := range b.layers {
+			frames := collectLayerHistoryFrames(b.layers[i : i+1])
+			if journal != nil && len(frames) > 0 {
+				if err := journal.AppendBlockFrames(frames); err != nil {
+					dropPrefix()
+					return fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err)
+				}
+				if err := journal.Sync(); err != nil {
+					dropPrefix()
+					return fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err)
+				}
+			}
+			if err := flushLayer(l, w); err != nil {
+				if b.baseReadCache != nil {
+					b.baseReadCache.clear()
+				}
+				dropPrefix()
+				return err
+			}
+			if journal != nil && len(frames) > 0 {
+				if err := journal.PublishAppended(); err != nil {
+					dropPrefix()
+					return fmt.Errorf("blockbuffer: archivejournal publish block %d: %w", l.number, err)
+				}
+			}
+			if b.baseReadCache != nil {
+				b.baseReadCache.advanceVersion()
+			}
+			b.promoteBaseReadCacheLayer(l)
+			flushedCount++
+			flushedAny = true
+			flushedUpTo = l.number
 		}
-		b.promoteBaseReadCacheLayer(l)
+		dropPrefix()
+		return nil
+	}()
+	if flushedAny {
+		b.notifySolidifiedFlushed(flushedUpTo)
 	}
-	for i := range b.layers {
-		b.layers[i].state = layerDetached
-	}
-	b.layers = nil
-	b.committedBytes = 0
-	b.publishReadViewLocked()
-	return nil
+	return err
 }
 
 // FlushUpTo flushes every committed layer whose block number is <= cutoff
@@ -3761,87 +3857,106 @@ func (b *Buffer) FlushUpTo(
 	cutoff uint64,
 	w ethdb.KeyValueWriter,
 ) error {
-	b.flushMu.Lock()
-	defer b.flushMu.Unlock()
-	flushCallAttempts.Inc(1)
-	var call flushCallObservation
-	defer call.publish()
+	var (
+		flushedAny  bool
+		flushedUpTo uint64
+	)
+	err := func() error {
+		b.flushMu.Lock()
+		defer b.flushMu.Unlock()
+		flushCallAttempts.Inc(1)
+		var call flushCallObservation
+		defer call.publish()
 
-	// Step 1: mark the exact committed prefix before any batch can write to
-	// it. The write lock waits for an already-running batch's writes to finish,
-	// giving the flush a complete, stable view of every selected layer.
-	b.mu.Lock()
-	snapshot := make([]*layer, len(b.layers))
-	copy(snapshot, b.layers)
-	eligible := 0
-	for _, l := range snapshot {
-		if l.number > cutoff {
-			break
-		}
-		eligible++
-	}
-	call.eligibleLayers = eligible
-	call.solidCutoff = eligible < len(snapshot)
-	if eligible == 0 {
-		b.mu.Unlock()
-		return nil
-	}
-	flushDone := make(chan struct{})
-	for _, l := range snapshot[:eligible] {
-		l.flushDone = flushDone
-	}
-	b.activeFlushDone = flushDone
-	b.mu.Unlock()
-	defer func() {
+		// Step 1: mark the exact committed prefix before any batch can write to
+		// it. The write lock waits for an already-running batch's writes to finish,
+		// giving the flush a complete, stable view of every selected layer.
 		b.mu.Lock()
+		snapshot := make([]*layer, len(b.layers))
+		copy(snapshot, b.layers)
+		eligible := 0
+		for _, l := range snapshot {
+			if l.number > cutoff {
+				break
+			}
+			eligible++
+		}
+		call.eligibleLayers = eligible
+		call.solidCutoff = eligible < len(snapshot)
+		if eligible == 0 {
+			b.mu.Unlock()
+			return nil
+		}
+		flushDone := make(chan struct{})
 		for _, l := range snapshot[:eligible] {
-			l.flushDone = nil
+			l.flushDone = flushDone
 		}
-		b.activeFlushDone = nil
-		close(flushDone)
+		b.activeFlushDone = flushDone
 		b.mu.Unlock()
-	}()
+		defer func() {
+			b.mu.Lock()
+			for _, l := range snapshot[:eligible] {
+				l.flushDone = nil
+			}
+			b.activeFlushDone = nil
+			close(flushDone)
+			b.mu.Unlock()
+		}()
 
-	// Step 2: merge, sort, batch and disk I/O without b.mu. Only batches
-	// targeting a selected layer wait; readers and newer-layer batches proceed.
-	var observe flushGroupObserver
-	if b.baseReadCache != nil {
-		versionAdvanced := false
-		observe = func(group []*layer, merged *flushMergedOps) {
-			// New sessions cannot start while flushMu is held. Existing sessions
-			// keep their older cache version and captured overlay, so advancing
-			// immediately after the first durable batch commit makes every
-			// replacement in this flush safely newer than their snapshot.
-			if !versionAdvanced {
-				b.baseReadCache.advanceVersion()
-				versionAdvanced = true
+		// Step 2: merge, sort, batch and disk I/O without b.mu. Only batches
+		// targeting a selected layer wait; readers and newer-layer batches proceed.
+		var observe flushGroupObserver
+		if b.baseReadCache != nil {
+			versionAdvanced := false
+			observe = func(group []*layer, merged *flushMergedOps) {
+				// New sessions cannot start while flushMu is held. Existing sessions
+				// keep their older cache version and captured overlay, so advancing
+				// immediately after the first durable batch commit makes every
+				// replacement in this flush safely newer than their snapshot.
+				if !versionAdvanced {
+					b.baseReadCache.advanceVersion()
+					versionAdvanced = true
+				}
+				if merged == nil {
+					b.promoteBaseReadCacheLayer(group[0])
+					return
+				}
+				b.promoteBaseReadCacheMerged(merged)
 			}
-			if merged == nil {
-				b.promoteBaseReadCacheLayer(group[0])
-				return
-			}
-			b.promoteBaseReadCacheMerged(merged)
 		}
-	}
-	flushed, err := flushLayersObservedWithStats(snapshot[:eligible], w, observe, &call)
-	call.failed = err != nil
-	if err != nil {
-		// A failed batch may have been applied partially by the backend. Clear the
-		// whole cache rather than guessing which base values became durable.
-		b.clearBaseReadCache()
-		// Drop whatever we already flushed before surfacing the error, so a
-		// retry doesn't re-write those layers.
-		b.dropFlushedPrefix(flushed)
-		return err
-	}
-	if flushed == 0 {
-		return nil
-	}
-	flushCallsCounter.Inc(1)
+		journal := b.journal.Load()
+		flushed, err := flushLayersObservedWithStatsAndJournal(snapshot[:eligible], w, journal, observe, &call)
+		call.failed = err != nil
+		if err != nil {
+			// A failed batch may have been applied partially by the backend. Clear the
+			// whole cache rather than guessing which base values became durable.
+			b.clearBaseReadCache()
+			// Drop whatever we already flushed before surfacing the error, so a
+			// retry doesn't re-write those layers.
+			b.dropFlushedPrefix(flushed)
+			if flushed > 0 {
+				flushedAny = true
+				flushedUpTo = snapshot[flushed-1].number
+			}
+			return err
+		}
+		if flushed == 0 {
+			return nil
+		}
+		flushCallsCounter.Inc(1)
 
-	// Step 3: drop the flushed prefix under the write lock.
-	b.dropFlushedPrefix(flushed)
-	return nil
+		// Step 3: drop the flushed prefix under the write lock (strictly AFTER
+		// journal.PublishAppended so there is zero visibility gap between
+		// blockbuffer and ArchiveJournal).
+		b.dropFlushedPrefix(flushed)
+		flushedAny = true
+		flushedUpTo = snapshot[flushed-1].number
+		return nil
+	}()
+	if flushedAny {
+		b.notifySolidifiedFlushed(flushedUpTo)
+	}
+	return err
 }
 
 // dropFlushedPrefix removes the first n layers under the write lock. n is the
@@ -3947,6 +4062,10 @@ func flushLayersObserved(layers []*layer, w ethdb.KeyValueWriter, observe flushG
 }
 
 func flushLayersObservedWithStats(layers []*layer, w ethdb.KeyValueWriter, observe flushGroupObserver, call *flushCallObservation) (int, error) {
+	return flushLayersObservedWithStatsAndJournal(layers, w, nil, observe, call)
+}
+
+func flushLayersObservedWithStatsAndJournal(layers []*layer, w ethdb.KeyValueWriter, journal *archivejournal.Journal, observe flushGroupObserver, call *flushCallObservation) (int, error) {
 	if len(layers) == 0 {
 		return 0, nil
 	}
@@ -3954,8 +4073,22 @@ func flushLayersObservedWithStats(layers []*layer, w ethdb.KeyValueWriter, obser
 	if !ok {
 		flushed := 0
 		for i, l := range layers {
+			frames := collectLayerHistoryFrames(layers[i : i+1])
+			if journal != nil && len(frames) > 0 {
+				if err := journal.AppendBlockFrames(frames); err != nil {
+					return flushed, fmt.Errorf("blockbuffer: archivejournal append block %d: %w", l.number, err)
+				}
+				if err := journal.Sync(); err != nil {
+					return flushed, fmt.Errorf("blockbuffer: archivejournal sync block %d: %w", l.number, err)
+				}
+			}
 			if err := writeLayer(l, w); err != nil {
 				return flushed, err
+			}
+			if journal != nil && len(frames) > 0 {
+				if err := journal.PublishAppended(); err != nil {
+					return flushed, fmt.Errorf("blockbuffer: archivejournal publish block %d: %w", l.number, err)
+				}
 			}
 			if observe != nil {
 				observe(layers[i:i+1], nil)
@@ -4009,10 +4142,35 @@ func flushLayersObservedWithStats(layers []*layer, w ethdb.KeyValueWriter, obser
 			returnFlushMergedOps(merged)
 			return flushed, writeErr
 		}
+		// Crash-safety durability order (#10 §1.3):
+		//  1. journal.AppendBlockFrames(frames) -> journal.Sync() STRICTLY BEFORE
+		//  2. chaindataBatch.Write() (latest state + MuHash HEAD + StageFinish)
+		//  3. journal.PublishAppended() (atomically exposes frames to readers
+		//     BEFORE dropFlushedPrefix removes flushed layers under flushMu).
+		frames := collectLayerHistoryFrames(layers[start:end])
+		if journal != nil && len(frames) > 0 {
+			if err := journal.AppendBlockFrames(frames); err != nil {
+				closeBatch(batch)
+				returnFlushMergedOps(merged)
+				return flushed, fmt.Errorf("blockbuffer: archivejournal append [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err)
+			}
+			if err := journal.Sync(); err != nil {
+				closeBatch(batch)
+				returnFlushMergedOps(merged)
+				return flushed, fmt.Errorf("blockbuffer: archivejournal sync [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err)
+			}
+		}
 		if err := batch.Write(); err != nil {
 			closeBatch(batch)
 			returnFlushMergedOps(merged)
 			return flushed, err
+		}
+		if journal != nil && len(frames) > 0 {
+			if err := journal.PublishAppended(); err != nil {
+				closeBatch(batch)
+				returnFlushMergedOps(merged)
+				return flushed, fmt.Errorf("blockbuffer: archivejournal publish [%d,%d]: %w", frames[0].BlockNum, frames[len(frames)-1].BlockNum, err)
+			}
 		}
 		observeFlushPlan(&group, end-start, true)
 		if call != nil {

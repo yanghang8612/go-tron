@@ -113,7 +113,7 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 	//    change per (domain, key) from a single cached cold multi-domain pass plus
 	//    a frontier-clamped, earliest-per-key hot pass — eliminating both redundant
 	//    segment opens and per-key follow-up readStateKVAsOf calls.
-	useFastPath := !hasColdAsOf && (hasColdFirstPrefix || (r.coldHistory == nil && r.hotHistoryBounded && r.db != nil))
+	useFastPath := !hasColdAsOf && (hasColdFirstPrefix || (r.coldHistory == nil && (r.hotHistoryBounded || r.hotHistory != nil) && (r.db != nil || r.hotHistory != nil)))
 	var fastVarEntries map[kvdomains.KVDomain]map[string][]byte
 	if useFastPath {
 		varDomains := make([]kvdomains.KVDomain, 0, len(domains))
@@ -171,7 +171,52 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 						}
 					}
 				}
-				if r.db != nil {
+				if r.hotHistory != nil {
+					if r.hotHistoryBounded {
+						hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
+						if err != nil {
+							return err
+						}
+						if needHot {
+							hotFirst, err := r.hotHistory.FirstChangesByDomains(
+								r.ctx, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, varDomains,
+								func(d kvdomains.KVDomain, key []byte) bool {
+									if hotMinTx == 0 || earliest == nil {
+										return false
+									}
+									byKey := earliest[d]
+									if byKey == nil {
+										return false
+									}
+									cur, ok := byKey[string(key)]
+									return ok && cur.TxNum < hotMinTx
+								},
+							)
+							if err != nil {
+								return err
+							}
+							for _, byKey := range hotFirst {
+								for _, ch := range byKey {
+									recordEarliest(ch, false)
+								}
+							}
+						}
+					} else {
+						toBlock := r.headNum
+						if _, hbTo, ok := r.hotHistory.Bounds(); ok && hbTo > toBlock {
+							toBlock = hbTo
+						}
+						hotFirst, err := r.hotHistory.FirstChangesByDomains(r.ctx, 0, toBlock, targetTxNum, headTxNum, owner, generation, varDomains, nil)
+						if err != nil {
+							return err
+						}
+						for _, byKey := range hotFirst {
+							for _, ch := range byKey {
+								recordEarliest(ch, false)
+							}
+						}
+					}
+				} else if r.db != nil {
 					if r.hotHistoryBounded {
 						hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
 						if err != nil {
@@ -299,7 +344,20 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 			// Include hot StateDomainChange entries in (targetTxNum, headTxNum] so
 			// split-domain keys mutated or deleted above the cold frontier are not
 			// missed when reconstructing historical account state.
-			if r.db != nil {
+			if r.hotHistory != nil {
+				for _, domain := range domains {
+					if err := r.iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum, owner, generation, domain, nil, func(change *rawdb.StateDomainChange) (bool, error) {
+						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation && change.Domain == domain {
+							k := string(change.Key)
+							candidates[domain][k] = struct{}{}
+							changedKeys[domain][k] = struct{}{}
+						}
+						return true, nil
+					}); err != nil {
+						return err
+					}
+				}
+			} else if r.db != nil {
 				if r.hotHistoryBounded {
 					if err := rawdb.IterateStateDomainChangesByDomainsBlockRange(r.db, r.hotHistoryFromBlock, r.hotHistoryToBlock, targetTxNum, headTxNum, owner, generation, domains, func(change *rawdb.StateDomainChange) (bool, error) {
 						if change != nil && change.FlatDomain == rawdb.StateFlatDomainKVLatest && change.Owner == owner && change.Generation == generation {

@@ -154,6 +154,7 @@ type PersistentHistoryReader struct {
 
 	headNum     uint64
 	coldHistory StateDomainChangeColdHistory
+	hotHistory  HotStateHistoryReader
 	latest      hotStateLatestReader
 	cache       map[reqCacheKey]any
 	txRanges    map[uint64]stateTxRangeCacheEntry
@@ -189,6 +190,20 @@ type readerDB interface {
 
 type StateDomainChangeColdHistory interface {
 	IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error
+}
+
+// HotStateHistoryReader serves uncoldified recent state history from a
+// refcount-pinned [blockbuffer -> ArchiveJournal StateView] composite view
+// without reading legacy history/ Pebble rows.
+type HotStateHistoryReader interface {
+	Bounds() (fromBlock, toBlock uint64, ok bool)
+	ReadStateTxRange(blockNum uint64) (*rawdb.StateTxRange, bool, error)
+	FirstChangeByKey(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, flatDomain rawdb.StateFlatDomain, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte) (*rawdb.StateDomainChange, error)
+	FirstChangesByKeys(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, keys [][]byte) (map[string]*rawdb.StateDomainChange, error)
+	FirstChangesByPrefix(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, skipKey func(key []byte) bool) (map[string]*rawdb.StateDomainChange, error)
+	FirstChangesByDomains(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domains []kvdomains.KVDomain, skipKey func(d kvdomains.KVDomain, key []byte) bool) (map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, error)
+	IterateChangesByKey(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, flatDomain rawdb.StateFlatDomain, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error
+	IterateChangesByPrefix(ctx context.Context, fromBlock, toBlock, targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error
 }
 
 type StateDomainChangeColdTxRangeContext interface {
@@ -332,6 +347,30 @@ func (r *PersistentHistoryReader) SetContext(ctx context.Context) {
 	r.ctx = snapshots.WithHistoryRoutingReadScope(ctx)
 }
 
+// SetHotHistoryReader attaches a pinned [blockbuffer -> ArchiveJournal] hot
+// state history reader. When non-nil, all historical changeset and StateTxRange
+// lookups route through h (plus coldHistory) while r.db is used strictly for
+// chaindata/ latest state (AccountLatest, KVLatest, KVGeneration, Code).
+func (r *PersistentHistoryReader) SetHotHistoryReader(h HotStateHistoryReader) {
+	if r == nil {
+		return
+	}
+	r.hotHistory = h
+	clear(r.txRanges)
+	clear(r.firstMemo)
+	r.firstMemoBytes = 0
+	r.hotHistoryMinTxNum = 0
+	r.hotHistoryMinTxNumChecked = false
+}
+
+// HotHistoryReader returns the attached HotStateHistoryReader, if any.
+func (r *PersistentHistoryReader) HotHistoryReader() HotStateHistoryReader {
+	if r == nil {
+		return nil
+	}
+	return r.hotHistory
+}
+
 func (r *PersistentHistoryReader) contextError() error {
 	if r == nil || r.ctx == nil {
 		return nil
@@ -356,7 +395,7 @@ func (r *PersistentHistoryReader) SetHotHistoryBlockRange(targetBlock, headBlock
 	// Check the original requested span before advancing over the cold-pruned
 	// prefix. Otherwise a cold-only routed bucket could disappear behind the
 	// hot-prune boundary without a binding-to-manifest proof.
-	if targetBlock < headBlock {
+	if targetBlock < headBlock && r.hotHistory == nil {
 		if routed, ok := r.db.(interface{ RequireRoutedRange(uint64, uint64) error }); ok {
 			if err := routed.RequireRoutedRange(targetBlock+1, headBlock); err != nil {
 				return fmt.Errorf("state history: archive range [%d,%d] lacks a routed source: %w", targetBlock+1, headBlock, err)
@@ -391,11 +430,29 @@ func (r *PersistentHistoryReader) SetHotHistoryBlockRange(targetBlock, headBlock
 // FirstStateDomainChanges can skip per-record StateTxRange BlockNum hydration
 // and point lookups can skip scanning hot history once a cold hit is found.
 func (r *PersistentHistoryReader) hotHistoryMinTx() uint64 {
-	if r == nil || !r.hotHistoryBounded || r.hotHistoryFromBlock == 0 {
+	if r == nil || !r.hotHistoryBounded {
 		return 0
 	}
 	if !r.hotHistoryMinTxNumChecked {
 		r.hotHistoryMinTxNumChecked = true
+		if r.hotHistory != nil {
+			hbFrom, hbTo, ok := r.hotHistory.Bounds()
+			if !ok || hbTo <= r.hotHistoryFromBlock {
+				r.hotHistoryMinTxNum = ^uint64(0)
+				return r.hotHistoryMinTxNum
+			}
+			probe := r.hotHistoryFromBlock + 1
+			if hbFrom > probe {
+				probe = hbFrom
+			}
+			if row, found, err := r.hotHistory.ReadStateTxRange(probe); err == nil && found && row.BeginTxNum > 0 && row.EndTxNum >= row.BeginTxNum {
+				r.hotHistoryMinTxNum = row.BeginTxNum
+			}
+			return r.hotHistoryMinTxNum
+		}
+		if r.hotHistoryFromBlock == 0 {
+			return 0
+		}
 		if row, ok, err := r.stateTxRangeForBlock(r.hotHistoryFromBlock); err == nil && ok && row.BeginTxNum > 0 && row.EndTxNum >= row.BeginTxNum {
 			r.hotHistoryMinTxNum = row.BeginTxNum
 		}
@@ -422,7 +479,34 @@ func (r *PersistentHistoryReader) hotHistoryRangeAfterCold(targetTxNum, headTxNu
 	if fromBlock >= toBlock {
 		return 0, 0, 0, false, nil
 	}
+	var (
+		hasHotBounds bool
+		hbFrom       uint64
+		hbTo         uint64
+	)
+	if r.hotHistory != nil {
+		hbFrom, hbTo, hasHotBounds = r.hotHistory.Bounds()
+		if !hasHotBounds || hbTo <= fromBlock {
+			return 0, 0, 0, false, nil
+		}
+		if hbTo < toBlock {
+			toBlock = hbTo
+		}
+		if hbFrom > 0 && hbFrom-1 > fromBlock {
+			fromBlock = hbFrom - 1
+		}
+		if fromBlock >= toBlock {
+			return 0, 0, 0, false, nil
+		}
+	}
 	readHotTxRange := func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+		if r.hotHistory != nil {
+			row, ok, err := r.hotHistory.ReadStateTxRange(blockNum)
+			if err != nil || !ok || row.EndTxNum < row.BeginTxNum {
+				return nil, false, err
+			}
+			return row, true, nil
+		}
 		if r.db == nil {
 			return nil, false, nil
 		}
@@ -441,12 +525,16 @@ func (r *PersistentHistoryReader) hotHistoryRangeAfterCold(targetTxNum, headTxNu
 			if coveredThrough >= headTxNum {
 				return 0, 0, 0, false, nil
 			}
-			firstRow, hasFirst, err := readHotTxRange(fromBlock)
+			firstProbe := fromBlock
+			if hasHotBounds && firstProbe < hbFrom {
+				firstProbe = hbFrom
+			}
+			firstRow, hasFirst, err := readHotTxRange(firstProbe)
 			if err != nil {
 				return 0, 0, 0, false, err
 			}
 			if hasFirst && firstRow.EndTxNum <= coveredThrough {
-				lo, hi := fromBlock, toBlock
+				lo, hi := firstProbe, toBlock
 				for lo < hi {
 					mid := hi - (hi-lo)/2
 					row, ok, err := readHotTxRange(mid)
@@ -1775,7 +1863,7 @@ func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Addre
 	if err != nil {
 		return nil, false, err
 	}
-	if r.coldHistory == nil && !r.hotHistoryBounded && targetBlock < headBlock && targetTxNum < headTxNum {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil && targetBlock < headBlock && targetTxNum < headTxNum {
 		change, err := rawdb.ReadFirstStateDomainChangeByKeyBlockRangeContext(r.ctx, r.db, targetBlock, headBlock, targetTxNum, headTxNum, rawdb.StateFlatDomainAccountLatest, owner, 0, 0, nil)
 		if err != nil {
 			return nil, false, err
@@ -1794,7 +1882,7 @@ func (r *PersistentHistoryReader) readStateAccountLatestAsOf(owner tcommon.Addre
 }
 
 func (r *PersistentHistoryReader) readStateAccountLatestAsOfTxNum(owner tcommon.Address, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return nil, false, err
@@ -2022,7 +2110,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 	if err := r.contextError(); err != nil {
 		return nil, err
 	}
-	if r.db != nil && targetTxNum < headTxNum {
+	if (r.hotHistory != nil || r.db != nil) && targetTxNum < headTxNum {
 		hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
 		if err != nil {
 			return nil, err
@@ -2036,7 +2124,15 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 				hotKeys = append(hotKeys, key)
 			}
 			if len(hotKeys) > 0 {
-				hotFirst, err := rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, domain, hotKeys)
+				var (
+					hotFirst map[string]*rawdb.StateDomainChange
+					err      error
+				)
+				if r.hotHistory != nil {
+					hotFirst, err = r.hotHistory.FirstChangesByKeys(r.ctx, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, domain, hotKeys)
+				} else {
+					hotFirst, err = rawdb.ReadFirstStateKVChangesByKeysBlockRangeContext(r.ctx, r.db, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, domain, hotKeys)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -2077,7 +2173,7 @@ func (r *PersistentHistoryReader) readStateKVBatchAsOfUncachedTxNum(owner tcommo
 }
 
 func (r *PersistentHistoryReader) readStateKVAsOfTxNumWithBlock(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetBlock, headBlock, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		if targetBlock < headBlock && targetTxNum < headTxNum {
 			// Only treat targetBlock as an exclusive lower bound when proven to
 			// end at or before targetTxNum; intra-block readers may pass a
@@ -2285,7 +2381,7 @@ func (r *PersistentHistoryReader) accountKVGenerationAsOf(owner tcommon.Address,
 }
 
 func (r *PersistentHistoryReader) readStateKVAsOfTxNum(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, key []byte, targetTxNum, headTxNum uint64) ([]byte, bool, error) {
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return nil, false, err
@@ -2350,7 +2446,7 @@ func (r *PersistentHistoryReader) readCodeByHashAtBlock(hash tcommon.Hash, block
 }
 
 func (r *PersistentHistoryReader) readStateKVGenerationAsOfTxNum(owner tcommon.Address, targetTxNum, headTxNum uint64) (uint64, bool, error) {
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return 0, false, err
@@ -2388,7 +2484,7 @@ func (r *PersistentHistoryReader) readStateAccountKVAsOf(owner tcommon.Address, 
 	if err != nil {
 		return nil, false, err
 	}
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return nil, false, err
@@ -2398,7 +2494,7 @@ func (r *PersistentHistoryReader) readStateAccountKVAsOf(owner tcommon.Address, 
 		}
 		return cfg.ReadHotAccountKVAsOf(r.db, owner, domain, key, targetTxNum, headTxNum)
 	}
-	if _, batched := r.coldHistory.(StateDomainChangeColdKeyBatchHistory); batched {
+	if _, batched := r.coldHistory.(StateDomainChangeColdKeyBatchHistory); batched || r.hotHistory != nil {
 		gen, err := r.accountKVGenerationAsOfTxNum(owner, targetTxNum, headTxNum)
 		if err != nil {
 			return nil, false, err
@@ -2505,7 +2601,7 @@ func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOf(owner tcommon.Add
 }
 
 func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOfTxNum(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, targetTxNum, headTxNum uint64, fn func(key, value []byte) (bool, error)) error {
-	if r.coldHistory == nil && !r.hotHistoryBounded {
+	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
 			return err
@@ -2795,6 +2891,18 @@ func (r *PersistentHistoryReader) readFirstHotStateDomainChangeByKeyThroughBlock
 	if err := r.contextError(); err != nil {
 		return nil, err
 	}
+	if r.hotHistory != nil {
+		fromBlock := r.hotHistoryFromBlock
+		toBlock := headBlock
+		if !r.hotHistoryBounded {
+			fromBlock = 0
+			toBlock = r.headNum
+			if _, hbTo, ok := r.hotHistory.Bounds(); ok && hbTo > toBlock {
+				toBlock = hbTo
+			}
+		}
+		return r.hotHistory.FirstChangeByKey(r.ctx, fromBlock, toBlock, targetTxNum, headTxNum, flatDomain, owner, generation, domain, key)
+	}
 	cfg, err := stateDomainHistoryConfig()
 	if err != nil {
 		return nil, err
@@ -2950,7 +3058,48 @@ func (r *PersistentHistoryReader) collectEarliestStateKVPrevByPrefix(targetTxNum
 			return nil, err
 		}
 	}
-	if r.db != nil {
+	if r.hotHistory != nil {
+		if r.hotHistoryBounded {
+			hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
+			if err != nil {
+				return nil, err
+			}
+			if needHot {
+				hotFirst, err := r.hotHistory.FirstChangesByPrefix(
+					r.ctx, hotFrom, hotTo, targetTxNum, headTxNum, owner, generation, domain, prefix,
+					func(key []byte) bool {
+						if hotMinTx == 0 || earliest == nil {
+							return false
+						}
+						cur, ok := earliest[string(key)]
+						return ok && cur.txNum < hotMinTx
+					},
+				)
+				if err != nil {
+					return nil, err
+				}
+				for _, change := range hotFirst {
+					if err := visit(change); err != nil {
+						return nil, err
+					}
+				}
+			}
+		} else {
+			toBlock := r.headNum
+			if _, hbTo, ok := r.hotHistory.Bounds(); ok && hbTo > toBlock {
+				toBlock = hbTo
+			}
+			hotFirst, err := r.hotHistory.FirstChangesByPrefix(r.ctx, 0, toBlock, targetTxNum, headTxNum, owner, generation, domain, prefix, nil)
+			if err != nil {
+				return nil, err
+			}
+			for _, change := range hotFirst {
+				if err := visit(change); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else if r.db != nil {
 		if r.hotHistoryBounded {
 			hotFrom, hotTo, hotMinTx, needHot, err := r.hotHistoryRangeAfterCold(targetTxNum, headTxNum)
 			if err != nil {
@@ -3040,6 +3189,18 @@ func (r *PersistentHistoryReader) iterateHotStateDomainChangesByKey(targetTxNum,
 	if r == nil || targetTxNum >= headTxNum {
 		return nil
 	}
+	if r.hotHistory != nil {
+		fromBlock := r.hotHistoryFromBlock
+		toBlock := r.hotHistoryToBlock
+		if !r.hotHistoryBounded {
+			fromBlock = 0
+			toBlock = r.headNum
+			if _, hbTo, ok := r.hotHistory.Bounds(); ok && hbTo > toBlock {
+				toBlock = hbTo
+			}
+		}
+		return r.hotHistory.IterateChangesByKey(r.ctx, fromBlock, toBlock, targetTxNum, headTxNum, flatDomain, owner, generation, domain, key, fn)
+	}
 	cfg, err := stateDomainHistoryConfig()
 	if err != nil {
 		return err
@@ -3056,6 +3217,18 @@ func (r *PersistentHistoryReader) iterateHotStateDomainChangesByKey(targetTxNum,
 func (r *PersistentHistoryReader) iterateHotStateDomainChangesByPrefix(targetTxNum, headTxNum uint64, owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error {
 	if r == nil || targetTxNum >= headTxNum {
 		return nil
+	}
+	if r.hotHistory != nil {
+		fromBlock := r.hotHistoryFromBlock
+		toBlock := r.hotHistoryToBlock
+		if !r.hotHistoryBounded {
+			fromBlock = 0
+			toBlock = r.headNum
+			if _, hbTo, ok := r.hotHistory.Bounds(); ok && hbTo > toBlock {
+				toBlock = hbTo
+			}
+		}
+		return r.hotHistory.IterateChangesByPrefix(r.ctx, fromBlock, toBlock, targetTxNum, headTxNum, owner, generation, domain, prefix, fn)
 	}
 	cfg, err := stateDomainHistoryConfig()
 	if err != nil {
@@ -3206,7 +3379,15 @@ func (r *PersistentHistoryReader) stateTxRangeForBlock(blockNum uint64) (*rawdb.
 		row := cached.row
 		return &row, true, nil
 	}
-	if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(r.db, blockNum); err != nil {
+	if r.hotHistory != nil {
+		if row, ok, err := r.hotHistory.ReadStateTxRange(blockNum); err != nil {
+			return nil, false, err
+		} else if ok {
+			r.txRanges[blockNum] = stateTxRangeCacheEntry{row: *row, ok: true}
+			copy := *row
+			return &copy, true, nil
+		}
+	} else if row, ok, err := snapshots.StateDomainHistoryTxRangeForBlock(r.db, blockNum); err != nil {
 		return nil, false, err
 	} else if ok {
 		r.txRanges[blockNum] = stateTxRangeCacheEntry{row: *row, ok: true}
