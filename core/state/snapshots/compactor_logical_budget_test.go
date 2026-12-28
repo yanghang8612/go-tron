@@ -7,9 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -94,91 +92,3 @@ func TestBudgetedHistoryCompactionRejectsRealHighlyCompressedValues(t *testing.T
 	}
 }
 
-func TestPendingBusyCompactionGetsOneIndependentPriority(t *testing.T) {
-	dir := t.TempDir()
-	refs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatal(err)
-	}
-	gate := maintenance.NewHeavyWorkGate()
-	r := &Runner{chain: &coldBuilderChain{syncRemainingOK: true}, cfg: Config{Enabled: true, Dir: dir, HistoryDataset: SegmentDatasetStateDomainChange,
-		HistoryCatchupMode: HistoryCatchupThroughput, CompactMaxSteps: 2, HeavyWorkGate: gate}}
-	historyDeadline := time.Now().Add(time.Minute).UnixNano()
-	r.historyNotBefore.Store(historyDeadline)
-	release, ok := gate.TryAcquire()
-	if !ok {
-		t.Fatal("could not reserve gate")
-	}
-	result, err := r.compactHistory(context.Background(), true)
-	if err != nil || result.DeferReason != "heavy-work-gate" || result.RetryDeadline.IsZero() || !r.compactionBudget.pending {
-		t.Fatalf("pending=%v result=%+v err=%v", r.compactionBudget.pending, result, err)
-	}
-	if r.shouldPrioritizePendingCompaction(result.RetryDeadline.Add(-time.Nanosecond)) {
-		t.Fatal("priority ignored independent retry deadline")
-	}
-	r.historyLoad.hard = true
-	if r.shouldPrioritizePendingCompaction(result.RetryDeadline) || !r.compactionBudget.pending {
-		t.Fatal("pressure consumed or admitted the pending priority")
-	}
-	r.historyLoad.hard = false
-	if !r.shouldPrioritizePendingCompaction(result.RetryDeadline) || r.shouldPrioritizePendingCompaction(result.RetryDeadline) {
-		t.Fatal("pending merge priority must be consumed exactly once")
-	}
-	if r.historyNotBefore.Load() != historyDeadline {
-		t.Fatal("priority changed history admission deadline")
-	}
-	release()
-	result, err = r.compactHistory(context.Background(), true)
-	if err != nil || !result.Merged || r.compactionBudget.pending || result.RetryDeadline.IsZero() {
-		t.Fatalf("priority result=%+v pending=%v err=%v", result, r.compactionBudget.pending, err)
-	}
-	if r.historyNotBefore.Load() != historyDeadline {
-		t.Fatal("merge changed history admission deadline")
-	}
-}
-
-func TestSmallLeafTailDoesNotArmEmptyMergePriority(t *testing.T) {
-	dir := t.TempDir()
-	refs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatal(err)
-	}
-	// Readiness may inspect the manifest but must not open inputs without a
-	// lease. Removing this file makes any eager stat/header read fail the test.
-	if err := os.Remove(filepath.Join(dir, refs[0].Path)); err != nil {
-		t.Fatal(err)
-	}
-	gate := maintenance.NewHeavyWorkGate()
-	release, _ := gate.TryAcquire()
-	defer release()
-	r := &Runner{chain: &coldBuilderChain{syncRemainingOK: true}, cfg: Config{Enabled: true, Dir: dir, HistoryDataset: SegmentDatasetStateDomainChange,
-		HistoryCatchupMode: HistoryCatchupThroughput, CompactMaxSteps: 256, HeavyWorkGate: gate}}
-	result, err := r.compactHistory(context.Background(), true)
-	if err != nil || result.DeferReason != "leaf-target" || !result.RetryDeadline.IsZero() || r.compactionBudget.pending {
-		t.Fatalf("small tail armed priority: result=%+v pending=%v err=%v", result, r.compactionBudget.pending, err)
-	}
-}
-
-func TestEmptyBusyCompactionUsesIndependentRetry(t *testing.T) {
-	dir := t.TempDir()
-	refs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatal(err)
-	}
-	r := &Runner{chain: &coldBuilderChain{syncRemainingOK: true}, cfg: Config{Enabled: true, Dir: dir, HistoryDataset: SegmentDatasetStateDomainChange,
-		HistoryCatchupMode: HistoryCatchupThroughput, CompactMaxSteps: 256}}
-	r.compactionBudget.pending = true
-	historyDeadline := time.Now().Add(5 * time.Second).UnixNano()
-	r.historyNotBefore.Store(historyDeadline)
-	result, err := r.compactHistory(context.Background(), true)
-	if err != nil || result.Merged || !result.Deferred || result.Recovery != busyHistoryCompactionNoCandidateRetry || result.RetryDeadline.IsZero() || r.compactionBudget.pending {
-		t.Fatalf("empty attempt result=%+v pending=%v err=%v", result, r.compactionBudget.pending, err)
-	}
-	result, err = r.compactHistory(context.Background(), true)
-	if err != nil || result.DeferReason != "merge-recovery" || r.historyNotBefore.Load() != historyDeadline {
-		t.Fatalf("empty retry result=%+v history deadline=%d err=%v", result, r.historyNotBefore.Load(), err)
-	}
-}

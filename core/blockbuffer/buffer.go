@@ -979,7 +979,6 @@ type ReadSnapshot struct {
 	view              *bufferReadView
 	base              pointread.KeyValueSnapshot
 	cacheVersion      uint64
-	historyOnly       bool
 	hasArchiveJournal bool
 	stateView         *archivejournal.StateView
 	releaseStateView  func()
@@ -1007,7 +1006,7 @@ func (b *Buffer) NewReadSnapshot() (*ReadSnapshot, error) {
 // b.mu and the base snapshot can still wait. The caller retains the same
 // external single-writer capture requirement as NewReadSnapshot.
 func (b *Buffer) TryNewReadSnapshot() (*ReadSnapshot, error) {
-	return b.captureReadSnapshot(nil, true, false)
+	return b.captureReadSnapshot(nil, true)
 }
 
 // NewReadSnapshotThrough captures the durable base plus committed buffer
@@ -1148,15 +1147,15 @@ func (b *Buffer) NewCommittedReadViewThroughDynamic(resolveMaxBlock func() (uint
 }
 
 func (b *Buffer) newReadSnapshot(maxBlock *uint64) (*ReadSnapshot, error) {
-	return b.captureReadSnapshot(maxBlock, false, false)
+	return b.captureReadSnapshot(maxBlock, false)
 }
 
-func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try, historyOnly bool) (*ReadSnapshot, error) {
+func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot, error) {
 	if b == nil || b.base == nil {
 		return nil, ErrReadSnapshotUnsupported
 	}
 	factory, ok := b.base.(pointread.KeyValueSnapshotter)
-	if !ok && !historyOnly {
+	if !ok {
 		return nil, ErrReadSnapshotUnsupported
 	}
 
@@ -1168,20 +1167,14 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try, historyOnly bool) (*
 		b.flushMu.Lock()
 	}
 	b.mu.RLock()
-	var base pointread.KeyValueSnapshot
-	var err error
-	if historyOnly {
-		base, err = newStateHistoryReadBase(b.base)
-	} else {
-		base, err = factory.NewKeyValueSnapshot()
-	}
+	base, err := factory.NewKeyValueSnapshot()
 	if err != nil {
 		b.mu.RUnlock()
 		b.flushMu.Unlock()
 		// Wrappers may expose the optional factory even when their underlying
 		// store cannot pin a view. Preserve the existing locked-read fallback
 		// only for that explicit capability error, never for a real failure.
-		if !historyOnly && errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
+		if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
 			return nil, errors.Join(ErrReadSnapshotUnsupported, err)
 		}
 		return nil, err
@@ -1216,7 +1209,6 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try, historyOnly bool) (*
 		view:              view,
 		base:              base,
 		cacheVersion:      cacheVersion,
-		historyOnly:       historyOnly,
 		hasArchiveJournal: hasJ,
 		stateView:         sv,
 		releaseStateView:  relSV,
@@ -1225,9 +1217,6 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try, historyOnly bool) (*
 }
 
 func (s *ReadSnapshot) GetWithPresence(key []byte) ([]byte, bool, error) {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryKey(key) {
-		return nil, false, rawdb.ErrStateHistorySnapshotScope
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return nil, false, nil
 	}
@@ -1261,9 +1250,6 @@ func (s *ReadSnapshot) IsKeyNotFound(err error) bool {
 }
 
 func (s *ReadSnapshot) Has(key []byte) (bool, error) {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryKey(key) {
-		return false, rawdb.ErrStateHistorySnapshotScope
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return false, nil
 	}
@@ -1290,9 +1276,6 @@ func (*ReadSnapshot) Delete([]byte) error {
 }
 
 func (s *ReadSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
-		return &bufferIterator{err: rawdb.ErrStateHistorySnapshotScope}
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return &bufferIterator{err: ErrNotFound}
 	}
@@ -1307,9 +1290,6 @@ func (s *ReadSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
 }
 
 func (s *ReadSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
-		return nil, nil, false, rawdb.ErrStateHistorySnapshotScope
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return nil, nil, false, ErrNotFound
 	}
@@ -1328,9 +1308,6 @@ func (s *ReadSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok b
 // no overlay-only rows. Keeping this separate from SeekPrefix makes bypassing
 // the logical overlay an explicit, auditable choice by the accessor.
 func (s *ReadSnapshot) SeekDurablePrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
-		return nil, nil, false, rawdb.ErrStateHistorySnapshotScope
-	}
 	if s == nil || s.closed.Load() || s.base == nil {
 		return nil, nil, false, ErrNotFound
 	}
@@ -1346,9 +1323,6 @@ func (s *ReadSnapshot) SeekDurablePrefix(prefix, start []byte) (key, value []byt
 // fn is borrowed and must not be retained past the callback.
 func (s *ReadSnapshot) VisitOverlayKeysWithPrefix(prefix []byte, fn func(key []byte)) {
 	if s == nil || s.closed.Load() || s.view == nil || fn == nil {
-		return
-	}
-	if s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
 		return
 	}
 	visitViewOverlayKeysWithPrefix(s.view, prefix, fn)
@@ -1387,9 +1361,6 @@ func visitViewOverlayKeysWithPrefix(view *bufferReadView, prefix []byte, fn func
 }
 
 func (s *ReadSnapshot) NewStateKVLatestIterator(schemaPrefix []byte, accountID common.AccountID, physicalPrefix []byte) ethdb.Iterator {
-	if s != nil && s.historyOnly {
-		return &bufferIterator{err: rawdb.ErrStateHistorySnapshotScope}
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return &bufferIterator{err: ErrNotFound}
 	}
@@ -4000,52 +3971,8 @@ func flushLayer(l *layer, w ethdb.KeyValueWriter) error {
 	return writeLayer(l, w)
 }
 
-// newFlushBatch preserves exact final-size reservation through the optional
-// hot/history router. Only point-only groups use split sizing: range tombstones
-// can fan out into several records at schema boundaries and retain the existing
-// generic reservation path. All inputs remain pinned and immutable until write.
-func newFlushBatch(batcher ethdb.Batcher, encodedSize int, l *layer, merged *flushMergedOps) ethdb.Batch {
-	splitter, ok := batcher.(interface {
-		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
-	})
-	if !ok || l.hasRangeDeletes() {
-		return batcher.NewBatchWithSize(encodedSize + pebbleBatchRecordSlack)
-	}
-	historySize := 0
-	addHistory := func(key string, value []byte, deleted bool) {
-		if rawdb.IsDirectHistoryKey([]byte(key)) {
-			_, size := mergedLayerOpWriteStats(key, mergedLayerOp{value: value, delete: deleted})
-			historySize += size
-		}
-	}
-	if merged != nil {
-		for key, op := range merged.ops {
-			addHistory(key, op.value, op.delete)
-		}
-	} else {
-		for i := range l.shards {
-			s := &l.shards[i]
-			s.mu.RLock()
-			for key, value := range s.writes {
-				if durable, ok := s.durableWrites[key]; ok && bytes.Equal(durable, value) {
-					continue
-				}
-				addHistory(key, value, false)
-			}
-			for key := range s.deletes {
-				addHistory(key, nil, true)
-			}
-			s.mu.RUnlock()
-		}
-	}
-	hotSize := encodedSize - pebbleBatchHeaderSize - historySize
-	if hotSize > 0 {
-		hotSize += pebbleBatchHeaderSize + pebbleBatchRecordSlack
-	}
-	if historySize > 0 {
-		historySize += pebbleBatchHeaderSize + pebbleBatchRecordSlack
-	}
-	return splitter.NewSplitBatchWithSize(hotSize, historySize)
+func newFlushBatch(batcher ethdb.Batcher, encodedSize int, _ *layer, _ *flushMergedOps) ethdb.Batch {
+	return batcher.NewBatchWithSize(encodedSize + pebbleBatchRecordSlack)
 }
 
 func flushLayers(layers []*layer, w ethdb.KeyValueWriter) (int, error) {

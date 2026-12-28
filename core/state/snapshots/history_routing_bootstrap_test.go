@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"context"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -115,64 +114,5 @@ func TestHistoryRoutingBootstrapWorkBudgetsPublishCompletedPrefix(t *testing.T) 
 				t.Fatal("metadata heavy reads exceeded one source", ref.Rows)
 			}
 		})
-	}
-}
-
-func TestHistoryRoutingBootstrapMaintenanceDoesNotStarveMetadata(t *testing.T) {
-	dir, m := smallManyRoutingFixture(t)
-	// Bound Stage-2 compaction to a single 2-step pass so the 70-segment catalog
-	// stays above the 64-segment routing bootstrap threshold across turn 3 while
-	// still exercising the full idle fair-share cycle:
-	//   turn 1: light routing (small-system)
-	//   turn 2: heavy routing (account, heavyRoutingLightFairShareInterval=1)
-	//   turn 3: Stage-2 compaction (idleRoutingCompactionFairShareInterval=2)
-	//   turn 4: light routing (metadata, alternating ahead of small-system)
-	r := NewRunner(nil, Config{
-		Enabled:             true,
-		Dir:                 dir,
-		HistoryDataset:      SegmentDatasetStateDomainChange,
-		CompactMaxSteps:     2,
-		MaxCompactionPasses: 1,
-		HeavyWorkGate:       maintenance.NewHeavyWorkGate(),
-	})
-	first, err := r.compactHistory(context.Background(), false)
-	if err != nil || !first.RoutingBuilt {
-		t.Fatal(first, err)
-	}
-	second, err := r.compactHistory(context.Background(), false)
-	if err != nil || !second.RoutingBuilt {
-		t.Fatal(second, err)
-	}
-	afterHeavy, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(m.Progress, afterHeavy.Progress) {
-		t.Fatal("routing turns changed manifest progress")
-	}
-	third, err := r.compactHistory(context.Background(), false)
-	if err != nil || !third.Merged {
-		t.Fatal(third, err)
-	}
-	afterMerge, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fourth, err := r.compactHistory(context.Background(), false)
-	if err != nil || !fourth.RoutingBuilt {
-		t.Fatal(fourth, err)
-	}
-	next, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var metadata uint64
-	for _, ref := range next.Segments {
-		if ref.Kind == SegmentMetadataHistoryRouting {
-			metadata += ref.Rows
-		}
-	}
-	if metadata == 0 || !reflect.DeepEqual(afterMerge.Progress, next.Progress) {
-		t.Fatal("metadata starved or progress changed", metadata)
 	}
 }

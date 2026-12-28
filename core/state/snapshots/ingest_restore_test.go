@@ -5,19 +5,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/muhash3072"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
@@ -762,35 +758,6 @@ func TestOnlineChainFreezerBuildCatalogToZeroTouchRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blockedGate := maintenance.NewHeavyWorkGateWithCooldown(time.Hour)
-	rel, ok := blockedGate.TryAcquire()
-	if !ok {
-		t.Fatal("expected initial gate lease")
-	}
-	rel() // Put blockedGate into 1h recovery cooldown right before online ChainFreezerBuild.
-
-	deferredCutRes, err := BuildOnlineChainFreezerSnapshotPass(OnlineChainFreezerSourceConfig{
-		Ancient: freezerSource,
-		TryAncientStatus: func() (uint64, bool) {
-			cov, _, obs := srcFz.TryDirectV2AppendStatus()
-			return cov, obs
-		},
-		Chain:           srcChainDB,
-		SolidifiedBlock: func() int64 { return solidBlock },
-	}, ChainFreezerSnapshotConfig{
-		Dir:               srcSnapDir,
-		BatchBlocks:       3,
-		HeavyWorkGate:     blockedGate,
-		VerificationCache: verCache,
-	})
-	if err != nil {
-		t.Fatalf("deferred cut-critical BuildOnlineChainFreezerSnapshotPass: %v", err)
-	}
-	if !deferredCutRes.ResourceDeferred || !deferredCutRes.CutCoverageIncomplete || deferredCutRes.Built || deferredCutRes.ColdHead != 2 {
-		t.Fatalf("expected cut-critical pass to honor HeavyWorkGate deferral with CutCoverageIncomplete=true ColdHead=2, got %+v", deferredCutRes)
-	}
-
-	admittingGate := maintenance.NewHeavyWorkGateWithCooldownAfter(time.Hour, time.Hour)
 	cutRes, err := BuildOnlineChainFreezerSnapshotPass(OnlineChainFreezerSourceConfig{
 		Ancient: freezerSource,
 		TryAncientStatus: func() (uint64, bool) {
@@ -802,7 +769,6 @@ func TestOnlineChainFreezerBuildCatalogToZeroTouchRestore(t *testing.T) {
 	}, ChainFreezerSnapshotConfig{
 		Dir:               srcSnapDir,
 		BatchBlocks:       3,
-		HeavyWorkGate:     admittingGate,
 		VerificationCache: verCache,
 	})
 	if err != nil {
@@ -810,9 +776,6 @@ func TestOnlineChainFreezerBuildCatalogToZeroTouchRestore(t *testing.T) {
 	}
 	if !cutRes.Built || cutRes.FromBlock != 2 || cutRes.ToBlock != solidBlock || cutRes.ColdHead != solidBlock+1 {
 		t.Fatalf("cut-critical pass = %+v, want [2..%d] ColdHead=%d (excluding unsolidified block 10)", cutRes, solidBlock, solidBlock+1)
-	}
-	if gotAcq := admittingGate.Observation().Acquisitions; gotAcq != 3 {
-		t.Fatalf("HeavyWorkGate acquisitions across 3 cut-critical batches = %d, want 3", gotAcq)
 	}
 
 	// Bind chain identity and publish signed runtime catalog over HTTPServer.
@@ -1074,32 +1037,22 @@ func TestOnlineChainFreezerSourceErrorPropagationAndMissingStateRootFailClosed(t
 	}
 }
 
-func TestSSTIngestRestoreThroughDirectHistoryStoreAndUnpublishedSidecars(t *testing.T) {
+func TestSSTIngestRestoreWithPersistentSidecarsAndUnpublishedInvalidation(t *testing.T) {
 	snapDir := filepath.Join(t.TempDir(), "snapshots")
 	identity, pub, _, wantHead := seedMultiDomainLatestAndHistoryFixture(t, snapDir)
 
-	// 1. RestoreSnapshotWithSSTIngestFromVerifiedCatalog through DirectHistoryStore
+	// 1. RestoreSnapshotWithSSTIngestFromVerifiedCatalog through Pebble
 	// with attached persistent sidecars (.cidx + .sflt) and pre-existing sidecar files.
 	root := t.TempDir()
 	hotDir := filepath.Join(root, "chaindata")
-	histDir := filepath.Join(root, "history")
 	hotPeb := openTestPebbleForIngestRestore(t, hotDir)
-	histPeb, err := rawdb.NewDirectHistoryPebbleDB(histDir, 16, 32, false)
-	if err != nil {
-		_ = hotPeb.Close()
-		t.Fatal(err)
-	}
-	dhs := rawdb.NewDirectHistoryStore(hotPeb, histPeb)
 	sidecarOpts := rawdb.DefaultPersistentSidecarOptions()
 	sidecarOpts.EnableStorageFilter = true
-	wrappedStore, sidecars := rawdb.EnablePersistentSidecars(dhs, sidecarOpts)
+	wrappedStore, sidecars := rawdb.EnablePersistentSidecars(hotPeb, sidecarOpts)
 	defer func() {
 		sidecars.Detach()
-		_ = dhs.Close()
+		_ = wrappedStore.Close()
 	}()
-	if wrappedStore != dhs {
-		t.Fatal("expected EnablePersistentSidecars to preserve DirectHistoryStore pointer")
-	}
 
 	// Pre-populate in-memory sidecars and on-disk sidecar files before restore
 	// (leaving the DB itself completely empty so unpublishedRestore accepts it).
@@ -1107,7 +1060,7 @@ func TestSSTIngestRestoreThroughDirectHistoryStoreAndUnpublishedSidecars(t *test
 	staleCodeHash := common.Keccak256(staleCode)
 	sidecars.CodeSizeIndex().Put(staleCodeHash, uint32(len(staleCode)))
 	preContract := common.Address{0x41, 0x11, 0x22, 0x33}
-	if n, err := sidecars.StorageFilterTracker().EnrollContract(dhs, preContract, 0); err != nil || n != 0 {
+	if n, err := sidecars.StorageFilterTracker().EnrollContract(wrappedStore, preContract, 0); err != nil || n != 0 {
 		t.Fatalf("EnrollContract on empty store = (%d, %v), want (0, nil)", n, err)
 	}
 	if !sidecars.StorageFilterTracker().IsEnrolled(preContract.AccountID(), 0) {
@@ -1126,36 +1079,31 @@ func TestSSTIngestRestoreThroughDirectHistoryStoreAndUnpublishedSidecars(t *test
 	}
 
 	res, inFlight, err := RestoreSnapshotWithSSTIngestFromVerifiedCatalog(
-		dhs,
+		wrappedStore,
 		snapDir,
 		identity,
 		[]ed25519.PublicKey{pub},
 		IngestRestoreOptions{ShardCount: 4},
 	)
 	if err != nil {
-		t.Fatalf("RestoreSnapshotWithSSTIngestFromVerifiedCatalog(DirectHistoryStore): %v", err)
+		t.Fatalf("RestoreSnapshotWithSSTIngestFromVerifiedCatalog: %v", err)
 	}
 	if !inFlight.IngestStats.UsedSSTIngest || inFlight.IngestStats.FilesIngested == 0 {
-		t.Fatalf("expected DirectHistoryStore to take SST ingest path (no batch fallback), got stats=%+v", inFlight.IngestStats)
+		t.Fatalf("expected Pebble store to take SST ingest path (no batch fallback), got stats=%+v", inFlight.IngestStats)
 	}
 	if res.RestoredTxNum != wantHead.TxNum || res.ChangesRestored == 0 {
-		t.Fatalf("unexpected DirectHistoryStore restore result: %+v", res)
+		t.Fatalf("unexpected restore result: %+v", res)
 	}
 
-	// Verify hot Pebble received L6 SSTs directly while history Pebble received state-domain history!
 	compReport, err := hotPeb.InspectSSTCompression(pebbledb.DefaultSmallBlockCutoffBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if compReport.L6Files == 0 {
-		t.Fatalf("expected ingested L6 SSTs in DirectHistoryStore hot Pebble, got %+v", compReport)
-	}
-	histEntries := collectAllDBEntries(t, histPeb)
-	if len(histEntries) == 0 {
-		t.Fatal("expected restored state-domain history rows routed to DirectHistoryStore history Pebble")
+		t.Fatalf("expected ingested L6 SSTs in hot Pebble, got %+v", compReport)
 	}
 
-	// Verify InvalidateSidecarsOnDirectMutation saw through unpublishedRestore -> DirectHistoryStore!
+	// Verify InvalidateSidecarsOnDirectMutation saw through unpublishedRestore -> sidecar wrapper!
 	if _, ok := sidecars.CodeSizeIndex().Lookup(staleCodeHash); ok {
 		t.Fatal("stale in-memory .cidx entry survived SST ingest through unpublishedRestore")
 	}
@@ -1174,28 +1122,22 @@ func TestSSTIngestRestoreThroughDirectHistoryStoreAndUnpublishedSidecars(t *test
 		t.Fatal(err)
 	}
 	defer mgr.Close()
-	if err := VerifyRestoredSnapshotBoundary(dhs, mgr, mgr.Manifest()); err != nil {
-		t.Fatalf("VerifyRestoredSnapshotBoundary(DirectHistoryStore): %v", err)
+	if err := VerifyRestoredSnapshotBoundary(wrappedStore, mgr, mgr.Manifest()); err != nil {
+		t.Fatalf("VerifyRestoredSnapshotBoundary: %v", err)
 	}
 
-	// 2. Direct Manager.RestoreLatest on a fresh DirectHistoryStore also takes the SST path.
+	// 2. Direct Manager.RestoreLatest on a fresh Pebble store also takes the SST path.
 	hot2 := openTestPebbleForIngestRestore(t, filepath.Join(root, "chaindata-direct"))
-	hist2, err := rawdb.NewDirectHistoryPebbleDB(filepath.Join(root, "history-direct"), 16, 32, false)
-	if err != nil {
-		_ = hot2.Close()
-		t.Fatal(err)
-	}
-	dhs2 := rawdb.NewDirectHistoryStore(hot2, hist2)
-	defer dhs2.Close()
-	if err := mgr.RestoreLatest(dhs2, wantHead.TxNum); err != nil {
-		t.Fatalf("mgr.RestoreLatest(DirectHistoryStore): %v", err)
+	defer hot2.Close()
+	if err := mgr.RestoreLatest(hot2, wantHead.TxNum); err != nil {
+		t.Fatalf("mgr.RestoreLatest: %v", err)
 	}
 	comp2, err := hot2.InspectSSTCompression(pebbledb.DefaultSmallBlockCutoffBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if comp2.L6Files == 0 {
-		t.Fatalf("expected mgr.RestoreLatest(DirectHistoryStore) to ingest L6 SSTs directly, got %+v", comp2)
+		t.Fatalf("expected mgr.RestoreLatest to ingest L6 SSTs directly, got %+v", comp2)
 	}
 }
 
@@ -1227,11 +1169,9 @@ func TestContiguousChainFreezerColdHeadAndPreflightCutGate(t *testing.T) {
 		t.Fatalf("ContiguousChainFreezerColdHead([2,4]) = %d, want 0", got)
 	}
 
-	// Verify PreflightCatalogWithCutFreezerGate(true) & PublishCatalogIfManifestChangedWithCutFreezerGate(true)
-	// refuse to upgrade/sign an incomplete latest-state cut manifest lacking [0, cutBlock+1) chain_freezer!
-	snapDir := filepath.Join(t.TempDir(), "snapshots")
-	identity, _, priv, _ := seedMultiDomainLatestAndHistoryFixture(t, snapDir)
 	// seedMultiDomainLatestAndHistoryFixture publishes LatestState at block 12 WITHOUT chain_freezer segments.
+	snapDir := filepath.Join(t.TempDir(), "snapshots")
+	seedMultiDomainLatestAndHistoryFixture(t, snapDir)
 	manifest, err := LoadProductionManifest(snapDir)
 	if err != nil {
 		t.Fatal(err)
@@ -1239,80 +1179,6 @@ func TestContiguousChainFreezerColdHeadAndPreflightCutGate(t *testing.T) {
 	covered, err := ManifestHasRequiredCutChainFreezerCoverage(snapDir, manifest, nil)
 	if err != nil || covered {
 		t.Fatalf("ManifestHasRequiredCutChainFreezerCoverage without freezer = (%v, %v), want (false, nil)", covered, err)
-	}
-
-	runner := NewRunner(nil, Config{
-		Dir:               snapDir,
-		Enabled:           true,
-		HistoryWindow:     1,
-		CatalogSigningKey: priv,
-		CatalogChain:      &identity,
-	})
-	// 1) Already-signed matching-checksum legacy catalog (ManifestPath == "manifest.json"):
-	// R4-3: PreflightCatalogWithCutFreezerGate(true) MUST freeze/migrate it to immutable
-	// published-manifests/... before OnePass mutates manifest.json so HTTPServer.Start()
-	// never fails on restart with "legacy catalog manifest checksum mismatch"!
-	existingCat, err := LoadSnapshotCatalog(snapDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	existingCat.ManifestPath = ManifestFile
-	sigPayload, err := existingCat.signaturePayload()
-	if err != nil {
-		t.Fatal(err)
-	}
-	existingCat.Signature = hex.EncodeToString(ed25519.Sign(priv, sigPayload))
-	legacyBytes, err := json.Marshal(existingCat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(snapDir, SnapshotCatalogFile), legacyBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := runner.PreflightCatalogWithCutFreezerGate(true); err != nil {
-		t.Fatalf("PreflightCatalogWithCutFreezerGate(true) on matching legacy catalog: %v", err)
-	}
-	afterMatchingPreflight, err := LoadSnapshotCatalog(snapDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterMatchingPreflight.ManifestPath == ManifestFile {
-		t.Fatal("R4-3: expected already-signed matching legacy catalog to freeze into immutable published-manifests/... path")
-	}
-
-	// 2) Already-drifted legacy catalog (ManifestChecksum != current manifest.json) while
-	// cut chain-freezer coverage is incomplete: PreflightCatalogWithCutFreezerGate(true)
-	// MUST NOT sign the uncovered root manifest!
-	driftedCat := *existingCat
-	driftedCat.ManifestPath = ManifestFile
-	driftedCat.ManifestChecksum = "sha256:" + strings.Repeat("11", 32)
-	driftedPayload, err := driftedCat.signaturePayload()
-	if err != nil {
-		t.Fatal(err)
-	}
-	driftedCat.Signature = hex.EncodeToString(ed25519.Sign(priv, driftedPayload))
-	driftedBytes, err := json.Marshal(&driftedCat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(snapDir, SnapshotCatalogFile), driftedBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := runner.PreflightCatalogWithCutFreezerGate(true); err != nil {
-		t.Fatalf("PreflightCatalogWithCutFreezerGate(true) on drifted legacy catalog: %v", err)
-	}
-	afterDriftedPreflight, err := LoadSnapshotCatalog(snapDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterDriftedPreflight.ManifestPath != ManifestFile || afterDriftedPreflight.ManifestChecksum != driftedCat.ManifestChecksum {
-		t.Fatalf("PreflightCatalogWithCutFreezerGate(true) prematurely signed drifted uncovered cut catalog: %+v", afterDriftedPreflight)
-	}
-
-	_ = os.Remove(filepath.Join(snapDir, SnapshotCatalogFile))
-	published, err := runner.PublishCatalogIfManifestChangedWithCutFreezerGate(true)
-	if err != nil || published {
-		t.Fatalf("PublishCatalogIfManifestChangedWithCutFreezerGate(true) without chain_freezer = (%v, %v), want (false, nil)", published, err)
 	}
 }
 

@@ -34,23 +34,13 @@ func TestNewBatchWithSmallSizeResetDoesNotPanic(t *testing.T) {
 	}
 }
 
-func TestDeleteSyncStagedBlockBatchSingleBlockDirectHistoryPebble(t *testing.T) {
-	hot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.Options{})
+func TestDeleteSyncStagedBlockBatchSingleBlockPebble(t *testing.T) {
+	store, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.Options{})
 	if err != nil {
 		t.Fatalf("open hot pebble db: %v", err)
 	}
-	defer hot.Close()
-	history, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.Options{})
-	if err != nil {
-		t.Fatalf("open history pebble db: %v", err)
-	}
-	defer history.Close()
+	defer store.Close()
 
-	store := rawdb.NewDirectHistoryStore(hot, history)
-	// DeleteSyncStagedBlockBatch with 1 block calls NewBatchWithSize(8), which
-	// DirectHistoryStore forwards to history.NewBatchWithSize(8). Because sync
-	// staged block keys route only to hot, the history pebble.Batch remains
-	// untouched until defer batch.Reset() runs.
 	res := rawdb.DeleteSyncStagedBlockBatch(store, []rawdb.SyncStagedBlockDelete{
 		{Number: 88_511_888, Hash: common.Hash{0x42}},
 	})

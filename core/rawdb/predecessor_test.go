@@ -10,18 +10,12 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
-func TestPredecessorDirectHistoryRoutingAndSnapshot(t *testing.T) {
-	hot, err := NewPebbleDB(t.TempDir(), 16, 16)
+func TestPredecessorSnapshotAndSeek(t *testing.T) {
+	d, err := NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hot.Close()
-	history, err := NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer history.Close()
-	d := NewDirectHistoryStore(hot, history)
+	defer d.Close()
 	owner := common.Address{0x41, 3}
 	for i := byte(1); i <= 3; i++ {
 		word := make([]byte, 32)
@@ -30,7 +24,7 @@ func TestPredecessorDirectHistoryRoutingAndSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	snap, err := d.NewKeyValueSnapshot()
+	snap, err := d.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,18 +44,6 @@ func TestPredecessorDirectHistoryRoutingAndSnapshot(t *testing.T) {
 	key, _, ok, err := ReadStateKVLatestBefore(d, owner, 0, kvdomains.SystemShielded, []byte{'p'}, nil)
 	if err != nil || !ok || !bytes.Equal(key, []byte{'p', 2}) {
 		t.Fatal(key, ok, err)
-	}
-	// Ambiguous merged prefix must neither recurse nor deadlock.
-	if _, _, ok, err := d.SeekPrefixBefore(nil, nil); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	hs, err := d.NewStateHistoryReadSnapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hs.Close()
-	if _, _, _, err := pointread.SeekBefore(hs, stateKVLatestPrefix, nil); err != ErrStateHistorySnapshotScope {
-		t.Fatal("scope not enforced", err)
 	}
 }
 

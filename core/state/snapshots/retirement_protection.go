@@ -56,11 +56,6 @@ type retirementProtectionSnapshot struct {
 	publishedActivePhys        map[string]struct{}
 	publishedActiveByBase      map[string][]os.FileInfo
 	publishedActivePathsByBase map[string][]protectedManifestBasePath
-
-	retiredIDs              map[string][32]byte
-	stateHistoryPaths       map[string]struct{}
-	stateHistoryPhysIDs     map[string][][32]byte
-	stateHistoryPhysUnknown map[string]bool
 }
 
 type retirementPrepareOptions struct {
@@ -77,10 +72,6 @@ type retirementPrepareOptions struct {
 	// extraActive holds additional active references (such as compaction's
 	// newRefs) that must also be strictly validated and protected.
 	extraActive []SegmentRef
-
-	// includeStagedRetired resolves staging state-domain-change retired refs
-	// and derives their content IDs from the same manifest snapshot.
-	includeStagedRetired bool
 
 	// wantPathsByBase records per-basename relative/physical path lists needed
 	// by PruneRetiredSegmentFiles's post-eviction verifyBeforeRemove recheck.
@@ -428,43 +419,6 @@ func prepareRetirementProtection(canonRoot string, opts retirementPrepareOptions
 			}
 			if leafInfo != nil {
 				prot.publishedActiveByBase[base] = append(prot.publishedActiveByBase[base], leafInfo)
-			}
-		}
-	}
-
-	if opts.includeStagedRetired {
-		retiredIDs, _, rErr := retiredHistoryStagingTrios(manifest)
-		if rErr != nil {
-			return nil, false, rErr
-		}
-		prot.retiredIDs = retiredIDs
-		prot.stateHistoryPaths = make(map[string]struct{})
-		prot.stateHistoryPhysIDs = make(map[string][][32]byte)
-		prot.stateHistoryPhysUnknown = make(map[string]bool)
-		for _, ref := range manifest.Retired {
-			if ref.NormalizedDataset() == SegmentDatasetStateDomainChange && (ref.Kind == SegmentHistory || ref.Kind == SegmentInverted || ref.Kind == SegmentAccessor) {
-				prot.stateHistoryPaths[ref.Path] = struct{}{}
-				if err := ensureDirTracked(ref.Path); err != nil {
-					return nil, false, fmt.Errorf("snapshots: resolve retired staged segment %q before %s: %w", ref.Path, op, err)
-				}
-				phys, physErr := resolveRefPhysicalPathStrictCached(canonRoot, ref.Path, dirCache, &prot.allBindings)
-				if physErr != nil {
-					return nil, false, fmt.Errorf("snapshots: resolve retired staged segment %q before %s: %w", ref.Path, op, physErr)
-				}
-				if id, known := retiredIDs[ref.Path]; known {
-					dup := false
-					for _, existing := range prot.stateHistoryPhysIDs[phys] {
-						if existing == id {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						prot.stateHistoryPhysIDs[phys] = append(prot.stateHistoryPhysIDs[phys], id)
-					}
-				} else {
-					prot.stateHistoryPhysUnknown[phys] = true
-				}
 			}
 		}
 	}

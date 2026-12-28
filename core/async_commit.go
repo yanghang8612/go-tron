@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/metrics"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
@@ -73,15 +72,11 @@ func resolveCommitPipelineDepth() int {
 // of a LATER block — see commitAsync. blockData aliases the staged layer value;
 // both the worker and buffer only read it.
 type deferredHistoryFlush struct {
-	txRange       *rawdb.StateTxRange
-	changes       []*rawdb.StateDomainChange
-	cfg           state.StateDomainChangePublicationConfig
-	release       func()
-	hasChanges    bool
-	stagingHasher *rawdb.HistoryStagingBlockHasher
-	stagingEpoch  uint64
-	beginTxNum    uint64
-	endTxNum      uint64
+	txRange    *rawdb.StateTxRange
+	changes    []*rawdb.StateDomainChange
+	cfg        state.StateDomainChangePublicationConfig
+	release    func()
+	hasChanges bool
 }
 
 type commitJob struct {
@@ -687,33 +682,10 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 		}
 	} else {
 		if h := job.deferredHistory; h != nil {
-			layerWriter := &asyncCommitHistoryLayerWriter{
-				LayerView: index,
-				buffer:    bc.buffer,
-				layer:     job.layer,
-			}
-			var stageWriter ethdb.KeyValueWriter = layerWriter
-			if h.stagingHasher != nil {
-				stageWriter = &historyStagingLayerWriter{
-					asyncCommitHistoryLayerWriter: layerWriter,
-					hasher:                        h.stagingHasher,
-				}
-			}
 			if h.hasChanges {
-				runner := state.NewStateDomainChangeRunner(stageWriter, h.cfg)
+				runner := state.NewStateDomainChangeRunner(index, h.cfg)
 				if err := runner.PublishStateDomainChangeBlock(h.changes); err != nil {
 					bc.failCommit(job, fmt.Errorf("async commit flush domain changes block %d: %w", job.block.Number(), err))
-					return
-				}
-			}
-			if h.stagingHasher != nil {
-				complete, err := h.stagingHasher.Finish(job.block.Hash(), h.stagingEpoch, h.beginTxNum, h.endTxNum)
-				if err != nil {
-					bc.failCommit(job, fmt.Errorf("async commit history staging finish block %d: %w", job.block.Number(), err))
-					return
-				}
-				if err := rawdb.WriteHistoryStagingBlockComplete(index, complete); err != nil {
-					bc.failCommit(job, fmt.Errorf("async commit history staging complete block %d: %w", job.block.Number(), err))
 					return
 				}
 			}

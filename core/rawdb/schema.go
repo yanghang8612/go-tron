@@ -3,11 +3,9 @@ package rawdb
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"strconv"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -82,128 +80,6 @@ type PhysicalSpaceRange struct {
 	Start, End []byte
 }
 
-// DirectHistoryRanges defines the fixed physical partition of historical state
-// rows. The stage progress row is an exact singleton; other stage metadata stays
-// in the hot database. Returned bounds are independently owned and half-open.
-func DirectHistoryRanges() []PhysicalSpaceRange {
-	groups := [...]struct {
-		name   string
-		prefix []byte
-	}{
-		{"state_changeset", stateChangeSetPrefix},
-		{"state_tx_range", stateTxRangePrefix},
-		{"state_history_chunk", stateHistorySharedChunkPrefix},
-		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
-		{"state_change_posting_v4", stateChangePostingV4Prefix},
-		{"state_change_directory", stateChangeKeyDirectoryPrefix},
-		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
-		{"state_history_index_meta", stateHistoryIndexMetaPrefix},
-		{"call_trace_block", callTraceBlockPrefix},
-		{"call_trace_posting", callTracePostingPrefix},
-		{"call_trace_meta", callTraceMetaPrefix},
-	}
-	ranges := make([]PhysicalSpaceRange, 0, len(groups)+1)
-	for _, group := range groups {
-		ranges = append(ranges, PhysicalSpaceRange{Name: group.name, Start: bytes.Clone(group.prefix), End: prefixUpperBound(group.prefix)})
-	}
-	key := stageProgressKey(StageStateHistoryIndex)
-	ranges = append(ranges, PhysicalSpaceRange{Name: "state_history_index_progress", Start: key, End: append(bytes.Clone(key), 0)})
-	return ranges
-}
-
-// IsDirectHistoryKey reports the schema-owned location of one physical key.
-func IsDirectHistoryKey(key []byte) bool {
-	// Keep byte-key reads borrowed: converting a complete physical key to an
-	// owned string here allocates for every long SLOAD/commitment point read.
-	return bytes.HasPrefix(key, stateChangeSetPrefix) ||
-		bytes.HasPrefix(key, stateTxRangePrefix) ||
-		bytes.HasPrefix(key, stateHistorySharedChunkPrefix) ||
-		bytes.HasPrefix(key, stateHistorySharedBucketPrefix) ||
-		bytes.HasPrefix(key, stateChangePostingV4Prefix) ||
-		bytes.HasPrefix(key, stateChangeKeyDirectoryPrefix) ||
-		bytes.HasPrefix(key, stateChangeOwnerSpansPrefix) ||
-		bytes.HasPrefix(key, stateHistoryIndexMetaPrefix) ||
-		bytes.HasPrefix(key, callTraceBlockPrefix) ||
-		bytes.HasPrefix(key, callTracePostingPrefix) ||
-		bytes.HasPrefix(key, callTraceMetaPrefix) ||
-		bytes.Equal(key, []byte(stageProgressPrefixString+string(StageStateHistoryIndex)))
-}
-
-// directHistoryPrefixPartition proves whether the entire cursor prefix range
-// belongs to one engine. A prefix containing the exact history stage singleton
-// can also contain hot extensions, so it must keep both cursors.
-func directHistoryPrefixPartition(prefix []byte) (history, exclusive bool) {
-	for _, family := range [...][]byte{
-		stateChangeSetPrefix, stateTxRangePrefix, stateHistorySharedChunkPrefix,
-		stateHistorySharedBucketPrefix, stateChangePostingV4Prefix, stateChangeKeyDirectoryPrefix, stateChangeOwnerSpansPrefix, stateHistoryIndexMetaPrefix,
-		callTraceBlockPrefix, callTracePostingPrefix, callTraceMetaPrefix,
-	} {
-		if bytes.HasPrefix(prefix, family) {
-			return true, true
-		}
-		if bytes.HasPrefix(family, prefix) {
-			return false, false
-		}
-	}
-	if bytes.HasPrefix([]byte(stageProgressPrefixString+string(StageStateHistoryIndex)), prefix) {
-		return false, false
-	}
-	return false, true
-}
-
-func isDirectHistoryKeyString(key string) bool {
-	return strings.HasPrefix(key, string(stateChangeSetPrefix)) ||
-		strings.HasPrefix(key, string(stateTxRangePrefix)) ||
-		strings.HasPrefix(key, string(stateHistorySharedChunkPrefix)) ||
-		strings.HasPrefix(key, string(stateHistorySharedBucketPrefix)) ||
-		strings.HasPrefix(key, string(stateChangePostingV4Prefix)) ||
-		strings.HasPrefix(key, string(stateChangeKeyDirectoryPrefix)) ||
-		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)) ||
-		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)) ||
-		strings.HasPrefix(key, string(callTraceBlockPrefix)) ||
-		strings.HasPrefix(key, string(callTracePostingPrefix)) ||
-		strings.HasPrefix(key, string(callTraceMetaPrefix)) ||
-		key == stageProgressPrefixString+string(StageStateHistoryIndex)
-}
-
-// DirectHistoryLegacyStagingMetadataRange selects the obsolete routing and
-// staging namespace for offline conversion only.
-func DirectHistoryLegacyStagingMetadataRange() PhysicalSpaceRange {
-	return PhysicalSpaceRange{Name: "legacy_history_staging", Start: bytes.Clone(historyStagingMetadataPrefix), End: prefixUpperBound(historyStagingMetadataPrefix)}
-}
-
-// DirectHistoryLayoutInitialized checks the fixed-format offline conversion
-// marker. It does not inspect or certify history contents.
-func DirectHistoryLayoutInitialized(db ethdb.KeyValueReader) (bool, error) {
-	value, present, err := readPresentValue(db, directHistoryLayoutKey, "direct history layout")
-	if err != nil || !present {
-		return false, err
-	}
-	if !bytes.Equal(value, []byte{1}) {
-		return false, errors.New("rawdb: unsupported direct history layout marker")
-	}
-	return true, nil
-}
-
-func MarkDirectHistoryLayout(db ethdb.KeyValueWriter) error {
-	return db.Put(directHistoryLayoutKey, []byte{1})
-}
-
-// LegacyHistoryPayloadPrefix selects one old epoch for the offline converter.
-func LegacyHistoryPayloadPrefix(epoch uint64) []byte {
-	return historyStagingPayloadEpochPrefix(epoch)
-}
-
-// DecodeLegacyHistoryPayloadKey removes an old epoch namespace and returns an
-// independently owned direct-history key.
-func DecodeLegacyHistoryPayloadKey(epoch uint64, key []byte) ([]byte, error) {
-	prefix := historyStagingPayloadEpochPrefix(epoch)
-	if !bytes.HasPrefix(key, prefix) || !IsDirectHistoryKey(key[len(prefix):]) {
-		return nil, errors.New("rawdb: invalid legacy history payload key")
-	}
-	return bytes.Clone(key[len(prefix):]), nil
-}
-
 // DiskSpaceObservationRanges returns independently owned bounds for the thirteen
 // primary hot database families. Keeping the prefixes here makes the physical
 // layout a schema concern; collectors must not reconstruct it themselves.
@@ -241,68 +117,6 @@ func DiskSpaceObservationRanges() []PhysicalSpaceRange {
 	return ranges
 }
 
-// HotMaintenanceRanges is the schema-owned allowlist for offline physical-only
-// compaction. A range name never grants permission to delete logical keys.
-// Callers must keep unknown/unclassified keys and staging metadata intact.
-func HotMaintenanceRanges() []PhysicalSpaceRange {
-	groups := [...]struct {
-		name   string
-		prefix []byte
-	}{
-		{"state_changeset", stateChangeSetPrefix},
-		{"state_history_chunk", stateHistorySharedChunkPrefix},
-		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
-		{"state_change_posting_v4", stateChangePostingV4Prefix},
-		{"state_change_directory", stateChangeKeyDirectoryPrefix},
-		{"state_change_owner_spans", stateChangeOwnerSpansPrefix},
-		{"call_trace_block", callTraceBlockPrefix},
-		{"call_trace_posting", callTracePostingPrefix},
-		{"state_kv_latest", stateKVLatestPrefix},
-		{"state_kv_generation", stateKVGenerationPrefix},
-		{"state_account_latest", stateAccountLatestPrefix},
-		{"state_storage_preimage", stateStoragePreimagePrefix},
-		{"commitment_domain", stateCommitmentDomainPrefix},
-		{"commitment_head", stateMuHashCommitmentHeadKey},
-		{"transaction_info", txInfoPrefix},
-		{"transaction_info_block", txInfoBlockPrefix},
-		{"transaction_index", txPrefix},
-		{"block_body", blockPrefix},
-	}
-	ranges := make([]PhysicalSpaceRange, len(groups))
-	for i, group := range groups {
-		ranges[i] = PhysicalSpaceRange{Name: group.name, Start: append([]byte(nil), group.prefix...), End: prefixUpperBound(group.prefix)}
-	}
-	return ranges
-}
-
-// HotMaintenanceDiagnosticRanges grants read-only bounded inventory over the
-// large history payload families and metadata. These names never grant a
-// logical delete or compaction permission.
-func HotMaintenanceDiagnosticRanges() []PhysicalSpaceRange {
-	groups := [...]struct {
-		name   string
-		prefix []byte
-	}{
-		{"state_history_chunk", stateHistorySharedChunkPrefix},
-		{"state_history_chunk_bucket", stateHistorySharedBucketPrefix},
-		{"history_staging_metadata", historyStagingMetadataPrefix},
-	}
-	ranges := make([]PhysicalSpaceRange, len(groups))
-	for i, group := range groups {
-		ranges[i] = PhysicalSpaceRange{Name: group.name, Start: append([]byte(nil), group.prefix...), End: prefixUpperBound(group.prefix)}
-	}
-	return ranges
-}
-
-// HotMaintenanceCanaryRanges selects current-state prefixes for bounded
-// read-only value sampling before and after a physical maintenance rewrite.
-func HotMaintenanceCanaryRanges() []PhysicalSpaceRange {
-	return []PhysicalSpaceRange{
-		{Name: "state_account_latest", Start: append([]byte(nil), stateAccountLatestPrefix...), End: prefixUpperBound(stateAccountLatestPrefix)},
-		{Name: "state_kv_latest", Start: append([]byte(nil), stateKVLatestPrefix...), End: prefixUpperBound(stateKVLatestPrefix)},
-	}
-}
-
 // ClassifyPhysicalKeyString assigns a rawdb key to one stable storage family.
 // String input lets blockbuffer classify its already-owned immutable map keys
 // without allocating []byte wrappers on the flush path.
@@ -328,7 +142,6 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 		return PhysicalKeyFamilyStateChangeSet
 	case strings.HasPrefix(key, "state-change-posting-v4-"),
 		strings.HasPrefix(key, "state-change-keys-v3-"),
-		strings.HasPrefix(key, string(stateChangeOwnerSpansPrefix)),
 		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)),
 		strings.HasPrefix(key, string(callTraceBlockPrefix)),
 		strings.HasPrefix(key, string(callTracePostingPrefix)),
@@ -622,11 +435,6 @@ var (
 	// Value: RLP(block pack) or RLP(StateDomainChange)
 	stateChangeSetPrefix = []byte("state-changeset-v2-")
 
-	// Optional, complete same-owner RLP row spans bound to a canonical pack's
-	// exact encoded SHA256. Derived keys do not enter MuHash or history exports.
-	// Key: state-change-owner-spans-v1- || blockNum BE64
-	stateChangeOwnerSpansPrefix = []byte("state-change-owner-spans-v1-")
-
 	// stateHistoryIndexMetaPrefix stores derived history-index metadata in the
 	// direct history DB so it commits atomically in the same Pebble batch as
 	// StageStateHistoryIndex.
@@ -792,138 +600,7 @@ var (
 	// Value: aggregate stores Account + FromAccounts/ToAccounts;
 	//        directional stores Account=counterparty + Timestamp.
 	drAccIdxPrefix = []byte("drax-")
-
-	// Shared hot-history chunks are immutable within one fixed block bucket.
-	// Buckets have an explicit retirement marker so a rewind/repair cannot
-	// publish new external references after their chunks have been reclaimed.
-	stateHistorySharedChunkPrefix  = []byte("state-history-chunk-v1-")
-	stateHistorySharedBucketPrefix = []byte("state-history-chunk-bucket-v1-")
-
-	// Independent history-staging metadata. Payload keys in the staging DB
-	// retain their original changeset/chunk/tx-range encoding; these prefixes
-	// are metadata only and never overlap canonical state or shared chunks.
-	historyStagingMetadataPrefix        = []byte("history-staging-")
-	historyStagingIdentityKey           = []byte("history-staging-identity-v1")
-	historyStagingRoutePrefix           = []byte("history-staging-route-v1-")
-	historyStagingClaimPrefix           = []byte("history-staging-claim-v1-")
-	historyStagingReceiptPrefix         = []byte("history-staging-receipt-v1-")
-	historyStagingPayloadPrefix         = []byte("history-staging-payload-v1-")
-	historyStagingEpochKey              = []byte("history-staging-epoch-v1")
-	historyStagingColdBindingPrefix     = []byte("history-staging-cold-binding-v1-")
-	historyStagingColdRefPrefix         = []byte("history-staging-cold-ref-v1-")
-	historyStagingClaimColdRefPrefix    = []byte("history-staging-claim-cold-ref-v1-")
-	historyStagingResetIntentKey        = []byte("history-staging-reset-intent-v1")
-	historyStagingRouteBarrierKey       = []byte("history-staging-route-barrier-v1")
-	historyStagingBlockCompletePrefix   = []byte("history-staging-block-complete-v1-")
-	historyStagingOldTargetGCPrefix     = []byte("history-staging-old-target-gc-v1-")
-	historyStagingOldColdRefGCPrefix    = []byte("history-staging-old-cold-ref-gc-v1-")
-	historyStagingOldColdRefsDonePrefix = []byte("history-staging-old-cold-refs-done-v1-")
-	historyStagingOldHotGCPrefix        = []byte("history-staging-old-hot-gc-v1-")
 )
-
-func historyStagingBucketKey(prefix []byte, bucket uint64) []byte {
-	k := make([]byte, len(prefix), len(prefix)+8)
-	copy(k, prefix)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func historyStagingColdRefKey(contentID [32]byte, epoch, bucket uint64) []byte {
-	k := make([]byte, len(historyStagingColdRefPrefix), len(historyStagingColdRefPrefix)+48)
-	copy(k, historyStagingColdRefPrefix)
-	k = append(k, contentID[:]...)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func historyStagingClaimColdRefKey(contentID [32]byte, epoch, bucket uint64) []byte {
-	k := make([]byte, len(historyStagingClaimColdRefPrefix), len(historyStagingClaimColdRefPrefix)+48)
-	copy(k, historyStagingClaimColdRefPrefix)
-	k = append(k, contentID[:]...)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func historyStagingColdBindingKey(epoch, bucket uint64) []byte {
-	k := make([]byte, len(historyStagingColdBindingPrefix), len(historyStagingColdBindingPrefix)+16)
-	copy(k, historyStagingColdBindingPrefix)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func historyStagingReceiptKey(epoch, bucket uint64) []byte {
-	k := make([]byte, len(historyStagingReceiptPrefix), len(historyStagingReceiptPrefix)+16)
-	copy(k, historyStagingReceiptPrefix)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func historyStagingReceiptEpochPrefix(epoch uint64) []byte {
-	k := make([]byte, len(historyStagingReceiptPrefix), len(historyStagingReceiptPrefix)+8)
-	copy(k, historyStagingReceiptPrefix)
-	return binary.BigEndian.AppendUint64(k, epoch)
-}
-
-func historyStagingPayloadKey(epoch uint64, original []byte) []byte {
-	k := make([]byte, len(historyStagingPayloadPrefix), len(historyStagingPayloadPrefix)+8+len(original))
-	copy(k, historyStagingPayloadPrefix)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return append(k, original...)
-}
-
-func historyStagingPayloadEpochPrefix(epoch uint64) []byte {
-	k := make([]byte, len(historyStagingPayloadPrefix), len(historyStagingPayloadPrefix)+8)
-	copy(k, historyStagingPayloadPrefix)
-	return binary.BigEndian.AppendUint64(k, epoch)
-}
-
-func historyStagingOldTargetGCKey(epoch uint64) []byte {
-	k := make([]byte, len(historyStagingOldTargetGCPrefix), len(historyStagingOldTargetGCPrefix)+8)
-	copy(k, historyStagingOldTargetGCPrefix)
-	return binary.BigEndian.AppendUint64(k, epoch)
-}
-
-func historyStagingOldColdRefGCKey(epoch uint64) []byte {
-	return historyStagingBucketKey(historyStagingOldColdRefGCPrefix, epoch)
-}
-
-func historyStagingOldColdRefsDoneKey(epoch uint64) []byte {
-	return historyStagingBucketKey(historyStagingOldColdRefsDonePrefix, epoch)
-}
-
-func historyStagingOldHotGCKey(epoch uint64) []byte {
-	return historyStagingBucketKey(historyStagingOldHotGCPrefix, epoch)
-}
-
-func historyStagingBlockCompleteKey(epoch, block uint64) []byte {
-	k := make([]byte, len(historyStagingBlockCompletePrefix), len(historyStagingBlockCompletePrefix)+16)
-	copy(k, historyStagingBlockCompletePrefix)
-	k = binary.BigEndian.AppendUint64(k, epoch)
-	return binary.BigEndian.AppendUint64(k, block)
-}
-
-// StateHistoryChunkBucketBlocks is part of the shared history v3 format. A
-// different width requires a new format, never a runtime tuning change.
-const StateHistoryChunkBucketBlocks = uint64(1024)
-
-func stateHistoryChunkBucket(blockNum uint64) uint64 { return blockNum / StateHistoryChunkBucketBlocks }
-
-func stateHistoryChunkBucketPrefix(bucket uint64) []byte {
-	k := append([]byte(nil), stateHistorySharedChunkPrefix...)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func stateHistoryChunkKey(bucket uint64, digest [32]byte) []byte {
-	return append(stateHistoryChunkBucketPrefix(bucket), digest[:]...)
-}
-
-func stateHistoryChunkBucketKey(bucket uint64) []byte {
-	k := append([]byte(nil), stateHistorySharedBucketPrefix...)
-	return binary.BigEndian.AppendUint64(k, bucket)
-}
-
-func stateHistoryChunkBucketMetaPrefix() []byte {
-	return append([]byte(nil), stateHistorySharedBucketPrefix...)
-}
 
 // DrAccIdxDirection enumerates the four sub-indices of
 // DelegatedResourceAccountIndexStore, matching java-tron's 0x01..0x04
@@ -1234,18 +911,6 @@ func stateChangeSetKey(blockNum, seq uint64) []byte {
 	binary.BigEndian.PutUint64(k[len(stateChangeSetPrefix):], blockNum)
 	binary.BigEndian.PutUint64(k[len(stateChangeSetPrefix)+8:], seq)
 	return k
-}
-
-func stateChangeOwnerSpansKey(blockNum uint64) []byte {
-	k := make([]byte, len(stateChangeOwnerSpansPrefix)+8)
-	copy(k, stateChangeOwnerSpansPrefix)
-	binary.BigEndian.PutUint64(k[len(stateChangeOwnerSpansPrefix):], blockNum)
-	return k
-}
-
-// StateHistoryOwnerSpansBounds selects only the derived block index family.
-func StateHistoryOwnerSpansBounds() ([]byte, []byte) {
-	return bytes.Clone(stateChangeOwnerSpansPrefix), prefixUpperBound(stateChangeOwnerSpansPrefix)
 }
 
 func stateChangeSetBlockPrefix(blockNum uint64) []byte {

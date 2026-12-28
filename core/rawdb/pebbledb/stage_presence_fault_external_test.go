@@ -25,7 +25,7 @@ func TestStagePresenceRetainsJoinedStorageFailure(t *testing.T) {
 	}
 	key, value := bytes.Clone(i.Key()), bytes.Clone(i.Value())
 	i.Release()
-	for _, kind := range []string{"Database.Has", "Database.GetWithPresence", "Snapshot.Has", "Stage.DirectHistory"} {
+	for _, kind := range []string{"Database.Has", "Database.GetWithPresence", "Snapshot.Has", "Stage.ReadStageProgressRow"} {
 		t.Run(kind, func(t *testing.T) {
 			ioErr := errors.New("SST ReadAt failed")
 			db, fail := pebbledb.NewFaultGetCursorTestDB(t, [][]byte{key}, [][]byte{value}, errors.Join(pebble.ErrNotFound, ioErr))
@@ -43,11 +43,8 @@ func TestStagePresenceRetainsJoinedStorageFailure(t *testing.T) {
 				_, present, err = db.GetWithPresence(key)
 			case "Snapshot.Has":
 				present, err = snap.Has(key)
-			case "Stage.DirectHistory":
-				history := rawdb.NewMemoryDatabase()
-				defer history.Close()
-				router := rawdb.NewDirectHistoryStore(db, history)
-				_, present, err = rawdb.ReadStageProgressRow(router, rawdb.StageSyncBodiesReady)
+			case "Stage.ReadStageProgressRow":
+				_, present, err = rawdb.ReadStageProgressRow(db, rawdb.StageSyncBodiesReady)
 			}
 			fail(false)
 			if present || !errors.Is(err, ioErr) || !errors.Is(err, pebble.ErrNotFound) {

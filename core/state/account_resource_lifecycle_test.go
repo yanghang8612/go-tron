@@ -233,21 +233,11 @@ func BenchmarkAccountFrozenReadLifecycle(b *testing.B) {
 					b.Error(err)
 				}
 			}()
-			history, err := pebbledb.New(filepath.Join(b.TempDir(), "history"), 16, 16, namespace+"history/", false, pebbledb.DefaultOptions())
+			s, err := New(initialRoot, NewDatabase(rawdb.WrapKeyValueStore(disk)))
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer func() {
-				if err := history.Close(); err != nil {
-					b.Error(err)
-				}
-			}()
-			sink := rawdb.NewDirectHistoryStore(disk, history)
-			s, err := New(initialRoot, NewDatabase(rawdb.WrapKeyValueStore(sink)))
-			if err != nil {
-				b.Fatal(err)
-			}
-			buf := blockbuffer.New(sink)
+			buf := blockbuffer.New(disk)
 			buf.SetBaseReadCacheSize(8 << 20)
 			s.SetAccountKVIndexStore(buf)
 			commits := s.NewCommitScope()
@@ -330,7 +320,7 @@ func BenchmarkAccountFrozenReadLifecycle(b *testing.B) {
 					b.Fatal(err)
 				}
 				buf.CommitBlock()
-				if err := buf.Flush(sink); err != nil {
+				if err := buf.Flush(disk); err != nil {
 					b.Fatal(err)
 				}
 				commitTime += time.Since(start)

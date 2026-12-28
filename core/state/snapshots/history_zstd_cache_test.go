@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/tronprotocol/go-tron/internal/historychunk"
 )
 
 func TestSnapshotZstdEncoderConcurrencyBounds(t *testing.T) {
@@ -42,11 +41,11 @@ func TestSnapshotBoundedZstdCodecsWireCompatibilityAndDeterminism(t *testing.T) 
 	if err != nil {
 		t.Fatalf("cbBetterCodec: %v", err)
 	}
-	if encDefault.MaxEncodedSize(historychunk.MaxSize) > cdcMaxEncodedChunk {
-		t.Fatalf("cbEnc MaxEncodedSize(%d) = %d > cdcMaxEncodedChunk (%d)", historychunk.MaxSize, encDefault.MaxEncodedSize(historychunk.MaxSize), cdcMaxEncodedChunk)
+	if encDefault.MaxEncodedSize(cdcMaxChunkSize) > cdcMaxEncodedChunk {
+		t.Fatalf("cbEnc MaxEncodedSize(%d) = %d > cdcMaxEncodedChunk (%d)", cdcMaxChunkSize, encDefault.MaxEncodedSize(cdcMaxChunkSize), cdcMaxEncodedChunk)
 	}
-	if encBetter.MaxEncodedSize(historychunk.MaxSize) > cdcMaxEncodedChunk {
-		t.Fatalf("cbBetterEnc MaxEncodedSize(%d) = %d > cdcMaxEncodedChunk (%d)", historychunk.MaxSize, encBetter.MaxEncodedSize(historychunk.MaxSize), cdcMaxEncodedChunk)
+	if encBetter.MaxEncodedSize(cdcMaxChunkSize) > cdcMaxEncodedChunk {
+		t.Fatalf("cbBetterEnc MaxEncodedSize(%d) = %d > cdcMaxEncodedChunk (%d)", cdcMaxChunkSize, encBetter.MaxEncodedSize(cdcMaxChunkSize), cdcMaxEncodedChunk)
 	}
 
 	// Independent default Zstd reader verifies strict RFC 8878 wire compatibility.

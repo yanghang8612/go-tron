@@ -171,6 +171,7 @@ func assertGreenfieldZeroForbiddenPebbleKeys(t testing.TB, db ethdb.Iteratee) {
 		[]byte("state-change-posting-v4-"),
 		[]byte("state-change-keys-v3-"),
 		[]byte("state-history-chunk-"),
+		[]byte("state-history-index-meta-v1-"),
 		[]byte("call-trace-block-v1-"),
 		[]byte("call-trace-posting-v1-"),
 		[]byte("call-trace-meta-v1-"),
@@ -180,9 +181,6 @@ func assertGreenfieldZeroForbiddenPebbleKeys(t testing.TB, db ethdb.Iteratee) {
 	defer it.Release()
 	for it.Next() {
 		k := it.Key()
-		if rawdb.IsDirectHistoryKey(k) {
-			t.Fatalf("unexpected direct-history key in chaindata Pebble: %q (%x)", string(k), k)
-		}
 		for _, p := range forbiddenPrefixes {
 			if bytes.HasPrefix(k, p) {
 				t.Fatalf("unexpected forbidden legacy key prefix %q in chaindata Pebble: %q", string(p), string(k))

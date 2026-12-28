@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"testing"
 
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -328,58 +326,3 @@ func (s *stubAccountRoutingLookup) lookup(context.Context, []byte) (uint64, uint
 }
 
 func (s *stubAccountRoutingLookup) Close() error { return nil }
-
-func TestIdleCompactionFairShareYieldsToStage2AfterTwoLightRoutingTurns(t *testing.T) {
-	dir, m := smallManyRoutingFixture(t)
-	// Mark all 70 history trios as step=2 so only Stage-2 idle compaction
-	// (not BusyLeafOnly) can merge them, while small-system, metadata, and
-	// heavy routing all have pending uncovered work.
-	for i := range m.Segments {
-		if m.Segments[i].normalizedDataset() == SegmentDatasetStateDomainChange {
-			m.Segments[i].AggregationSteps = 2
-		}
-	}
-	if err := PublishManifest(dir, m); err != nil {
-		t.Fatal(err)
-	}
-	refs := append([]SegmentRef(nil), m.Segments...)
-
-	r := NewRunner(nil, Config{
-		Enabled:             true,
-		Dir:                 dir,
-		HistoryDataset:      SegmentDatasetStateDomainChange,
-		HistoryCatchupMode:  HistoryCatchupThroughput,
-		CompactMaxSteps:     1024,
-		MaxCompactionPasses: 1,
-		HeavyWorkGate:       maintenance.NewHeavyWorkGate(),
-		MetricsNamespace:    "test/" + t.Name(),
-	})
-	t.Cleanup(r.cancel)
-
-	// Turns 1 & 2: light routing (small-system + metadata), matching
-	// TestHistoryRoutingBootstrapMaintenanceDoesNotStarveMetadata.
-	t1, err := r.compactHistory(context.Background(), false)
-	if err != nil || !t1.RoutingBuilt || t1.Merged {
-		t.Fatalf("turn 1 = %+v err=%v, want RoutingBuilt", t1, err)
-	}
-	t2, err := r.compactHistory(context.Background(), false)
-	if err != nil || !t2.RoutingBuilt || t2.Merged {
-		t.Fatalf("turn 2 = %+v err=%v, want RoutingBuilt", t2, err)
-	}
-	// Turn 3: idle fair-share yields to Stage-2 coarse history compaction instead
-	// of letting ongoing light/heavy routing starve merges indefinitely.
-	t3, err := r.compactHistory(context.Background(), false)
-	if err != nil || !t3.Merged || t3.RoutingBuilt {
-		t.Fatalf("turn 3 = %+v err=%v, want Stage-2 Merged", t3, err)
-	}
-	if t3.AggregationSteps < 4 {
-		t.Fatalf("turn 3 AggregationSteps = %d, want >= 4", t3.AggregationSteps)
-	}
-	next, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reflect.DeepEqual(next.Segments, refs) {
-		t.Fatal("manifest did not advance after routing + Stage-2 compaction")
-	}
-}

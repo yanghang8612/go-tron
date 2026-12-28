@@ -4064,8 +4064,8 @@ func TestTronBackend_ArchiveCachesReuseAndReorgReset(t *testing.T) {
 			t.Fatalf("round %d TriggerConstantContractAt: res=%+v err=%v", round, res, err)
 		}
 	}
-	if litBackend.archiveHotCache == nil || litBackend.archiveColdCache == nil {
-		t.Fatal("expected lazy-initialized archiveHotCache and archiveColdCache on TronBackend")
+	if litBackend.archiveColdCache == nil {
+		t.Fatal("expected lazy-initialized archiveColdCache on TronBackend")
 	}
 
 	// Simulate reorg hook resetting both cross-request caches without breaking reads.

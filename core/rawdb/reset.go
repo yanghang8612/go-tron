@@ -108,7 +108,6 @@ var resetMutablePrefixes = [][]byte{
 	syncStagedBlockPrefix,
 	stateTxRangePrefix,
 	stateChangePostingV4Prefix,
-	stateChangeOwnerSpansPrefix,
 	stateChangeKeyDirectoryPrefix,
 	stateHistoryIndexMetaPrefix,
 	stateCommitmentDomainPrefix,
@@ -133,7 +132,7 @@ func resetMutableHistoryReferences(db ethdb.KeyValueStore) error {
 			closer.Close()
 		}
 	}()
-	for _, prefix := range [][]byte{stateChangeSetPrefix, stateHistorySharedChunkPrefix, stateHistorySharedBucketPrefix} {
+	for _, prefix := range [][]byte{stateChangeSetPrefix} {
 		if err := batch.DeleteRange(prefix, prefixUpperBound(prefix)); err != nil {
 			return fmt.Errorf("reset mutable history reference graph: %w", err)
 		}

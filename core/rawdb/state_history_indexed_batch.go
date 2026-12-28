@@ -95,17 +95,9 @@ func iterateStateDomainChangesForOwnerInBlockContext(
 	if haveSeq0 && seq0Buf != nil {
 		seq0Value = *seq0Buf
 	}
-	selected := func(candidate common.Address) bool { return candidate == owner }
 
 	if len(repairs) == 0 {
-		used, err := iterateHistoryOwnerSpans(ctx, db, seq0Value, blockNum, selected, scratch, fn)
-		if err != nil {
-			return err
-		}
-		if used {
-			return nil
-		}
-		_, err = iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, blockNum, scratch, func(row *StateDomainChange) (bool, error) {
+		_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, blockNum, scratch, func(row *StateDomainChange) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -113,15 +105,12 @@ func iterateStateDomainChangesForOwnerInBlockContext(
 				return true, nil
 			}
 			return fn(row)
-		}, db)
+		})
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		if isStateHistorySharedPack(seq0Value) {
-			return err
 		}
 		row, legacyErr := decodePersistedStateDomainChange(seq0Value, blockNum, 0)
 		if legacyErr != nil {
@@ -146,19 +135,10 @@ func iterateStateDomainChangesForOwnerInBlockContext(
 			}
 			return true, nil
 		}
-		used, err := iterateHistoryOwnerSpans(ctx, db, seq0Value, blockNum, selected, scratch, collectOwner)
-		if err != nil {
-			return err
-		}
-		if !used {
-			_, err = iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, blockNum, scratch, collectOwner, db)
-		}
+		_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(seq0Value, blockNum, scratch, collectOwner)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
-			}
-			if isStateHistorySharedPack(seq0Value) {
-				return err
 			}
 			clear(rowsBySeq)
 			row, legacyErr := decodePersistedStateDomainChange(seq0Value, blockNum, 0)
@@ -313,60 +293,9 @@ func readFirstIndexedStateKVEntriesBatch(
 	}
 
 	resolved := make(map[int]bool, len(entries))
-	// Restrict shared solidPosting cache (keyed by 20-byte AccountID latestKey)
-	// to canonical TRON 0x41 addresses so aliased non-0x41 prefixes can neither
-	// read nor poison negative proofs for canonical owners.
-	if view, ok := db.(*stateHistoryQueryTailView); ok && view.hotCache != nil && view.solidBlock > 0 && owner[0] == 0x41 {
-		prunedHotTx, _, _ := ReadStageProgress(db, StageSnapshotHotPrune)
-		immutableEnd := min(to, view.solidBlock)
-		if from <= immutableEnd && targetTx >= prunedHotTx {
-			pending := make(map[int]uint64, len(entries))
-			queriedFrom := make(map[int]uint64, len(entries))
-			postingGens := make(map[int]uint64, len(entries))
-			for idx, entry := range entries {
-				hit, okResolved, resumeFrom, postingGen := view.hotCache.lookupSolidPostingWithPruneTx(entry.latestKey, from, immutableEnd, targetTx, headTx, prunedHotTx)
-				if okResolved && (hit == nil || hit.Owner == owner) {
-					if hit != nil {
-						onHit(entry, hit)
-						resolved[idx] = true
-					}
-					continue
-				}
-				if !okResolved {
-					pending[idx] = resumeFrom
-					queriedFrom[idx] = resumeFrom
-					postingGens[idx] = postingGen
-				} else {
-					pending[idx] = from
-				}
-			}
-			if len(pending) > 0 {
-				hits := make(map[int]*StateDomainChange, len(pending))
-				skipped := make(map[int]bool)
-				if err := scanPending(pending, immutableEnd, resolved, hits, skipped); err != nil {
-					return err
-				}
-				if ctx.Err() == nil {
-					for idx, resumeFrom := range queriedFrom {
-						if skipped[idx] {
-							continue
-						}
-						view.hotCache.recordSolidPostingWithPruneTx(postingGens[idx], entries[idx].latestKey, from, resumeFrom, immutableEnd, prunedHotTx, hits[idx])
-					}
-				}
-			}
-			if immutableEnd >= to || len(resolved) == len(entries) {
-				return ctx.Err()
-			}
-			from = immutableEnd + 1
-		}
-	}
-
-	pending := make(map[int]uint64, len(entries)-len(resolved))
+	pending := make(map[int]uint64, len(entries))
 	for idx := range entries {
-		if !resolved[idx] {
-			pending[idx] = from
-		}
+		pending[idx] = from
 	}
 	return scanPending(pending, to, resolved, nil, nil)
 }

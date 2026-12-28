@@ -25,14 +25,8 @@ func TestChainDBGetWithPresenceAndTxIndexCursor(t *testing.T) {
 		t.Fatalf("open hot pebble: %v", err)
 	}
 	defer hot.Close()
-	hist, err := pebbledb.New(t.TempDir(), 16, 64, "", false, pebbledb.Options{})
-	if err != nil {
-		t.Fatalf("open history pebble: %v", err)
-	}
-	defer hist.Close()
 
-	store := NewDirectHistoryStore(hot, hist)
-	cdb := NewChainDB(store, nil)
+	cdb := NewChainDB(hot, nil)
 
 	legacyHash := common.Hash{0: 0x11, 31: 0x01}
 	packedHash := common.Hash{0: 0x12, 31: 0x02}

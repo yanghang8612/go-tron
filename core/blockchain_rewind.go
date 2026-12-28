@@ -259,21 +259,7 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if current == nil {
 		return errors.New("restart sync: current block is nil")
 	}
-	manager := bc.historyStaging.Load()
-	var resetIntent rawdb.HistoryStagingResetIntent
-	var pendingReset bool
-	if manager != nil {
-		var err error
-		resetIntent, pendingReset, err = manager.ReadResetIntent()
-		if err != nil {
-			return fmt.Errorf("restart sync: read staging reset intent: %w", err)
-		}
-		pendingReset = pendingReset && !resetIntent.Complete
-		if pendingReset && resetIntent.TargetHeight != height {
-			return fmt.Errorf("restart sync: pending staging reset targets %d, not %d", resetIntent.TargetHeight, height)
-		}
-	}
-	if height > current.Number() && !pendingReset {
+	if height > current.Number() {
 		return fmt.Errorf("restart sync: target height %d exceeds current head %d", height, current.Number())
 	}
 	if err := preflightRestartSyncAncientBounds(bc.LowestBlockNum(), ancient, height); err != nil {
@@ -321,7 +307,7 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 
 	// Fast incremental path: skip reset+replay when changesets cover the full
 	// (height, materializedHead] window.
-	if !pendingReset && bc.canIncrementalUnwind(height, materializedHead) {
+	if bc.canIncrementalUnwind(height, materializedHead) {
 		if bc.archiveJournal == nil {
 			if err := bc.rewindColdSnapshotsToWithTxNum(height, targetMaxTxNum, hasTargetMaxTxNum); err != nil {
 				return fmt.Errorf("restart sync: pre-unwind cold snapshots to %d: %w", height, err)
@@ -349,8 +335,7 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	// the ancient head. Once staging routes have moved old history out of the
 	// source DB, discovering a missing body halfway through replay would leave
 	// no safe inverse-delta path back to the old state.
-	blockDigest, err := preflightRestartSyncBlocks(bc.chaindb, height, target.Hash())
-	if err != nil {
+	if _, err := preflightRestartSyncBlocks(bc.chaindb, height, target.Hash()); err != nil {
 		return fmt.Errorf("restart sync: preflight stored blocks: %w", err)
 	}
 	scratchGenesisDB := rawdb.NewMemoryDatabase()
@@ -361,30 +346,6 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	}
 	if bc.genesisBlock != nil && preGenesisBlock.Hash() != bc.genesisBlock.Hash() {
 		return errors.New("restart sync: genesis hash mismatch after rebuild")
-	}
-	if manager != nil {
-		if pendingReset {
-			if resetIntent.TargetHash != target.Hash() || resetIntent.BlockDigest != blockDigest {
-				return errors.New("restart sync: stored replay source differs from pending staging reset")
-			}
-		} else {
-			epoch, err := manager.CurrentEpoch()
-			if err != nil || epoch == 0 || epoch == ^uint64(0) {
-				return fmt.Errorf("restart sync: read staging epoch: %w", err)
-			}
-			resetIntent = rawdb.HistoryStagingResetIntent{
-				Version: rawdb.HistoryStagingFormatVersion, OldEpoch: epoch, NewEpoch: epoch + 1,
-				TargetHeight: height, TargetHash: target.Hash(), BlockDigest: blockDigest,
-			}
-			if err := manager.BeginResetIntent(context.Background(), resetIntent); err != nil {
-				return fmt.Errorf("restart sync: begin staging reset: %w", err)
-			}
-		}
-		if err := manager.PrepareResetReplay(context.Background(), resetIntent); err != nil {
-			return fmt.Errorf("restart sync: prepare staging replay: %w", err)
-		}
-		bc.historyStagingReplayEpoch.Store(resetIntent.NewEpoch)
-		defer bc.historyStagingReplayEpoch.Store(0)
 	}
 	bc.buffer.Discard()
 	if bc.archiveJournal != nil {
@@ -510,28 +471,6 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 	if err := bc.rewindColdSnapshotsTo(height); err != nil {
 		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
 	}
-	if manager != nil {
-		for fromBucket := uint64(0); fromBucket <= height/rawdb.StateHistoryChunkBucketBlocks; {
-			toBucket := fromBucket + 127
-			if end := height / rawdb.StateHistoryChunkBucketBlocks; toBucket > end || toBucket < fromBucket {
-				toBucket = end
-			}
-			if err := manager.WriteReplaySourceRoutes(context.Background(), resetIntent.NewEpoch, fromBucket, toBucket, height); err != nil {
-				return fmt.Errorf("restart sync: publish replay source routes: %w", err)
-			}
-			fromBucket = toBucket + 1
-		}
-		if err := manager.VerifyReplayRouteCoverage(resetIntent.NewEpoch, height); err != nil {
-			return fmt.Errorf("restart sync: verify replay routes: %w", err)
-		}
-		resetIntent.ReadyThrough = height
-		resetIntent.Complete = true
-		if err := manager.CompleteResetIntent(context.Background(), resetIntent, func() error {
-			return bc.verifyHistoryStagingReplayCompletion(height, target.Hash(), resetIntent.NewEpoch)
-		}); err != nil {
-			return fmt.Errorf("restart sync: complete staging reset: %w", err)
-		}
-	}
 	emit("done", height)
 	return nil
 }
@@ -636,35 +575,6 @@ func preflightRestartSyncBlocks(db *rawdb.ChainDB, height uint64, targetHash tco
 	}
 	copy(digest[:], h.Sum(nil))
 	return digest, nil
-}
-
-// verifyHistoryStagingReplayCompletion runs while the chain writer guard is
-// held, after the canonical replay batch has been synced and before the new
-// epoch is made readable. A route alone is insufficient: each replayed block
-// must have its atomic history receipt and both execution/index stages must
-// name the exact target head.
-func (bc *BlockChain) verifyHistoryStagingReplayCompletion(height uint64, targetHash tcommon.Hash, epoch uint64) error {
-	current := bc.CurrentBlock()
-	if current == nil || current.Number() != height || current.Hash() != targetHash {
-		return errors.New("restart sync: staging replay head changed before completion")
-	}
-	for _, stage := range []rawdb.StageID{rawdb.StageFinish, rawdb.StageStateHistoryIndex} {
-		row, present, err := rawdb.ReadStageProgressRow(bc.db, stage)
-		if err != nil || !present || !row.HasBlockHash || row.BlockNum != height || row.BlockHash != targetHash {
-			return fmt.Errorf("restart sync: staging replay stage %s is incomplete: %w", stage, err)
-		}
-	}
-	for number := uint64(1); number <= height; number++ {
-		hash, present := rawdb.ReadBlockHash(bc.chaindb, number)
-		if !present {
-			return fmt.Errorf("restart sync: staging replay canonical block %d missing", number)
-		}
-		receipt, present, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, number)
-		if err != nil || !present || receipt.BlockHash != hash || receipt.BlockNum != number || receipt.Epoch != epoch {
-			return fmt.Errorf("restart sync: staging replay block %d receipt missing or mismatched: %w", number, err)
-		}
-	}
-	return nil
 }
 
 // canIncrementalUnwind reports whether RestartSyncFromHeight can rewind to
@@ -892,14 +802,6 @@ func (bc *BlockChain) canIncrementalUnwind(height, currentHead uint64) bool {
 			return false
 		}
 		return bc.canIncrementalUnwindCycleRewards(height, currentHead)
-	}
-	// A route and tx-range alone cannot distinguish a legal zero-change block
-	// from a missing/pruned payload. The staging manager requires an atomic
-	// per-block completeness receipt and verifies every source row in this
-	// bounded window. Older heights without receipts take reset+replay.
-	if manager := bc.historyStaging.Load(); manager != nil {
-		covered, err := manager.IsSourceOwnedUnpruned(height+1, currentHead)
-		return err == nil && covered && bc.canIncrementalUnwindCycleRewards(height, currentHead)
 	}
 	// Use height+1's StateTxRange as a coverage proxy. Pruning deletes both the
 	// tx-range and its corresponding changeset rows together, so if the tx-range
@@ -1453,23 +1355,6 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	// 5. Delete flat block-keyed data + changesets for orphan blocks, matching
 	//    cleanupOrphanedMetadataAboveHead so no stale bh-/bnh-/atrace-/hsc-
 	//    rows survive after tib- is removed.
-	var (
-		stagingEpoch    uint64
-		hasStagingEpoch bool
-	)
-	if manager := bc.historyStaging.Load(); manager != nil {
-		epoch := bc.historyStagingReplayEpoch.Load()
-		if epoch == 0 {
-			epoch, err = manager.CurrentEpoch()
-			if err != nil {
-				return fmt.Errorf("history staging: read canonical epoch: %w", err)
-			}
-		}
-		if epoch != 0 {
-			stagingEpoch = epoch
-			hasStagingEpoch = true
-		}
-	}
 	batch := bc.db.NewBatch()
 	defer batch.Close()
 	// Delete ALL persisted hot per-account balance-trace rows (atrace-) in the
@@ -1494,12 +1379,6 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		}
 		if err := rawdb.DeleteBlockNumberHash(batch, b.Number()); err != nil {
 			return fmt.Errorf("delete block number hash %d: %w", b.Number(), err)
-		}
-		// History staging completion marker (hsc-)
-		if hasStagingEpoch {
-			if err := rawdb.DeleteHistoryStagingBlockComplete(batch, stagingEpoch, b.Number()); err != nil {
-				return fmt.Errorf("delete history staging block complete %d: %w", b.Number(), err)
-			}
 		}
 		// Out-of-band state root (bsr-)
 		rawdb.DeleteBlockStateRoot(batch, b.Hash())

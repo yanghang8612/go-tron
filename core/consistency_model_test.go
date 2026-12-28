@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"sync"
 	"testing"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -24,14 +23,11 @@ import (
 
 const (
 	modelChainDataDir = "gtron/chaindata"
-	modelHistoryDir   = "gtron/history"
 )
 
 type crashModelFixture struct {
 	fs        *vfsfault.FaultInjectingFS
 	hot       ethdb.KeyValueStore
-	hist      ethdb.KeyValueStore
-	dhs       *rawdb.DirectHistoryStore
 	bc        *BlockChain
 	cfg       *params.ChainConfig
 	genesis   *params.Genesis
@@ -39,6 +35,13 @@ type crashModelFixture struct {
 	sender    tcommon.Address
 	alice     tcommon.Address
 	bob       tcommon.Address
+}
+
+func syncModelStore(store ethdb.KeyValueStore) error {
+	if s, ok := store.(interface{ SyncKeyValue() error }); ok {
+		return s.SyncKeyValue()
+	}
+	return nil
 }
 
 func newCrashModelGenesis() (*params.ChainConfig, *params.Genesis, [3]tcommon.Address, tcommon.Address, tcommon.Address, tcommon.Address) {
@@ -89,38 +92,20 @@ func newCrashModelFixture(t *testing.T, asyncCommit bool) *crashModelFixture {
 	if err != nil {
 		t.Fatalf("open chaindata Pebble: %v", err)
 	}
-	hist, err := vfsfault.OpenPebbleStore(fs, modelHistoryDir)
-	if err != nil {
+	if _, _, err := SetupGenesisBlock(hot, genesis); err != nil {
 		hot.Close()
-		t.Fatalf("open history Pebble: %v", err)
-	}
-	if err := rawdb.EnsureDirectHistoryPair(hot, hist, true); err != nil {
-		hot.Close()
-		hist.Close()
-		t.Fatalf("EnsureDirectHistoryPair(create): %v", err)
-	}
-	if err := rawdb.MarkDirectHistoryLayout(hot); err != nil {
-		t.Fatalf("MarkDirectHistoryLayout(hot): %v", err)
-	}
-	if err := rawdb.MarkDirectHistoryLayout(hist); err != nil {
-		t.Fatalf("MarkDirectHistoryLayout(hist): %v", err)
-	}
-
-	dhs := rawdb.NewDirectHistoryStore(hot, hist)
-	if _, _, err := SetupGenesisBlock(dhs, genesis); err != nil {
-		dhs.Close()
 		t.Fatalf("SetupGenesisBlock: %v", err)
 	}
 	// Persist the initial genesis baseline durably across all directories and WALs.
-	if err := dhs.SyncKeyValue(); err != nil {
-		dhs.Close()
+	if err := syncModelStore(hot); err != nil {
+		hot.Close()
 		t.Fatalf("SyncKeyValue genesis: %v", err)
 	}
 	fs.SyncAll()
 
-	bc, err := NewBlockChain(dhs, state.NewDatabase(rawdb.WrapKeyValueStore(dhs)), cfg)
+	bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
 	if err != nil {
-		dhs.Close()
+		hot.Close()
 		t.Fatalf("NewBlockChain: %v", err)
 	}
 	bc.SetFlushSolidifiedOnClose(true)
@@ -131,8 +116,6 @@ func newCrashModelFixture(t *testing.T, asyncCommit bool) *crashModelFixture {
 	return &crashModelFixture{
 		fs:        fs,
 		hot:       hot,
-		hist:      hist,
-		dhs:       dhs,
 		bc:        bc,
 		cfg:       cfg,
 		genesis:   genesis,
@@ -148,9 +131,9 @@ func (f *crashModelFixture) closeAll() {
 		_ = f.bc.Close()
 		f.bc = nil
 	}
-	if f.dhs != nil {
-		_ = f.dhs.Close()
-		f.dhs = nil
+	if f.hot != nil {
+		_ = f.hot.Close()
+		f.hot = nil
 	}
 }
 
@@ -321,20 +304,7 @@ func reopenAndVerifyCrashImage(
 	}
 	defer hot.Close()
 
-	hist, err := vfsfault.OpenPebbleStore(crashFS, modelHistoryDir)
-	if err != nil {
-		t.Fatalf("[%s] reopen history Pebble failed: %v", label, err)
-	}
-	defer hist.Close()
-
-	if err := rawdb.EnsureDirectHistoryPair(hot, hist, false); err != nil {
-		t.Fatalf("[%s] EnsureDirectHistoryPair on crash image failed: %v", label, err)
-	}
-
-	dhs := rawdb.NewDirectHistoryStore(hot, hist)
-	defer dhs.Close()
-
-	bc, err := NewBlockChain(dhs, state.NewDatabase(rawdb.WrapKeyValueStore(dhs)), cfg)
+	bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
 	if err != nil {
 		t.Fatalf("[%s] NewBlockChain recovery failed: %v", label, err)
 	}
@@ -381,7 +351,7 @@ func reopenAndVerifyCrashImage(
 
 	// Verify cleanupOrphanedMetadataAboveHead removed any post-head tib- rows
 	// and GetBlockByNumber returns nil above headNum.
-	orphans, err := rawdb.HotTransactionInfoBlockNumbersAbove(dhs, headNum)
+	orphans, err := rawdb.HotTransactionInfoBlockNumbersAbove(hot, headNum)
 	if err != nil || len(orphans) != 0 {
 		t.Fatalf("[%s] residual orphaned tib- rows above head %d: %v (err=%v)", label, headNum, orphans, err)
 	}
@@ -392,8 +362,8 @@ func reopenAndVerifyCrashImage(
 	}
 
 	// 2. MuHash3072 sc3-HEAD exact parity against full flat-state scan (both
-	//    on durable DirectHistoryStore and through BlockChain's buffer).
-	scHead := verifyMuHashParityAgainstFullFlatScan(t, label+"/durable", dhs, headNum, head.Hash())
+	//    on durable Pebble and through BlockChain's buffer).
+	scHead := verifyMuHashParityAgainstFullFlatScan(t, label+"/durable", hot, headNum, head.Hash())
 	verifyMuHashParityAgainstFullFlatScan(t, label+"/buffered", bc.buffer, headNum, head.Hash())
 	if bc.HeadStateRoot() != scHead.Root {
 		t.Fatalf("[%s] bc.HeadStateRoot() %x != sc3-HEAD.Root %x", label, bc.HeadStateRoot(), scHead.Root)
@@ -443,12 +413,10 @@ func runCleanOracleChain(t *testing.T, genesis *params.Genesis, cfg *params.Chai
 	return head.Hash(), root, sdb.GetBalance(alice)
 }
 
-// TestPowerLoss_DirectHistoryInterTierWindow captures CloneCrashImage snapshots
-// at the exact inter-tier window inside DirectHistoryStore.Write() — immediately
-// AFTER history/ WAL SyncKeyValue() completes and BEFORE chaindata/ hot.Write()
-// executes (as well as across subsequent NoSync hot writes) — verifying clean
-// recovery and MuHash3072 sc3-HEAD flat-state parity across sync and async_commit.
-func TestPowerLoss_DirectHistoryInterTierWindow(t *testing.T) {
+// TestPowerLoss_ChainDataNoSyncWALAndPrefixCuts captures CloneCrashImage
+// snapshots across NoSync chaindata/ WAL writes, verifying clean recovery and
+// MuHash3072 sc3-HEAD flat-state parity across sync and async_commit.
+func TestPowerLoss_ChainDataNoSyncWALAndPrefixCuts(t *testing.T) {
 	for _, asyncMode := range []bool{false, true} {
 		modeName := "sync_commit"
 		if asyncMode {
@@ -457,22 +425,6 @@ func TestPowerLoss_DirectHistoryInterTierWindow(t *testing.T) {
 		t.Run(modeName, func(t *testing.T) {
 			f := newCrashModelFixture(t, asyncMode)
 			defer f.closeAll()
-
-			// Capture crash images non-invasively right after EVERY history/ WAL
-			// File.Sync() inside DirectHistoryStore mixed-batch flushes!
-			var snapMu sync.Mutex
-			var interTierCrashImages []vfs.FS
-			f.fs.SetObserver(func(ev vfsfault.OpEvent) {
-				if ev.Tier == vfsfault.TierHistory && (ev.Kind == vfsfault.OpFileSync || ev.Kind == vfsfault.OpFileSyncData) {
-					snapMu.Lock()
-					if len(interTierCrashImages) < 8 {
-						interTierCrashImages = append(interTierCrashImages,
-							f.fs.CloneCrashImage(vfsfault.DropAllUnsynced, 0),
-						)
-					}
-					snapMu.Unlock()
-				}
-			})
 
 			// Block 1 (w0): Deploy TVM counter contract + transfer to Alice.
 			deployTx := makeModelCounterDeployTx(f.sender, "ModelVault", 101)
@@ -512,7 +464,7 @@ func TestPowerLoss_DirectHistoryInterTierWindow(t *testing.T) {
 			// Sync cut #1 to disk so durable sc3-HEAD advances to >= 1, then
 			// advance solidified to 3 via Blocks 4 (w0) and 5 (w1) WITHOUT calling
 			// hot SyncKeyValue, leaving solidified hot writes in volatile NoSync WAL!
-			if err := f.dhs.SyncKeyValue(); err != nil {
+			if err := syncModelStore(f.hot); err != nil {
 				t.Fatalf("SyncKeyValue after block 3: %v", err)
 			}
 			b4 := makeModelBlock(b3, 0, f.witnesses[0],
@@ -528,33 +480,10 @@ func TestPowerLoss_DirectHistoryInterTierWindow(t *testing.T) {
 			}
 			f.bc.WaitForCommitSettled()
 			f.bc.WaitForFlushSettled()
-			f.fs.SetObserver(nil)
 
 			allBlocks := []*types.Block{b1, b2, b3, b4, b5}
 
-			snapMu.Lock()
-			captured := append([]vfs.FS(nil), interTierCrashImages...)
-			snapMu.Unlock()
-			if len(captured) == 0 {
-				t.Fatal("expected at least one inter-tier history-sync crash snapshot")
-			}
-
-			// 1. Verify every inter-tier snapshot captured right after history/ Sync
-			//    and before chaindata/ hot write!
-			for idx, img := range captured {
-				label := fmt.Sprintf("%s/inter-tier-hist-sync-%d", modeName, idx)
-				recNum, recHash, recRoot := reopenAndVerifyCrashImage(t, label, img, f.cfg, f.witnesses[0], f.sender, f.bob)
-				if recNum > uint64(len(allBlocks)) {
-					t.Fatalf("[%s] unexpected recovered height %d", label, recNum)
-				}
-				wantHash, wantRoot, _ := runCleanOracleChain(t, f.genesis, f.cfg, allBlocks[:recNum], f.alice)
-				if recHash != wantHash || recRoot != wantRoot {
-					t.Fatalf("[%s] oracle mismatch at height %d: hash=%x/%x root=%x/%x",
-						label, recNum, recHash, wantHash, recRoot, wantRoot)
-				}
-			}
-
-			// 2. Verify DropAllUnsynced, every KeepVolatilePrefix(k), and 12 RandomUnsyncedSubset seeds.
+			// Verify DropAllUnsynced, every KeepVolatilePrefix(k), and 12 RandomUnsyncedSubset seeds.
 			pending := f.fs.VolatileOpCount()
 			if pending == 0 {
 				t.Fatal("expected unsynced NoSync WAL operations in chaindata/")
@@ -611,7 +540,7 @@ func TestPowerLoss_MetadataBatchBeforeCommitmentHeadSync(t *testing.T) {
 			}
 			f.bc.WaitForCommitSettled()
 			f.bc.WaitForFlushSettled()
-			if err := f.dhs.SyncKeyValue(); err != nil {
+			if err := syncModelStore(f.hot); err != nil {
 				t.Fatalf("SyncKeyValue solidified=1: %v", err)
 			}
 
@@ -656,26 +585,20 @@ func TestPowerLoss_MetadataBatchBeforeCommitmentHeadSync(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					histAlt, err := vfsfault.OpenPebbleStore(altImg, modelHistoryDir)
+					bcAlt, err := NewBlockChain(hotAlt, state.NewDatabase(rawdb.WrapKeyValueStore(hotAlt)), f.cfg)
 					if err != nil {
 						hotAlt.Close()
-						t.Fatal(err)
-					}
-					dhsAlt := rawdb.NewDirectHistoryStore(hotAlt, histAlt)
-					bcAlt, err := NewBlockChain(dhsAlt, state.NewDatabase(rawdb.WrapKeyValueStore(dhsAlt)), f.cfg)
-					if err != nil {
-						dhsAlt.Close()
 						t.Fatalf("reopen for alt-branch tx reuse check: %v", err)
 					}
 					altB2 := makeModelBlock(bcAlt.CurrentBlock(), 300, f.witnesses[1], reusableTx)
 					if err := bcAlt.InsertBlock(altB2); err != nil {
 						bcAlt.Close()
-						dhsAlt.Close()
+						hotAlt.Close()
 						t.Fatalf("[%s] re-including tx from crashed unsolidified block 4 at alt block 2 failed: %v", label, err)
 					}
 					verifyMuHashParityAgainstFullFlatScan(t, label+"/alt-reuse", bcAlt.buffer, 2, altB2.Hash())
 					_ = bcAlt.Close()
-					_ = dhsAlt.Close()
+					_ = hotAlt.Close()
 				}
 			}
 		})
@@ -717,7 +640,7 @@ func TestPowerLoss_SwitchForkShallowDeepAndSolidify(t *testing.T) {
 			}
 			f.bc.WaitForCommitSettled()
 			f.bc.WaitForFlushSettled()
-			if err := f.dhs.SyncKeyValue(); err != nil {
+			if err := syncModelStore(f.hot); err != nil {
 				t.Fatal(err)
 			}
 
@@ -765,16 +688,6 @@ func TestPowerLoss_SwitchForkShallowDeepAndSolidify(t *testing.T) {
 			// 2. Deep 5-block reorg off c2 (dropping c3, b4, b5, b6 -> 4 blocks dropped,
 			//    5 blocks d3..d7 applied, AND rotating witnesses w0, w1, w2 on d5..d7 so
 			//    solidified jumps from 1 -> 5 on Branch D, flushing Branch D to Pebble!):
-			var midReorgSolidifyImages []vfs.FS
-			var obsMu sync.Mutex
-			f.fs.SetObserver(func(ev vfsfault.OpEvent) {
-				if ev.Tier == vfsfault.TierHistory && (ev.Kind == vfsfault.OpFileSync || ev.Kind == vfsfault.OpFileSyncData) {
-					obsMu.Lock()
-					midReorgSolidifyImages = append(midReorgSolidifyImages, f.fs.CloneCrashImage(vfsfault.DropAllUnsynced, 0))
-					obsMu.Unlock()
-				}
-			})
-
 			d3 := makeModelBlock(c2, 600, f.witnesses[0],
 				makeModelCounterDeployTx(f.sender, "WinnerContractD", 2301),
 				makeModelTransferTx(f.sender, f.alice, 900_000, 2302),
@@ -790,7 +703,6 @@ func TestPowerLoss_SwitchForkShallowDeepAndSolidify(t *testing.T) {
 			}
 			f.bc.WaitForCommitSettled()
 			f.bc.WaitForFlushSettled()
-			f.fs.SetObserver(nil)
 
 			if f.bc.CurrentBlock().Hash() != d7.Hash() {
 				t.Fatalf("deep switchFork did not switch to d7: head=%x", f.bc.CurrentBlock().Hash())
@@ -806,20 +718,7 @@ func TestPowerLoss_SwitchForkShallowDeepAndSolidify(t *testing.T) {
 				t.Fatalf("deep switchFork Alice balance = %d (err=%v), want %d", sdb7.GetBalance(f.alice), err, wantAlice7)
 			}
 
-			// Verify mid-solidify history-sync snapshot(s), every KeepVolatilePrefix(k),
-			// and 16 RandomUnsyncedSubset crash images!
-			obsMu.Lock()
-			midSnaps := append([]vfs.FS(nil), midReorgSolidifyImages...)
-			obsMu.Unlock()
-			for idx, img := range midSnaps {
-				label := fmt.Sprintf("%s/deep-reorg-mid-hist-sync-%d", modeName, idx)
-				recNum, recHash, recRoot := reopenAndVerifyCrashImage(t, label, img, f.cfg, f.witnesses[0], f.sender, f.bob)
-				oHash, oRoot, _ := runCleanOracleChain(t, f.genesis, f.cfg, canonicalD[:recNum], f.alice)
-				if recHash != oHash || recRoot != oRoot {
-					t.Fatalf("[%s] mismatch against canonicalD[:%d] oracle", label, recNum)
-				}
-			}
-
+			// Verify every KeepVolatilePrefix(k) and 16 RandomUnsyncedSubset crash images!
 			pending := f.fs.VolatileOpCount()
 			var maxRecovered uint64
 			for k := 0; k <= pending; k++ {
@@ -1093,7 +992,7 @@ func TestConsistencyModel_BFS_StateMachineCoherence(t *testing.T) {
 			case actSyncDurable:
 				f.bc.WaitForCommitSettled()
 				f.bc.WaitForFlushSettled()
-				if err := f.dhs.SyncKeyValue(); err != nil {
+				if err := syncModelStore(f.hot); err != nil {
 					f.closeAll()
 					t.Fatalf("[%s] SyncKeyValue: %v", label, err)
 				}
@@ -1145,153 +1044,4 @@ func TestConsistencyModel_BFS_StateMachineCoherence(t *testing.T) {
 	}
 
 	t.Logf("BFS coherence model verified %d distinct multi-tier protocol traces (sync + async_commit)", checkedTraces)
-}
-
-// TestPowerLoss_DirectHistoryUnfinalizedFlushAlternateBranchProbe probes the
-// exact inter-tier power-cut window during an unfinalized DirectHistoryStore
-// flush (e.g., graceful Close without SetFlushSolidifiedOnClose or 1-SR devnet
-// where solidified==head): power cuts right AFTER history/ WAL SyncKeyValue()
-// persists StateTxRange + StateDomainChange rows for blocks 2..3 and BEFORE
-// chaindata/ hot WAL syncs sc3-HEAD beyond block 1.
-func TestPowerLoss_DirectHistoryUnfinalizedFlushAlternateBranchProbe(t *testing.T) {
-	f := newCrashModelFixture(t, false)
-	defer f.closeAll()
-	// Simulate non-solidified flush (e.g. default Close() without SetFlushSolidifiedOnClose).
-	f.bc.SetFlushSolidifiedOnClose(false)
-
-	// Block 1: fund Alice with 1,000,000 and solidify + sync Block 1.
-	b1 := makeModelBlock(f.bc.CurrentBlock(), 0, f.witnesses[0],
-		makeModelTransferTx(f.sender, f.alice, 1_000_000, 101),
-	)
-	if err := f.bc.InsertBlock(b1); err != nil {
-		t.Fatal(err)
-	}
-	// Force Block 1 durable across both tiers.
-	if err := f.bc.buffer.FlushUpTo(1, f.dhs); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.dhs.SyncKeyValue(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Blocks 2 and 3 (unsolidified, by w0): Alice receives +500,000 at Block 2
-	// and +700,000 at Block 3 (writing scs- changesets for Alice at Block 2 & 3's txNums).
-	b2 := makeModelBlock(b1, 0, f.witnesses[0],
-		makeModelTransferTx(f.sender, f.alice, 500_000, 201),
-	)
-	b3 := makeModelBlock(b2, 0, f.witnesses[0],
-		makeModelTransferTx(f.sender, f.alice, 700_000, 301),
-	)
-	for _, b := range []*types.Block{b2, b3} {
-		if err := f.bc.InsertBlock(b); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Capture crash image RIGHT AFTER history/ WAL Sync() inside coalesced
-	// FlushUpTo(3, dhs) (which merges layers 2 and 3 into one mixed DirectHistoryStore
-	// batch, syncing BOTH B2 and B3 changesets to history/ before hot.Write() runs!),
-	// BEFORE chaindata/ hot WAL is synced!
-	var interTierImg vfs.FS
-	f.fs.SetObserver(func(ev vfsfault.OpEvent) {
-		if interTierImg == nil && ev.Tier == vfsfault.TierHistory && (ev.Kind == vfsfault.OpFileSync || ev.Kind == vfsfault.OpFileSyncData) {
-			interTierImg = f.fs.CloneCrashImage(vfsfault.DropAllUnsynced, 0)
-		}
-	})
-	if err := f.bc.buffer.FlushUpTo(3, f.dhs); err != nil {
-		t.Fatal(err)
-	}
-	f.fs.SetObserver(nil)
-
-	if interTierImg == nil {
-		t.Fatal("failed to capture inter-tier history-synced / hot-unsynced crash image")
-	}
-
-	// Reopen on interTierImg: chaindata/ recovers cleanly to Block 1 (Alice = 1,000,000)!
-	hotRec, err := vfsfault.OpenPebbleStore(interTierImg, modelChainDataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hotRec.Close()
-	histRec, err := vfsfault.OpenPebbleStore(interTierImg, modelHistoryDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer histRec.Close()
-	dhsRec := rawdb.NewDirectHistoryStore(hotRec, histRec)
-	defer dhsRec.Close()
-
-	// Before NewBlockChain startup recovery runs, the crashed inter-tier image
-	// holds durable history/ StateTxRange(2) ahead of hot chaindata/ head 1.
-	_, orphanStr2BeforeRecovery, err := rawdb.ReadStateTxRange(dhsRec, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !orphanStr2BeforeRecovery {
-		t.Fatal("expected pre-crash history/ to hold synced StateTxRange(2) before NewBlockChain recovery")
-	}
-
-	bcRec, err := NewBlockChain(dhsRec, state.NewDatabase(rawdb.WrapKeyValueStore(dhsRec)), f.cfg)
-	if err != nil {
-		t.Fatalf("NewBlockChain recovery: %v", err)
-	}
-	defer bcRec.Close()
-
-	if bcRec.CurrentBlock().Number() != 1 {
-		t.Fatalf("recovered head = %d, want 1", bcRec.CurrentBlock().Number())
-	}
-	verifyMuHashParityAgainstFullFlatScan(t, "unfinalized-inter-tier-recovered", dhsRec, 1, b1.Hash())
-
-	// Startup cleanupOrphanedMetadataAboveHead -> CleanupOrphanedStateHistoryAbove
-	// must purge orphaned history/ StateTxRange(2..3) above recovered head 1 so an
-	// alternate branch B2', B3' (touching only Bob, NEVER touching Alice, so Alice's
-	// true balance stays 1,000,000 at 1, 2', 3') sees zero pre-crash history leakage.
-	_, orphanStr2AfterRecovery, err := rawdb.ReadStateTxRange(dhsRec, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if orphanStr2AfterRecovery {
-		t.Fatal("expected NewBlockChain startup recovery to purge orphaned StateTxRange(2) above head 1")
-	}
-
-	b2Alt := makeModelBlock(b1, 900, f.witnesses[1],
-		makeModelTransferTx(f.sender, f.bob, 111_000, 1201),
-	)
-	b3Alt := makeModelBlock(b2Alt, 900, f.witnesses[2],
-		makeModelTransferTx(f.sender, f.bob, 222_000, 1301),
-	)
-	b4Alt := makeModelBlock(b3Alt, 900, f.witnesses[0],
-		makeModelTransferTx(f.sender, f.bob, 333_000, 1401),
-	)
-	for _, b := range []*types.Block{b2Alt, b3Alt, b4Alt} {
-		if err := bcRec.InsertBlock(b); err != nil {
-			t.Fatalf("insert alt block %d: %v", b.Number(), err)
-		}
-	}
-	bcRec.WaitForCommitSettled()
-	bcRec.WaitForFlushSettled()
-
-	// Latest flat state + MuHash3072 sc3-HEAD at Block 4' MUST be 100% intact (Alice = 1,000,000).
-	verifyMuHashParityAgainstFullFlatScan(t, "alt-branch-head4", bcRec.buffer, 4, b4Alt.Hash())
-	sdb4, err := bcRec.openState(bcRec.HeadStateRoot())
-	if err != nil || sdb4.GetBalance(f.alice) != 1_000_000 {
-		t.Fatalf("latest Alice balance at B4' = %d (err=%v), want 1,000,000", sdb4.GetBalance(f.alice), err)
-	}
-
-	// Verify historical AccountAt(Alice, 1..3') through PersistentHistoryReader
-	// returns exact canonical balance 1,000,000 with zero leakage from pre-crash
-	// orphaned history/ rows!
-	if err := bcRec.buffer.FlushUpTo(4, dhsRec); err != nil {
-		t.Fatal(err)
-	}
-	histReader := state.NewPersistentHistoryReader(dhsRec, nil, 4)
-	for _, qBlock := range []uint64{1, 2, 3} {
-		accAt, histErr := histReader.AccountAt(f.alice, qBlock)
-		if histErr != nil {
-			t.Fatalf("AccountAt(Alice, %d') err: %v", qBlock, histErr)
-		}
-		if accAt == nil || accAt.Balance() != 1_000_000 {
-			t.Fatalf("AccountAt(Alice, %d') = %v, want 1,000,000 (no pre-crash history leakage)", qBlock, accAt)
-		}
-	}
 }

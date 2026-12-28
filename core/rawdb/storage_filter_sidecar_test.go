@@ -621,16 +621,10 @@ func TestStorageFilterCanonicalStorageReadScopeAndAutoEnroll(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = disk.Close() }()
-	history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = history.Close() }()
 
 	// Auto-enroll after 4 cold durable probes!
 	tracker := rawdb.NewEmptySloadTracker(rawdb.NewSolidifiedStorageFilter(8192, 16), 4)
-	wrappedDisk := rawdb.WrapStoreWithStorageFilter(disk, tracker)
-	store := rawdb.NewDirectHistoryStore(wrappedDisk, history)
+	store := rawdb.WrapStoreWithStorageFilter(disk, tracker)
 
 	sdb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(store)))
 	if err != nil {

@@ -127,43 +127,6 @@ func TestReadSyncStagedBlockMetadataUsesValueView(t *testing.T) {
 	if chainReader.view.viewCalls != 2 || chainReader.view.hasCalls != 0 || chainReader.view.getCalls != 0 {
 		t.Fatalf("ChainDB reader calls after miss view=%d has=%d get=%d, want 2/0/0", chainReader.view.viewCalls, chainReader.view.hasCalls, chainReader.view.getCalls)
 	}
-
-	// ChainDB wrapping a DirectHistoryStore backed by an in-memory store (no
-	// View/IsKeyNotFound on dhs.hot) must fall back cleanly on both hit & miss.
-	dhsMem := NewDirectHistoryStore(NewMemoryDatabase(), NewMemoryDatabase())
-	defer dhsMem.Close()
-	chainMem := NewChainDB(dhsMem, nil)
-	if _, ok, err := ReadSyncStagedBlockMetadata(chainMem, block.Number()); err != nil || ok {
-		t.Fatalf("DirectHistoryStore(mem) missing metadata ok=%v err=%v, want clean miss", ok, err)
-	}
-	if err := WriteSyncStagedBlock(chainMem, block); err != nil {
-		t.Fatalf("WriteSyncStagedBlock(mem): %v", err)
-	}
-	row, ok, err = ReadSyncStagedBlockMetadata(chainMem, block.Number())
-	if err != nil || !ok || row.Number != block.Number() || row.Hash != block.Hash() {
-		t.Fatalf("DirectHistoryStore(mem) hit metadata = %+v ok=%v err=%v", row, ok, err)
-	}
-
-	// ChainDB wrapping a DirectHistoryStore backed by a View-capable hot store
-	// must hit View directly on both hit & miss.
-	dhsViewHot := &syncStagedMetadataViewStore{KeyValueStore: NewMemoryDatabase(), view: &syncStagedMetadataViewReader{data: raw}}
-	dhsView := NewDirectHistoryStore(dhsViewHot, NewMemoryDatabase())
-	defer dhsView.Close()
-	chainDHSView := NewChainDB(dhsView, nil)
-	row, ok, err = ReadSyncStagedBlockMetadata(chainDHSView, block.Number())
-	if err != nil || !ok || row.Number != block.Number() || row.Hash != block.Hash() {
-		t.Fatalf("DirectHistoryStore(view) hit metadata = %+v ok=%v err=%v", row, ok, err)
-	}
-	if dhsViewHot.view.viewCalls != 1 || dhsViewHot.view.hasCalls != 0 || dhsViewHot.view.getCalls != 0 {
-		t.Fatalf("DirectHistoryStore(view) calls view=%d has=%d get=%d, want 1/0/0", dhsViewHot.view.viewCalls, dhsViewHot.view.hasCalls, dhsViewHot.view.getCalls)
-	}
-	dhsViewHot.view.missing = true
-	if _, ok, err := ReadSyncStagedBlockMetadata(chainDHSView, block.Number()); err != nil || ok {
-		t.Fatalf("DirectHistoryStore(view) miss metadata ok=%v err=%v, want clean miss", ok, err)
-	}
-	if dhsViewHot.view.viewCalls != 2 || dhsViewHot.view.hasCalls != 0 || dhsViewHot.view.getCalls != 0 {
-		t.Fatalf("DirectHistoryStore(view) calls after miss view=%d has=%d get=%d, want 2/0/0", dhsViewHot.view.viewCalls, dhsViewHot.view.hasCalls, dhsViewHot.view.getCalls)
-	}
 }
 
 func TestDeleteSyncStagedBlockBatch(t *testing.T) {

@@ -93,7 +93,7 @@ type PriorityFenceStats struct {
 var globalPriorityFence = NewBlockInsertPriorityFence()
 
 // GlobalPriorityFence returns the process-wide default block-insert priority
-// fence shared with NewHeavyWorkGate instances unless overridden.
+// fence used as TipFence by background maintenance workers.
 func GlobalPriorityFence() *BlockInsertPriorityFence {
 	return globalPriorityFence
 }
@@ -489,60 +489,4 @@ func (f *BlockInsertPriorityFence) YieldForForeground(ctx context.Context) error
 			return nil
 		}
 	}
-}
-
-// SetPriorityFence attaches an explicit BlockInsertPriorityFence to g. Passing
-// nil disables foreground priority preemption on g.
-func (g *HeavyWorkGate) SetPriorityFence(fence *BlockInsertPriorityFence) {
-	if g == nil {
-		return
-	}
-	g.priorityFence.Store(fence)
-}
-
-// PriorityFence returns the BlockInsertPriorityFence attached to g, or nil.
-func (g *HeavyWorkGate) PriorityFence() *BlockInsertPriorityFence {
-	if g == nil {
-		return nil
-	}
-	return g.priorityFence.Load()
-}
-
-// EnterForegroundBlockInsert marks foreground block execution on g's attached
-// priority fence and returns a zero-allocation exit callback.
-func (g *HeavyWorkGate) EnterForegroundBlockInsert() func() {
-	if g == nil {
-		return noopFenceExit
-	}
-	return g.priorityFence.Load().EnterForegroundBlockInsert()
-}
-
-// ShouldYieldForForeground reports whether background work coordinated by g
-// should defer or pause between chunks for active foreground block execution.
-func (g *HeavyWorkGate) ShouldYieldForForeground() bool {
-	if g == nil {
-		return false
-	}
-	return g.priorityFence.Load().ShouldYield()
-}
-
-// YieldForForeground cooperatively pauses the calling background maintenance
-// worker between chunks while g's priority fence grants foreground priority.
-func (g *HeavyWorkGate) YieldForForeground(ctx context.Context) error {
-	if g == nil {
-		if ctx != nil {
-			return ctx.Err()
-		}
-		return nil
-	}
-	return g.priorityFence.Load().YieldForForeground(ctx)
-}
-
-// RejectedForeground returns the number of gate acquisitions deferred because
-// foreground block execution held priority.
-func (g *HeavyWorkGate) RejectedForeground() uint64 {
-	if g == nil {
-		return 0
-	}
-	return g.rejectedForeground.Load()
 }

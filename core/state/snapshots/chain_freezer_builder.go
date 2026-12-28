@@ -6,7 +6,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -37,11 +36,6 @@ type ChainFreezerSnapshotConfig struct {
 	// reclamation may hide historical local freezer rows.
 	BuildEventLogs bool
 	ETL            RestoreETLOptions
-	// HeavyWorkGate serializes chain/event cold-segment verification and
-	// construction with state-history snapshots and optional freezer
-	// maintenance. Short no-op passes release before the production gate's
-	// minimum-heavy-duration threshold and therefore do not renew its cooldown.
-	HeavyWorkGate *maintenance.HeavyWorkGate
 	// VerificationCache reuses exact immutable freezer/index/accessor semantic
 	// proofs across lifecycle passes. Persistent hits still re-hash every file;
 	// destructive V1 tail reclamation retains its independent strict gate.
@@ -106,15 +100,6 @@ func BuildChainFreezerSnapshotPass(source ChainFreezerSnapshotSource, chain *raw
 		LocalTail:   tail,
 		Manifest:    manifest,
 	}
-	releaseHeavyWork, admitted := cfg.HeavyWorkGate.TryAcquire()
-	if !admitted {
-		result.ResourceDeferred = true
-		if cfg.HeavyWorkGate != nil {
-			result.RetryAfter = cfg.HeavyWorkGate.CooldownRemaining()
-		}
-		return result, nil
-	}
-	defer releaseHeavyWork()
 	coldHead, err := verifiedChainFreezerSnapshotHeadWithCache(cfg.Dir, manifest, cfg.VerificationCache)
 	if err != nil {
 		return ChainFreezerSnapshotPassResult{}, err

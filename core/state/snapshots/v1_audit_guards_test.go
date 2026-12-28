@@ -15,7 +15,6 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -249,55 +248,6 @@ func TestV1AuditB1_StrictReceiptExternalizationCoveragePropagatesBadIndex(t *tes
 	ok, err = mgr.EventLogRangeCoveredForReceiptExternalization(1, 3)
 	if err != nil || !ok {
 		t.Fatalf("unindexed main-only strict coverage = (%v, %v), want (true, nil)", ok, err)
-	}
-}
-
-func TestV1AuditB2_PartialTxRangeVerificationTruncatesHistoryDeletion(t *testing.T) {
-	db := rawdb.NewMemoryDatabase()
-	defer db.Close()
-	for b := uint64(1); b <= 3; b++ {
-		txNum := b * 10
-		if err := rawdb.WriteStateTxRange(db, b, common.Hash{byte(b)}, txNum, txNum); err != nil {
-			t.Fatal(err)
-		}
-		if err := rawdb.WriteStateDomainChange(db, &rawdb.StateDomainChange{
-			BlockNum: b, Seq: 1, TxNum: txNum, BlockHash: common.Hash{byte(b)},
-			FlatDomain: rawdb.StateFlatDomainKVLatest, Domain: kvdomains.SystemDynamicProperty,
-			Key: []byte{byte(b)}, PrevExists: true, Prev: []byte("prev"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok {
-		t.Fatal("missing state-domain-change dataset config")
-	}
-	stats, err := cfg.PruneHotHistory(db, HotHistoryPruneOptions{
-		StartBlock: 1,
-		MaxBlocks:  10,
-		Decide: func(row rawdb.StateTxRange) (HotHistoryPruneDecision, error) {
-			return HotHistoryPruneDecision{DeleteTxRange: true, DeleteHistoryBlock: true}, nil
-		},
-		VerifyTxRangeDeletes: func(candidates []rawdb.StateTxRange) (int, error) {
-			// Only block 1 is verified; block 2 failed verification.
-			return 1, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("PruneHotHistory: %v", err)
-	}
-	if stats.DeletedTxRanges != 1 || stats.DeletedHistoryBlocks != 1 || stats.MaxDeletedHistoryBlock != 1 {
-		t.Fatalf("unexpected prune stats after partial verification: %+v", stats)
-	}
-	// Block 2 and block 3 changesets & tx ranges MUST remain intact.
-	for _, b := range []uint64{2, 3} {
-		if _, ok, err := rawdb.ReadStateTxRange(db, b); err != nil || !ok {
-			t.Fatalf("block %d tx range should survive: ok=%v err=%v", b, ok, err)
-		}
-		if _, ok, err := rawdb.ReadStateDomainChange(db, b, 1); err != nil || !ok {
-			t.Fatalf("block %d changeset should survive: ok=%v err=%v", b, ok, err)
-		}
 	}
 }
 

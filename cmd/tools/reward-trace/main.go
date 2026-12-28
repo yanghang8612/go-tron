@@ -108,12 +108,8 @@ func main() {
 	var db ethdb.KeyValueStore = hotPebble
 	histPath := filepath.Join(*datadir, "gtron", "history")
 	if info, statErr := os.Stat(histPath); statErr == nil && info.IsDir() {
-		histPebble, hErr := rawdb.NewDirectHistoryPebbleDB(histPath, 128, 256, true)
-		if hErr != nil {
-			_ = hotPebble.Close()
-			log.Crit("open history pebble (read-only)", "path", histPath, "err", hErr)
-		}
-		db = rawdb.NewDirectHistoryStore(hotPebble, histPebble)
+		_ = hotPebble.Close()
+		log.Crit("legacy history/ Pebble datadir is retired; use a greenfield datadir with state-snapshots", "path", histPath)
 	}
 	defer db.Close()
 	var ancient rawdb.AncientReader = rawdb.NoopAncient{}

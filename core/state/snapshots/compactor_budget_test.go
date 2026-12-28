@@ -4,16 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
-	gtronlog "github.com/tronprotocol/go-tron/common/log"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 )
 
 func budgetTestLeaves(costs ...historyCompactionInputCost) ([]historyCompactionCandidate, func(historyCompactionCandidate) (historyCompactionInputCost, error)) {
@@ -197,78 +192,3 @@ func TestBudgetedHistoryCompactionRealFilesAndIntegrity(t *testing.T) {
 	}
 }
 
-func TestHistoryCompactionIndependentGateAndRecovery(t *testing.T) {
-	gate := maintenance.NewHeavyWorkGate()
-	r := &Runner{cfg: Config{Enabled: true, Dir: filepath.Join(t.TempDir(), "not-created"), HeavyWorkGate: gate}}
-	release, ok := gate.TryAcquire()
-	if !ok {
-		t.Fatal("could not reserve shared gate")
-	}
-	result, err := r.compactHistory(context.Background(), true)
-	if err != nil || !result.Deferred || result.DeferReason != "heavy-work-gate" {
-		t.Fatalf("result=%+v err=%v", result, err)
-	}
-	release()
-	r.compactionBudget.notBefore = time.Now().Add(time.Minute)
-	result, err = r.compactHistory(context.Background(), true)
-	if err != nil || !result.Deferred || result.DeferReason != "merge-recovery" || result.RetryAfter <= 0 {
-		t.Fatalf("result=%+v err=%v", result, err)
-	}
-	if r.historyNotBefore.Load() != 0 {
-		t.Fatal("merge recovery changed history admission")
-	}
-	for _, test := range []struct {
-		work time.Duration
-		fail bool
-		want time.Duration
-	}{{0, false, 3 * time.Second}, {2 * time.Second, false, 8 * time.Second}, {15 * time.Minute, false, time.Hour}, {time.Duration(math.MaxInt64), false, time.Duration(math.MaxInt64)}, {time.Millisecond, true, time.Minute}} {
-		if got := historyCompactionRecovery(test.work, test.fail); got != test.want {
-			t.Fatalf("work=%v fail=%v got=%v want=%v", test.work, test.fail, got, test.want)
-		}
-	}
-}
-
-func TestBusyHistoryCompactionOwnsGateUntilPublication(t *testing.T) {
-	dir := t.TempDir()
-	refs := writeCompactionStateDomainChangeSegment(t, dir, 1, 1, binaryStateDomainChange(1, 1, 1, "a"))
-	refs = append(refs, writeCompactionStateDomainChangeSegment(t, dir, 2, 2, binaryStateDomainChange(2, 2, 1, "b"))...)
-	if err := PublishManifest(dir, NewManifest(1, 2, refs)); err != nil {
-		t.Fatal(err)
-	}
-	gate := maintenance.NewHeavyWorkGate()
-	r := &Runner{
-		chain: &coldBuilderChain{syncRemainingOK: true},
-		cfg: Config{Enabled: true, Dir: dir, HistoryDataset: SegmentDatasetStateDomainChange,
-			HistoryCatchupMode: HistoryCatchupThroughput, CompactMaxSteps: 2, HeavyWorkGate: gate},
-	}
-	previous := gtronlog.Root()
-	defer gtronlog.SetDefault(previous)
-	checked := 0
-	gtronlog.SetDefault(gtronlog.NewLogger(historyCancelLogHandler{
-		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
-		onRecord: func(record slog.Record) {
-			if record.Message != "History cold snapshot compaction started" && record.Message != "History cold snapshot compaction completed" {
-				return
-			}
-			checked++
-			if release, ok := gate.TryAcquire(); ok {
-				release()
-				t.Error("another heavy job acquired the gate during compaction")
-			}
-		},
-	}))
-	result, err := r.compactHistory(context.Background(), true)
-	if err != nil || !result.Merged || result.InputSources != 2 || checked != 2 {
-		t.Fatalf("result=%+v checked=%d err=%v", result, checked, err)
-	}
-	if !r.compactionBudget.notBefore.After(time.Now()) || result.Recovery < 3*time.Second || result.Recovery > time.Minute {
-		t.Fatalf("missing bounded independent recovery: result=%+v until=%v", result, r.compactionBudget.notBefore)
-	}
-	if r.historyNotBefore.Load() != 0 {
-		t.Fatal("completed merge delayed history admission")
-	}
-	result, err = r.compactHistory(context.Background(), true)
-	if err != nil || !result.Deferred || result.DeferReason != "merge-recovery" {
-		t.Fatalf("second pass=%+v err=%v", result, err)
-	}
-}

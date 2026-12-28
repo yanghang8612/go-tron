@@ -20,17 +20,6 @@ func TestCallTraceHotPostingsEpochAndPrune(t *testing.T) {
 	bob := testCallTraceAddr(0x02)
 	precompile := testCallTraceAddr(0x06)
 
-	// Verify schema routing puts all CallTraces bulk prefixes in history/.
-	for _, k := range [][]byte{
-		callTraceBlockKey(1),
-		callTracePostingKey(0, alice, 10),
-		callTraceHotCoverageKey,
-	} {
-		if !IsDirectHistoryKey(k) {
-			t.Fatalf("expected key %q to route to DirectHistory", string(k))
-		}
-	}
-
 	// Write blocks straddling the 65,536-block epoch boundary (epoch 0 and epoch 1).
 	blocks := []uint64{10, 65535, 65536, 65537}
 	txBegin := map[uint64]uint64{

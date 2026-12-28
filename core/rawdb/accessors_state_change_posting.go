@@ -29,6 +29,34 @@ const StateChangePostingEpochBlocks uint64 = 65536
 
 const stateChangePostingValueVersion byte = 1
 
+const maxStateChangePostingEncodedBytes = 1 + binary.MaxVarintLen64*int(StateChangePostingFrameRows)
+
+func stateChangePostingLastBlock(first uint64, value []byte) (uint64, uint64, error) {
+	if len(value) < 2 || value[0] != stateChangePostingValueVersion {
+		return 0, 0, errors.New("rawdb: malformed posting frame version")
+	}
+	count, consumed := binary.Uvarint(value[1:])
+	if consumed <= 0 || count == 0 || count > uint64(StateChangePostingFrameRows) {
+		return 0, 0, errors.New("rawdb: malformed posting frame count")
+	}
+	last, off := first, 1+consumed
+	for i := uint64(1); i < count; i++ {
+		if off >= len(value) {
+			return 0, 0, errors.New("rawdb: truncated posting frame")
+		}
+		delta, n := binary.Uvarint(value[off:])
+		if n <= 0 || delta == 0 || last > math.MaxUint64-delta {
+			return 0, 0, errors.New("rawdb: malformed posting frame delta")
+		}
+		last += delta
+		off += n
+	}
+	if off != len(value) {
+		return 0, 0, errors.New("rawdb: trailing posting frame bytes")
+	}
+	return last, count, nil
+}
+
 const stateChangePostingMaxEpoch = math.MaxUint64 / StateChangePostingEpochBlocks
 
 var (

@@ -262,9 +262,6 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		result.SegmentsSkipped++
 		result.BytesSkipped += ref.Size
 	}
-	if len(skippedRefs) > 0 && historyStagingColdRetentionActive(canonRoot) {
-		return nil, fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
-	}
 	refs := append([]SegmentRef(nil), selectedRefs...)
 	if opts.CheckRetired && len(skippedRefs) == 0 {
 		refs = append(refs, manifest.Retired...)
@@ -306,34 +303,11 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		}
 	}
 
-	// Coordinate with any active history staging binding before touching the
-	// mutable production manifest, preserving staging publication -> bound.mu ->
-	// manifestPublicationMu lock ordering.
-	var stagingBinding *historyStagingRetentionBinding
-	if bound, present := historyStagingRetentionFor(canonRoot); present {
-		releasePublication, err := bound.publication.acquireWrite(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer releasePublication()
-		bound.mu.Lock()
-		defer bound.mu.Unlock()
-		if !bound.ready {
-			return nil, errors.New("snapshots: history staging cold dependencies not reconciled")
-		}
-		stagingBinding = bound
-	}
-
 	// Publish the immutable manifest object before the mutable root view,
-	// reconcile staging cold dependencies atomically under manifestPublicationMu
-	// so no uncoordinated local publisher can interleave before rebind, and
-	// publish the signed catalog last.
+	// and publish the signed catalog last.
 	err = func() error {
 		manifestPublicationMu.Lock()
 		defer manifestPublicationMu.Unlock()
-		if stagingBinding == nil && historyStagingColdRetentionActive(canonRoot) {
-			return errors.New("snapshots: history staging cold binding registered concurrently during remote fetch")
-		}
 		prior, priorErr := loadProductionManifestReadOnly(canonRoot)
 		if priorErr != nil && !os.IsNotExist(priorErr) {
 			return priorErr
@@ -341,16 +315,8 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		if os.IsNotExist(priorErr) {
 			prior = nil
 		}
-		if prior != nil && stagingBinding == nil && !historyStagingColdRetentionActive(canonRoot) && manifest.Generation < prior.Generation {
+		if prior != nil && manifest.Generation < prior.Generation {
 			return fmt.Errorf("snapshots: refusing to regress production manifest generation from %d to %d", prior.Generation, manifest.Generation)
-		}
-		if stagingBinding != nil || historyStagingColdRetentionActive(canonRoot) {
-			if len(skippedRefs) > 0 {
-				return fmt.Errorf("snapshots: refusing to install partial fetch profile %q (%d skipped segments) into staging-bound snapshot directory", profile, len(skippedRefs))
-			}
-			if err := validateRemoteManifestStagingCompatibility(ctx, canonRoot, prior, manifest, stagingBinding); err != nil {
-				return err
-			}
 		}
 		guard, guardErr := verifyAndSyncPhysicalSegmentRefsWithGuard(opts.Dir, refs, nil)
 		if guardErr != nil {
@@ -366,11 +332,6 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			if err := publishImmutableSnapshotManifestWithGuard(canonRoot, catalog.ManifestPath, manifestBytes, guard); err != nil {
 				return err
 			}
-		}
-		prevStagingReady := false
-		if stagingBinding != nil {
-			prevStagingReady = stagingBinding.ready
-			stagingBinding.setReadyLocked(false)
 		}
 		rootManifest := manifest
 		rootManifestBytes := manifestBytes
@@ -392,26 +353,9 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 			rootManifestBytes = append(encodedScoped, '\n')
 		}
 		if err := writeManifestBytesWithSyncAndGuard(opts.Dir, rootManifestBytes, syncSnapshotDir, guard); err != nil {
-			if stagingBinding != nil && prevStagingReady && !isManifestPostRenameSyncError(err) {
-				stagingBinding.setReadyLocked(prevStagingReady)
-			}
 			return err
 		}
 		rememberPublishedManifest(rootManifestBytes, rootManifest)
-		if stagingBinding != nil {
-			if err := reconcileHistoryStagingColdDependencies(ctx, canonRoot, manifest, stagingBinding.manager); err != nil {
-				return fmt.Errorf("snapshots: remote manifest published but staging cold rebind pending: %w", err)
-			}
-			ready, isoErr := stagingBinding.verifyReadyForManifest(ctx, manifest)
-			if isoErr != nil || !ready {
-				stagingBinding.setReadyLocked(false)
-				if isoErr != nil {
-					return fmt.Errorf("snapshots: remote manifest failed staging readiness verification: %w", isoErr)
-				}
-				return errors.New("snapshots: remote manifest lost reset cold isolation")
-			}
-			stagingBinding.setReadyLocked(true)
-		}
 		if err := guard.revalidate(); err != nil {
 			return err
 		}

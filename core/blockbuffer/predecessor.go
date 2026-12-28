@@ -288,9 +288,6 @@ func (v *LayerView) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool
 	return p.seekBase(v.b.base, prefix, upper)
 }
 func (s *ReadSnapshot) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {
-	if s != nil && s.historyOnly && !rawdb.IsDirectHistoryPrefix(prefix) {
-		return nil, nil, false, rawdb.ErrStateHistorySnapshotScope
-	}
 	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
 		return nil, nil, false, errors.New("blockbuffer: closed predecessor snapshot")
 	}

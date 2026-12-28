@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -1150,7 +1149,7 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 	const interval = int64(12_000) // maintenance boundaries at blocks 4, 8, 12 (ts 12k, 24k, 36k)
 	const N = 12
 
-	newArchiveMaintChain := func(t *testing.T, hot, stage ethdb.KeyValueStore, seedNextMaint int64, witnesses []params.GenesisWitness) (*BlockChain, tcommon.Hash) {
+	newArchiveMaintChain := func(t *testing.T, hot ethdb.KeyValueStore, seedNextMaint int64, witnesses []params.GenesisWitness) (*BlockChain, tcommon.Hash) {
 		t.Helper()
 		cfg := cloneMainnetChainConfig()
 		cfg.HistoryEnabled = true
@@ -1175,28 +1174,6 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 		bc, err := NewBlockChain(hot, state.NewDatabase(rawdb.WrapKeyValueStore(hot)), cfg)
 		if err != nil {
 			t.Fatalf("NewBlockChain: %v", err)
-		}
-		if stage != nil {
-			identity := rawdb.HistoryStagingIdentity{
-				Version:     rawdb.HistoryStagingFormatVersion,
-				GenesisHash: genesisHash,
-				NetworkID:   1,
-				SourceID:    [32]byte{1},
-				TargetID:    [32]byte{2},
-			}
-			mgr, err := rawdb.NewHistoryStagingManager(hot, stage, identity)
-			if err != nil {
-				_ = bc.Close()
-				t.Fatalf("NewHistoryStagingManager: %v", err)
-			}
-			if err := mgr.Initialize(context.Background()); err != nil {
-				_ = bc.Close()
-				t.Fatalf("HistoryStagingManager.Initialize: %v", err)
-			}
-			if err := bc.SetHistoryStagingManager(mgr); err != nil {
-				_ = bc.Close()
-				t.Fatalf("SetHistoryStagingManager: %v", err)
-			}
 		}
 		return bc, genesisHash
 	}
@@ -1249,7 +1226,7 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 			t.Setenv("GTRON_ASYNC_COMMIT_DEPTH", tc.depth)
 
 			syncHot := ethrawdb.NewMemoryDatabase()
-			syncBC, genHash := newArchiveMaintChain(t, syncHot, nil, tc.seedNextMaint, tc.witnesses)
+			syncBC, genHash := newArchiveMaintChain(t, syncHot, tc.seedNextMaint, tc.witnesses)
 			blocks, wantBal := buildBlocks(t, genHash)
 			syncRoots := make([]tcommon.Hash, len(blocks))
 			for i, b := range blocks {
@@ -1269,12 +1246,7 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 				t.Fatalf("pebbledb hot: %v", err)
 			}
 			defer asyncHot.Close()
-			asyncStage, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
-			if err != nil {
-				t.Fatalf("pebbledb stage: %v", err)
-			}
-			defer asyncStage.Close()
-			asyncBC, _ := newArchiveMaintChain(t, asyncHot, asyncStage, tc.seedNextMaint, tc.witnesses)
+			asyncBC, _ := newArchiveMaintChain(t, asyncHot, tc.seedNextMaint, tc.witnesses)
 			asyncBC.SetAsyncCommit(true)
 			defer asyncBC.Close()
 
@@ -1303,10 +1275,6 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 				if gotRoot := rawdb.ReadBlockStateRoot(asyncBC.chaindb, b.Hash()); gotRoot != syncRoots[i] {
 					t.Fatalf("block %d root mismatch: async %x != sync %x", num, gotRoot, syncRoots[i])
 				}
-				complete, present, err := rawdb.ReadHistoryStagingBlockComplete(asyncHot, 1, num)
-				if err != nil || !present || complete.BlockHash != b.Hash() || complete.PhysicalRows == 0 {
-					t.Fatalf("block %d history staging receipt missing/invalid: complete=%+v present=%t err=%v", num, complete, present, err)
-				}
 				gotBal, err := backend.GetBalanceAt(recipient, num)
 				if err != nil {
 					t.Fatalf("GetBalanceAt(recipient, %d): %v", num, err)
@@ -1333,12 +1301,7 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 			t.Fatalf("pebbledb hot: %v", err)
 		}
 		defer hot.Close()
-		stage, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
-		if err != nil {
-			t.Fatalf("pebbledb stage: %v", err)
-		}
-		defer stage.Close()
-		bc, genHash := newArchiveMaintChain(t, hot, stage, interval, initWitnesses)
+		bc, genHash := newArchiveMaintChain(t, hot, interval, initWitnesses)
 		bc.SetAsyncCommit(true)
 		defer bc.Close()
 
@@ -1435,10 +1398,6 @@ func TestAsyncCommit_MaintenanceBlockPreservesArchiveHistory(t *testing.T) {
 		backend := &TronBackend{chain: bc, stateColdHistory: snapMgr}
 		for _, b := range blocks {
 			num := b.Number()
-			complete, present, err := rawdb.ReadHistoryStagingBlockComplete(hot, 1, num)
-			if err != nil || !present || complete.BlockHash != b.Hash() || complete.PhysicalRows == 0 {
-				t.Fatalf("block %d history staging receipt missing/invalid: complete=%+v present=%t err=%v", num, complete, present, err)
-			}
 			gotBal, err := backend.GetBalanceAt(recipient, num)
 			if err != nil {
 				t.Fatalf("GetBalanceAt(recipient, %d): %v", num, err)
@@ -1465,7 +1424,7 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 	const interval = int64(12_000) // maintenance at block 4
 	const N = 6
 
-	makeChain := func(t *testing.T, store ethdb.KeyValueStore, stage ethdb.KeyValueStore) (*BlockChain, tcommon.Hash) {
+	makeChain := func(t *testing.T, store ethdb.KeyValueStore) (*BlockChain, tcommon.Hash) {
 		t.Helper()
 		cfg := cloneMainnetChainConfig()
 		cfg.HistoryEnabled = true
@@ -1490,28 +1449,6 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 		if err != nil {
 			t.Fatalf("NewBlockChain: %v", err)
 		}
-		if stage != nil {
-			identity := rawdb.HistoryStagingIdentity{
-				Version:     rawdb.HistoryStagingFormatVersion,
-				GenesisHash: genHash,
-				NetworkID:   1,
-				SourceID:    [32]byte{9},
-				TargetID:    [32]byte{10},
-			}
-			mgr, err := rawdb.NewHistoryStagingManager(store, stage, identity)
-			if err != nil {
-				_ = bc.Close()
-				t.Fatalf("NewHistoryStagingManager: %v", err)
-			}
-			if err := mgr.Initialize(context.Background()); err != nil {
-				_ = bc.Close()
-				t.Fatalf("HistoryStagingManager.Initialize: %v", err)
-			}
-			if err := bc.SetHistoryStagingManager(mgr); err != nil {
-				_ = bc.Close()
-				t.Fatalf("SetHistoryStagingManager: %v", err)
-			}
-		}
 		return bc, genHash
 	}
 
@@ -1527,13 +1464,13 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 		return blocks
 	}
 
-	t.Run("parity_split_store_and_delayed_block1_coverage", func(t *testing.T) {
+	t.Run("parity_and_delayed_block1_coverage", func(t *testing.T) {
 		syncHot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer syncHot.Close()
-		syncBC, genHash := makeChain(t, syncHot, nil)
+		syncBC, genHash := makeChain(t, syncHot)
 		blocks := buildBlocks(t, genHash)
 		for _, b := range blocks {
 			if err := syncBC.InsertBlock(b); err != nil {
@@ -1553,26 +1490,13 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 		}
 		_ = syncBC.Close()
 
-		hotPebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
+		asyncHot, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
 		if err != nil {
 			t.Fatal(err)
 		}
-		histPebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
-		if err != nil {
-			_ = hotPebble.Close()
-			t.Fatal(err)
-		}
-		stagePebble, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
-		if err != nil {
-			_ = hotPebble.Close()
-			_ = histPebble.Close()
-			t.Fatal(err)
-		}
-		defer stagePebble.Close()
-		splitStore := rawdb.NewDirectHistoryStore(hotPebble, histPebble)
-		defer splitStore.Close()
+		defer asyncHot.Close()
 
-		asyncBC, _ := makeChain(t, splitStore, stagePebble)
+		asyncBC, _ := makeChain(t, asyncHot)
 		asyncBC.SetAsyncCommit(true)
 		defer asyncBC.Close()
 
@@ -1597,23 +1521,17 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 			t.Fatalf("async flush: %v", err)
 		}
 
-		// Hot coverage MUST anchor at block 1 (not block 2!) and physically live in histPebble (not hotPebble).
-		cov, hasCov, err := rawdb.ReadCallTraceHotCoverage(histPebble)
+		// Hot coverage MUST anchor at block 1 (not block 2!).
+		cov, hasCov, err := rawdb.ReadCallTraceHotCoverage(asyncHot)
 		if err != nil || !hasCov || cov.FromBlock != 1 || cov.FromHash != blocks[0].Hash() {
-			t.Fatalf("histPebble CallTraceHotCoverage = %+v ok=%v err=%v, want block 1 (%x)", cov, hasCov, err, blocks[0].Hash())
-		}
-		if _, leaked, err := rawdb.ReadCallTraceHotCoverage(hotPebble); err != nil || leaked {
-			t.Fatalf("CallTraceHotCoverage leaked into hotPebble: leaked=%v err=%v", leaked, err)
+			t.Fatalf("CallTraceHotCoverage = %+v ok=%v err=%v, want block 1 (%x)", cov, hasCov, err, blocks[0].Hash())
 		}
 
 		for i, b := range blocks {
 			num := b.Number()
-			got, ok, err := rawdb.ReadCallTraceBlock(histPebble, num)
+			got, ok, err := rawdb.ReadCallTraceBlock(asyncHot, num)
 			if err != nil || !ok {
-				t.Fatalf("histPebble ReadCallTraceBlock(%d): ok=%v err=%v", num, ok, err)
-			}
-			if _, leaked, err := rawdb.ReadCallTraceBlock(hotPebble, num); err != nil || leaked {
-				t.Fatalf("call-trace block %d leaked into hotPebble: leaked=%v err=%v", num, leaked, err)
+				t.Fatalf("ReadCallTraceBlock(%d): ok=%v err=%v", num, ok, err)
 			}
 			if got.TxCount != wantRecs[i].TxCount || got.PrecompilePresenceMask != wantRecs[i].PrecompilePresenceMask || len(got.Entries) != len(wantRecs[i].Entries) {
 				t.Fatalf("block %d call-trace mismatch: got=%+v want=%+v", num, got, wantRecs[i])
@@ -1622,9 +1540,6 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 				if got.Entries[j] != wantRecs[i].Entries[j] {
 					t.Fatalf("block %d entry %d mismatch: got=%+v want=%+v", num, j, got.Entries[j], wantRecs[i].Entries[j])
 				}
-			}
-			if complete, present, err := rawdb.ReadHistoryStagingBlockComplete(splitStore, 1, num); err != nil || !present || complete.BlockHash != b.Hash() {
-				t.Fatalf("block %d history staging receipt invalid: complete=%+v present=%v err=%v", num, complete, present, err)
 			}
 		}
 	})
@@ -1635,7 +1550,7 @@ func TestAsyncCommit_DeferredCallTracesParitySplitStoreAndFailureRollback(t *tes
 			t.Fatal(err)
 		}
 		defer hot.Close()
-		bc, genHash := makeChain(t, hot, nil)
+		bc, genHash := makeChain(t, hot)
 		bc.SetAsyncCommit(true)
 		defer func() {
 			bc.commitErr.Store(nil)

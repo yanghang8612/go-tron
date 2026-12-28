@@ -639,14 +639,6 @@ func unwrapUnderlyingSidecarTarget(store any) (target any, explicit *CodeSizeInd
 				return v, explicit
 			}
 			cur = v.KeyValueStore
-		case *DirectHistoryStore:
-			if v == nil {
-				return nil, explicit
-			}
-			v.mu.RLock()
-			hot := v.hot
-			v.mu.RUnlock()
-			cur = hot
 		case *stateHistorySnapshotDatabase:
 			if v == nil {
 				return nil, explicit
@@ -712,9 +704,6 @@ func registerStoreCleanup[S any](target any, fn func(S), arg S) bool {
 		runtime.AddCleanup(v, fn, arg)
 		return true
 	case *ChainDB:
-		runtime.AddCleanup(v, fn, arg)
-		return true
-	case *DirectHistoryStore:
 		runtime.AddCleanup(v, fn, arg)
 		return true
 	case *stateHistorySnapshotDatabase:
@@ -1118,15 +1107,6 @@ func (s *codeSizeIndexStore) NewBatch() ethdb.Batch {
 
 func (s *codeSizeIndexStore) NewBatchWithSize(size int) ethdb.Batch {
 	return &codeSizeIndexBatch{Batch: s.KeyValueStore.NewBatchWithSize(size), idx: s.idx}
-}
-
-func (s *codeSizeIndexStore) NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch {
-	if splitter, ok := s.KeyValueStore.(interface {
-		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
-	}); ok {
-		return &codeSizeIndexBatch{Batch: splitter.NewSplitBatchWithSize(hotSize, historySize), idx: s.idx}
-	}
-	return s.NewBatchWithSize(hotSize + historySize)
 }
 
 func (s *codeSizeIndexStore) SupportsKeyValueSnapshots() bool {

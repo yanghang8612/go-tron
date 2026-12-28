@@ -86,20 +86,6 @@ func PruneRetiredSegmentFilesContextWithVerifier(ctx context.Context, dir string
 	return pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx, dir, verifyActive, syncSnapshotDir)
 }
 
-// withColdGCLeases acquires a single non-nested cold GC lease on manager.
-// Go's sync.RWMutex is non-reentrant, so nesting WithColdGCLease calls on the
-// same manager would self-deadlock if a writer queued between acquisitions.
-// When a physical file aliases multiple distinct retired staging content IDs,
-// fail closed by deferring deletion (returning false, nil) instead of nesting.
-func withColdGCLeases(manager interface {
-	WithColdGCLease([32]byte, func() error) (bool, error)
-}, ids [][32]byte, fn func() error) (bool, error) {
-	if len(ids) != 1 {
-		return false, nil
-	}
-	return manager.WithColdGCLease(ids[0], fn)
-}
-
 func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir string, verifyActive ActiveManifestVerifier, syncDir func(string) error) (res *PruneRetiredSegmentFilesResult, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -112,20 +98,6 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			drainAbandonedBuiltOutputs(dir)
 		}
 	}()
-	binding, staging := historyStagingRetentionFor(dir)
-	if staging {
-		if !binding.isReady() {
-			if err := reconcileHistoryStagingColdDependenciesWithSync(ctx, dir, syncDir); err != nil {
-				return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, err
-			}
-		}
-		// Check readiness without holding binding.mu across caller-supplied
-		// active-manifest verification so a verifyActive callback calling
-		// AcquireHistoryStagingPublicationRead cannot self-deadlock.
-		if !binding.isReady() {
-			return &PruneRetiredSegmentFilesResult{DeferredForStaging: true}, nil
-		}
-	}
 	// Fast non-blocking probe: avoid running active-view verification when a
 	// reader already holds a lease, then release immediately so RPC readers are
 	// not blocked while inspectRetiredSegmentFiles / verifyActive runs.
@@ -188,9 +160,8 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	// protection maps and capture fresh manifest, published-lease, and
 	// parent-directory fingerprints for O(P + D) Phase 2 authentication.
 	prot, stale, err := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
-		includeStagedRetired: staging,
-		wantPathsByBase:      true,
-		operation:            "retired prune",
+		wantPathsByBase: true,
+		operation:       "retired prune",
 	})
 	if err != nil {
 		return result, err
@@ -200,18 +171,6 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 		return result, nil
 	}
 
-	// Phase 2: Reacquire binding.mu (when staged) BEFORE historyRetirement ->
-	// manifestPublicationMu (strictly preserving acyclic lock ordering),
-	// revalidate readiness, durability, pending output reservations, and
-	// authenticate Phase 1 protection in O(P + D) syscalls, then perform unlinks.
-	if staging {
-		binding.mu.Lock()
-		defer binding.mu.Unlock()
-		if !binding.ready {
-			result.DeferredForStaging = true
-			return result, nil
-		}
-	}
 	release, ok := tryHistoryRetirement()
 	if !ok {
 		result.DeferredForReaders = true
@@ -220,10 +179,6 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	defer release()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if !staging && historyStagingColdRetentionActive(canonRoot) {
-		result.DeferredForStaging = true
-		return result, nil
-	}
 	if eventLogUnverifiedRetainedMarkerPresent(canonRoot, os.Lstat) {
 		result.DeferredForStaging = true
 		return result, nil
@@ -255,9 +210,8 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 			return result, nil
 		}
 		fallbackProt, fallbackStale, fallbackErr := prepareRetirementProtection(canonRoot, retirementPrepareOptions{
-			includeStagedRetired: staging,
-			wantPathsByBase:      true,
-			operation:            "retired prune",
+			wantPathsByBase: true,
+			operation:       "retired prune",
 		})
 		if fallbackErr != nil {
 			return result, fallbackErr
@@ -277,10 +231,6 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 	publishedActivePhys := prot.publishedActivePhys
 	publishedActiveByBase := prot.publishedActiveByBase
 	publishedActivePathsByBase := prot.publishedActivePathsByBase
-	retiredIDs := prot.retiredIDs
-	stateHistoryPaths := prot.stateHistoryPaths
-	stateHistoryPhysIDs := prot.stateHistoryPhysIDs
-	stateHistoryPhysUnknown := prot.stateHistoryPhysUnknown
 
 	deletedDirs := make(map[string]struct{})
 	deletedDirInfos := make(map[string]os.FileInfo)
@@ -396,81 +346,6 @@ func pruneRetiredSegmentFilesContextWithVerifierAndSync(ctx context.Context, dir
 				return nil
 			}
 			defer endDelete()
-			if staging {
-				_, isLexHistory := stateHistoryPaths[file.Path]
-				physIDs := stateHistoryPhysIDs[physPath]
-				if isLexHistory || len(physIDs) > 0 || stateHistoryPhysUnknown[physPath] {
-					if stateHistoryPhysUnknown[physPath] {
-						result.DeferredForStaging = true
-						return nil
-					}
-					ids := append([][32]byte(nil), physIDs...)
-					if isLexHistory {
-						id, known := retiredIDs[file.Path]
-						if !known {
-							result.DeferredForStaging = true
-							return nil
-						}
-						dup := false
-						for _, existing := range ids {
-							if existing == id {
-								dup = true
-								break
-							}
-						}
-						if !dup {
-							ids = append(ids, id)
-						}
-					}
-					if len(ids) == 0 {
-						result.DeferredForStaging = true
-						return nil
-					}
-					var missing bool
-					var bindingChanged bool
-					removed, err := withColdGCLeases(binding.manager, ids, func() error {
-						finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
-						defer finishEvict()
-						ok, gone := verifyBeforeRemove(file.Path, normRel, physPath, file.fp)
-						if gone {
-							missing = true
-							return nil
-						}
-						if !ok {
-							bindingChanged = true
-							return nil
-						}
-						if err := os.Remove(physPath); err != nil {
-							if os.IsNotExist(err) {
-								missing = true
-								return nil
-							}
-							return err
-						}
-						return nil
-					})
-					if err != nil {
-						return fmt.Errorf("snapshots: remove retired segment %q: %w", file.Path, err)
-					}
-					if bindingChanged {
-						result.DeferredForStaging = true
-						return nil
-					}
-					if missing {
-						result.FilesMissing++
-						return nil
-					}
-					if !removed {
-						result.DeferredForStaging = true
-						return nil
-					}
-					recordDeletedDirs(normRel, physPath)
-					result.FilesDeleted++
-					result.BytesDeleted += file.Size
-					result.DeletedPaths = append(result.DeletedPaths, file.Path)
-					return nil
-				}
-			}
 			finishEvict := beginEvictImmutableReadCachesForPath(canonRoot, normRel)
 			defer finishEvict()
 			ok, gone := verifyBeforeRemove(file.Path, normRel, physPath, file.fp)

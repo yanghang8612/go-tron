@@ -445,49 +445,9 @@ func TestCallTracesFullErigonE2E(t *testing.T) {
 		t.Fatalf("expected error code %d, got %v", ErrCallTraceIndexUnavailableCode, err)
 	}
 
-	// ── 5. Verify SyncActive=true skips hot postings & routing, then SyncActive=false respects durable frontier ─
-	statsSync, err := CallTraceMaintenancePassWithOptions(ctx, bc, snapDir, snapMgr, CallTraceMaintenanceOptions{
-		SyncActive: true,
-	})
-	if err != nil {
-		t.Fatalf("CallTraceMaintenancePassWithOptions SyncActive=true: %v", err)
-	}
-	if statsSync.HotIndexedBlocks != 0 || statsSync.RoutingRebuilt {
-		t.Fatalf("expected SyncActive=true to skip hot postings and routing rebuild, got %+v", statsSync)
-	}
-	// Block 4 is still buffered in bc.buffer (only blocks 1..3 were flushed to bc.db).
-	// Steady maintenance must NOT silently skip unflushed block 4 or advance StageCallTraceIndex past 3.
-	statsSteady, err := CallTraceMaintenancePassWithOptions(ctx, bc, snapDir, snapMgr, CallTraceMaintenanceOptions{
-		SyncActive: false,
-	})
-	if err != nil {
-		t.Fatalf("CallTraceMaintenancePassWithOptions SyncActive=false (unflushed blk4): %v", err)
-	}
-	if statsSteady.RoutingRebuilt {
-		t.Fatalf("expected steady pass not to rebuild already up-to-date routing, got %+v", statsSteady)
-	}
-	if statsSteady.HotIndexedBlocks != 0 {
-		t.Fatalf("expected steady pass to wait for buffered block 4 to flush, got HotIndexedBlocks=%d", statsSteady.HotIndexedBlocks)
-	}
-	if stageRow, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex); err != nil || !ok || stageRow.BlockNum != 3 {
-		t.Fatalf("StageCallTraceIndex before flush = %+v ok=%v err=%v, want 3", stageRow, ok, err)
-	}
-
-	// Once block 4 flushes to bc.db, steady maintenance indexes it accurately and queries still match all 3 transfers.
+	// ── 5. Flush block 4 and verify queries still match all 3 transfers ──────
 	if err := bc.buffer.Flush(bc.db); err != nil {
 		t.Fatalf("Flush(bc.db): %v", err)
-	}
-	statsAfterFlush, err := CallTraceMaintenancePassWithOptions(ctx, bc, snapDir, snapMgr, CallTraceMaintenanceOptions{
-		SyncActive: false,
-	})
-	if err != nil {
-		t.Fatalf("CallTraceMaintenancePassWithOptions after flush: %v", err)
-	}
-	if statsAfterFlush.HotIndexedBlocks != 1 {
-		t.Fatalf("expected block 4 indexed after flush, got HotIndexedBlocks=%d", statsAfterFlush.HotIndexedBlocks)
-	}
-	if stageRow, ok, err := rawdb.ReadStageProgressRow(bc.db, rawdb.StageCallTraceIndex); err != nil || !ok || stageRow.BlockNum != 4 {
-		t.Fatalf("StageCallTraceIndex after flush = %+v ok=%v err=%v, want 4", stageRow, ok, err)
 	}
 	recipFramesAfter, err := traceAPI.Filter(ctx, jsonrpc.TraceFilterArgs{
 		FromBlock:   &from0,

@@ -2583,7 +2583,7 @@ func BenchmarkWriteStateDomainChangeBlockRowsMultiOwner2000(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		batch := db.NewBatch()
-		if err := writeStateDomainChangeBlockRows(batch, changes, true, false); err != nil {
+		if err := WriteStateDomainChangeBlockRows(batch, changes); err != nil {
 			b.Fatal(err)
 		}
 		batch.Reset()

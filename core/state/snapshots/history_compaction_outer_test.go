@@ -10,8 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ethereum/go-ethereum/metrics"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 )
 
 func TestHistoryCompactionOuterPhaseAccounting(t *testing.T) {
@@ -148,23 +146,5 @@ func TestHistoryCompactionOuterSuccessfulPublication(t *testing.T) {
 	// Existing inner metrics retain a distinct scope/name.
 	if m.phase == productionHistoryCompactionMetrics.phase || m.lastDuration == productionHistoryCompactionMetrics.elapsed {
 		t.Fatal("outer overwrites inner metrics")
-	}
-}
-
-func TestHistoryCompactionOuterRunnerNamespaceAndReuse(t *testing.T) {
-	ns := "test/" + t.Name() + "/"
-	r := NewRunner(nil, Config{Enabled: true, Dir: t.TempDir(), MetricsNamespace: ns, HistoryDataset: SegmentDatasetStateDomainChange, HeavyWorkGate: maintenance.NewHeavyWorkGate()})
-	if _, err := r.compactHistory(context.Background(), false); err != nil {
-		t.Fatal(err)
-	}
-	m := r.compactionBudget.outerMetrics
-	if m == nil || metrics.DefaultRegistry.Get(ns+"compaction/outer/attempts") != m.attempts {
-		t.Fatal("Runner namespace not used")
-	}
-	if _, err := r.compactHistory(context.Background(), false); err != nil {
-		t.Fatal(err)
-	}
-	if r.compactionBudget.outerMetrics != m || m.attempts.Snapshot().Count() != 2 || m.active.Snapshot().Value() != 0 {
-		t.Fatal("observer not reused or not cleared")
 	}
 }

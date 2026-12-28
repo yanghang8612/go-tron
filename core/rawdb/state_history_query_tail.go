@@ -22,13 +22,6 @@ const (
 // process state. A moving/legacy reader is left unchanged. Closing the source
 // remains the caller's responsibility; the cache owns no snapshots or files.
 func WithStateHistoryQueryTailCache(source StateKVHistoryReader) StateKVHistoryReader {
-	return WithStateHistoryQueryTailCacheWithHotCache(context.Background(), source, nil, 0)
-}
-
-// WithStateHistoryQueryTailCacheWithHotCache attaches an optional bounded
-// cross-request hot-tail & solidified-posting cache alongside the request's
-// pinned query view.
-func WithStateHistoryQueryTailCacheWithHotCache(ctx context.Context, source StateKVHistoryReader, hotCache *StateHistoryHotTailCache, solidBlock uint64) StateKVHistoryReader {
 	marker, ok := source.(pointread.PinnedKeyValueView)
 	if !ok || !marker.IsPinnedKeyValueView() {
 		return source
@@ -36,14 +29,8 @@ func WithStateHistoryQueryTailCacheWithHotCache(ctx context.Context, source Stat
 	if _, ok := source.(*stateHistoryQueryTailView); ok {
 		return source
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return &stateHistoryQueryTailView{
 		StateKVHistoryReader: source,
-		ctx:                  ctx,
-		hotCache:             hotCache,
-		solidBlock:           solidBlock,
 		entries:              make(map[common.Address]*stateHistoryQueryTailEntry),
 		rejected:             make(map[common.Address]bool),
 		first:                make(map[common.Address]*stateHistoryQueryTailFirst),
@@ -60,35 +47,15 @@ type stateHistoryQueryTailEntry struct {
 
 type stateHistoryQueryTailView struct {
 	StateKVHistoryReader
-	ctx                         context.Context
-	hotCache                    *StateHistoryHotTailCache
-	solidBlock                  uint64
 	mu                          sync.Mutex
 	entries                     map[common.Address]*stateHistoryQueryTailEntry
 	rejected                    map[common.Address]bool
 	first                       map[common.Address]*stateHistoryQueryTailFirst
-	ownerTailFirst              map[common.Address]*hotTailRequestOwnerSummary
 	planned                     map[common.Address]bool
 	used, rows, budget, maxRows int
 }
 
 func (*stateHistoryQueryTailView) IsPinnedKeyValueView() bool { return true }
-
-func (v *stateHistoryQueryTailView) historyChunkCacheState() (*StateHistoryChunkCache, context.Context) {
-	if v != nil {
-		if ch := v.hotCache.chunkCache(); ch != nil {
-			ctx := v.ctx
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			return ch, ctx
-		}
-		if provider, ok := v.StateKVHistoryReader.(historyChunkCacheProvider); ok {
-			return provider.historyChunkCacheState()
-		}
-	}
-	return nil, nil
-}
 
 // AcquireStateHistoryReadView preserves the wrapper on nested reads. A cache
 // entry is published only after the entire owner/range scan succeeds. Empty
@@ -263,17 +230,7 @@ func iterateStateHistorySelectedOwnersTail(ctx context.Context, db StateKVHistor
 		seq := binary.BigEndian.Uint64(key[len(stateChangeSetPrefix)+8:])
 		if seq == 0 {
 			value := it.Value()
-			used, err := iterateHistoryOwnerSpans(ctx, db, value, num, selected, &scratch, func(row *StateDomainChange) (bool, error) {
-				rows[row.Seq] = cloneStateDomainChange(row)
-				return true, nil
-			})
-			if err != nil {
-				return err
-			}
-			if used {
-				continue
-			}
-			_, err = iteratePersistedStateDomainChangeBlockBorrowedWithScratch(value, num, &scratch, func(row *StateDomainChange) (bool, error) {
+			_, err := iteratePersistedStateDomainChangeBlockBorrowedWithScratch(value, num, &scratch, func(row *StateDomainChange) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -281,15 +238,12 @@ func iterateStateHistorySelectedOwnersTail(ctx context.Context, db StateKVHistor
 					rows[row.Seq] = cloneStateDomainChange(row)
 				}
 				return true, nil
-			}, db)
+			})
 			if err == nil {
 				continue
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
-			}
-			if isStateHistorySharedPack(value) {
-				return err
 			}
 			clear(rows)
 			row, legacyErr := decodePersistedStateDomainChange(value, num, 0)

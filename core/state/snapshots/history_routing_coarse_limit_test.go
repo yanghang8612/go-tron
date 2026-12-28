@@ -3,7 +3,6 @@ package snapshots
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -129,43 +128,6 @@ func TestHistoryRoutingMaxAccessorBytesUnblocksAllFourFamilies(t *testing.T) {
 	}
 	if err := CheckStorageHistoryRouting(dir, storRef); err != nil {
 		t.Fatalf("check storage: %v", err)
-	}
-}
-
-func TestHasPotentialIdleHistoryRoutingDetectsGaps(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	sysFuture := now.Add(time.Hour)
-
-	// 1. Metadata leading gap (e.g. 0.000B..0.482B missing while tail is covered).
-	mMetaGap := &Manifest{
-		Segments: []SegmentRef{
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 100},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 101, ToTxNum: 200},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 200},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 101, ToTxNum: 200, Rows: metadataRoutingMaxShardSources},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 1, ToTxNum: 200},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 200},
-		},
-	}
-	if !hasPotentialIdleHistoryRouting(mMetaGap, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRouting to detect metadata leading gap")
-	}
-
-	// 2. Account interior gap (e.g. 16.533B..16.555B missing between two shards).
-	mAccGap := &Manifest{
-		Segments: []SegmentRef{
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 100},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 101, ToTxNum: 200},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 201, ToTxNum: 300},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 300},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 1, ToTxNum: 300, Rows: metadataRoutingMaxShardSources},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 1, ToTxNum: 100},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 201, ToTxNum: 300},
-			{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 300},
-		},
-	}
-	if !hasPotentialIdleHistoryRouting(mAccGap, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRouting to detect account interior gap")
 	}
 }
 

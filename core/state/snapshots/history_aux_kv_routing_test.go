@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"sort"
 	"testing"
-	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -494,31 +493,7 @@ func TestAuxKVRoutingHeapBudgetAndIdleSchedulerDetection(t *testing.T) {
 		t.Fatalf("after 1 GiB shrink, aux-kv routing resident = %d, want <= 8 MiB", occ.AuxKVRoutingBytes)
 	}
 
-	// Idle routing detector must recognize aux-kv trailing/leading/interior gaps.
 	fakeHash := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	now := time.Now()
-	sysFuture := now.Add(time.Hour)
-	mAuxGap := NewManifest(1, 10, []SegmentRef{
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 1, ToTxNum: 5, Size: 1, Checksum: fakeHash, Path: "history/h1.seg"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory, FromTxNum: 6, ToTxNum: 10, Size: 1, Checksum: fakeHash, Path: "history/h2.seg"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentSmallSystemHistoryRouting, FromTxNum: 1, ToTxNum: 10, Size: 1, Checksum: fakeHash, Path: "history/small.route"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentMetadataHistoryRouting, FromTxNum: 1, ToTxNum: 10, Size: 1, Rows: metadataRoutingMaxShardSources, Checksum: fakeHash, Path: "history/meta.route"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAccountHistoryRouting, FromTxNum: 1, ToTxNum: 10, Size: 1, Checksum: fakeHash, LookupRoot: fakeHash, Path: "history/acct.route"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentStorageHistoryRouting, FromTxNum: 1, ToTxNum: 10, Size: 1, Checksum: fakeHash, LookupRoot: fakeHash, Path: "history/stor.route"},
-		{Dataset: SegmentDatasetStateDomainChange, Kind: SegmentAuxiliaryKVHistoryRouting, FromTxNum: 6, ToTxNum: 10, Size: 1, Checksum: fakeHash, LookupRoot: fakeHash, Path: "history/aux.route"},
-	})
-	if !hasPotentialIdleHistoryRouting(mAuxGap, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRouting to detect aux-kv leading gap")
-	}
-	// Closing the leading gap clears pending idle routing.
-	for i := range mAuxGap.Segments {
-		if mAuxGap.Segments[i].Kind == SegmentAuxiliaryKVHistoryRouting {
-			mAuxGap.Segments[i].FromTxNum = 1
-		}
-	}
-	if hasPotentialIdleHistoryRouting(mAuxGap, now, sysFuture) {
-		t.Fatal("expected hasPotentialIdleHistoryRouting == false once all families cover [1..10]")
-	}
 
 	// Verify retired object helper & filename parser recognize aux-kv-routing.
 	auxRef := SegmentRef{

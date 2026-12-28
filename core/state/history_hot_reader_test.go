@@ -27,9 +27,20 @@ type forbidHotHistoryPebbleDB struct {
 }
 
 func (d *forbidHotHistoryPebbleDB) checkKey(op string, key []byte) {
-	if rawdb.IsDirectHistoryKey(key) {
-		d.t.Helper()
-		d.t.Fatalf("forbidden Pebble hot-history %s on key %q when ArchiveJournal HotHistoryReader is active", op, string(key))
+	for _, prefix := range [][]byte{
+		[]byte("state-changeset-v2-"),
+		[]byte("state-tx-range-v1-"),
+		[]byte("state-change-posting-v4-"),
+		[]byte("state-change-keys-v3-"),
+		[]byte("state-history-index-meta-v1-"),
+		[]byte("call-trace-block-v1-"),
+		[]byte("call-trace-posting-v1-"),
+		[]byte("call-trace-meta-v1-"),
+	} {
+		if bytes.HasPrefix(key, prefix) {
+			d.t.Helper()
+			d.t.Fatalf("forbidden Pebble hot-history %s on key %q when ArchiveJournal HotHistoryReader is active", op, string(key))
+		}
 	}
 }
 
@@ -44,9 +55,8 @@ func (d *forbidHotHistoryPebbleDB) Get(key []byte) ([]byte, error) {
 }
 
 func (d *forbidHotHistoryPebbleDB) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
-	if len(prefix) > 0 && rawdb.IsDirectHistoryKey(prefix) {
-		d.t.Helper()
-		d.t.Fatalf("forbidden Pebble hot-history NewIterator on prefix %q when ArchiveJournal HotHistoryReader is active", string(prefix))
+	if len(prefix) > 0 {
+		d.checkKey("NewIterator", prefix)
 	}
 	return d.StateKVHistoryReader.NewIterator(prefix, start)
 }

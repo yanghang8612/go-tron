@@ -1226,13 +1226,8 @@ func TestStartSignaturePrewarmWithPointReadCursor(t *testing.T) {
 		t.Fatalf("open hot pebble: %v", err)
 	}
 	defer hot.Close()
-	hist, err := pebbledb.New(t.TempDir(), 16, 64, "", false, pebbledb.Options{})
-	if err != nil {
-		t.Fatalf("open history pebble: %v", err)
-	}
-	defer hist.Close()
 
-	cdb := rawdb.NewChainDB(rawdb.NewDirectHistoryStore(hot, hist), nil)
+	cdb := rawdb.NewChainDB(hot, nil)
 	const txCount = 32
 	pbTxs := make([]*corepb.Transaction, txCount)
 	hashes := make([]tcommon.Hash, txCount)

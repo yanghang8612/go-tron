@@ -2,14 +2,12 @@ package rawdb
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"sync"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -237,103 +235,6 @@ func TestStateChangeLivePostingFilterRegistryAndWriteHooks(t *testing.T) {
 	}
 }
 
-func TestStagingIndexGCDirectoryZeroSeekPrefixWithLiveFilterAndFallback(t *testing.T) {
-	db := stagingGCTestPebble(t)
-	stale1 := []byte("stale-dir-1")
-	stale2 := []byte("stale-dir-2")
-	live1 := []byte("live-dir-1")
-	live2 := []byte("live-dir-2")
-
-	for _, key := range [][]byte{stale1, stale2} {
-		if err := writeStateChangePostingIndex(db, key, 10); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, key := range [][]byte{live1, live2} {
-		if err := writeStateChangePostingIndex(db, key, 50); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Step 1: Full posting sweep with LiveFilter deletes stale postings (<= 20)
-	// and records every surviving posting hash into liveFilter.
-	liveFilter := NewStateChangeLivePostingFilter(64 << 10)
-	unreg := RegisterLivePostingFilter(liveFilter)
-	defer unreg()
-
-	limits := postingChunkTestLimits()
-	limits.MaxScannedRows = 1
-	limits.LiveFilter = liveFilter
-	var cursor []byte
-	for pass := 0; pass < 16; pass++ {
-		r, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 20, cursor, limits)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cursor = bytes.Clone(r.NextCursor)
-		if r.Complete {
-			break
-		}
-	}
-	if liveFilter.Entries() != 2 {
-		t.Fatalf("liveFilter entries = %d, want 2", liveFilter.Entries())
-	}
-
-	// Step 2: Directory sweep with LiveFilter MUST perform ZERO SeekPrefix calls.
-	snapshot, err := db.(pointread.KeyValueSnapshotter).NewKeyValueSnapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer snapshot.Close()
-	view := &stagingGCSeekFault{StagingIndexReadView: snapshot.(StagingIndexReadView)}
-	cursor = nil
-	var deleted uint64
-	for pass := 0; pass < 16; pass++ {
-		r, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, cursor, limits)
-		if err != nil {
-			t.Fatal(err)
-		}
-		deleted += r.RowsDeleted
-		cursor = bytes.Clone(r.NextCursor)
-		if r.Complete {
-			break
-		}
-	}
-	if view.seeks != 0 {
-		t.Fatalf("directory GC with LiveFilter performed %d SeekPrefix calls, want 0", view.seeks)
-	}
-	if deleted != 2 {
-		t.Fatalf("directory GC deleted %d rows, want 2", deleted)
-	}
-	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(stale1), false)
-	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(stale2), false)
-	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(live1), true)
-	assertPostingChunkExists(t, db, stateChangeKeyDirectoryKey(live2), true)
-
-	// Step 3: Verify malformed non-empty directory value still fails even with LiveFilter.
-	badDir := stateChangeKeyDirectoryKey([]byte("bad-value"))
-	if err := db.Put(badDir, []byte{1}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, nil, limits); err == nil {
-		t.Fatal("malformed directory value accepted with LiveFilter")
-	}
-	if err := db.Delete(badDir); err != nil {
-		t.Fatal(err)
-	}
-
-	// Step 4: Fallback when LiveFilter == nil MUST use view.SeekPrefix.
-	fallbackLimits := postingChunkTestLimits()
-	fallbackLimits.LiveFilter = nil
-	if _, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, nil, fallbackLimits); err != nil {
-		t.Fatal(err)
-	}
-	// Without LiveFilter, directory fallback checks legacy v3 then epoch-prefixed v4.
-	if view.seeks < 2 {
-		t.Fatalf("fallback directory GC seeks = %d, want >= 2", view.seeks)
-	}
-}
-
 func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 	slices := StateHistoryPostingCompactSlices()
 	const wantCount = 1 + 256*3 + 4
@@ -382,24 +283,5 @@ func TestStateHistoryPostingCompactSlicesPartitionAndValidation(t *testing.T) {
 		if IsValidStateHistoryPostingCompactRange(bad[0], bad[1]) {
 			t.Fatalf("accepted invalid compact range [%x, %x)", bad[0], bad[1])
 		}
-	}
-}
-
-func TestDirectHistoryPebbleDBOpensWithReducedMemTable(t *testing.T) {
-	db, err := NewDirectHistoryPebbleDB(t.TempDir(), 64, 32, false)
-	if err != nil {
-		t.Fatalf("NewDirectHistoryPebbleDB: %v", err)
-	}
-	defer func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close direct history db: %v", err)
-		}
-	}()
-	if err := db.Put(stateChangeKeyDirectoryKey([]byte("k")), nil); err != nil {
-		t.Fatalf("put: %v", err)
-	}
-	ok, err := db.Has(stateChangeKeyDirectoryKey([]byte("k")))
-	if err != nil || !ok {
-		t.Fatalf("has=%v err=%v", ok, err)
 	}
 }

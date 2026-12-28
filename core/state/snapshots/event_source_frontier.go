@@ -18,39 +18,6 @@ type eventCanonicalScopePolicy struct {
 	legacyStateBoundary func() (uint64, error) // nil => unanchored refs always rejected
 }
 
-// The freezer's target is demand, not authority. An independent event builder
-// may only consume completely executed canonical solid blocks. In particular,
-// an absent Finish is not equivalent to an uncapped source.
-func (r *Runner) independentEventSourceCap(db AggregatorDB) (uint64, error) {
-	finish, ok, err := r.verifiedFinishStageBlock(db)
-	if err != nil || !ok {
-		return 0, err
-	}
-	solid := r.chain.LatestSolidifiedBlockNum()
-	if solid <= 0 {
-		return 0, nil
-	}
-	return min(uint64(solid), finish), nil
-}
-
-func (r *Runner) verifyIndependentEventSource(db AggregatorDB, span coldSidecarBlockRange, anchor common.Hash) error {
-	cap, err := r.independentEventSourceCap(db)
-	if err != nil {
-		return err
-	}
-	if anchor == (common.Hash{}) || span.to > cap {
-		return fmt.Errorf("snapshots: event source range [%d,%d] no longer below solid/Finish %d", span.from, span.to, cap)
-	}
-	current, err := r.snapshotBuildStageBoundaryHash(db, rawdb.StageSnapshotEventLogBuild, span.to)
-	if err != nil {
-		return err
-	}
-	if current != anchor {
-		return fmt.Errorf("snapshots: event source block %d changed from %x to %x before publication", span.to, anchor, current)
-	}
-	return nil
-}
-
 // Retain the immutable files in the catalog, but derive install progress only
 // from complete companion ranges whose source cut is already locally known.
 // Splitting a ref would claim an unauthenticated partial-file boundary.

@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -245,18 +244,6 @@ type BlockChain struct {
 	transactionLookupETLOptions etl.Options
 	stateHistoryIndexETLOptions etl.Options
 	// transactionLookupStageMu serializes snapshot-based tx-lookup passes while
-	// allowing chainmu to be released during their read-only body scan and ETL.
-	transactionLookupStageMu sync.Mutex
-	// stateHistoryIndexMu serializes snapshot-based history-index passes while
-	// allowing chainmu to be released during their read-only ETL work.
-	stateHistoryIndexMu sync.Mutex
-	// historyStaging is installed once before any runtime reader or maintenance
-	// lifecycle starts. It never replaces the canonical chaindata writer.
-	historyStaging atomic.Pointer[rawdb.HistoryStagingManager]
-	// Nonzero only while RestartSyncFromHeight replays a durable RESETTING
-	// intent. Ordinary canonical writes must never bypass the route fence.
-	historyStagingReplayEpoch atomic.Uint64
-
 	currentBlock atomic.Pointer[types.Block]
 	// headStateSeq is a seqlock incremented to odd before mutating bc.buffer or
 	// bc.currentBlock (CommitBlock, CommitInflight, switchFork, RestartSync) and
@@ -1647,29 +1634,6 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	if err := plan.Validate(block, historyEnabled); err != nil {
 		return err
 	}
-	if historyEnabled {
-		if manager := bc.historyStaging.Load(); manager != nil {
-			bucket := block.Number() / rawdb.StateHistoryChunkBucketBlocks
-			if replayEpoch := bc.historyStagingReplayEpoch.Load(); replayEpoch != 0 {
-				if err := manager.CheckReplayBucketWritable(replayEpoch, bucket); err != nil {
-					return fmt.Errorf("history staging: replay bucket %d is not writable: %w", bucket, err)
-				}
-			} else {
-				epoch, err := manager.CurrentEpoch()
-				if err != nil {
-					return fmt.Errorf("history staging: read canonical epoch: %w", err)
-				}
-				if block.Number()%rawdb.StateHistoryChunkBucketBlocks == 0 {
-					if err := manager.EnsureCanonicalSourceRoute(context.Background(), epoch, bucket); err != nil {
-						return fmt.Errorf("history staging: initialize source bucket %d: %w", bucket, err)
-					}
-				}
-				if err := manager.CheckHistoryStagingBucketWritable(bucket); err != nil {
-					return fmt.Errorf("history staging: canonical bucket %d is not writable: %w", bucket, err)
-				}
-			}
-		}
-	}
 
 	// When this block runs maintenance, ProcessProposals records terminal
 	// proposal marks against the state it produces. If the apply then fails,
@@ -1993,14 +1957,10 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 		}
 	}()
 	var domainChangeStage *state.DomainChangeStage
-	var historyStagingHasher *rawdb.HistoryStagingBlockHasher
 	if historyEnabled {
 		var stageWriter ethdb.KeyValueWriter = bc.buffer
 		if bc.archiveJournal != nil {
 			stageWriter = state.NewArchiveJournalCaptureWriter(block.Number())
-		} else if bc.historyStaging.Load() != nil {
-			historyStagingHasher = rawdb.NewHistoryStagingBlockHasher(block.Number())
-			stageWriter = &historyStagingRecordingWriter{Buffer: bc.buffer, hasher: historyStagingHasher}
 		}
 		plan.singlePassDomainStage = true
 		domainChangeStage, err = plan.BeginDomainChangeStage(stageWriter)
@@ -2454,46 +2414,11 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 					release:    releaseArena,
 					hasChanges: len(changes) > 0,
 				}
-				if manager := bc.historyStaging.Load(); manager != nil {
-					epoch := bc.historyStagingReplayEpoch.Load()
-					if epoch == 0 {
-						epoch, err = manager.CurrentEpoch()
-						if err != nil {
-							return fmt.Errorf("history staging: read canonical epoch: %w", err)
-						}
-					}
-					if historyStagingHasher == nil || plan.txRange == nil {
-						return errors.New("history staging: canonical history receipt has no block journal or tx range")
-					}
-					deferredHist.stagingHasher = historyStagingHasher
-					deferredHist.stagingEpoch = epoch
-					deferredHist.beginTxNum = plan.txRange.BeginTxNum
-					deferredHist.endTxNum = plan.txRange.EndTxNum
-				}
 			}
 		}
 		if !deferrable {
 			if err := domainChangeStage.FlushFinal(); err != nil {
 				return fmt.Errorf("flush block-final domain changes: %w", err)
-			}
-			if manager := bc.historyStaging.Load(); manager != nil {
-				epoch := bc.historyStagingReplayEpoch.Load()
-				if epoch == 0 {
-					epoch, err = manager.CurrentEpoch()
-					if err != nil {
-						return fmt.Errorf("history staging: read canonical epoch: %w", err)
-					}
-				}
-				if historyStagingHasher == nil || plan.txRange == nil {
-					return errors.New("history staging: canonical history receipt has no block journal or tx range")
-				}
-				complete, err := historyStagingHasher.Finish(block.Hash(), epoch, plan.txRange.BeginTxNum, plan.txRange.EndTxNum)
-				if err != nil {
-					return fmt.Errorf("history staging: complete canonical block %d: %w", block.Number(), err)
-				}
-				if err := rawdb.WriteHistoryStagingBlockComplete(bc.buffer, complete); err != nil {
-					return fmt.Errorf("history staging: write canonical block completion: %w", err)
-				}
 			}
 		}
 	}
@@ -3252,14 +3177,6 @@ func (bc *BlockChain) WaitForFlushSettled() {
 // and equally self-consistent at the last async-flushed block after a crash,
 // so startup can trust the persisted head without any state rebuild.
 func (bc *BlockChain) Close() error {
-	// Snapshot-based background stage passes (history-index and tx-lookup) hold
-	// MVCC snapshots and write into bc.db after releasing chainmu. Join both
-	// before closing/flushing the database. Both stages always take their stage
-	// mutex before chainmu, so preserve that lock order here.
-	bc.stateHistoryIndexMu.Lock()
-	defer bc.stateHistoryIndexMu.Unlock()
-	bc.transactionLookupStageMu.Lock()
-	defer bc.transactionLookupStageMu.Unlock()
 	// A sync InsertSession may be between batch calls with chainmu free while
 	// still owning an open StateDB/CommitScope. Wait for Finish before the final
 	// buffer Discard and database close. Keep the same writer-gate -> chainmu

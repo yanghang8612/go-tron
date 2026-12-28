@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/golang/snappy"
@@ -1569,13 +1568,6 @@ func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, 
 	manifestColdHead := ContiguousChainFreezerColdHead(manifest)
 	cutCritical := requiredForCut > 0 && manifestColdHead < requiredForCut
 
-	retryAfterFromGate := func() time.Duration {
-		if buildCfg.HeavyWorkGate != nil {
-			return buildCfg.HeavyWorkGate.CooldownRemaining()
-		}
-		return 0
-	}
-
 	if !observed {
 		if !cutCritical {
 			return ChainFreezerSnapshotPassResult{
@@ -1584,7 +1576,6 @@ func BuildOnlineChainFreezerSnapshotPass(srcCfg OnlineChainFreezerSourceConfig, 
 				ColdHead:         manifestColdHead,
 				Manifest:         manifest,
 				ResourceDeferred: true,
-				RetryAfter:       retryAfterFromGate(),
 			}, nil
 		}
 		if srcCfg.Ancient != nil {

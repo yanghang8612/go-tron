@@ -89,6 +89,17 @@ func TestNoUnexpectedProductionRawFreezerReadReferences(t *testing.T) {
 		"core/tron_backend.go": {
 			"ReadBlockRawStrict": {},
 		},
+		// Greenfield UnfrozenTxIndex hydration reads raw canonical blocks strictly
+		// through *ChainDB (freezer-aware) to compute exact unfrozen bytes.
+		"core/blockchain.go": {
+			"ReadBlockRawStrict": {},
+		},
+		// Greenfield ancient V2 epoch finalizer reads raw blocks and state roots
+		// from its pinned MVCC hot Pebble snapshot during epoch sealing.
+		"core/freezer/epoch_finalizer.go": {
+			"ReadBlockRawStrict":          {},
+			"ReadBlockStateRootRawStrict": {},
+		},
 		// Offline db-compare reads canonical block bodies strictly through *ChainDB
 		// to hash target/genesis block identities for checkpoint invalidation.
 		"internal/dbcompare/compare.go": {
@@ -254,6 +265,7 @@ func TestProductionHotOnlyChainDBConstructorsStayOnAuditedBoundaries(t *testing.
 		},
 		"core/blockchain.go": {
 			"NewBlockChainWithAncient": {},
+			"NewBlockChainWithConfig":  {},
 		},
 		"core/genesis.go": {
 			"SetupGenesisBlockWithAncient": {},
@@ -387,6 +399,7 @@ func debugHotOnlyReader() {
 	offenders := auditHotOnlyChainDBConstructors(t, root, map[string]map[string]struct{}{
 		"core/blockchain.go": {
 			"NewBlockChainWithAncient": {},
+			"NewBlockChainWithConfig":  {},
 		},
 	})
 	if len(offenders) != 1 || !strings.Contains(offenders[0], "rawdb.NewChainDB(..., nil/NoopAncient)") {
@@ -437,12 +450,6 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"cmd/gtron/db_offline_preflight.go": {
 			"ReadBlockHashByNumberStrict": {},
 		},
-		// The offline physical-only maintenance preflight checks recent hot
-		// canonical anchors before opening Pebble for compaction. If an anchor
-		// is ancient-only it fails closed; this is not an archive reader.
-		"cmd/hot-maintenance/boundary.go": {
-			"ReadBlockHashByNumberStrict": {},
-		},
 		"core/balance_trace_backfill.go": {
 			"ReadAccountTrace":            {},
 			"ReadAccountTraceStrict":      {},
@@ -457,13 +464,10 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"core/blockchain.go": {
 			"ReadBlockBalanceTraceStrict": {},
 		},
-		"core/state/pruning/pruner.go": {
-			"ReadBlockHashByNumber":       {},
-			"ReadBlockHashByNumberStrict": {},
-		},
-		"core/state/snapshots/cold_builder.go": {
-			"ReadBlockHashByNumber":       {},
-			"ReadBlockHashByNumberStrict": {},
+		// Greenfield ancient V2 epoch finalizer reads raw state roots from its
+		// pinned MVCC hot Pebble snapshot during epoch sealing.
+		"core/freezer/epoch_finalizer.go": {
+			"ReadBlockStateRootRawStrict": {},
 		},
 		"core/state/snapshots/stage_hash.go": {
 			"ReadBlockHashByNumberStrict": {},
@@ -497,7 +501,7 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 		// Direct block-expiry hot cleanup iterates only existing hot btrace-
 		// rows in the expiring block range to delete their per-account at- rows
 		// before removing btrace-.
-		"core/freezer/block_expiry.go": {
+		"core/freezer/freezer_types.go": {
 			"deleteBlockScopedDerivedHotRows": {},
 		},
 		"core/state/snapshots/balance_trace_prune.go": {
@@ -508,10 +512,6 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 			"countBalanceTraceBlockRows":          {},
 			"collectBalanceTraceAccountRowsToETL": {},
 			"writeBalanceTraceSegmentFromDB":      {},
-		},
-		"core/state/snapshots/cold_builder.go": {
-			"balanceTracePass":          {},
-			"balanceTracePassWithScope": {},
 		},
 		"core/state/snapshots/section_bloom_prune.go": {
 			"pruneHotSectionBlooms":            {},

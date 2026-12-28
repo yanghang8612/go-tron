@@ -114,9 +114,7 @@ func TestPrefixedHash8ReaderParityAndAllocs(t *testing.T) {
 	defer pdb.Close()
 
 	var _ pointread.PrefixedHash8Reader = pdb
-	hotHist := NewDirectHistoryStore(pdb, memorydb.New())
-	var _ pointread.PrefixedHash8Reader = hotHist
-	cdb := NewChainDB(hotHist, NoopAncient{})
+	cdb := NewChainDB(pdb, NoopAncient{})
 	var _ pointread.PrefixedHash8Reader = cdb
 
 	var present, missing, malformed common.Hash
@@ -133,21 +131,16 @@ func TestPrefixedHash8ReaderParityAndAllocs(t *testing.T) {
 		t.Fatalf("Put malformed: %v", err)
 	}
 
-	for name, reader := range map[string]*ChainDB{
-		"direct_pebble": NewChainDB(pdb, NoopAncient{}),
-		"direct_hist":   cdb,
-	} {
-		num, ok, err := ReadHotTransactionIndexStrict(reader, present[:])
-		if err != nil || !ok || num != 77777 {
-			t.Fatalf("%s present = (%d, %v, %v), want (77777, true, nil)", name, num, ok, err)
-		}
-		num, ok, err = ReadHotTransactionIndexStrict(reader, missing[:])
-		if err != nil || ok || num != 0 {
-			t.Fatalf("%s missing = (%d, %v, %v), want (0, false, nil)", name, num, ok, err)
-		}
-		if _, _, err := ReadHotTransactionIndexStrict(reader, malformed[:]); err == nil {
-			t.Fatalf("%s malformed: expected error, got nil", name)
-		}
+	num, ok, err := ReadHotTransactionIndexStrict(cdb, present[:])
+	if err != nil || !ok || num != 77777 {
+		t.Fatalf("direct_pebble present = (%d, %v, %v), want (77777, true, nil)", num, ok, err)
+	}
+	num, ok, err = ReadHotTransactionIndexStrict(cdb, missing[:])
+	if err != nil || ok || num != 0 {
+		t.Fatalf("direct_pebble missing = (%d, %v, %v), want (0, false, nil)", num, ok, err)
+	}
+	if _, _, err := ReadHotTransactionIndexStrict(cdb, malformed[:]); err == nil {
+		t.Fatalf("direct_pebble malformed: expected error, got nil")
 	}
 
 	// Warm pool and verify key/value path allocates 0 times on Pebble hit/miss.
@@ -161,26 +154,6 @@ func TestPrefixedHash8ReaderParityAndAllocs(t *testing.T) {
 	})
 	if missAllocs > 1 {
 		t.Fatalf("ReadHotTransactionIndexStrict(miss) allocated %.1f times, want <= 1", missAllocs)
-	}
-
-	// Non-exclusive prefixes (e.g. exact-match singleton stage-state-history-index
-	// extended by 32 bytes -> hot store) must route by full key, not prefix alone.
-	histPebble, err := pebbledb.New(t.TempDir(), 16, 64, "test-hist", false, pebbledb.Options{})
-	if err != nil {
-		t.Fatalf("pebbledb.New hist: %v", err)
-	}
-	defer histPebble.Close()
-	dual := NewDirectHistoryStore(pdb, histPebble)
-	nonExclPrefix := stageProgressKey(StageStateHistoryIndex)
-	fullNonExclKey := append(append([]byte(nil), nonExclPrefix...), present[:]...)
-	var wantVal [8]byte
-	binary.BigEndian.PutUint64(wantVal[:], 424242)
-	if err := dual.Put(fullNonExclKey, wantVal[:]); err != nil {
-		t.Fatalf("dual.Put non-exclusive key: %v", err)
-	}
-	gotVal, gotLen, gotFound, err := dual.GetPrefixedHash8(nonExclPrefix, present)
-	if err != nil || !gotFound || gotLen != 8 || gotVal != wantVal {
-		t.Fatalf("DirectHistoryStore.GetPrefixedHash8(non-exclusive) = (%x, %d, %v, %v), want (%x, 8, true, nil)", gotVal, gotLen, gotFound, err, wantVal)
 	}
 }
 
@@ -290,29 +263,28 @@ func TestPersistentSidecarsPrefixedHash8AndViewZeroAlloc(t *testing.T) {
 			}
 			defer pdb.Close()
 
-			dhs := NewDirectHistoryStore(pdb, memorydb.New())
 			opts := ProductionPersistentSidecarOptions()
 			opts.EnableStorageFilter = tc.enableStorageFilt
-			_, sidecars := EnablePersistentSidecars(dhs, opts)
+			wrapped, sidecars := EnablePersistentSidecars(pdb, opts)
 			if sidecars != nil {
-				defer sidecars.SaveAndClose(dhs)
+				defer sidecars.SaveAndClose(wrapped)
 			}
 
-			if _, ok := dhs.hot.(pointread.PrefixedHash8Reader); !ok {
-				t.Fatalf("dhs.hot (%T) does not implement pointread.PrefixedHash8Reader", dhs.hot)
+			if _, ok := wrapped.(pointread.PrefixedHash8Reader); !ok {
+				t.Fatalf("wrapped (%T) does not implement pointread.PrefixedHash8Reader", wrapped)
 			}
 
-			cdb := NewChainDB(dhs, NoopAncient{})
+			cdb := NewChainDB(wrapped, NoopAncient{})
 			var present, missing, malformed common.Hash
 			present[0] = 0x41
 			missing[0] = 0x42
 			malformed[0] = 0x43
 			var encoded [8]byte
 			binary.BigEndian.PutUint64(encoded[:], 88888)
-			if err := dhs.Put(txKey(present[:]), encoded[:]); err != nil {
+			if err := wrapped.Put(txKey(present[:]), encoded[:]); err != nil {
 				t.Fatalf("Put present: %v", err)
 			}
-			if err := dhs.Put(txKey(malformed[:]), []byte{1, 2}); err != nil {
+			if err := wrapped.Put(txKey(malformed[:]), []byte{1, 2}); err != nil {
 				t.Fatalf("Put malformed: %v", err)
 			}
 

@@ -20,17 +20,11 @@ func TestCanonicalStorageScopeLifecycleDifferential(t *testing.T) {
 	var reference []tcommon.Hash
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
-			disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+			db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer disk.Close()
-			history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer history.Close()
-			db := rawdb.NewDirectHistoryStore(disk, history)
+			defer db.Close()
 			s, err := New(tcommon.Hash{}, NewDatabase(rawdb.WrapKeyValueStore(db)))
 			if err != nil {
 				t.Fatal(err)

@@ -27,20 +27,6 @@ func TestPriorityFenceNilSafety(t *testing.T) {
 	if !errors.Is(f.YieldForForeground(canceled), context.Canceled) {
 		t.Fatal("nil fence ignored canceled context")
 	}
-
-	var g *HeavyWorkGate
-	gExit := g.EnterForegroundBlockInsert()
-	gExit()
-	g.SetPriorityFence(nil)
-	if g.PriorityFence() != nil || g.ShouldYieldForForeground() || g.RejectedForeground() != 0 {
-		t.Fatal("nil gate priority fence unexpected state")
-	}
-	if err := g.YieldForForeground(context.Background()); err != nil {
-		t.Fatalf("nil gate YieldForForeground: %v", err)
-	}
-	if !errors.Is(g.YieldForForeground(canceled), context.Canceled) {
-		t.Fatal("nil gate ignored canceled context")
-	}
 }
 
 func TestPriorityFenceZeroAllocHotPath(t *testing.T) {
@@ -241,84 +227,13 @@ func TestPriorityFenceNestedAndUnmatchedExit(t *testing.T) {
 	}
 }
 
-func TestHeavyWorkGateDefersAndCooperativelyYieldsForForeground(t *testing.T) {
-	var nowNano atomic.Int64
-	nowNano.Store(int64(10 * time.Second))
-
-	f := NewPriorityFenceWithConfig(200*time.Millisecond, 25*time.Millisecond)
-	f.nowNano = nowNano.Load
-
-	g := NewHeavyWorkGateWithCooldown(15 * time.Second)
-	g.now = func() time.Time { return time.Unix(0, nowNano.Load()) }
-	g.SetPriorityFence(f)
-
-	// Reserve a turn before foreground enters: foreground deferral must NOT
-	// consume the pending reservation or trigger cooldown!
-	res := g.ReserveNext(5 * time.Second)
-	if res == nil || !res.Active() {
-		t.Fatal("expected active reservation")
-	}
-
-	exitFG := g.EnterForegroundBlockInsert()
-	if g.CanTryAcquire() {
-		t.Fatal("CanTryAcquire returned true during foreground priority")
-	}
-	if _, ok := res.TryAcquire(time.Second); ok {
-		t.Fatal("reserved TryAcquire bypassed active foreground priority")
-	}
-	if !res.Active() {
-		t.Fatal("foreground deferral consumed pending reservation")
-	}
-	if g.CooldownRemaining() != 0 {
-		t.Fatalf("foreground deferral started cooldown: %s", g.CooldownRemaining())
-	}
-	if g.RejectedForeground() != 1 {
-		t.Fatalf("RejectedForeground = %d, want 1", g.RejectedForeground())
-	}
-
-	// Advance clock to 200ms: mandatory 25ms background grant opens while
-	// foreground is STILL active! Reserved maintenance task must now be admitted.
-	nowNano.Add(int64(200 * time.Millisecond))
-	release, ok := res.TryAcquire(0)
-	if !ok {
-		t.Fatal("mandatory 25ms background grant failed to admit reserved task")
-	}
-
-	// Inside [200ms, 225ms) grant window, YieldForForeground returns immediately.
-	if err := g.YieldForForeground(context.Background()); err != nil {
-		t.Fatalf("YieldForForeground during grant: %v", err)
-	}
-
-	// Advance past 225ms -> foreground priority resumes [225ms, 425ms).
-	// Verify YieldForForeground pauses until virtual waitStep advances into
-	// the next grant or foreground exits!
-	nowNano.Add(int64(30 * time.Millisecond)) // at +230ms
-	steps := 0
-	f.waitStep = func(ctx context.Context, d time.Duration) error {
-		steps++
-		nowNano.Add(int64(50 * time.Millisecond))
-		return ctx.Err()
-	}
-	if err := g.YieldForForeground(context.Background()); err != nil {
-		t.Fatalf("YieldForForeground wait loop: %v", err)
-	}
-	if steps == 0 || f.Stats().YieldCount != 1 {
-		t.Fatalf("expected YieldForForeground to pause across steps=%d yields=%d", steps, f.Stats().YieldCount)
-	}
-
-	release()
-	exitFG()
-}
-
 func TestPriorityFenceRealConcurrencyAndCancellation(t *testing.T) {
 	f := NewPriorityFenceWithConfig(24*time.Millisecond, 10*time.Millisecond)
-	g := NewHeavyWorkGate()
-	g.SetPriorityFence(f)
 
 	// 1. Context cancellation wakes YieldForForeground immediately.
 	exit := f.EnterForegroundBlockInsert()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Millisecond)
-	err := g.YieldForForeground(ctx)
+	err := f.YieldForForeground(ctx)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		exit()
@@ -352,7 +267,7 @@ func TestPriorityFenceRealConcurrencyAndCancellation(t *testing.T) {
 	defer bgCancel()
 	chunksCompleted := 0
 	for chunksCompleted < 6 {
-		if err := g.YieldForForeground(bgCtx); err != nil {
+		if err := f.YieldForForeground(bgCtx); err != nil {
 			close(stopFG)
 			fgWg.Wait()
 			t.Fatalf("background starved under continuous foreground load: %v", err)
@@ -373,22 +288,18 @@ func TestPriorityFenceRealConcurrencyAndCancellation(t *testing.T) {
 	}
 }
 
-func TestGlobalPriorityFenceConnectedToNewHeavyWorkGate(t *testing.T) {
+func TestGlobalPriorityFenceEnterExit(t *testing.T) {
 	GlobalPriorityFence().Reset()
 	defer GlobalPriorityFence().Reset()
 
-	g := NewHeavyWorkGate()
-	if g.PriorityFence() != GlobalPriorityFence() {
-		t.Fatal("NewHeavyWorkGate did not attach GlobalPriorityFence by default")
-	}
 	exit := EnterForegroundBlockInsert()
-	if g.CanTryAcquire() {
+	if !GlobalPriorityFence().ShouldYield() {
 		exit()
-		t.Fatal("process-wide EnterForegroundBlockInsert did not preempt NewHeavyWorkGate")
+		t.Fatal("process-wide EnterForegroundBlockInsert did not activate GlobalPriorityFence")
 	}
 	exit()
-	if !g.CanTryAcquire() {
-		t.Fatal("exit from process-wide fence did not restore NewHeavyWorkGate")
+	if GlobalPriorityFence().ShouldYield() {
+		t.Fatal("exit from process-wide fence did not deactivate GlobalPriorityFence")
 	}
 }
 
@@ -562,55 +473,4 @@ func BenchmarkPriorityFenceHotPath(b *testing.B) {
 		exit := f.EnterForegroundBlockInsert()
 		exit()
 	}
-}
-
-func TestHeavyWorkGateCanTryAcquireIgnoringForegroundAndRetryDelay(t *testing.T) {
-	f := NewBlockInsertPriorityFenceWithConfig(200*time.Millisecond, 25*time.Millisecond)
-	g := NewHeavyWorkGateWithCooldown(time.Second)
-	g.SetPriorityFence(f)
-
-	// Idle gate: both hints true, foreground retry delay 0.
-	if !g.CanTryAcquire() || !g.CanTryAcquireIgnoringForeground() {
-		t.Fatal("expected idle gate to allow acquisition")
-	}
-	if got := g.ForegroundRetryDelay(); got != 0 {
-		t.Fatalf("idle ForegroundRetryDelay = %v, want 0", got)
-	}
-
-	// Active foreground hold: CanTryAcquire is false, CanTryAcquireIgnoringForeground
-	// stays true (preventing directV2Lease.yield livelock), and ForegroundRetryDelay
-	// returns the short 225ms fence cycle delay.
-	exitFG := f.EnterForegroundBlockInsert()
-	if g.CanTryAcquire() {
-		exitFG()
-		t.Fatal("expected CanTryAcquire=false during active foreground hold")
-	}
-	if !g.CanTryAcquireIgnoringForeground() {
-		exitFG()
-		t.Fatal("expected CanTryAcquireIgnoringForeground=true during active foreground hold")
-	}
-	if got := g.ForegroundRetryDelay(); got != DefaultPriorityMaxHold+DefaultMinBackgroundGrant {
-		exitFG()
-		t.Fatalf("ForegroundRetryDelay = %v, want %v", got, DefaultPriorityMaxHold+DefaultMinBackgroundGrant)
-	}
-	exitFG()
-
-	// Verify HeavyWorkCallTrace owner identity is preserved (not clamped).
-	release, ok := g.TryAcquireNamed(HeavyWorkCallTrace)
-	if !ok {
-		t.Fatal("expected TryAcquireNamed(HeavyWorkCallTrace) to succeed when idle")
-	}
-	if obs := g.Observation(); obs.Owner != HeavyWorkCallTrace {
-		release()
-		t.Fatalf("Observation.Owner = %v, want HeavyWorkCallTrace (%v)", obs.Owner, HeavyWorkCallTrace)
-	}
-	if g.CanTryAcquireIgnoringForeground() {
-		release()
-		t.Fatal("expected CanTryAcquireIgnoringForeground=false while gate token is held")
-	}
-	if got := g.ForegroundRetryDelay(); got != 0 {
-		release()
-		t.Fatalf("held gate ForegroundRetryDelay = %v, want 0", got)
-	}
-	release()
 }

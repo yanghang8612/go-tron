@@ -15,14 +15,13 @@ const (
 	historyCompactionOuterCandidates
 	historyCompactionOuterSelect
 	historyCompactionOuterRevalidate
-	historyCompactionOuterClaim
 	historyCompactionOuterInner
 	historyCompactionOuterIntegrate
 	historyCompactionOuterCleanup
 	historyCompactionOuterPhaseCount
 )
 
-var historyCompactionOuterPhaseNames = [historyCompactionOuterPhaseCount]string{"idle", "prepare", "manifest", "candidates", "select", "revalidate", "claim", "inner", "integrate", "cleanup"}
+var historyCompactionOuterPhaseNames = [historyCompactionOuterPhaseCount]string{"idle", "prepare", "manifest", "candidates", "select", "revalidate", "inner", "integrate", "cleanup"}
 
 // Outer scopes are individual CompactHistoryDomain calls, excluding lease wait
 // and Runner recovery/drain bookkeeping. Inner codec time is nested, never added

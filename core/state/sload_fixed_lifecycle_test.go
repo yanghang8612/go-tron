@@ -54,14 +54,8 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer disk.Close()
-			history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer history.Close()
-			routed := rawdb.NewDirectHistoryStore(disk, history)
 			addr := testAddr(0xf3)
-			counted := &sloadLifecycleReadCounter{KeyValueStore: routed, prefix: rawdb.StateKVLatestCommitmentKey(addr, 0, kvdomains.ContractStorage, nil)}
+			counted := &sloadLifecycleReadCounter{KeyValueStore: disk, prefix: rawdb.StateKVLatestCommitmentKey(addr, 0, kvdomains.ContractStorage, nil)}
 			db := NewDatabase(rawdb.WrapKeyValueStore(counted))
 			defer db.Close()
 			s, err := New(tcommon.Hash{}, db)
@@ -86,11 +80,11 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 			}
 			// The explicit present-zero raw fixture injection changes the physical
 			// set; reseal it with the offline oracle before measuring incremental work.
-			seedRoot, err := domains.RebuildMuHashCommitment(routed)
+			seedRoot, err := domains.RebuildMuHashCommitment(disk)
 			if err != nil {
 				t.Fatal(err)
 			}
-			seedHead, present, err := rawdb.ReadStateCommitmentHead(routed)
+			seedHead, present, err := rawdb.ReadStateCommitmentHead(disk)
 			if err != nil || !present || seedHead.Root != seedRoot {
 				t.Fatal("fixture seed HEAD mismatch")
 			}

@@ -73,12 +73,7 @@ func newCanonicalKVFixture(t testing.TB, cache int) (*StateDB, *blockbuffer.Buff
 	}
 	t.Cleanup(func() { disk.Close() })
 	store := &canonicalKVStore{Database: disk.(*pebbledb.Database)}
-	history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { history.Close() })
-	store.sink = rawdb.NewDirectHistoryStore(store, history)
+	store.sink = store
 	s, err := New(tcommon.Hash{}, NewDatabase(rawdb.WrapKeyValueStore(store.sink)))
 	if err != nil {
 		t.Fatal(err)

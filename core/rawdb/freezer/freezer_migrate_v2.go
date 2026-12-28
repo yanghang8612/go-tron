@@ -22,6 +22,7 @@ const fusedTransactionIndexETLBufferBytes = 32 << 20
 var (
 	v2ReconcileSyncDir                 = syncDir
 	openTransactionIndexStoreForReload = OpenTransactionIndexStore
+	errV2LayoutChanged                 = errors.New("ancient V2: layout changed during build")
 )
 
 // V2MigrationOptions controls direct publication of immutable Zstd V2 segments.
@@ -29,12 +30,10 @@ var (
 // amplification. Mainnet measurement selected 64 records per frame and 65,536
 // records per segment.
 type V2MigrationOptions struct {
-	// CooperativeYield optionally yields publication locks at bounded windows.
-	CooperativeYield *V2CooperativeYield
-	Tables           []string
-	SegmentBlocks    uint64
-	FrameBlocks      uint32
-	MaxSegments      uint64
+	Tables        []string
+	SegmentBlocks uint64
+	FrameBlocks   uint32
+	MaxSegments   uint64
 	// CompressionWorkers bounds independent frame encoders; zero uses the CPU
 	// default (at most eight), and one preserves the serial frame encoder.
 	CompressionWorkers int
@@ -232,9 +231,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	if err := f.withRecoveryCheckReadLock(writeLocked, nil); err != nil {
 		return result, err
 	}
-	if options.CooperativeYield != nil && (options.CooperativeYield.Due == nil || options.CooperativeYield.Yield == nil) {
-		return result, errors.New("ancient V2: cooperative yield requires both hooks")
-	}
 	if f.readonly {
 		return result, errReadOnly
 	}
@@ -362,53 +358,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 		}
 	}()
 	generation := f.mutationGeneration.Load()
-	var checkpoint func() error
-	if options.CooperativeYield != nil {
-		checkpoint = func() error {
-			dueHistory := options.CooperativeYield.Due != nil && options.CooperativeYield.Due()
-			dueForeground := !dueHistory &&
-				options.CooperativeYield.ForegroundShouldYield != nil &&
-				options.CooperativeYield.ForegroundYield != nil &&
-				options.CooperativeYield.ForegroundShouldYield()
-			if !dueHistory && !dueForeground {
-				return options.Context.Err()
-			}
-			f.writeLock.Unlock()
-			writeLocked = false
-			f.v2Migrate.Unlock()
-			v2MigrateLocked = false
-			f.tailMutation.Unlock()
-			tailLocked = false
-			var yieldErr error
-			if dueHistory {
-				yieldErr = options.CooperativeYield.Yield(options.Context)
-			} else {
-				yieldErr = options.CooperativeYield.ForegroundYield(options.Context)
-			}
-			f.tailMutation.Lock()
-			tailLocked = true
-			f.v2Migrate.Lock()
-			v2MigrateLocked = true
-			f.writeLock.Lock()
-			writeLocked = true
-			if yieldErr != nil {
-				return yieldErr
-			}
-			if f.closed.Load() {
-				return errClosed
-			}
-			if err := f.checkRecoveryErr(); err != nil {
-				return err
-			}
-			if err := options.Context.Err(); err != nil {
-				return err
-			}
-			if f.mutationGeneration.Load() != generation || f.hasUnresolvedV2Publication() || !f.canAppendV2DirectLocked(start) {
-				return errV2LayoutChanged
-			}
-			return nil
-		}
-	}
 	sourceReader := options.Source
 	transactionIndexCoverage := f.TransactionIndexCoverage()
 	for start < target && (options.MaxSegments == 0 || result.Segments < options.MaxSegments) {
@@ -476,9 +425,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			}
 		}
 		for _, kind := range options.Tables {
-			if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
-				options.CooperativeYield.Phase("writing")
-			}
 			name := v2SegmentName(start, count)
 			path := filepath.Join(base, kind, name)
 			lastProgress := time.Now()
@@ -498,9 +444,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			}
 			var prepared *v2PreparedReader
 			windowRecords := count
-			if options.CooperativeYield != nil {
-				windowRecords = max(uint64(options.FrameBlocks), v2CooperativeRecords/uint64(options.FrameBlocks)*uint64(options.FrameBlocks))
-			}
 			skipSourceClone := options.Source != nil && options.SourceReturnsOwned
 			if options.PreparationWorkers > 1 && options.Transform != nil && kind != "state_roots" {
 				readPrepared = func(number uint64) ([]byte, error) {
@@ -604,14 +547,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				}
 				return data, nil
 			}
-			var readExpectedCalls uint64
 			readExpected := func(number uint64) ([]byte, error) {
-				if checkpoint != nil && readExpectedCalls&15 == 0 {
-					if err := checkpoint(); err != nil {
-						return nil, err
-					}
-				}
-				readExpectedCalls++
 				data, err := readSource(number)
 				if err != nil {
 					return nil, err
@@ -624,7 +560,7 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 						prepared.Close()
 					}
 				}()
-				return writeV2TableSegmentWithCheckpoint(path, kind, start, count, options.FrameBlocks, readForWrite, readExpected, options.CompressionWorkers, windowRecords, checkpoint)
+				return writeV2TableSegmentWithCheckpoint(path, kind, start, count, options.FrameBlocks, readForWrite, readExpected, options.CompressionWorkers, windowRecords, nil)
 			}()
 			if writeErr != nil {
 				if _, statErr := os.Stat(path); statErr == nil {
@@ -634,17 +570,11 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return result, fmt.Errorf("write ancient V2 %s segment %d: %w", kind, start, writeErr)
 			}
 			unpublished = append(unpublished, path)
-			if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
-				options.CooperativeYield.Phase("verification")
-			}
-			if err := verifyV2SegmentWithCheckpoint(options.Context, path, kind, start, count, readExpected, checkpoint); err != nil {
+			if err := verifyV2SegmentWithCheckpoint(options.Context, path, kind, start, count, readExpected, nil); err != nil {
 				cleanupUnpublished()
 				return result, err
 			}
 			manifest.Tables[kind] = name
-		}
-		if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
-			options.CooperativeYield.Phase("index")
 		}
 		var transactionIndexResult TransactionIndexBuildResult
 		if buildTransactionIndex {
@@ -665,9 +595,6 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				return result, fmt.Errorf("close fused transaction-index ETL collector: %w", err)
 			}
 			transactionIndexCollector = nil
-		}
-		if options.CooperativeYield != nil && options.CooperativeYield.Phase != nil {
-			options.CooperativeYield.Phase("commit")
 		}
 		endMigratePub, pubGateErr := f.beginV2MigratePublication()
 		if pubGateErr != nil {

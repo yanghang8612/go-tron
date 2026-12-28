@@ -21,12 +21,6 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		{historyPruneModeKey, []byte("full")},
 		{incrMerkleLastTreeKey, []byte("tree")},
 		{[]byte("mystery-key"), []byte("unknown")},
-		{stateHistoryChunkBucketPrefix(3), []byte("chunk")},
-		{stateHistoryChunkBucketKey(3), []byte("bucket")},
-		{historyStagingIdentityKey, []byte("identity")},
-		{historyStagingBucketKey(historyStagingRoutePrefix, 3), []byte("route")},
-		{historyStagingReceiptKey(1, 3), []byte("receipt")},
-		{historyStagingPayloadKey(1, []byte("state-changeset-v2-example")), []byte("payload")},
 	}
 	var wantKeyBytes, wantValueBytes uint64
 	for _, row := range rows {
@@ -55,12 +49,6 @@ func TestInspectDatabaseGroupsCurrentAndLegacyRows(t *testing.T) {
 		"history-prune-mode",
 		"incremental-merkle-last-tree",
 		"unclassified",
-		"state-history-shared-chunk",
-		"state-history-shared-bucket",
-		"history-staging-identity",
-		"history-staging-route",
-		"history-staging-receipt",
-		"history-staging-payload",
 	} {
 		if stat := findInspectionKeyspace(t, report, name); stat.Rows != 1 {
 			t.Errorf("%s rows = %d, want 1", name, stat.Rows)
@@ -81,27 +69,23 @@ func TestInspectDatabaseRejectsNil(t *testing.T) {
 	}
 }
 
-func TestInspectDatabaseSchemaBoundedHistoryRange(t *testing.T) {
+func TestInspectDatabaseSchemaBoundedRange(t *testing.T) {
 	db := NewMemoryDatabase()
 	defer db.Close()
 	for _, row := range []struct{ key, value []byte }{
-		{stateHistoryChunkBucketPrefix(3), []byte("chunk")},
-		{stateHistoryChunkBucketKey(3), []byte("bucket")},
-		{historyStagingIdentityKey, []byte("identity")},
+		{stateChangeSetKey(3, 0), []byte("changeset")},
 		{stateChangePostingV4Key([32]byte{1}, 3), []byte("outside")},
 	} {
 		if err := db.Put(row.key, row.value); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, selected := range HotMaintenanceDiagnosticRanges() {
-		got, err := InspectDatabase(db, InspectOptions{Start: selected.Start, End: selected.End})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Rows != 1 || len(got.Keyspaces) != 1 {
-			t.Fatalf("range %s crossed schema boundary: %+v", selected.Name, got)
-		}
+	got, err := InspectDatabase(db, InspectOptions{Start: stateChangeSetPrefix, End: prefixUpperBound(stateChangeSetPrefix)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rows != 1 || len(got.Keyspaces) != 1 {
+		t.Fatalf("bounded range crossed schema boundary: %+v", got)
 	}
 	if _, err := InspectDatabase(db, InspectOptions{Start: []byte("z")}); err == nil {
 		t.Fatal("unbounded selected range accepted")

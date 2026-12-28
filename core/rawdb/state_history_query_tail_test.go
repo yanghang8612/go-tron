@@ -52,9 +52,6 @@ func queryTailFixture(t *testing.T) (*historyViewTestFactory, common.Address) {
 		if err := WriteStateDomainChangeBlockRows(f, rows); err != nil {
 			t.Fatal(err)
 		}
-		if block%2 == 0 {
-			writeHistoryReadViewSharedFixture(t, f.KeyValueStore, block)
-		}
 		// Replace one matching row by a different owner and vice versa, plus
 		// append beyond the packed sequence range.
 		for _, seq := range []uint64{2, 3, 70} {
@@ -198,8 +195,8 @@ func TestQueryTailCacheBudgetCancellationAndCorruption(t *testing.T) {
 	if err := iterateStateHistoryTailByOwner(ctx, cache, 2, 9, owner, func(*StateDomainChange) (bool, error) { t.Fatal("canceled callback"); return true, nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel=%v", err)
 	}
-	// A corrupt shared pack must fail even for an owner absent from the pack.
-	if err := f.Put(stateChangeSetKey(2, 0), append(append([]byte(nil), stateDomainChangeBlockEnvelopeMagic[:]...), stateDomainChangeBlockSharedVersion, 0xff)); err != nil {
+	// A corrupt compressed pack must fail even for an owner absent from the pack.
+	if err := f.Put(stateChangeSetKey(2, 0), append(append([]byte(nil), stateDomainChangeBlockEnvelopeMagic[:]...), stateDomainChangeBlockSnappyVersion, 0xff)); err != nil {
 		t.Fatal(err)
 	}
 	bad, badRelease, err := AcquireStateHistoryReadView(f)

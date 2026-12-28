@@ -726,12 +726,6 @@ func enrollTargetMatchesBoundStore(db any, boundStore any) bool {
 		case *ChainDB:
 			cur = v.KeyValueStore
 			continue
-		case *DirectHistoryStore:
-			v.mu.RLock()
-			hot := v.hot
-			v.mu.RUnlock()
-			cur = hot
-			continue
 		}
 		if u, ok := cur.(interface{ Unwrap() ethdb.KeyValueStore }); ok {
 			next := u.Unwrap()
@@ -760,26 +754,10 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 	if t.filter.IsSaturated() {
 		return 0, ErrStorageFilterSaturated
 	}
-	// Resolve and verify boundStore BEFORE acquiring enrollSerializeMu / resetMu
-	// so scanning an external DirectHistoryStore never takes dhs.mu under tracker
-	// locks (preserving strict lock ordering with EnablePersistentSidecars). If a
-	// concurrent rebind changes boundStore while acquiring enrollSerializeMu,
-	// release enrollSerializeMu and re-resolve outside tracker locks.
-	unwrapDirectHistoryHot := func(src ethdb.Iteratee) ethdb.Iteratee {
-		if dhs, ok := src.(*DirectHistoryStore); ok && dhs != nil {
-			dhs.mu.RLock()
-			hot := dhs.hot
-			dhs.mu.RUnlock()
-			if hot != nil {
-				return hot
-			}
-		}
-		return src
-	}
 	var scanDB ethdb.Iteratee
 	locked := false
 	for attempt := 0; attempt < 4; attempt++ {
-		scanDB = unwrapDirectHistoryHot(db)
+		scanDB = db
 		var resolvedBound any
 		if t.writeHooked.Load() {
 			t.boundStoreMu.RLock()
@@ -791,7 +769,7 @@ func (t *EmptySloadTracker) EnrollAccountIDBounded(db ethdb.Iteratee, accountID 
 				}
 				resolvedBound = bound
 				if boundIter, ok := bound.(ethdb.Iteratee); ok {
-					scanDB = unwrapDirectHistoryHot(boundIter)
+					scanDB = boundIter
 				}
 			}
 		}
@@ -1106,14 +1084,6 @@ func unwrapUnderlyingStorageFilterTarget(store any) (target any, explicit *Empty
 				return v, explicit
 			}
 			cur = v.KeyValueStore
-		case *DirectHistoryStore:
-			if v == nil {
-				return nil, explicit
-			}
-			v.mu.RLock()
-			hot := v.hot
-			v.mu.RUnlock()
-			cur = hot
 		case *stateHistorySnapshotDatabase:
 			if v == nil {
 				return nil, explicit
@@ -1505,15 +1475,6 @@ func (s *storageFilterStore) NewBatchWithSize(size int) ethdb.Batch {
 	return &storageFilterBatch{Batch: s.KeyValueStore.NewBatchWithSize(size), tracker: s.tracker}
 }
 
-func (s *storageFilterStore) NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch {
-	if splitter, ok := s.KeyValueStore.(interface {
-		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
-	}); ok {
-		return &storageFilterBatch{Batch: splitter.NewSplitBatchWithSize(hotSize, historySize), tracker: s.tracker}
-	}
-	return s.NewBatchWithSize(hotSize + historySize)
-}
-
 func (s *storageFilterStore) SupportsKeyValueSnapshots() bool {
 	return pointread.SupportsKeyValueSnapshots(s.KeyValueStore)
 }
@@ -1767,15 +1728,6 @@ func verifyAndProbeReaderChainToTracker(start any, tracker *EmptySloadTracker, a
 				return false
 			}
 			cur = v.KeyValueStore
-			continue
-		case *DirectHistoryStore:
-			v.mu.RLock()
-			hot := v.hot
-			v.mu.RUnlock()
-			if hot == nil {
-				return false
-			}
-			cur = hot
 			continue
 		case *stateHistorySnapshotDatabase:
 			if v.source == nil {

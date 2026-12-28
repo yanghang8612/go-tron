@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -83,18 +81,11 @@ func TestStateChangePostingV4ETLSplitsFramesAtEpochBoundary(t *testing.T) {
 	}
 }
 
-func TestStateChangePostingV4EpochRangeDropAndDirectoryProtection(t *testing.T) {
-	dir := t.TempDir()
-	hot, err := NewPebbleDB(filepath.Join(dir, "hot"), 16, 16)
+func TestStateChangePostingV4EpochRangeDropAndOfflinePrune(t *testing.T) {
+	db, err := NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	history, err := NewPebbleDB(filepath.Join(dir, "history"), 16, 16)
-	if err != nil {
-		hot.Close()
-		t.Fatal(err)
-	}
-	db := NewDirectHistoryStore(hot, history)
 	t.Cleanup(func() { _ = db.Close() })
 
 	makeKey := func(name string) ([]byte, [32]byte) {
@@ -120,68 +111,15 @@ func TestStateChangePostingV4EpochRangeDropAndDirectoryProtection(t *testing.T) 
 		return k
 	}
 
-	// C: v4 only in expired epochs 0 and 1 -> dropped via O(1) DeleteRange, directory deleted
 	keyC, _ := makeKey("C-v4-expired-epochs")
 	postC0 := putV4(keyC, 100, 500)
 	postC1 := putV4(keyC, 70000)
-	// D: v4 in expired epoch 1, expired frame in straddling epoch 2 (131072 <= 140000),
-	// AND live frame in straddling epoch 2 (150000 > 140000) -> epoch 1 dropped by range delete,
-	// 131072 deleted by row prune, 150000 retained, directory retained
 	keyD, _ := makeKey("D-v4-straddle")
 	postD1 := putV4(keyD, 70000)
 	postD2Expired := putV4(keyD, 131072)
 	postD2Live := putV4(keyD, 150000)
-	// E: v4 ONLY in active epoch 3 (200000 > 140000) -> retained without frame decode,
-	// hash seeded into LiveFilter so directory is NEVER falsely deleted!
 	keyE, _ := makeKey("E-v4-active-only")
 	postE3 := putV4(keyE, 200000)
-
-	// Confirm v4 keys routed exclusively to history Pebble, never hot Pebble.
-	if has, err := hot.Has(postE3); err != nil || has {
-		t.Fatalf("v4 posting leaked into hot Pebble: has=%v err=%v", has, err)
-	}
-	if has, err := history.Has(postE3); err != nil || !has {
-		t.Fatalf("v4 posting missing from history Pebble: has=%v err=%v", has, err)
-	}
-
-	// Run chunked posting prune with LiveFilter through prunedThrough = 140000 (expiredEndEpoch = 2).
-	filter := NewStateChangeLivePostingFilter(64 << 10)
-	limits := StateChangePostingPruneLimits{
-		MaxScannedRows:  2,
-		MaxScannedBytes: 1 << 20,
-		MaxDeleteBytes:  1 << 20,
-		MaxDuration:     time.Second,
-		LiveFilter:      filter,
-	}
-	var (
-		cursor       []byte
-		rangeDeletes uint64
-		epochsDrop   uint64
-		rowsDeleted  uint64
-	)
-	for i := 0; i < 16; i++ {
-		res, err := PruneStaleStateChangePostingChunkContext(context.Background(), db, 140000, cursor, limits)
-		if err != nil {
-			t.Fatalf("chunk %d: %v", i, err)
-		}
-		cursor = res.NextCursor
-		rangeDeletes += res.V4RangeDeletes
-		epochsDrop += res.V4EpochsDropped
-		rowsDeleted += res.RowsDeleted
-		if res.Complete {
-			break
-		}
-		if i == 15 {
-			t.Fatal("posting sweep did not complete")
-		}
-	}
-	if rangeDeletes != 1 || epochsDrop != 2 {
-		t.Fatalf("v4 rangeDeletes=%d epochsDropped=%d, want 1/2 (epochs 0 and 1)", rangeDeletes, epochsDrop)
-	}
-	// Rows deleted individually: postD2Expired (v4 straddling epoch 2) = 1.
-	if rowsDeleted != 1 {
-		t.Fatalf("individual rowsDeleted=%d, want 1 (postD2Expired)", rowsDeleted)
-	}
 
 	assertExists := func(k []byte, want bool, label string) {
 		t.Helper()
@@ -190,64 +128,21 @@ func TestStateChangePostingV4EpochRangeDropAndDirectoryProtection(t *testing.T) 
 			t.Fatalf("%s exists=%v err=%v, want %v", label, got, err, want)
 		}
 	}
+
+	// Verify O(1) epoch drop for wholly expired epochs 0 and 1 (prunedThrough=140000 -> expiredEndEpoch=2).
+	dropped, didRange, err := PruneStateChangePostingV4EpochsThrough(context.Background(), db, 140000)
+	if err != nil || dropped != 2 || !didRange {
+		t.Fatalf("v4 epoch prune = (%d, %v, %v), want (2, true, nil)", dropped, didRange, err)
+	}
 	assertExists(postC0, false, "postC0 (v4 epoch 0 dropped)")
 	assertExists(postC1, false, "postC1 (v4 epoch 1 dropped)")
 	assertExists(postD1, false, "postD1 (v4 epoch 1 dropped)")
-	assertExists(postD2Expired, false, "postD2Expired (v4 epoch 2 <= 140000)")
-	assertExists(postD2Live, true, "postD2Live (v4 epoch 2 > 140000)")
+	assertExists(postD2Expired, true, "postD2Expired (v4 epoch 2 straddling)")
+	assertExists(postD2Live, true, "postD2Live (v4 epoch 2 straddling)")
 	assertExists(postE3, true, "postE3 (v4 active epoch 3)")
 
-	// Verify LiveFilter contains D, E and rejects C.
-	for _, tc := range []struct {
-		name string
-		lk   []byte
-		want bool
-	}{
-		{"C", keyC, false},
-		{"D", keyD, true},
-		{"E", keyE, true},
-	} {
-		if got := filter.MayContainHash(stateChangePostingHash(tc.lk)); got != tc.want {
-			t.Fatalf("LiveFilter(%s) = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-
-	// Run directory GC using LiveFilter, and also verify fallback direct SeekPrefix
-	// without LiveFilter preserves V4-only key E while deleting orphans.
-	view := stagingGCPinnedView(t, db)
-	dirRes, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view, nil, StateChangePostingPruneLimits{
-		MaxScannedRows:  100,
-		MaxScannedBytes: 1 << 20,
-		MaxDeleteBytes:  1 << 20,
-		MaxDuration:     time.Second,
-		LiveFilter:      filter,
-	})
-	if err != nil || !dirRes.Complete || dirRes.RowsDeleted != 1 {
-		t.Fatalf("directory GC with LiveFilter = %+v err=%v, want complete with 1 deleted (C)", dirRes, err)
-	}
-	assertExists(stateChangeKeyDirectoryKey(keyC), false, "dir C")
-	assertExists(stateChangeKeyDirectoryKey(keyD), true, "dir D")
-	assertExists(stateChangeKeyDirectoryKey(keyE), true, "dir E")
-
-	// Re-seed orphan directory row for C and run directory GC WITHOUT LiveFilter
-	// (testing the PrefixSeeker v4 epoch-jumping fallback).
-	putDir(keyC)
-	view2 := stagingGCPinnedView(t, db)
-	dirRes2, err := PruneStagingStateChangeDirectoryChunk(context.Background(), db, view2, nil, StateChangePostingPruneLimits{
-		MaxScannedRows:  100,
-		MaxScannedBytes: 1 << 20,
-		MaxDeleteBytes:  1 << 20,
-		MaxDuration:     time.Second,
-	})
-	if err != nil || !dirRes2.Complete || dirRes2.RowsDeleted != 1 {
-		t.Fatalf("directory GC without LiveFilter = %+v err=%v, want complete with 1 deleted (C)", dirRes2, err)
-	}
-	assertExists(stateChangeKeyDirectoryKey(keyC), false, "dir C fallback")
-	assertExists(stateChangeKeyDirectoryKey(keyD), true, "dir D fallback")
-	assertExists(stateChangeKeyDirectoryKey(keyE), true, "dir E fallback")
-
 	// Re-running O(1) epoch prune when no expired v4 rows remain must be a zero-tombstone no-op.
-	dropped, didRange, err := PruneStateChangePostingV4EpochsThrough(context.Background(), db, 140000)
+	dropped, didRange, err = PruneStateChangePostingV4EpochsThrough(context.Background(), db, 140000)
 	if err != nil || dropped != 0 || didRange {
 		t.Fatalf("idempotent v4 epoch prune = (%d, %v, %v), want (0, false, nil)", dropped, didRange, err)
 	}
@@ -258,27 +153,12 @@ func TestStateChangePostingV4EpochRangeDropAndDirectoryProtection(t *testing.T) 
 	if err != nil {
 		t.Fatalf("full prune through 250000: %v", err)
 	}
-	if fullRes.PostingV4RangeDeletes != 1 || fullRes.PostingV4EpochsDropped != 1 || fullRes.DirectoryRowsDeleted != 2 {
-		t.Fatalf("full prune through 250000 = %+v, want v4RangeDeletes=1 epochsDropped=1 (epoch 2) dirDeleted=2", fullRes)
+	if fullRes.PostingV4RangeDeletes != 1 || fullRes.PostingV4EpochsDropped != 1 || fullRes.DirectoryRowsDeleted != 3 {
+		t.Fatalf("full prune through 250000 = %+v, want v4RangeDeletes=1 epochsDropped=1 (epoch 2) dirDeleted=3", fullRes)
 	}
 	assertExists(postD2Live, false, "postD2Live after full prune")
 	assertExists(postE3, false, "postE3 after full prune")
 	assertExists(stateChangeKeyDirectoryKey(keyE), false, "dir E after full prune")
-}
-
-func TestDirectHistoryMemTableBudget(t *testing.T) {
-	if sz, stop := directHistoryMemTableBudget(128); sz != 32<<20 || stop != 0 {
-		t.Fatalf("cache=128 MiB budget=(%d,%d), want (32 MiB, 0)", sz, stop)
-	}
-	if sz, stop := directHistoryMemTableBudget(511); sz != 32<<20 || stop != 0 {
-		t.Fatalf("cache=511 MiB budget=(%d,%d), want (32 MiB, 0)", sz, stop)
-	}
-	if sz, stop := directHistoryMemTableBudget(512); sz != 64<<20 || stop != 5 {
-		t.Fatalf("cache=512 MiB budget=(%d,%d), want (64 MiB, 5)", sz, stop)
-	}
-	if sz, stop := directHistoryMemTableBudget(1024); sz != 64<<20 || stop != 5 {
-		t.Fatalf("cache=1024 MiB budget=(%d,%d), want (64 MiB, 5)", sz, stop)
-	}
 }
 
 func TestTruncateStateChangePostingsAbove(t *testing.T) {

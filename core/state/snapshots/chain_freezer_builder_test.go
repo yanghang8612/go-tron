@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -243,42 +242,6 @@ func BenchmarkBuildChainFreezerCompanions(b *testing.B) {
 			}
 		}
 	})
-}
-
-func TestBuildChainFreezerSnapshotPassUsesHeavyWorkGateLazily(t *testing.T) {
-	root := t.TempDir()
-	store := openChainFreezerTestStore(t, filepath.Join(root, "ancient"))
-	defer store.Close()
-	appendChainFreezerTestRows(t, store, 0, 1)
-	gate := maintenance.NewHeavyWorkGate()
-	release, ok := gate.TryAcquire()
-	if !ok {
-		t.Fatal("hold heavy-work gate")
-	}
-	cfg := ChainFreezerSnapshotConfig{
-		Dir:           filepath.Join(root, "snapshot"),
-		HeavyWorkGate: gate,
-	}
-	deferred, err := BuildChainFreezerSnapshotPass(store, nil, cfg)
-	if err != nil || !deferred.ResourceDeferred || deferred.Built {
-		t.Fatalf("deferred pass = %+v/%v", deferred, err)
-	}
-	release()
-	built, err := BuildChainFreezerSnapshotPass(store, nil, cfg)
-	if err != nil || !built.Built || built.ResourceDeferred {
-		t.Fatalf("admitted pass = %+v/%v", built, err)
-	}
-
-	// An up-to-date pass must release the verification gate promptly.
-	idle, err := BuildChainFreezerSnapshotPass(store, nil, cfg)
-	if err != nil || idle.Built || idle.ResourceDeferred {
-		t.Fatalf("idle pass = %+v/%v", idle, err)
-	}
-	if release, ok := gate.TryAcquire(); !ok {
-		t.Fatal("idle chain-freezer pass did not release heavy-work gate")
-	} else {
-		release()
-	}
 }
 
 func TestVerifyChainFreezerSnapshotCompanionsSinglePassMatchesStrictGates(t *testing.T) {

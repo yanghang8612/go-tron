@@ -13,7 +13,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -1159,9 +1158,6 @@ func writeEventLogBuildStageUpToMonotonicForDirValidatedObservedMode(db any, dir
 		}
 		liveManifest = current
 	}
-	if err := checkDBHistoryStagingResetEpoch(reader, liveManifest); err != nil {
-		return 0, nil, err
-	}
 	// Compute live supporting coverage under the original authenticated source
 	// cap (maxBlock) and separately clamp the committed frontier to proposedBlock
 	// so wider payloads (e.g. [1,20] clipped by index [1,5] under cap=20) still
@@ -1976,84 +1972,9 @@ func UpdateStateChangeIndexPruneProgress(dir string, blockNum uint64) error {
 }
 
 // manifestProgressStageWriteMu serializes shared manifest progress stage writes
-// across concurrent Runners and Aggregators so monotonic conditional updates
+// across concurrent Publishers and Aggregators so monotonic conditional updates
 // cannot interleave and regress shared progress rows.
 var manifestProgressStageWriteMu sync.Mutex
-
-// stagingReadOnlyProbeStore adapts an ethdb.KeyValueReader into a read-only
-// store accepted by rawdb.NewHistoryStagingManager solely for ReadResetIntent
-// and CurrentEpoch authentication without ever writing to the underlying DB.
-type stagingReadOnlyProbeStore struct {
-	ethdb.KeyValueStore
-	reader ethdb.KeyValueReader
-}
-
-func (s *stagingReadOnlyProbeStore) Get(key []byte) ([]byte, error) {
-	if s.reader == nil {
-		return nil, errors.New("snapshots: nil staging probe reader")
-	}
-	return s.reader.Get(key)
-}
-
-func (s *stagingReadOnlyProbeStore) Has(key []byte) (bool, error) {
-	if s.reader == nil {
-		return false, errors.New("snapshots: nil staging probe reader")
-	}
-	return s.reader.Has(key)
-}
-
-func (s *stagingReadOnlyProbeStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
-	return nil, pointread.ErrKeyValueSnapshotUnsupported
-}
-
-func (s *stagingReadOnlyProbeStore) SyncKeyValue() error { return nil }
-
-func checkDBHistoryStagingResetEpoch(reader ethdb.KeyValueReader, manifest *Manifest) error {
-	if reader == nil || manifest == nil {
-		return nil
-	}
-	identity, staged, err := rawdb.ReadHistoryStagingIdentity(reader)
-	if err != nil || !staged {
-		return err
-	}
-	probe, err := rawdb.NewHistoryStagingManager(
-		&stagingReadOnlyProbeStore{reader: reader},
-		&stagingReadOnlyProbeStore{},
-		identity,
-	)
-	if err != nil {
-		return err
-	}
-	intent, hasIntent, err := probe.ReadResetIntent()
-	if err != nil {
-		return err
-	}
-	if hasIntent {
-		if !intent.Complete {
-			return rawdb.ErrHistoryStagingResetting
-		}
-		epoch, err := probe.CurrentEpoch()
-		if err != nil || epoch != intent.NewEpoch {
-			return rawdb.ErrHistoryStagingConflict
-		}
-		if manifest.HistoryStagingResetEpoch < epoch {
-			return fmt.Errorf("snapshots: refusing to write stage progress for pre-reset manifest epoch %d below active history staging reset epoch %d",
-				manifest.HistoryStagingResetEpoch, epoch)
-		}
-		if manifest.HistoryStagingResetEpoch > epoch {
-			return rawdb.ErrHistoryStagingConflict
-		}
-		return nil
-	}
-	currentEpoch, err := probe.CurrentEpoch()
-	if err != nil {
-		return err
-	}
-	if manifest.HistoryStagingResetEpoch > currentEpoch {
-		return rawdb.ErrHistoryStagingConflict
-	}
-	return nil
-}
 
 func contiguousTxRangesEnd(ranges []TxRange, startTx uint64) uint64 {
 	if len(ranges) == 0 {
@@ -2266,8 +2187,7 @@ func writeManifestProgressStagesForManifest(db ethdb.KeyValueWriter, dir string,
 	if db == nil || manifest == nil {
 		return nil
 	}
-	reader, ok := db.(ethdb.KeyValueReader)
-	if !ok {
+	if _, ok := db.(ethdb.KeyValueReader); !ok {
 		return errors.New("snapshots: manifest progress stage write requires readable database")
 	}
 	manifestProgressStageWriteMu.Lock()
@@ -2275,7 +2195,6 @@ func writeManifestProgressStagesForManifest(db ethdb.KeyValueWriter, dir string,
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
 	progressToWrite := manifest.Progress
-	liveManifest := manifest
 	if dir != "" {
 		current, err := loadProductionManifestReadOnly(dir)
 		if err != nil {
@@ -2288,11 +2207,7 @@ func writeManifestProgressStagesForManifest(db ethdb.KeyValueWriter, dir string,
 			return fmt.Errorf("snapshots: on-disk history staging reset epoch %d regressed below committed epoch %d",
 				current.HistoryStagingResetEpoch, manifest.HistoryStagingResetEpoch)
 		}
-		liveManifest = current
 		progressToWrite = clampProgressToManifestFrom(manifest.Progress, current, manifestHistoryCoverageOrigin(manifest))
-	}
-	if err := checkDBHistoryStagingResetEpoch(reader, liveManifest); err != nil {
-		return err
 	}
 	return writeManifestProgressStagesLocked(db, progressToWrite)
 }
@@ -2339,9 +2254,6 @@ func WriteSnapshotInstallProgress(db ethdb.KeyValueWriter, manifest *Manifest) (
 	defer manifestProgressStageWriteMu.Unlock()
 	manifestPublicationMu.Lock()
 	defer manifestPublicationMu.Unlock()
-	if err := checkDBHistoryStagingResetEpoch(reader, manifest); err != nil {
-		return nil, err
-	}
 	progress := progressForInstalledManifest(manifest)
 	rows, err := snapshotInstallProgressRows(db, progress, manifest)
 	if err != nil {

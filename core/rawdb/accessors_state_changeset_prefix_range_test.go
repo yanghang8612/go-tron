@@ -299,35 +299,4 @@ func TestReadFirstStateDomainChangesByPrefixDeduplicatesSharedBlocksAndUsesSolid
 	if spy.iterBlocks[5] != 1 || spy.iterBlocks[6] != 0 {
 		t.Fatalf("decoded blocks = %v, want block 5 decoded 1x and block 6 decoded 0x", spy.iterBlocks)
 	}
-
-	// With solidPosting hot cache: 2nd identical query MUST decode 0 blocks!
-	hotCache := NewStateHistoryHotTailCache()
-	spy2 := &blockChangeDecodeSpyDB{Database: db}
-	pinned := &pinnedTestHistoryView{StateKVHistoryReader: spy2}
-	view := WithStateHistoryQueryTailCacheWithHotCache(context.Background(), pinned, hotCache, 6)
-	got1, err := ReadFirstStateDomainChangesByPrefixBlockRangeContext(
-		context.Background(), view, 4, 6, 99, endTx6, owner, 0, kvdomains.SystemDelegation, []byte("d/"), nil,
-	)
-	if err != nil || len(got1) != 10 {
-		t.Fatalf("hotCache pass 1: len=%d err=%v", len(got1), err)
-	}
-	if spy2.iterBlocks[5] != 1 {
-		t.Fatalf("hotCache pass 1 decoded block 5 %d times, want 1", spy2.iterBlocks[5])
-	}
-	spy2.iterBlocks = make(map[uint64]int)
-	got2, err := ReadFirstStateDomainChangesByPrefixBlockRangeContext(
-		context.Background(), view, 4, 6, 99, endTx6, owner, 0, kvdomains.SystemDelegation, []byte("d/"), nil,
-	)
-	if err != nil || len(got2) != 10 || !bytes.Equal(got2["d/a"].Prev, []byte("repaired")) {
-		t.Fatalf("hotCache pass 2: len=%d err=%v", len(got2), err)
-	}
-	if len(spy2.iterBlocks) != 0 {
-		t.Fatalf("hotCache pass 2 decoded blocks %v, want 0 (100%% solidPosting hit)", spy2.iterBlocks)
-	}
 }
-
-type pinnedTestHistoryView struct {
-	StateKVHistoryReader
-}
-
-func (*pinnedTestHistoryView) IsPinnedKeyValueView() bool { return true }

@@ -9,31 +9,22 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
-func TestPersistentSidecarsLifecycleDirectHistoryAndFrontierCheck(t *testing.T) {
+func TestPersistentSidecarsLifecycleAndFrontierCheck(t *testing.T) {
 	hotDir := t.TempDir()
-	histDir := t.TempDir()
 
 	hot, err := rawdb.NewPebbleDB(hotDir, 16, 16)
 	if err != nil {
 		t.Fatalf("NewPebbleDB(hot): %v", err)
 	}
-	hist, err := rawdb.NewDirectHistoryPebbleDB(histDir, 16, 16, false)
-	if err != nil {
-		_ = hot.Close()
-		t.Fatalf("NewDirectHistoryPebbleDB(hist): %v", err)
-	}
-	dhs := rawdb.NewDirectHistoryStore(hot, hist)
 
 	// 1. Default options: .cidx is ON by default, .sflt is OFF by default.
-	wrappedDefault, defaultSidecars := rawdb.EnablePersistentSidecars(dhs, rawdb.DefaultPersistentSidecarOptions())
-	if wrappedDefault != dhs {
-		t.Fatal("expected DirectHistoryStore identity preserved")
-	}
+	wrappedDefault, defaultSidecars := rawdb.EnablePersistentSidecars(hot, rawdb.DefaultPersistentSidecarOptions())
 	if defaultSidecars == nil || defaultSidecars.CodeSizeIndex() == nil {
 		t.Fatalf("expected non-nil default CodeSizeIndex, got %+v", defaultSidecars)
 	}
@@ -44,20 +35,17 @@ func TestPersistentSidecarsLifecycleDirectHistoryAndFrontierCheck(t *testing.T) 
 	// 2. Explicit opt-in (EnableStorageFilter=true / GTRON_ENABLE_STORAGE_FILTER=1): enables .sflt too.
 	optIn := rawdb.DefaultPersistentSidecarOptions()
 	optIn.EnableStorageFilter = true
-	wrapped, sidecars := rawdb.EnablePersistentSidecars(dhs, optIn)
-	if wrapped != dhs {
-		t.Fatal("expected DirectHistoryStore identity preserved")
-	}
+	wrapped, sidecars := rawdb.EnablePersistentSidecars(wrappedDefault, optIn)
 	if sidecars == nil || sidecars.CodeSizeIndex() == nil || sidecars.StorageFilterTracker() == nil {
 		t.Fatalf("expected non-nil opt-in sidecars, got %+v", sidecars)
 	}
 	// Idempotency check.
-	_, sidecars2 := rawdb.EnablePersistentSidecars(dhs, optIn)
+	_, sidecars2 := rawdb.EnablePersistentSidecars(wrapped, optIn)
 	if sidecars2.CodeSizeIndex() != sidecars.CodeSizeIndex() || sidecars2.StorageFilterTracker() != sidecars.StorageFilterTracker() {
 		t.Fatal("EnablePersistentSidecars must be idempotent on an already-wrapped store")
 	}
 
-	// Verify split-batch + PutString forwarding updates both .cidx and .sflt!
+	// Verify batch + PutString forwarding updates both .cidx and .sflt!
 	code := bytes.Repeat([]byte{0x60, 0x00}, 128)
 	codeHash := common.Keccak256(code)
 	codeKey := append([]byte("state-code-v1-"), codeHash[:]...)
@@ -74,14 +62,14 @@ func TestPersistentSidecarsLifecycleDirectHistoryAndFrontierCheck(t *testing.T) 
 	physKVKey = append(physKVKey, slotKey...)
 
 	// Enroll BEFORE PutString batch write so ObserveSolidifiedKVWrite tracks this enrolled contract.
-	if n, err := sidecars.StorageFilterTracker().EnrollContract(dhs, contract, 0); err != nil || n != 0 {
+	if n, err := sidecars.StorageFilterTracker().EnrollContract(wrapped, contract, 0); err != nil || n != 0 {
 		t.Fatalf("initial EnrollContract = (%d, %v), want (0, nil)", n, err)
 	}
 
-	batch := dhs.NewSplitBatchWithSize(512, 0)
+	batch := wrapped.NewBatchWithSize(512)
 	sw, ok := batch.(interface{ PutString(string, []byte) error })
 	if !ok {
-		t.Fatal("DirectHistoryStore split batch must preserve PutString")
+		t.Fatal("sidecar batch must preserve PutString")
 	}
 	if err := sw.PutString(string(codeKey), code); err != nil {
 		t.Fatalf("PutString(code): %v", err)
@@ -109,12 +97,12 @@ func TestPersistentSidecarsLifecycleDirectHistoryAndFrontierCheck(t *testing.T) 
 	head100.BlockNum = 100
 	head100.BlockHash = anchorHash
 	head100.TxNum = 500
-	if err := rawdb.WriteStateCommitmentHead(dhs, head100); err != nil {
+	if err := rawdb.WriteStateCommitmentHead(wrapped, head100); err != nil {
 		t.Fatalf("WriteStateCommitmentHead: %v", err)
 	}
-	sidecars.SaveAndClose(dhs)
-	if err := dhs.Close(); err != nil {
-		t.Fatalf("dhs.Close: %v", err)
+	sidecars.SaveAndClose(wrapped)
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close: %v", err)
 	}
 
 	if _, err := os.Stat(filepath.Join(hotDir, rawdb.CodeSizeSidecarFilename)); err != nil {
@@ -181,35 +169,27 @@ func (w *testUnwrapKeyValueStore) Unwrap() ethdb.KeyValueStore {
 	return w.KeyValueStore
 }
 
-func TestDirectHistoryStoreSSTIngestTargetAndWrappedSidecarInvalidation(t *testing.T) {
+func TestSidecarWrappedSSTIngestTargetAndInvalidation(t *testing.T) {
 	hotDir := t.TempDir()
-	histDir := t.TempDir()
 
 	hot, err := rawdb.NewPebbleDB(hotDir, 16, 16)
 	if err != nil {
 		t.Fatalf("NewPebbleDB(hot): %v", err)
 	}
-	hist, err := rawdb.NewDirectHistoryPebbleDB(histDir, 16, 16, false)
-	if err != nil {
-		_ = hot.Close()
-		t.Fatalf("NewDirectHistoryPebbleDB(hist): %v", err)
-	}
-	dhs := rawdb.NewDirectHistoryStore(hot, hist)
 	opts := rawdb.DefaultPersistentSidecarOptions()
 	opts.EnableStorageFilter = true
-	_, sidecars := rawdb.EnablePersistentSidecars(dhs, opts)
+	sidecarStore, sidecars := rawdb.EnablePersistentSidecars(hot, opts)
 	defer func() {
 		sidecars.Detach()
-		_ = dhs.Close()
+		_ = sidecarStore.Close()
 	}()
 
-	// DirectHistoryStore must satisfy pebbledb.SSTIngestTargetProvider and resolve to hot Pebble.
-	if _, ok := pebbledb.ResolveSSTIngestStore(dhs); !ok {
-		t.Fatal("ResolveSSTIngestStore(DirectHistoryStore) returned false; SSTIngestTarget signature mismatch")
+	if _, ok := pebbledb.ResolveSSTIngestStore(sidecarStore); !ok {
+		t.Fatal("ResolveSSTIngestStore(sidecarStore) returned false")
 	}
-	wrapped := &testUnwrapKeyValueStore{KeyValueStore: dhs}
+	wrapped := &testUnwrapKeyValueStore{KeyValueStore: sidecarStore}
 	if _, ok := pebbledb.ResolveSSTIngestStore(wrapped); !ok {
-		t.Fatal("ResolveSSTIngestStore(Unwrap -> DirectHistoryStore) returned false")
+		t.Fatal("ResolveSSTIngestStore(Unwrap -> sidecarStore) returned false")
 	}
 
 	// Populate sidecars in memory and on disk, then ingest an SST and verify
@@ -217,7 +197,7 @@ func TestDirectHistoryStoreSSTIngestTargetAndWrappedSidecarInvalidation(t *testi
 	codeHash := common.Keccak256([]byte{0x60, 0x01, 0x00})
 	sidecars.CodeSizeIndex().Put(codeHash, 3)
 	contract := common.Address{0x41, 0xde, 0xad, 0xbe}
-	if _, err := sidecars.StorageFilterTracker().EnrollContract(dhs, contract, 0); err != nil {
+	if _, err := sidecars.StorageFilterTracker().EnrollContract(sidecarStore, contract, 0); err != nil {
 		t.Fatalf("EnrollContract: %v", err)
 	}
 	cidxPath := filepath.Join(hotDir, rawdb.CodeSizeSidecarFilename)
@@ -287,13 +267,8 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 				t.Fatalf("open hot pebble: %v", err)
 			}
 			defer hot.Close()
-			// Use a memorydb for history (which does NOT implement MaintenancePressure)
-			// so dhs.MaintenancePressure() succeeds ONLY if the wrapped hot store forwards it.
-			hist := rawdb.NewMemoryDatabase()
-			defer hist.Close()
 
-			dhs := rawdb.NewDirectHistoryStore(hot, hist)
-			_, sidecars := rawdb.EnablePersistentSidecars(dhs, rawdb.PersistentSidecarOptions{
+			wrapped, sidecars := rawdb.EnablePersistentSidecars(hot, rawdb.PersistentSidecarOptions{
 				ExpectedCodeEntries:     64,
 				EnableStorageFilter:     enableSflt,
 				ExpectedStorageKeys:     1024,
@@ -311,7 +286,7 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 			for i := range val {
 				val[i] = byte(i*31 + 7)
 			}
-			batch := dhs.NewBatch()
+			batch := wrapped.NewBatch()
 			for i := 0; i < 64; i++ {
 				k := append([]byte("b"), byte(i>>8), byte(i))
 				if err := batch.Put(k, val); err != nil {
@@ -321,15 +296,19 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 			if err := batch.Write(); err != nil {
 				t.Fatalf("batch.Write: %v", err)
 			}
-			if err := dhs.Compact([]byte("b"), []byte("c")); err != nil {
-				t.Fatalf("dhs.Compact: %v", err)
+			if err := wrapped.Compact([]byte("b"), []byte("c")); err != nil {
+				t.Fatalf("wrapped.Compact: %v", err)
 			}
 
 			// Hot-prefix EstimateDiskUsage must succeed through sidecar wrappers
 			// (previously returned "disk usage estimates unsupported").
-			usage, err := dhs.EstimateDiskUsage([]byte("b"), []byte("c"))
+			estimator, ok := wrapped.(interface{ EstimateDiskUsage([]byte, []byte) (uint64, error) })
+			if !ok {
+				t.Fatal("wrapped sidecar store lost EstimateDiskUsage")
+			}
+			usage, err := estimator.EstimateDiskUsage([]byte("b"), []byte("c"))
 			if err != nil {
-				t.Fatalf("DirectHistoryStore.EstimateDiskUsage failed after EnablePersistentSidecars: %v", err)
+				t.Fatalf("EstimateDiskUsage failed after EnablePersistentSidecars: %v", err)
 			}
 			if usage == 0 {
 				t.Fatal("expected non-zero EstimateDiskUsage for compacted hot prefix")
@@ -338,12 +317,16 @@ func TestEnablePersistentSidecarsPreservesPressureAndDiskEstimate(t *testing.T) 
 			// MaintenancePressure on the wrapped hot store itself must remain active
 			// instead of being silently dropped.
 			hotPressure := hot.MaintenancePressure()
-			dhsPressure := dhs.MaintenancePressure()
+			provider, ok := wrapped.(interface{ MaintenancePressure() maintenance.StoragePressure })
+			if !ok {
+				t.Fatal("wrapped sidecar store lost MaintenancePressure")
+			}
+			wrappedPressure := provider.MaintenancePressure()
 			if !hotPressure.Available || hotPressure.L0StopWritesThreshold == 0 {
 				t.Fatalf("expected underlying hot Pebble to report available pressure: %+v", hotPressure)
 			}
-			if !dhsPressure.Available || dhsPressure.L0StopWritesThreshold != hotPressure.L0StopWritesThreshold {
-				t.Fatalf("DirectHistoryStore.MaintenancePressure dropped hot Pebble pressure: got %+v, want Available=true L0StopWrites=%d", dhsPressure, hotPressure.L0StopWritesThreshold)
+			if !wrappedPressure.Available || wrappedPressure.L0StopWritesThreshold != hotPressure.L0StopWritesThreshold {
+				t.Fatalf("wrapped.MaintenancePressure dropped hot Pebble pressure: got %+v, want Available=true L0StopWrites=%d", wrappedPressure, hotPressure.L0StopWritesThreshold)
 			}
 		})
 	}

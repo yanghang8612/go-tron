@@ -155,48 +155,24 @@ func TestRewindIncrementalRehydratesPendingTxIndex(t *testing.T) {
 	if err := bc.InsertBlock(reincludeBlock); err != nil {
 		t.Fatalf("InsertBlock(re-including orphaned tx 3 at height 3): %v", err)
 	}
-
-	// AdvanceTransactionLookupStage catches up durable tx- index cleanly.
-	res, err := bc.AdvanceTransactionLookupStage(0)
-	if err != nil {
-		t.Fatalf("AdvanceTransactionLookupStage: %v", err)
-	}
-	if !res.Advanced {
-		t.Fatal("expected AdvanceTransactionLookupStage to advance lagging watermark")
-	}
-	for i := 0; i < 3; i++ {
-		if !bc.HasTransaction(txs[i].Hash()) {
-			t.Fatalf("block %d tx missing after AdvanceTransactionLookupStage", i+1)
-		}
-	}
-	for i := 3; i < 5; i++ {
-		if bc.HasTransaction(txs[i].Hash()) {
-			t.Fatalf("orphaned block %d tx present after AdvanceTransactionLookupStage", i+1)
-		}
-	}
-
-	// Duplicate rejection still holds after StageTxLookup catchup and after close+reopen.
-	if err := bc.ValidateTransaction(txs[1]); !errors.Is(err, ErrDuplicateTransaction) {
-		t.Fatalf("ValidateTransaction(block 2 tx) after catchup = %v, want ErrDuplicateTransaction", err)
-	}
 	if err := bc.Close(); err != nil {
-		t.Fatalf("Close after catchup: %v", err)
+		t.Fatalf("Close after reinclude: %v", err)
 	}
 	bc = openChain(true)
 	defer bc.Close()
 	for i := 0; i < 3; i++ {
 		if !bc.HasTransaction(txs[i].Hash()) {
-			t.Fatalf("block %d tx missing after reopen post-catchup", i+1)
+			t.Fatalf("block %d tx missing after reopen post-reinclude", i+1)
 		}
 	}
 	for i := 3; i < 5; i++ {
 		if bc.HasTransaction(txs[i].Hash()) {
-			t.Fatalf("orphaned block %d tx present after reopen post-catchup", i+1)
+			t.Fatalf("orphaned block %d tx present after reopen post-reinclude", i+1)
 		}
 	}
 	dupBlock4 := makeSignedBlockForCompat(t, 4, 4*int64(params.BlockProducedInterval), reincludeBlock, witness, witnessKey, txs[0])
 	if err := bc.InsertBlock(dupBlock4); !errors.Is(err, ErrDuplicateTransaction) {
-		t.Fatalf("InsertBlock(dup of block 1 tx after catchup+reopen) = %v, want ErrDuplicateTransaction", err)
+		t.Fatalf("InsertBlock(dup of block 1 tx after reopen) = %v, want ErrDuplicateTransaction", err)
 	}
 }
 
@@ -326,16 +302,15 @@ func TestRewindIncrementalTruncatesPackedPostingsAndResyncFindsDivergentChange(t
 		blocksA = append(blocksA, blk)
 		parent = blk
 	}
-	if err := bc.InsertSyncBlocksWithStageHook(blocksA, nil); err != nil {
-		t.Fatalf("InsertSyncBlocksWithStageHook branch A: %v", err)
+	for _, blk := range blocksA {
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock branch A #%d: %v", blk.Number(), err)
+		}
 	}
 	if err := bc.Close(); err != nil {
 		t.Fatalf("Close branch A: %v", err)
 	}
 	bc = openChain()
-	if _, err := bc.AdvanceStateHistoryIndexStage(0); err != nil {
-		t.Fatalf("AdvanceStateHistoryIndexStage branch A: %v", err)
-	}
 
 	// Verify branch A recorded changes for receiver at blocks 2 and 6.
 	txRange2A, ok, err := rawdb.ReadStateTxRange(diskdb, 2)
@@ -372,16 +347,15 @@ func TestRewindIncrementalTruncatesPackedPostingsAndResyncFindsDivergentChange(t
 		blocksB = append(blocksB, blk)
 		parent = blk
 	}
-	if err := bc.InsertSyncBlocksWithStageHook(blocksB, nil); err != nil {
-		t.Fatalf("InsertSyncBlocksWithStageHook branch B: %v", err)
+	for _, blk := range blocksB {
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock branch B #%d: %v", blk.Number(), err)
+		}
 	}
 	if err := bc.Close(); err != nil {
 		t.Fatalf("Close branch B: %v", err)
 	}
 	bc = openChain()
-	if _, err := bc.AdvanceStateHistoryIndexStage(0); err != nil {
-		t.Fatalf("AdvanceStateHistoryIndexStage branch B: %v", err)
-	}
 
 	for _, toBlock := range []uint64{5, 6} {
 		txRangeTo, ok, err := rawdb.ReadStateTxRange(diskdb, toBlock)

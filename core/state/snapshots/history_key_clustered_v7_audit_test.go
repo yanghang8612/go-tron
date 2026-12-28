@@ -14,7 +14,6 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
@@ -233,68 +232,6 @@ func TestHistoryKeyClusteredV7_AuditKC04_ShortNonFinalV13BlockFailsClosed(t *tes
 	if err := verifyHistoryKeyClusteredCompanionPair(ctx, kc, accF, uint64(len(raw))); err == nil {
 		t.Fatal("KC-04: verifyHistoryKeyClusteredCompanionPair accepted short non-final V13 block")
 	}
-}
-
-func TestHistoryKeyClusteredV7_AuditKC08_OfflineHistoryRepairPublicAPIsOnV7(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	cfg, _ := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-
-	changes, ranges, fromTx, toTx := makeClusterableV7Changes(1, 100, 30, 6, 20)
-	segRef, accRef, err := writeHistoryKeyClusteredFiles(dir, SegmentRef{
-		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
-		FromTxNum: fromTx, ToTxNum: toTx, AggregationSteps: 1,
-		Path: cfg.HistoryPath(fromTx, toTx),
-	}, changes, ranges)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, err := NewAggregator(dir).Integrate(fromTx, toTx, []SegmentRef{segRef, accRef})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	repairFrom := ranges[9].BeginTxNum
-	repairTo := ranges[19].EndTxNum
-	plan, err := PlanOfflineHistoryRepair(m, repairFrom, repairTo)
-	if err != nil {
-		t.Fatalf("KC-08: PlanOfflineHistoryRepair on V7: %v", err)
-	}
-	if plan.Left == nil || plan.Right == nil {
-		t.Fatalf("KC-08: expected non-nil Left and Right boundary slices, got left=%v right=%v", plan.Left, plan.Right)
-	}
-	parts, err := PlanOfflineHistoryRepairBoundaryBlockSlices(ctx, dir, plan.Left.SourceRefs, plan.Left.FromTxNum, plan.Left.ToTxNum, 4)
-	if err != nil || len(parts) == 0 {
-		t.Fatalf("KC-08: PlanOfflineHistoryRepairBoundaryBlockSlices on V7: parts=%v err=%v", parts, err)
-	}
-	copiedLeft, err := CopyStateHistoryReferenceTrioRangeContext(ctx, dir, plan.Left.SourceRefs, plan.Left.FromTxNum, plan.Left.ToTxNum, "history/state-domain-change-v7-left.seg", etl.Options{})
-	if err != nil {
-		t.Fatalf("KC-08: CopyStateHistoryReferenceTrioRangeContext(left) on V7: %v", err)
-	}
-	copiedRight, err := CopyStateHistoryReferenceTrioRangeContext(ctx, dir, plan.Right.SourceRefs, plan.Right.FromTxNum, plan.Right.ToTxNum, "history/state-domain-change-v7-right.seg", etl.Options{})
-	if err != nil {
-		t.Fatalf("KC-08: CopyStateHistoryReferenceTrioRangeContext(right) on V7: %v", err)
-	}
-	if len(copiedLeft) != 2 || len(copiedRight) != 2 {
-		t.Fatalf("KC-08: expected 2-ref V7+V13 pairs for copied boundaries, got left=%d right=%d", len(copiedLeft), len(copiedRight))
-	}
-	var wantLeft []*rawdb.StateDomainChange
-	for _, c := range changes {
-		if c.TxNum >= plan.Left.FromTxNum && c.TxNum <= plan.Left.ToTxNum {
-			wantLeft = append(wantLeft, c)
-		}
-	}
-	var leftHist SegmentRef
-	for _, r := range copiedLeft {
-		if r.Kind == SegmentHistory {
-			leftHist = r
-		}
-	}
-	gotLeft, _, err := readStateDomainChangeBinarySegmentAndTxRanges(dir, leftHist)
-	if err != nil {
-		t.Fatalf("KC-08: read copied left V7: %v", err)
-	}
-	assertStateDomainChangesSemanticEqual(t, gotLeft, wantLeft)
 }
 
 func TestHistoryKeyClusteredV7_AuditKC11AndKC12_BatchCursorAndCacheCharge(t *testing.T) {
@@ -576,127 +513,6 @@ func TestHistoryKeyClusteredV7_ThirdPassAuditRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("KC13_AggregateSpanCapAndMultiRetiredIDSingleScan", func(t *testing.T) {
-		capCache := newHistoryStagingV7PrecomputedCache(t.TempDir())
-		makeSpans := func(offset, n int) map[historyStagingV7SpanKey]rawdb.HistoryStagingColdSpan {
-			m := make(map[historyStagingV7SpanKey]rawdb.HistoryStagingColdSpan, n)
-			for i := 0; i < n; i++ {
-				m[historyStagingV7SpanKey{from: uint64(offset + i), to: uint64(offset + i)}] = rawdb.HistoryStagingColdSpan{}
-			}
-			return m
-		}
-		for i := 0; i < 6; i++ {
-			var id [32]byte
-			binary.BigEndian.PutUint64(id[:8], uint64(i+1))
-			capCache.put(&historyStagingV7PrecomputedTrio{id: id, spans: makeSpans(i*20000, 20000)})
-			if capCache.totalSpans > historyStagingV7PrecomputedMaxTotalSpans {
-				t.Fatalf("KC-13: totalSpans=%d exceeded cap=%d after insert %d", capCache.totalSpans, historyStagingV7PrecomputedMaxTotalSpans, i)
-			}
-		}
-		var id5 [32]byte
-		binary.BigEndian.PutUint64(id5[:8], 6)
-		capCache.put(&historyStagingV7PrecomputedTrio{id: id5, spans: makeSpans(500000, 50000)})
-		if capCache.totalSpans > historyStagingV7PrecomputedMaxTotalSpans {
-			t.Fatalf("KC-13: totalSpans=%d exceeded cap=%d after same-trio merge", capCache.totalSpans, historyStagingV7PrecomputedMaxTotalSpans)
-		}
-
-		// 2 distinct retired V7 pairs (bucket 1 and bucket 2) replaced by 1 merged V7+V13 pair
-		// -> reconcileHistoryStagingColdDependencies MUST scan V7 exactly ONCE across both retired IDs!
-		dir := t.TempDir()
-		const bucketBlks = int(rawdb.StateHistoryChunkBucketBlocks)
-		rows1, ranges1, f1, t1 := makeClusterableV7Changes(rawdb.StateHistoryChunkBucketBlocks, 10000, bucketBlks, 2, 20)
-		rows2, ranges2, f2, t2 := makeClusterableV7Changes(2*rawdb.StateHistoryChunkBucketBlocks, t1+1, bucketBlks, 2, 20)
-		refs1 := writeV6StateDomainHistorySegmentForTest(t, dir, f1, t1, rows1)
-		refs2 := writeV6StateDomainHistorySegmentForTest(t, dir, f2, t2, rows2)
-		if _, err := NewAggregator(dir).Integrate(f1, t1, refs1); err != nil {
-			t.Fatal(err)
-		}
-		oldManifest, err := NewAggregator(dir).Integrate(f2, t2, refs2)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		root := t.TempDir()
-		hot, _ := rawdb.NewPebbleDB(filepath.Join(root, "hot"), 16, 16)
-		defer hot.Close()
-		stage, _ := rawdb.NewHistoryStagingPebbleDB(filepath.Join(root, "stage"), 16, 16, false)
-		defer stage.Close()
-		mgr, err := rawdb.NewHistoryStagingManager(hot, stage, rawdb.HistoryStagingIdentity{
-			Version: 1, GenesisHash: common.Hash{1}, NetworkID: 1, SourceID: [32]byte{11}, TargetID: [32]byte{12},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := mgr.Initialize(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := mgr.InitializeOfflineSourceRoutes(ctx, 1, 1, 2); err != nil {
-			t.Fatal(err)
-		}
-		allRanges := append(append([]*rawdb.StateTxRange(nil), ranges1...), ranges2...)
-		for _, r := range allRanges {
-			if err := rawdb.WriteStateTxRange(hot, r.BlockNum, r.BlockHash, r.BeginTxNum, r.EndTxNum); err != nil {
-				t.Fatal(err)
-			}
-		}
-		mask := make([]bool, bucketBlks)
-		for i := range mask {
-			mask[i] = true
-		}
-		bucketProofs := make([][]rawdb.HistoryStagingBlockProof, 2)
-		for b, rs := range [][]*rawdb.StateTxRange{ranges1, ranges2} {
-			blocks := make([]rawdb.HistoryStagingBlockProof, bucketBlks)
-			for i, r := range rs {
-				blocks[i] = rawdb.HistoryStagingBlockProof{Number: r.BlockNum, Hash: r.BlockHash, BeginTxNum: r.BeginTxNum, EndTxNum: r.EndTxNum}
-			}
-			bucketProofs[b] = blocks
-			spans, err := BuildHistoryStagingColdSpans(ctx, dir, oldManifest, blocks, mask)
-			if err != nil {
-				t.Fatalf("certify bucket %d: %v", b+1, err)
-			}
-			binding := rawdb.HistoryStagingColdBinding{
-				Version: 1, Bucket: uint64(b + 1), Epoch: 1, BindingEpoch: 1, ManifestEpoch: oldManifest.Generation, Spans: spans,
-			}
-			if err := mgr.CertifyColdRange(ctx, binding, func() error {
-				return VerifyHistoryStagingColdBinding(ctx, dir, oldManifest, binding, blocks)
-			}); err != nil {
-				t.Fatalf("CertifyColdRange bucket %d: %v", b+1, err)
-			}
-		}
-
-		allRows := append(append([]*rawdb.StateDomainChange(nil), rows1...), rows2...)
-		mergedH, mergedA, err := writeHistoryKeyClusteredFiles(dir, SegmentRef{
-			Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
-			FromTxNum: f1, ToTxNum: t2, AggregationSteps: 2, Path: cfg.HistoryPath(f1, t2),
-		}, allRows, allRanges)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mergedManifest := NewManifest(f1, t2, []SegmentRef{mergedH, mergedA})
-		mergedManifest.Retired = append(append([]SegmentRef(nil), refs1...), refs2...)
-		mergedManifest.Generation = oldManifest.Generation + 1
-		if err := PublishManifest(dir, mergedManifest); err != nil {
-			t.Fatal(err)
-		}
-
-		v7Cache := newHistoryStagingV7PrecomputedCache(dir)
-		if err := reconcileHistoryStagingColdDependencies(withHistoryStagingV7PrecomputedCache(ctx, v7Cache), dir, mergedManifest, mgr); err != nil {
-			t.Fatalf("KC-13: multi-retired-ID reconcile failed: %v", err)
-		}
-		if v7Cache.scans != 1 {
-			t.Fatalf("KC-13: expected exactly 1 V7 scan across 2 distinct retired IDs, got %d", v7Cache.scans)
-		}
-		for b := 0; b < 2; b++ {
-			rb, present, err := mgr.ReadColdBindingAt(1, uint64(b+1))
-			if err != nil || !present || rb.BindingEpoch != 2 {
-				t.Fatalf("KC-13: bucket %d rebound binding invalid: present=%v epoch=%d err=%v", b+1, present, rb.BindingEpoch, err)
-			}
-			if err := VerifyHistoryStagingColdBinding(ctx, dir, mergedManifest, rb, bucketProofs[b]); err != nil {
-				t.Fatalf("KC-13: uncached VerifyHistoryStagingColdBinding bucket %d failed: %v", b+1, err)
-			}
-		}
-	})
-
 	t.Run("Pass4_LargeKeyScratchAndBoundedBatching", func(t *testing.T) {
 		dirBigKey := t.TempDir()
 		var bh common.Hash
@@ -732,24 +548,6 @@ func TestHistoryKeyClusteredV7_ThirdPassAuditRegressions(t *testing.T) {
 		}
 		if _, err := VerifyManifestFiles(dirBigKey, VerifyManifestOptions{}); err != nil {
 			t.Fatalf("NEW-02(Pass4): VerifyManifestFiles on large-key V7 failed: %v", err)
-		}
-
-		// Pass-5: O(log N + K) retired-range index.
-		entries := make([]historyStagingRetiredRange, 1000)
-		for i := range entries {
-			var cid [32]byte
-			binary.BigEndian.PutUint64(cid[:8], uint64(i+1))
-			entries[i] = historyStagingRetiredRange{
-				contentID:   cid,
-				fromTx:      uint64(i*100 + 1),
-				toTx:        uint64((i + 1) * 100),
-				prefixMaxTo: uint64((i + 1) * 100),
-			}
-		}
-		rIdx := &historyStagingRetiredIndex{entries: entries}
-		gotOverlap := rIdx.overlapping(50001, 50300)
-		if len(gotOverlap) != 3 || binary.BigEndian.Uint64(gotOverlap[0][:8]) != 501 || binary.BigEndian.Uint64(gotOverlap[2][:8]) != 503 {
-			t.Fatalf("Pass5: retiredIndex.overlapping got %d entries (first=%d), want 3 (501..503)", len(gotOverlap), binary.BigEndian.Uint64(gotOverlap[0][:8]))
 		}
 	})
 }

@@ -5,18 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-
-	"github.com/tronprotocol/go-tron/internal/historychunk"
 )
 
 const (
+	cdcMaxChunkSize          = 128 << 10
 	cdcMaxCompressionWorkers = 8
 	cdcBulkInputBytes        = 8 << 20
-	cdcMaxEncodedChunk       = historychunk.MaxSize + 1024
+	cdcMaxEncodedChunk       = cdcMaxChunkSize + 1024
 	// Independent of the 64 MiB dedup dictionary and one producer chunk/prefix.
 	// Includes retained encoded buffers, even after their jobs have drained.
 	cdcMaxInflightBytes = 8 << 20
-	cdcMaxPendingCharge = historychunk.MaxSize + cdcMaxEncodedChunk
+	cdcMaxPendingCharge = cdcMaxChunkSize + cdcMaxEncodedChunk
 )
 
 type cdcPipelineStats struct {
@@ -79,7 +78,7 @@ func (p *cdcCompressionPipeline) worker() {
 }
 
 func (p *cdcCompressionPipeline) reserve(rawLength int) error {
-	if rawLength <= 0 || rawLength > historychunk.MaxSize || p.pending >= p.limit {
+	if rawLength <= 0 || rawLength > cdcMaxChunkSize || p.pending >= p.limit {
 		return errors.New("snapshots: CDC pipeline admission exceeds bounded slots")
 	}
 	// Check before dictionary ownership copies or allocating an encoded buffer.

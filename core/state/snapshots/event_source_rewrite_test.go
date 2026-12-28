@@ -26,7 +26,7 @@ func (r anchoredEventLogRowsReader) EventLogSourceBlockHash(_, to uint64) (commo
 func TestEventRewriteRetainsAnchorsAfterHotLogsPruned(t *testing.T) {
 	for _, mode := range []string{"compact-merge", "from-reader-v8"} {
 		t.Run(mode, func(t *testing.T) {
-			r, chain := independentEventFixture(t)
+			dir, chain := independentEventFixture(t)
 			db := chain.db.(*rawdb.ChainDB)
 			// Block 4 deliberately has a valid receipt and no log row.
 			block, infos := coldBuilderEventLogBlock(t, 4, nil)
@@ -40,7 +40,7 @@ func TestEventRewriteRetainsAnchorsAfterHotLogsPruned(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, span := range [][2]uint64{{1, 2}, {3, 4}} {
-				if _, err := NewAggregator(r.cfg.Dir).BuildEventLogs(db, span[0], span[1]); err != nil {
+				if _, err := NewAggregator(dir).BuildEventLogs(db, span[0], span[1]); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -50,7 +50,7 @@ func TestEventRewriteRetainsAnchorsAfterHotLogsPruned(t *testing.T) {
 				}
 			}
 			// Pin the original source before integration retires its old refs.
-			source, err := OpenManager(r.cfg.Dir)
+			source, err := OpenManager(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +62,7 @@ func TestEventRewriteRetainsAnchorsAfterHotLogsPruned(t *testing.T) {
 			var targetDir string
 			switch mode {
 			case "compact-merge":
-				targetDir = r.cfg.Dir
+				targetDir = dir
 				if res, err := CompactEventLogs(targetDir, EventLogCompactionConfig{
 					TargetBlocks:       65_536,
 					MinV5MergeSegments: 2,
@@ -107,12 +107,12 @@ func TestEventRewriteRetainsAnchorsAfterHotLogsPruned(t *testing.T) {
 }
 
 func TestEventRewriteRejectsMissingPartialAndChangedSourceProof(t *testing.T) {
-	r, chain := independentEventFixture(t)
+	dir, chain := independentEventFixture(t)
 	db := chain.db.(*rawdb.ChainDB)
-	if _, err := NewAggregator(r.cfg.Dir).BuildEventLogs(db, 1, 4); err != nil {
+	if _, err := NewAggregator(dir).BuildEventLogs(db, 1, 4); err != nil {
 		t.Fatal(err)
 	}
-	manager, err := OpenManager(r.cfg.Dir)
+	manager, err := OpenManager(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestEventRewriteRejectsMissingPartialAndChangedSourceProof(t *testing.T) {
 	}
 	// An exact terminal alone does not permit dropping the source prefix in
 	// a same-directory rewrite of only the end of a wider active file.
-	if _, err := NewAggregator(r.cfg.Dir).BuildEventLogsFromReaderWithBuildOptions(manager, 3, 4, EventLogBuildOptions{}); err == nil {
+	if _, err := NewAggregator(dir).BuildEventLogsFromReaderWithBuildOptions(manager, 3, 4, EventLogBuildOptions{}); err == nil {
 		t.Fatal("partial rewrite retired a wider active source")
 	}
 	reader := &changingEventAnchorReader{anchoredEventLogRowsReader: anchoredEventLogRowsReader{anchors: map[uint64]common.Hash{1: {1}}}}

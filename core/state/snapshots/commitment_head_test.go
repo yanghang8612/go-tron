@@ -6,11 +6,8 @@ import (
 	"fmt"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/common/muhash3072"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/state/kvdomains"
-	"os"
 	"sync"
 	"testing"
 )
@@ -121,128 +118,6 @@ type advanceOnScanSnapshot struct {
 func (s *advanceOnScanSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
 	s.once.Do(func() { close(s.advanced); <-s.finished })
 	return s.KeyValueSnapshot.NewIterator(prefix, start)
-}
-
-func TestMuHashColdCutPinsOnceWhileHeadAdvancesAndSolidCatchesUp(t *testing.T) {
-	tune := rawdb.DefaultPebbleOptions()
-	tune.MemTableSizeBytes = 1 << 20
-	db, err := rawdb.NewPebbleDBWithOptions(t.TempDir(), 16, 64, tune)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	owner := coldBuilderOwner(0x37)
-	if err := rawdb.WriteStateAccountLatest(db, owner, []byte("old")); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStateKVGeneration(db, owner, 2); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawdb.WriteStateKVLatest(db, owner, 1, kvdomains.ContractStorage, []byte("slot"), []byte{}); err != nil {
-		t.Fatal(err)
-	}
-	hash := writeColdBuilderCanonicalBlock(t, db, 10)
-	head := seedTestMuHashHead(t, db, 10, 100, hash)
-	if err := rawdb.WriteStateTxRange(db, 9, common.Hash{9}, 90, 90); err != nil {
-		t.Fatal(err)
-	}
-	chain := &advancingCutChain{db: db, solid: 9, head: head, advanced: make(chan struct{}), finished: make(chan struct{})}
-	go func() {
-		<-chain.advanced
-		defer close(chain.finished)
-		acc, err := muhash3072.FromState(head.State)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		key := rawdb.StateAccountLatestCommitmentKey(owner)
-		old, _ := rawdb.EncodeStateCommitmentElement(key, []byte("old"))
-		nextValue, _ := rawdb.EncodeStateCommitmentElement(key, []byte("new"))
-		if err := acc.Remove(old); err != nil {
-			t.Error(err)
-			return
-		}
-		if err := acc.Insert(nextValue); err != nil {
-			t.Error(err)
-			return
-		}
-		finalized, err := acc.Finalize()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		next := head
-		next.BlockNum = 15
-		next.BlockHash = common.Hash{15}
-		next.TxNum = 150
-		next.Root = common.Hash(finalized.Digest)
-		next.State = finalized.State
-		batch := db.NewBatch()
-		defer batch.Close()
-		if err := rawdb.WriteStateAccountLatest(batch, owner, []byte("new")); err != nil {
-			t.Error(err)
-			return
-		}
-		if err := rawdb.WriteStateCommitmentHead(batch, next); err != nil {
-			t.Error(err)
-			return
-		}
-		if err := rawdb.WriteLatestDomainCommitmentRoot(batch, next.Root); err != nil {
-			t.Error(err)
-			return
-		}
-		if err := batch.Write(); err != nil {
-			t.Error(err)
-		}
-	}()
-
-	dir := t.TempDir()
-	runner := NewRunner(chain, Config{Enabled: true, Dir: dir, LatestBuildBlocks: 1})
-	built, deferred, err := runner.latestPassWithStatus()
-	if err != nil || built || !deferred {
-		t.Fatalf("waiting cut %v %v %v", built, deferred, err)
-	}
-	if chain.pins != 1 || runner.pendingLatest == nil {
-		t.Fatal("cut was not retained")
-	}
-	if _, err := LoadManifest(dir); !os.IsNotExist(err) {
-		t.Fatalf("unfinalized cut published: %v", err)
-	}
-	chain.solid = 12
-	built, deferred, err = runner.latestPassWithStatus()
-	if err != nil || !built || deferred {
-		t.Fatalf("publish cut %v %v %v", built, deferred, err)
-	}
-	if chain.pins != 1 {
-		t.Fatalf("chased moving head: %d pins", chain.pins)
-	}
-	manifest, err := LoadManifest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manifest.VisibleTxEnd != 0 || manifest.LatestStateTxNum != 100 || manifest.SourceRows != [3]uint64{1, 1, 1} {
-		t.Fatalf("cut/census %+v", manifest)
-	}
-	mgr, err := OpenPinnedManager(dir, manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok, err := mgr.GetAccountLatest(owner, 100)
-	if err != nil || !ok || string(got) != "old" {
-		t.Fatalf("source moved with current head %q %v", got, err)
-	}
-	cold, ok, err := mgr.GetCommitmentHead(100)
-	if err != nil || !ok || cold != head {
-		t.Fatalf("cold HEAD/cut mismatch %+v %v", cold, err)
-	}
-	// A subsequent history-only integration must retain the exact latest cut.
-	next, err := NewAggregator(dir).Integrate(1, 200, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if next.VisibleTxEnd != 200 || next.LatestStateTxNum != 100 || next.SourceRows != manifest.SourceRows {
-		t.Fatal("history publication relabeled latest cut")
-	}
 }
 
 type failAnchorStore struct {

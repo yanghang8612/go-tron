@@ -429,10 +429,6 @@ func WriteStateDomainChangeRow(db ethdb.KeyValueWriter, change *StateDomainChang
 // block-final mutation has succeeded, so no reader can observe a partial pack.
 // Positive-sequence single rows remain readable for restart/repair compatibility.
 func WriteStateDomainChangeBlockRows(db ethdb.KeyValueWriter, changes []*StateDomainChange) error {
-	return writeStateDomainChangeBlockRows(db, changes, stateChangeBlockChunkEncoding.Load(), stateHistoryCrossBlockDedup.Load())
-}
-
-func writeStateDomainChangeBlockRows(db ethdb.KeyValueWriter, changes []*StateDomainChange, blockDedup, sharedEnabled bool) error {
 	if len(changes) == 0 {
 		return nil
 	}
@@ -510,46 +506,14 @@ func writeStateDomainChangeBlockRows(db ethdb.KeyValueWriter, changes []*StateDo
 	}
 	releaseRows()
 	uncompressedBytes := rawBuffer.Len()
-	var chunkWork stateChangeChunkWork
-	var reuse *stateChangeChunkWork
-	if sharedEnabled && uncompressedBytes <= stateDomainChangeBlockMaxDecodedBytes && stateHistorySharedEligible(changes) {
-		if writer, ok := db.(StateHistoryChunkAtomicWriter); ok && writer.StateHistoryChunkWritesAtomic() {
-			reuse = &chunkWork
-		}
-	}
-	data, compressed := encodeStateDomainChangeBlockStorageWithChunkWork(rawBuffer.Bytes(), changes, blockDedup, reuse)
-	data, shared, err := planAndWriteSharedStateHistoryWithChunkWork(db, blockNum, rawBuffer.Bytes(), data, changes, sharedEnabled, reuse)
-	chunkWork = stateChangeChunkWork{} // End all raw-buffer aliases before pool return.
-	if err != nil {
-		if rawBuffer.Cap() <= stateDomainChangeBlockPooledBufferMax {
-			stateChangeBlockRawBufferPool.Put(rawBuffer)
-		}
-		return err
-	}
-	if shared != nil {
-		compressed = true
-	}
-	var ownerSpans []byte
-	if writer, ok := db.(StateHistoryChunkAtomicWriter); ok && writer.StateHistoryChunkWritesAtomic() && len(data) <= rawBuffer.Len()/2 {
-		ownerSpans, err = buildHistoryOwnerSpans(rawBuffer.Bytes(), data, blockNum, changes)
-		if err != nil {
-			if rawBuffer.Cap() <= stateDomainChangeBlockPooledBufferMax {
-				stateChangeBlockRawBufferPool.Put(rawBuffer)
-			}
-			return err
-		}
-		if len(ownerSpans) > 4096+len(data)/2 {
-			ownerSpans = nil // The optional index must not expand a tiny pack unboundedly.
-		}
-	}
+	data, compressed := encodeStateDomainChangeBlockStorage(rawBuffer.Bytes())
 	if compressed && rawBuffer.Cap() <= stateDomainChangeBlockPooledBufferMax {
 		stateChangeBlockRawBufferPool.Put(rawBuffer)
 	}
 	physicalKey := stateChangeSetKey(blockNum, 0)
 	owned, isOwned := db.(ownedValueWriter)
 	// Transfer ownership directly only when the backing array is tight; avoid
-	// pinning oversized Snappy MaxEncodedLen or 1 MiB CDC scratch buffers in
-	// long-lived blockbuffer layers.
+	// pinning oversized Snappy MaxEncodedLen buffers in long-lived blockbuffer layers.
 	if isOwned && compressed && cap(data) <= len(data)+len(data)/4 {
 		if err := owned.PutOwnedValue(physicalKey, data); err != nil {
 			return err
@@ -557,33 +521,11 @@ func writeStateDomainChangeBlockRows(db ethdb.KeyValueWriter, changes []*StateDo
 	} else if err := db.Put(physicalKey, data); err != nil {
 		return err
 	}
-	if len(ownerSpans) != 0 {
-		if isOwned && cap(ownerSpans) <= len(ownerSpans)+len(ownerSpans)/4 {
-			if err := owned.PutOwnedValue(stateChangeOwnerSpansKey(blockNum), ownerSpans); err != nil {
-				return err
-			}
-		} else if err := db.Put(stateChangeOwnerSpansKey(blockNum), ownerSpans); err != nil {
-			return err
-		}
-	}
-	shared.observe()
-	// Include newly stored out-of-line chunk values in encoding accounting;
-	// counting only tiny reference packs would falsely report near-total
-	// savings on the bucket's first, full-content seed. Keys/metadata belong
-	// to logical KV bytes; these remain staged counters, not fsync receipts.
-	encodedBytes, extraKeyBytes := len(data), 0
-	if len(ownerSpans) != 0 {
-		encodedBytes += len(ownerSpans)
-		extraKeyBytes += len(stateChangeOwnerSpansKey(blockNum))
-	}
-	if shared != nil {
-		encodedBytes += shared.chunks
-		extraKeyBytes += shared.chunkKeys + shared.metadata
-	}
+	encodedBytes := len(data)
 	stateChangeBlockPackBlocksCounter.Inc(1)
 	stateChangeBlockPackRowsCounter.Inc(int64(len(changes)))
 	stateChangeBlockPackEncodedBytesCounter.Inc(int64(encodedBytes))
-	stateChangeBlockPackLogicalBytesCounter.Inc(int64(len(physicalKey) + encodedBytes + extraKeyBytes))
+	stateChangeBlockPackLogicalBytesCounter.Inc(int64(len(physicalKey) + encodedBytes))
 	stateChangeBlockPackUncompressedCounter.Inc(int64(uncompressedBytes))
 	if compressed {
 		stateChangeBlockPackCompressedCounter.Inc(1)
@@ -646,7 +588,7 @@ func decodeStateDomainChangeBlockStorage(data []byte) ([]byte, error) {
 	if err != nil || !compressed {
 		return payload, err
 	}
-	decoded, err := decodeCompressedStateChangeBlock(nil, payload, data[len(stateDomainChangeBlockEnvelopeMagic)])
+	decoded, err := snappy.Decode(nil, payload)
 	if err != nil {
 		return nil, fmt.Errorf("rawdb: decode compressed state domain change block: %w", err)
 	}
@@ -661,19 +603,11 @@ func stateDomainChangeBlockCompressionPayload(data []byte) (payload []byte, deco
 		return nil, 0, false, fmt.Errorf("rawdb: truncated state domain change block compression envelope")
 	}
 	version := data[len(stateDomainChangeBlockEnvelopeMagic)]
-	if version != stateDomainChangeBlockSnappyVersion && version != stateDomainChangeBlockChunksVersion {
+	if version != stateDomainChangeBlockSnappyVersion {
 		return nil, 0, false, fmt.Errorf("rawdb: unsupported state domain change block compression version %d", version)
 	}
 	payload = data[len(stateDomainChangeBlockEnvelopeMagic)+1:]
-	if version == stateDomainChangeBlockChunksVersion {
-		v, n := binary.Uvarint(payload)
-		if n <= 0 || v > stateDomainChangeBlockMaxDecodedBytes {
-			return nil, 0, false, fmt.Errorf("rawdb: compressed state domain change block decoded size invalid or exceeds limit")
-		}
-		decodedLen = int(v)
-	} else {
-		decodedLen, err = snappy.DecodedLen(payload)
-	}
+	decodedLen, err = snappy.DecodedLen(payload)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("rawdb: decode compressed state domain change block length: %w", err)
 	}
@@ -761,12 +695,7 @@ func decodePersistedStateDomainChange(data []byte, blockNum, seq uint64) (*State
 	}, nil
 }
 
-func decodePersistedStateDomainChangeBlock(data []byte, blockNum uint64, readers ...ethdb.KeyValueReader) ([]*StateDomainChange, error) {
-	var materializeErr error
-	data, materializeErr = materializeStateHistorySharedPack(data, blockNum, readers)
-	if materializeErr != nil {
-		return nil, materializeErr
-	}
+func decodePersistedStateDomainChangeBlock(data []byte, blockNum uint64, _ ...ethdb.KeyValueReader) ([]*StateDomainChange, error) {
 	payload, decodedLen, compressed, err := stateDomainChangeBlockCompressionPayload(data)
 	if err != nil {
 		return nil, err
@@ -780,7 +709,7 @@ func decodePersistedStateDomainChangeBlock(data []byte, blockNum uint64, readers
 		} else {
 			*pooled = (*pooled)[:decodedLen]
 		}
-		decoded, err = decodeCompressedStateChangeBlock(*pooled, payload, data[len(stateDomainChangeBlockEnvelopeMagic)])
+		decoded, err = snappy.Decode(*pooled, payload)
 		if err != nil {
 			if cap(*pooled) <= stateDomainChangeBlockPooledBufferMax {
 				*pooled = (*pooled)[:0]
@@ -907,9 +836,6 @@ func ReadStateDomainChange(db ethdb.KeyValueReader, blockNum, seq uint64) (*Stat
 			}
 			return nil, false, nil
 		}
-		if isStateHistorySharedPack(packed) {
-			return nil, false, err
-		}
 		// Sequence zero was not reserved by the legacy schema. A few repair
 		// and fixture writers used it for an ordinary row, so only treat the
 		// key as a block pack when the versioned container decodes strictly.
@@ -976,9 +902,6 @@ func IterateStateDomainChangesContext(ctx context.Context, db ethdb.Iteratee, bl
 			if err == nil {
 				packed = changes
 				continue
-			}
-			if isStateHistorySharedPack(it.Value()) {
-				return err
 			}
 			row, legacyErr := decodePersistedStateDomainChange(it.Value(), blockNum, 0)
 			if legacyErr != nil {
@@ -1144,9 +1067,6 @@ func IterateStateDomainChangesByBlockRangeContext(ctx context.Context, db ethdb.
 				packed = changes
 				continue
 			}
-			if isStateHistorySharedPack(it.Value()) {
-				return err
-			}
 			row, legacyErr := decodePersistedStateDomainChange(it.Value(), blockNum, 0)
 			if legacyErr != nil {
 				return err
@@ -1218,8 +1138,6 @@ func iteratePhysicalStateDomainChanges(db ethdb.Iteratee, blockNum uint64, fn fu
 					}
 				}
 				continue
-			} else if isStateHistorySharedPack(it.Value()) {
-				return err
 			}
 		}
 		change, err := decodePersistedStateDomainChange(it.Value(), blockNum, seq)
@@ -1278,7 +1196,7 @@ func iteratePhysicalStateDomainChangesBorrowed(db ethdb.Iteratee, blockNum uint6
 			// A malformed pack must not be reinterpreted after callbacks have
 			// observed any of its rows. Before the first row, sequence zero may
 			// still be an ordinary row written by the transition schema.
-			if sawPackRow || isStateHistorySharedPack(it.Value()) {
+			if sawPackRow {
 				return packErr
 			}
 			change, legacyErr := decodePersistedStateDomainChange(it.Value(), blockNum, 0)
@@ -1421,10 +1339,7 @@ func deleteStateDomainChanges(db stateKVLatestStore, blockNum uint64, skipPostin
 		// The derived posting stage and verified cold-history prune gate already
 		// cover this block. No value decoding is needed to remove the physical
 		// changeset rows themselves.
-		if err := deleteStateKVPrefixByPointScan(db, stateChangeSetBlockPrefix(blockNum)); err != nil {
-			return err
-		}
-		return deleteHistoryOwnerSpans(db, []uint64{blockNum})
+		return deleteStateKVPrefixByPointScan(db, stateChangeSetBlockPrefix(blockNum))
 	}
 	// A block records every mutation, but its posting index contains only one
 	// candidate per physical latest key. Collapse repeated writes before doing
@@ -1459,10 +1374,7 @@ func deleteStateDomainChanges(db stateKVLatestStore, blockNum uint64, skipPostin
 	// is syncing. Use point deletes here: Pebble range tombstones are excellent
 	// for one-shot resets, but high-frequency per-block DeleteRange calls make
 	// every later iterator pay keyspan-fragment costs.
-	if err := deleteStateKVPrefixByPointScan(db, stateChangeSetBlockPrefix(blockNum)); err != nil {
-		return err
-	}
-	return deleteHistoryOwnerSpans(db, []uint64{blockNum})
+	return deleteStateKVPrefixByPointScan(db, stateChangeSetBlockPrefix(blockNum))
 }
 
 // DeleteStateDomainChangeBlocks deletes an increasing set of physical history
@@ -1496,13 +1408,10 @@ func DeleteStateDomainChangeBlocks(db stateKVLatestStore, blockNums []uint64) er
 		}
 		return nil
 	}
-	if err := deleteStateDomainChangeBlocksScan(db, blockNums, indexedHead, staged, nil); err != nil {
-		return err
-	}
-	return deleteHistoryOwnerSpans(db, blockNums)
+	return deleteStateDomainChangeBlocksScan(db, blockNums, indexedHead, staged)
 }
 
-func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64, indexedHead uint64, staged bool, deletes *stateDomainChangeRangeDeleter) error {
+func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64, indexedHead uint64, staged bool) error {
 	historyView, releaseHistoryView, viewErr := AcquireStateHistoryReadView(db)
 	if viewErr != nil {
 		return viewErr
@@ -1523,12 +1432,6 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 		havePostingBlock  bool
 	)
 	deletePosting := func(change *StateDomainChange) (bool, error) {
-		// StateHistoryIndex is a rebuildable accelerator. At or below its
-		// published watermark bulk sync wrote immutable packed posting frames;
-		// point-probing each changed key cannot shrink those frames and dominated
-		// online prune I/O. Leave them for the sequential stale-frame sweep and
-		// delete only the authoritative changeset here. Query readers already
-		// validate every posting candidate against that changeset.
 		if staged && change.BlockNum <= indexedHead {
 			return true, nil
 		}
@@ -1555,11 +1458,6 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 	for it.Next() {
 		key := it.Key()
 		if !bytes.HasPrefix(key, stateChangeSetPrefix) || len(key) != len(stateChangeSetPrefix)+16 {
-			if deletes != nil {
-				if err := deletes.flushRun(); err != nil {
-					return err
-				}
-			}
 			continue
 		}
 		blockNum := binary.BigEndian.Uint64(key[len(stateChangeSetPrefix):])
@@ -1570,31 +1468,13 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 			break
 		}
 		if blockNums[blockIndex] != blockNum {
-			if deletes != nil {
-				if err := deletes.flushRun(); err != nil {
-					return err
-				}
-			}
 			continue
 		}
 		if staged && blockNum <= indexedHead {
-			// Packed index frames are immutable and cleaned by the ordered sweep.
-			// Delete the authoritative physical row directly without decoding every
-			// change solely to discover that no posting point-read is required.
-			if deletes != nil {
-				seq := binary.BigEndian.Uint64(key[len(stateChangeSetPrefix)+8:])
-				if err := deletes.indexedRow(key, blockNum, seq, len(it.Value())); err != nil {
-					return err
-				}
-			} else if err := db.Delete(key); err != nil {
+			if err := db.Delete(key); err != nil {
 				return err
 			}
 			continue
-		}
-		if deletes != nil {
-			if err := deletes.flushRun(); err != nil {
-				return err
-			}
 		}
 		seq := binary.BigEndian.Uint64(key[len(stateChangeSetPrefix)+8:])
 		value := it.Value()
@@ -1611,19 +1491,12 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 				return callbackErr
 			}
 			if packErr == nil {
-				// KeyValueWriter.Delete must consume/copy the iterator key before
-				// returning. This matches the point-scan delete path and avoids
-				// retaining one copied key per history row.
-				if deletes != nil {
-					if err := deletes.pointRow(key, len(value)); err != nil {
-						return err
-					}
-				} else if err := db.Delete(key); err != nil {
+				if err := db.Delete(key); err != nil {
 					return err
 				}
 				continue
 			}
-			if sawPackRow || isStateHistorySharedPack(value) {
+			if sawPackRow {
 				return packErr
 			}
 			row, legacyErr := decodePersistedStateDomainChange(value, blockNum, 0)
@@ -1642,11 +1515,7 @@ func deleteStateDomainChangeBlocksScan(db stateKVLatestStore, blockNums []uint64
 				return err
 			}
 		}
-		if deletes != nil {
-			if err := deletes.pointRow(key, len(value)); err != nil {
-				return err
-			}
-		} else if err := db.Delete(key); err != nil {
+		if err := db.Delete(key); err != nil {
 			return err
 		}
 	}
@@ -1748,8 +1617,6 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 	} else if forceDirect || preferDirectStateHistoryWindow(db, targetBlock, headBlock) {
 		indexedHead = targetBlock
 	}
-	origFrom := fromBlock
-	view, hasView := db.(*stateHistoryQueryTailView)
 	latestKey, hasLatestKey := stateDomainChangeLatestKeyByKey(flatDomain, owner, generation, domain, key)
 
 	scanPostingRange := func(startBlock, endBlock uint64) (*StateDomainChange, bool, error) {
@@ -1759,39 +1626,6 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 		return firstStateDomainChangeInPostingRangeContext(ctx, db, latestKey, startBlock, endBlock, targetTxNum, headTxNum, flatDomain, owner, generation, domain, key)
 	}
 
-	if hasView && view.hotCache != nil && view.solidBlock > 0 && hasLatestKey && fromBlock <= indexedHead {
-		prunedHotTx, _, _ := ReadStageProgress(db, StageSnapshotHotPrune)
-		immutableEnd := min(indexedHead, view.solidBlock)
-		if fromBlock <= immutableEnd && targetTxNum >= prunedHotTx {
-			hit, resolved, resumeFrom, postingGen := view.hotCache.lookupSolidPostingWithPruneTx(latestKey, fromBlock, immutableEnd, targetTxNum, headTxNum, prunedHotTx)
-			if resolved {
-				if hit != nil {
-					return hit, nil
-				}
-				if immutableEnd == ^uint64(0) {
-					fromBlock = indexedHead + 1
-				} else {
-					fromBlock = immutableEnd + 1
-				}
-			} else {
-				found, skippedTxWindow, err := scanPostingRange(resumeFrom, immutableEnd)
-				if err != nil {
-					return nil, err
-				}
-				if !skippedTxWindow && ctx.Err() == nil {
-					view.hotCache.recordSolidPostingWithPruneTx(postingGen, latestKey, origFrom, resumeFrom, immutableEnd, prunedHotTx, found)
-				}
-				if found != nil {
-					return found, nil
-				}
-				if immutableEnd == ^uint64(0) {
-					fromBlock = indexedHead + 1
-				} else {
-					fromBlock = immutableEnd + 1
-				}
-			}
-		}
-	}
 	if fromBlock <= indexedHead {
 		found, _, err := scanPostingRange(fromBlock, indexedHead)
 		if err != nil {
@@ -1808,15 +1642,6 @@ func ReadFirstStateDomainChangeByKeyBlockRangeContext(ctx context.Context, db St
 				return nil, nil
 			}
 			directFrom = indexedHead + 1
-		}
-		if hasView && view.hotCache != nil && hasLatestKey {
-			kStr := string(latestKey)
-			wantedLatest := map[string]string{kStr: kStr}
-			out := make(map[string]*StateDomainChange, 1)
-			if err := readFirstStateHistoryTailOwnerKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, owner, wantedLatest, out); err != nil {
-				return nil, err
-			}
-			return out[kStr], nil
 		}
 		var first *StateDomainChange
 		if err := iterateFirstStateHistoryTail(ctx, db, directFrom, headBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
@@ -1901,16 +1726,6 @@ func ReadFirstStateKVChangesByKeysBlockRangeContext(ctx context.Context, db Stat
 			return first, nil
 		}
 		directFrom = indexedHead + 1
-	}
-	if view, ok := db.(*stateHistoryQueryTailView); ok && view.hotCache != nil {
-		wantedLatest := make(map[string]string, len(wanted))
-		for keyString, rawKey := range wanted {
-			wantedLatest[string(StateKVLatestCommitmentKey(owner, generation, domain, rawKey))] = keyString
-		}
-		if err := readFirstStateHistoryTailOwnerKeys(ctx, view, directFrom, headBlock, targetTxNum, headTxNum, owner, wantedLatest, first); err != nil {
-			return nil, err
-		}
-		return first, nil
 	}
 	if err := iterateFirstStateHistoryTail(ctx, db, directFrom, headBlock, targetTxNum, headTxNum, owner, func(change *StateDomainChange) (bool, error) {
 		if !stateDomainChangeInTxWindow(change, targetTxNum, headTxNum) ||

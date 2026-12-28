@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -281,84 +280,5 @@ func TestCompactSectionBloomsContextConcurrentManifestChangeFailsClosed(t *testi
 	}
 	if _, err := publishSectionBloomCompactionManifest(dir, sel, mergedRef); err == nil {
 		t.Fatal("expected publishSectionBloomCompactionManifest to fail on concurrent manifest change")
-	}
-}
-
-func TestIdleRunnerCompactsFragmentedSectionBlooms(t *testing.T) {
-	dir := t.TempDir()
-	db := rawdb.NewMemoryChainDB()
-	bps := uint64(rawdb.SectionBloomBlockPerSection)
-	totalSections := uint64(idleSectionBloomCompactionMinSources + 2)
-	maxBlock := totalSections*bps - 1
-
-	owner := coldBuilderOwner(0x61)
-	writeColdBuilderChange(t, db, owner, 1, 1, "v1")
-	if err := rawdb.WriteStateTxRange(db, maxBlock, common.Hash{0xaa}, maxBlock, maxBlock); err != nil {
-		t.Fatalf("WriteStateTxRange: %v", err)
-	}
-	writeColdBuilderCanonicalBlock(t, db, maxBlock)
-	wantRow := sectionBloomTestEncodedBit(t, 9)
-	if err := rawdb.WriteSectionBloom(db, totalSections-1, 33, wantRow); err != nil {
-		t.Fatalf("WriteSectionBloom: %v", err)
-	}
-
-	// Seed cold history coverage up to maxBlock plus 18 fragmented 1-section
-	// section-bloom files directly so Runner enters idle compaction.
-	runner := NewRunner(&coldBuilderChain{db: db, solidified: int64(maxBlock + 1)}, Config{
-		Dir:                dir,
-		Enabled:            true,
-		HistoryWindow:      1,
-		BatchBlocks:        maxBlock,
-		BuildSectionBlooms: false,
-	})
-	if res, err := runner.OnePass(); err != nil || !res.Built {
-		t.Fatalf("seed cold history pass = %+v err=%v", res, err)
-	}
-
-	agg := NewAggregator(dir)
-	for sec := uint64(0); sec < totalSections; sec++ {
-		if _, err := agg.BuildSectionBlooms(db, sec*bps, (sec+1)*bps-1); err != nil {
-			t.Fatalf("BuildSectionBlooms sec %d: %v", sec, err)
-		}
-	}
-
-	idleRunner := NewRunner(&coldBuilderChain{db: db, solidified: int64(maxBlock + 1)}, Config{
-		Dir:                dir,
-		Enabled:            true,
-		HistoryWindow:      1,
-		BatchBlocks:        maxBlock,
-		BuildSectionBlooms: true,
-	})
-	pass1, err := idleRunner.OnePass()
-	if err != nil {
-		t.Fatalf("idle OnePass 1: %v", err)
-	}
-	if !pass1.Compaction.SectionBloomsCompacted || pass1.Compaction.SectionBloomCompaction.SourceSegments != int(totalSections) {
-		t.Fatalf("pass1 compaction = %+v, want SectionBloomsCompacted=true SourceSegments=%d", pass1.Compaction, totalSections)
-	}
-
-	manifest, err := LoadProductionManifest(dir)
-	if err != nil {
-		t.Fatalf("LoadProductionManifest: %v", err)
-	}
-	if got := len(sectionBloomRefsByFromAsc(manifest)); got != 1 {
-		t.Fatalf("section-bloom segment count after idle compaction = %d, want 1", got)
-	}
-	mgr, err := OpenManager(dir)
-	if err != nil {
-		t.Fatalf("OpenManager: %v", err)
-	}
-	gotRow, ok, err := mgr.SectionBloom(totalSections-1, 33)
-	if err != nil || !ok || !bytes.Equal(gotRow, wantRow) {
-		t.Fatalf("SectionBloom after idle compaction = %x/%v/%v, want row", gotRow, ok, err)
-	}
-
-	// Subsequent pass must recognize sectionBloomCompactIdleGen and stay idle.
-	pass2, err := idleRunner.OnePass()
-	if err != nil {
-		t.Fatalf("idle OnePass 2: %v", err)
-	}
-	if pass2.Compaction.SectionBloomsCompacted {
-		t.Fatalf("pass2 unexpectedly re-compacted section blooms: %+v", pass2.Compaction)
 	}
 }

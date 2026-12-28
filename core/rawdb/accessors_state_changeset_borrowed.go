@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/golang/snappy"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
@@ -128,9 +129,6 @@ func IterateStateDomainChangesByBlockTxRangeBorrowed(db ethdb.Iteratee, fromBloc
 		}
 		return cont, err
 	}
-	// One bounded block buffer serves this range scan. Callback fields are
-	// borrowed, so the next block may overwrite it after the callback returns.
-	var sharedScratch []byte
 	for changeIt.Next() {
 		key := changeIt.Key()
 		if !bytes.HasPrefix(key, stateChangeSetPrefix) || len(key) != len(stateChangeSetPrefix)+16 {
@@ -183,18 +181,8 @@ func IterateStateDomainChangesByBlockTxRangeBorrowed(db ethdb.Iteratee, fromBloc
 			continue
 		}
 		value := changeIt.Value()
-		materialized, err := materializeStateHistorySharedPackInto(value, blockNum, []ethdb.KeyValueReader{historyView}, sharedScratch)
+		cont, err := iterateMaterializedStateHistoryBlock(value, blockNum, &scratch, visit)
 		if err != nil {
-			return err
-		}
-		if isStateHistorySharedPack(value) {
-			sharedScratch = materialized
-		}
-		cont, err := iterateMaterializedStateHistoryBlock(materialized, blockNum, &scratch, visit)
-		if err != nil {
-			if isStateHistorySharedPack(value) {
-				return err
-			}
 			// Sequence zero was an ordinary row before block packs reserved it.
 			// Probe the owning transition decoder only on this exceptional path
 			// so current-schema corruption remains distinguishable from legacy
@@ -263,17 +251,12 @@ func iteratePersistedStateDomainChangeBlockBorrowed(data []byte, blockNum uint64
 	return iteratePersistedStateDomainChangeBlockBorrowedWithScratch(data, blockNum, &scratch, fn, readers...)
 }
 
-func iteratePersistedStateDomainChangeBlockBorrowedWithScratch(data []byte, blockNum uint64, scratch *StateDomainChange, fn func(*StateDomainChange) (bool, error), readers ...ethdb.KeyValueReader) (bool, error) {
+func iteratePersistedStateDomainChangeBlockBorrowedWithScratch(data []byte, blockNum uint64, scratch *StateDomainChange, fn func(*StateDomainChange) (bool, error), _ ...ethdb.KeyValueReader) (bool, error) {
 	if scratch == nil {
 		return false, errors.New("rawdb: nil borrowed state domain change scratch")
 	}
 	if fn == nil {
 		return false, errors.New("rawdb: nil borrowed state domain change block callback")
-	}
-	var materializeErr error
-	data, materializeErr = materializeStateHistorySharedPack(data, blockNum, readers)
-	if materializeErr != nil {
-		return false, materializeErr
 	}
 	return iterateMaterializedStateHistoryBlock(data, blockNum, scratch, fn)
 }
@@ -432,7 +415,7 @@ func borrowStateDomainChangeBlockPayload(data []byte) ([]byte, *[]byte, error) {
 	} else {
 		*pooled = (*pooled)[:decodedLen]
 	}
-	decoded, err := decodeCompressedStateChangeBlock(*pooled, payload, data[len(stateDomainChangeBlockEnvelopeMagic)])
+	decoded, err := snappy.Decode(*pooled, payload)
 	if err != nil {
 		releaseBorrowedStateDomainChangeBlockPayload(pooled)
 		return nil, nil, fmt.Errorf("rawdb: decode compressed state domain change block: %w", err)

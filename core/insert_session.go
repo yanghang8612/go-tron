@@ -319,3 +319,16 @@ func (s *InsertSession) finishLocked() (err error) {
 	}
 	return err
 }
+
+// InsertSessionGateBusy reports whether an active InsertSession currently holds
+// insertSessionGate (without blocking on chainmu).
+func (bc *BlockChain) InsertSessionGateBusy() bool {
+	if bc == nil {
+		return false
+	}
+	if !bc.insertSessionGate.TryLock() {
+		return true
+	}
+	bc.insertSessionGate.Unlock()
+	return false
+}

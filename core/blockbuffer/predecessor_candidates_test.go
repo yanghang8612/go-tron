@@ -176,10 +176,6 @@ func TestPredecessorCandidatesMaterializedLifecycle(t *testing.T) {
 	if _, _, _, err := absent.SeekPrefixBefore(predecessorTyped(nil), nil); err == nil {
 		t.Fatal("nil snapshot accepted predecessor")
 	}
-	scoped := &ReadSnapshot{historyOnly: true}
-	if _, _, _, err := scoped.SeekPrefixBefore(predecessorTyped(nil), nil); !errors.Is(err, rawdb.ErrStateHistorySnapshotScope) {
-		t.Fatalf("scope error: %v", err)
-	}
 }
 
 func TestPredecessorCandidatesMaterializedRandom(t *testing.T) {

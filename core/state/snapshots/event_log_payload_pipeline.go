@@ -7,8 +7,6 @@ import (
 	"io"
 	"os"
 	"runtime"
-
-	"github.com/tronprotocol/go-tron/internal/historychunk"
 )
 
 // Reuse the bounded immutable-frame encoder, without the CDC dictionary or
@@ -69,7 +67,7 @@ func (w *eventLogV3PayloadWriter) startPipeline() error {
 	if err != nil {
 		return err
 	}
-	if enc.MaxEncodedSize(historychunk.MaxSize) > cdcMaxEncodedChunk {
+	if enc.MaxEncodedSize(cdcMaxChunkSize) > cdcMaxEncodedChunk {
 		return errors.New("snapshots: event payload encoder exceeds frame reservation")
 	}
 	encode := w.encode
@@ -93,14 +91,14 @@ func (w *eventLogV3PayloadWriter) startPipeline() error {
 func (w *eventLogV3PayloadWriter) flushCompressed(firstRow uint64) error {
 	// Tiny segments avoid worker startup. Large single rows retain the old
 	// accepted range and encoding; they cannot enter the bounded worker queue.
-	if w.workers <= 1 || len(w.frames) < 3 || len(w.buf) == 0 || len(w.buf) > historychunk.MaxSize {
+	if w.workers <= 1 || len(w.frames) < 3 || len(w.buf) == 0 || len(w.buf) > cdcMaxChunkSize {
 		if err := w.drain(); err != nil {
 			return err
 		}
 		if err := w.flushSerial(firstRow); err != nil {
 			return err
 		}
-		if cap(w.buf) > historychunk.MaxSize {
+		if cap(w.buf) > cdcMaxChunkSize {
 			t := w.target
 			if t <= 0 {
 				t = eventLogV3PayloadTarget

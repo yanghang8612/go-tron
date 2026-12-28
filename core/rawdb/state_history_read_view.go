@@ -2,56 +2,16 @@ package rawdb
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
 
-// ErrStateHistoryReadViewUnpinned prevents resolving a shared pack through a
-// different sequence from the one that supplied its references.
-var ErrStateHistoryReadViewUnpinned = errors.New("rawdb: shared history pack requires a pinned key/value view")
-
-// StateHistoryReadView is the common read surface for hot history. A false
-// marker is permitted only for legacy self-contained packs. It is not evidence
-// that concurrent writes are safe for a higher-level historical query.
+// StateHistoryReadView is the common read surface for hot history.
 type StateHistoryReadView interface {
 	ethdb.KeyValueReader
 	ethdb.Iteratee
 	pointread.PinnedKeyValueView
-}
-
-// StateHistoryReadSnapshotter optionally pins just the historical partition.
-// It is selected only by the cold-source acquisition API below. General KV
-// snapshots may also need current state or canonical chain metadata.
-type StateHistoryReadSnapshotter interface {
-	NewStateHistoryReadSnapshot() (pointread.KeyValueSnapshot, error)
-}
-
-// AcquireStateHistoryBuildReadView acquires the source used by cold history
-// builders. A partition-aware factory must return a pinned view and errors must
-// not fall back to a moving source. Ordinary stores retain their existing
-// snapshot acquisition. The known KV facade adds no overlay or read semantics;
-// forward through it to preserve the underlying optional partition capability.
-func AcquireStateHistoryBuildReadView(source any) (StateHistoryReadView, func() error, error) {
-	if db, ok := source.(*stateHistorySnapshotDatabase); ok {
-		return AcquireStateHistoryBuildReadView(db.source)
-	}
-	factory, ok := source.(StateHistoryReadSnapshotter)
-	if !ok {
-		return AcquireStateHistoryReadView(source)
-	}
-	snapshot, err := factory.NewStateHistoryReadSnapshot()
-	if err != nil {
-		return nil, nil, err
-	}
-	if snapshot == nil {
-		return nil, nil, errors.New("rawdb: history partition snapshot factory returned nil")
-	}
-	if view, ok := snapshot.(StateHistoryReadView); ok && view.IsPinnedKeyValueView() {
-		return view, snapshot.Close, nil
-	}
-	return nil, nil, errors.Join(errors.New("rawdb: history partition snapshot is not pinned"), snapshot.Close())
 }
 
 // AcquireStateHistoryReadView borrows an explicitly pinned view, otherwise
@@ -152,28 +112,3 @@ func (i *stateHistoryErrorIterator) Error() error { return i.err }
 func (*stateHistoryErrorIterator) Key() []byte    { return nil }
 func (*stateHistoryErrorIterator) Value() []byte  { return nil }
 func (*stateHistoryErrorIterator) Release()       {}
-
-// materializeStateHistorySharedPack is the only decoder bridge allowed to
-// fetch referenced chunks. Recognition precedes legacy fallbacks; malformed
-// shared envelopes must never be treated as absent or standalone rows.
-func materializeStateHistorySharedPack(data []byte, blockNum uint64, readers []ethdb.KeyValueReader) ([]byte, error) {
-	return materializeStateHistorySharedPackInto(data, blockNum, readers, nil)
-}
-
-func materializeStateHistorySharedPackInto(data []byte, blockNum uint64, readers []ethdb.KeyValueReader, scratch []byte) ([]byte, error) {
-	if !isStateHistorySharedPack(data) {
-		return data, nil
-	}
-	if len(readers) != 1 {
-		return nil, ErrStateHistoryReadViewUnpinned
-	}
-	marker, ok := readers[0].(pointread.PinnedKeyValueView)
-	if !ok || !marker.IsPinnedKeyValueView() {
-		return nil, ErrStateHistoryReadViewUnpinned
-	}
-	raw, err := decodeStateHistorySharedPackInto(readers[0], data, blockNum, scratch)
-	if err != nil {
-		return nil, fmt.Errorf("rawdb: resolve shared history block %d: %w", blockNum, err)
-	}
-	return raw, nil
-}

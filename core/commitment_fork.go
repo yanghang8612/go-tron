@@ -55,11 +55,6 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	if target != nil && target.Number() > maxLiveForkGenesisReplayHeight {
 		return fmt.Errorf("live fork switch refuses full genesis replay to height %d (> %d); run offline restart-from instead", target.Number(), maxLiveForkGenesisReplayHeight)
 	}
-	// Fresh production uses direct history. Legacy staging ownership cannot be
-	// reset live; reject before a marker or any destructive mutation.
-	if bc.historyStaging.Load() != nil {
-		return errors.New("fork replay with legacy history staging is unsupported; current cut unchanged")
-	}
 	wireHash, payload, present, err := rawdb.ReadStateGenesisRecipe(bc.db)
 	if err != nil {
 		return err

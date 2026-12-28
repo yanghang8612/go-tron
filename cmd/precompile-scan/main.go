@@ -578,7 +578,7 @@ func run() int {
 
 	var histDB ethdb.KeyValueStore
 	if historyDir != "" {
-		histDB, err = rawdb.NewDirectHistoryPebbleDB(historyDir, max(64, *cacheMB/4), max(128, *handles/4), true)
+		histDB, err = rawdb.NewPebbleDBReadOnly(historyDir, max(64, *cacheMB/4), max(128, *handles/4))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "open history read-only (%s): %v\n", historyDir, err)
 			return 1

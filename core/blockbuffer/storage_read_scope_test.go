@@ -12,17 +12,11 @@ import (
 )
 
 func TestStorageReadScopeFlushAndMutableLayer(t *testing.T) {
-	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer disk.Close()
-	history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer history.Close()
-	db := rawdb.NewDirectHistoryStore(disk, history)
+	defer db.Close()
 	if err := db.Put([]byte("replaced"), []byte("old")); err != nil {
 		t.Fatal(err)
 	}

@@ -2,7 +2,6 @@ package net
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -6879,11 +6878,11 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 							t.Fatalf("P3-3a.1(2g-6i/2e-drain): gap-only prune deleted valid staged #7 while old drain active! row=(%+v, ok=%v, err=%v)", row7, ok7, err7)
 						}
 						// Part A: StartSyncWithReason acquires BeginInsertSession (insertSessionGate.RLock).
-						// Prove actual gate contention DETERMINISTICALLY via bcSer.SampleHistoryBacklog
-						// (which calls bc.insertSessionGate.TryLock() -> ErrHistoryBacklogBusy) with
-						// BEFORE and AFTER controls, plus concurrent external InsertBlock(#6)!
-						if _, preProbeErr := bcSer.SampleHistoryBacklog(context.Background(), 1); errors.Is(preProbeErr, core.ErrHistoryBacklogBusy) {
-							t.Fatalf("P3-3a.1(2g-6i/2e-serial): before-control unexpectedly observed busy insertSessionGate: %v", preProbeErr)
+						// Prove actual gate contention DETERMINISTICALLY via bcSer.InsertSessionGateBusy()
+						// (which calls bc.insertSessionGate.TryLock()) with BEFORE and AFTER controls,
+						// plus concurrent external InsertBlock(#6)!
+						if bcSer.InsertSessionGateBusy() {
+							t.Fatal("P3-3a.1(2g-6i/2e-serial): before-control unexpectedly observed busy insertSessionGate")
 						}
 						ssSer := NewSyncService(bcSer, nil)
 						defer ssSer.Stop()
@@ -6899,18 +6898,17 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						serBatchHook := func() {
 							if serHookRan.CompareAndSwap(false, true) {
 								// Independent goroutine probes insertSessionGate.TryLock() via
-								// SampleHistoryBacklog (zero core lock acquired under stageDiskMu):
-								// MUST return ErrHistoryBacklogBusy deterministically!
-								probeCh := make(chan error, 1)
+								// InsertSessionGateBusy (zero core lock acquired under stageDiskMu):
+								// MUST return true deterministically!
+								probeCh := make(chan bool, 1)
 								serProbeWG.Add(1)
 								go func() {
 									defer serProbeWG.Done()
-									_, errProbe := bcSer.SampleHistoryBacklog(context.Background(), 1)
-									probeCh <- errProbe
+									probeCh <- bcSer.InsertSessionGateBusy()
 								}()
 								select {
-								case errProbe := <-probeCh:
-									if errors.Is(errProbe, core.ErrHistoryBacklogBusy) {
+								case busy := <-probeCh:
+									if busy {
 										serGateBusyDuringBatch.Store(true)
 									}
 								case <-time.After(3 * time.Second):
@@ -6934,8 +6932,8 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 						if bcSer.CurrentBlock().Number() != 6 {
 							t.Fatalf("P3-3a.1(2g-6i/2e-serial): head=%d after InsertBlock(#6), want 6", bcSer.CurrentBlock().Number())
 						}
-						if _, postProbeErr := bcSer.SampleHistoryBacklog(context.Background(), 1); errors.Is(postProbeErr, core.ErrHistoryBacklogBusy) {
-							t.Fatalf("P3-3a.1(2g-6i/2e-serial): after-control still saw busy insertSessionGate: %v", postProbeErr)
+						if bcSer.InsertSessionGateBusy() {
+							t.Fatal("P3-3a.1(2g-6i/2e-serial): after-control still saw busy insertSessionGate")
 						}
 
 						// Part C (P3-3a.1b R22): Confirmed corrupt staged row inside the bounded
@@ -7090,8 +7088,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								ssDef.mu.Lock()
 								impLenAtPark := len(ssDef.importingHash)
 								ssDef.mu.Unlock()
-								_, parkProbeErr := bcDef.SampleHistoryBacklog(context.Background(), 1)
-								parkGateBusy := errors.Is(parkProbeErr, core.ErrHistoryBacklogBusy)
+								parkGateBusy := bcDef.InsertSessionGateBusy()
 								if impLenAtPark == 0 || parkGateBusy != dcase.wantGateHeldPark {
 									t.Fatalf("P3-R22-5(2g-6i/2e-defer/%s): parked boundary mismatch! impLen=%d gateBusy=%v wantGateBusy=%v",
 										dcase.name, impLenAtPark, parkGateBusy, dcase.wantGateHeldPark)
@@ -7105,16 +7102,15 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								var replayGateBusy atomic.Bool
 								replayRestoreHook := func() {
 									if replayProbeRan.CompareAndSwap(false, true) {
-										probeCh := make(chan error, 1)
+										probeCh := make(chan bool, 1)
 										replayProbeWG.Add(1)
 										go func() {
 											defer replayProbeWG.Done()
-											_, errProbe := bcDef.SampleHistoryBacklog(context.Background(), 1)
-											probeCh <- errProbe
+											probeCh <- bcDef.InsertSessionGateBusy()
 										}()
 										select {
-										case errProbe := <-probeCh:
-											if errors.Is(errProbe, core.ErrHistoryBacklogBusy) {
+										case busy := <-probeCh:
+											if busy {
 												replayGateBusy.Store(true)
 											}
 										case <-time.After(3 * time.Second):
@@ -7162,13 +7158,13 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 								gotReason := ssDef.sessionReason
 								ssDef.mu.Unlock()
 								_, ok9Settled, err9Settled := rawdb.ReadSyncStagedBlockMetadata(baseDBDef, 9)
-								_, postReplayProbeErr := bcDef.SampleHistoryBacklog(context.Background(), 1)
+								postReplayGateBusy := bcDef.InsertSessionGateBusy()
 								if !gotSyncing || gotPeer != pDefNew || gotReason != wantReason ||
 									!replayProbeRan.Load() || !replayGateBusy.Load() ||
 									err9Settled != nil || ok9Settled ||
-									errors.Is(postReplayProbeErr, core.ErrHistoryBacklogBusy) {
-									t.Fatalf("P3-R22-5(2g-6i/2e-defer/%s): deferred replay verification failed! syncing=%v peerMatch=%v reason=%q replayProbe=%v replayGateBusy=%v ok9After=%v err9=%v postProbe=%v",
-										dcase.name, gotSyncing, gotPeer == pDefNew, gotReason, replayProbeRan.Load(), replayGateBusy.Load(), ok9Settled, err9Settled, postReplayProbeErr)
+									postReplayGateBusy {
+									t.Fatalf("P3-R22-5(2g-6i/2e-defer/%s): deferred replay verification failed! syncing=%v peerMatch=%v reason=%q replayProbe=%v replayGateBusy=%v ok9After=%v err9=%v postBusy=%v",
+										dcase.name, gotSyncing, gotPeer == pDefNew, gotReason, replayProbeRan.Load(), replayGateBusy.Load(), ok9Settled, err9Settled, postReplayGateBusy)
 								}
 							})
 						}

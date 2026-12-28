@@ -198,15 +198,6 @@ func WriteSyncStagedBlockRawIDAndProgress(db ethdb.KeyValueStore, id types.Block
 }
 
 func newHotSyncStageBatch(db ethdb.KeyValueStore, hotSize int) ethdb.Batch {
-	target := db
-	if cdb, ok := db.(*ChainDB); ok && cdb != nil && cdb.KeyValueStore != nil {
-		target = cdb.KeyValueStore
-	}
-	if splitter, ok := target.(interface {
-		NewSplitBatchWithSize(hotSize, historySize int) ethdb.Batch
-	}); ok {
-		return splitter.NewSplitBatchWithSize(hotSize, 0)
-	}
 	return db.NewBatchWithSize(hotSize)
 }
 
@@ -330,21 +321,6 @@ func ReadSyncStagedBlockMetadata(db ethdb.KeyValueReader, number uint64) (SyncSt
 			return SyncStagedBlockRow{}, false, nil
 		}
 		viewTarget = cdb.KeyValueStore
-	}
-	if dhs, ok := viewTarget.(*DirectHistoryStore); ok {
-		if dhs == nil {
-			return SyncStagedBlockRow{}, false, nil
-		}
-		// Sync staged block keys live in hot storage; only enter the View path
-		// when dhs.hot itself supports both View and IsKeyNotFound (e.g. Pebble)
-		// so in-memory stores keep using readPresentValue cleanly.
-		if _, hasView := dhs.hot.(interface {
-			View([]byte, func([]byte) error) error
-		}); !hasView {
-			viewTarget = nil
-		} else if _, hasNotFound := dhs.hot.(interface{ IsKeyNotFound(error) bool }); !hasNotFound {
-			viewTarget = nil
-		}
 	}
 	if viewer, ok := viewTarget.(interface {
 		View([]byte, func([]byte) error) error

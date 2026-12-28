@@ -498,7 +498,7 @@ func (w *ColdMaintenanceWorker) tryCompactHistory(ctx context.Context, manifest 
 	if manifest.HistoryStagingResetEpoch != 0 {
 		historyCfg.HistoryPathStem = fmt.Sprintf("history-staging-epoch-%d/%s", manifest.HistoryStagingResetEpoch, historyCfg.HistoryPathStem)
 	}
-	candidates := filterHistoryProofProtectedCandidates(w.cfg.Dir, historyCompactionCandidates(manifest, historyCfg))
+	candidates := historyCompactionCandidates(manifest, historyCfg)
 	if len(candidates) < 2 {
 		return false, false, nil
 	}

@@ -67,12 +67,7 @@ func TestProcessBlockCanonicalStorageScopeOracleAndCloseRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer disk.Close()
-			history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer history.Close()
-			db := rawdb.NewDirectHistoryStore(disk, history)
+			db := disk
 			database := state.NewDatabase(rawdb.WrapKeyValueStore(db))
 			s, err := state.New(tcommon.Hash{}, database)
 			if err != nil {
@@ -219,12 +214,7 @@ func TestProcessBlockCanonicalStorageScopeEmptyRingWrapAndRollback(t *testing.T)
 							t.Fatal(err)
 						}
 						defer disk.Close()
-						history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-						if err != nil {
-							t.Fatal(err)
-						}
-						defer history.Close()
-						db := rawdb.NewDirectHistoryStore(disk, history)
+						db := disk
 						database := state.NewDatabase(rawdb.WrapKeyValueStore(db))
 						seed, err := state.New(tcommon.Hash{}, database)
 						if err != nil {
@@ -349,12 +339,7 @@ func TestProcessBlockCanonicalStorageScopeWithSampledShadowCreateAccounts(t *tes
 				t.Fatal(err)
 			}
 			defer disk.Close()
-			history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer history.Close()
-			db := rawdb.NewDirectHistoryStore(disk, history)
+			db := disk
 			database := state.NewDatabase(rawdb.WrapKeyValueStore(db))
 			seed, err := state.New(tcommon.Hash{}, database)
 			if err != nil {
@@ -478,12 +463,7 @@ func TestProcessBlockCanonicalStorageScopeOpensOnSerialBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer disk.Close()
-	history, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer history.Close()
-	rawStore := rawdb.NewDirectHistoryStore(disk, history)
+	rawStore := disk
 	counting := &countingStorageScopeStore{KeyValueStore: rawStore}
 	database := state.NewDatabase(rawdb.WrapKeyValueStore(counting))
 

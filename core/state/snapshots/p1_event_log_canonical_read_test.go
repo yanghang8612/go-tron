@@ -7,17 +7,17 @@ import (
 )
 
 func TestChainDBIterateAuthenticatedEventLogsAvoidsPerBlockAncientReadsWithLiveManager(t *testing.T) {
-	r, baseChain := independentEventFixture(t)
-	r.cfg.SyncEventLogTargetBlock = func() (uint64, bool, bool) { return 4, true, false }
-	if res, err := r.OnePass(); err != nil || !res.EventLogBuilt {
-		t.Fatalf("initial event log build = %+v err=%v", res, err)
+	dir, baseChain := independentEventFixture(t)
+	sourceDB := baseChain.db.(*rawdb.ChainDB)
+	if _, err := NewAggregator(dir).BuildEventLogs(sourceDB, 1, 2); err != nil {
+		t.Fatalf("initial event log build: %v", err)
 	}
-	if res, err := r.OnePass(); err != nil || !res.EventLogBuilt {
-		t.Fatalf("second event log build = %+v err=%v", res, err)
+	if _, err := NewAggregator(dir).BuildEventLogs(sourceDB, 3, 4); err != nil {
+		t.Fatalf("second event log build: %v", err)
 	}
 
 	counted := &canonicalHashCountChain{coldBuilderChain: baseChain, calls: make(map[uint64]int)}
-	mgr, err := OpenManager(r.cfg.Dir)
+	mgr, err := OpenManager(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -150,7 +150,7 @@ func TestQueryFirstTailIncompleteAndFailedScansNeverPublish(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f, owner := queryTailFixture(t)
 			if mode == "corrupt" {
-				if err := f.Put(stateChangeSetKey(2, 0), append(append([]byte(nil), stateDomainChangeBlockEnvelopeMagic[:]...), stateDomainChangeBlockSharedVersion, 0xff)); err != nil {
+				if err := f.Put(stateChangeSetKey(2, 0), append(append([]byte(nil), stateDomainChangeBlockEnvelopeMagic[:]...), stateDomainChangeBlockSnappyVersion, 0xff)); err != nil {
 					t.Fatal(err)
 				}
 			}

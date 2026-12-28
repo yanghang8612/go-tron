@@ -76,7 +76,6 @@ type TronBackend struct {
 	filterReorg bool
 
 	archiveCacheMu    sync.Mutex
-	archiveHotCache   *rawdb.StateHistoryHotTailCache
 	archiveColdCache  *snapshots.HistoryColdRangeCache
 	recentLogBloom    recentLogBloomCache
 	solidifiedHeaders solidifiedHeaderCache
@@ -114,19 +113,16 @@ type headDPCacheEntry struct {
 	chainParams []tronapi.ChainParameter
 }
 
-func (b *TronBackend) archiveCaches() (*rawdb.StateHistoryHotTailCache, *snapshots.HistoryColdRangeCache) {
+func (b *TronBackend) archiveColdRangeCache() *snapshots.HistoryColdRangeCache {
 	if b == nil {
-		return nil, nil
+		return nil
 	}
 	b.archiveCacheMu.Lock()
 	defer b.archiveCacheMu.Unlock()
-	if b.archiveHotCache == nil {
-		b.archiveHotCache = rawdb.NewStateHistoryHotTailCache()
-	}
 	if b.archiveColdCache == nil {
 		b.archiveColdCache = snapshots.NewHistoryColdRangeCache()
 	}
-	return b.archiveHotCache, b.archiveColdCache
+	return b.archiveColdCache
 }
 
 func (b *TronBackend) resetArchiveCaches() {
@@ -134,12 +130,8 @@ func (b *TronBackend) resetArchiveCaches() {
 		return
 	}
 	b.archiveCacheMu.Lock()
-	hot := b.archiveHotCache
 	cold := b.archiveColdCache
 	b.archiveCacheMu.Unlock()
-	if hot != nil {
-		hot.Reset()
-	}
 	if cold != nil {
 		cold.Reset()
 	}
@@ -7489,8 +7481,7 @@ func (b *TronBackend) readDirectionalDelegationIndexAtSession(ctx context.Contex
 
 	var historyDB2 rawdb.StateKVHistoryReader = baseHistoryDB
 	if session.hotHistory == nil {
-		hotCache, _ := b.archiveCaches()
-		historyDB2 = rawdb.WithStateHistoryQueryTailCacheWithHotCache(childCtx, baseHistoryDB, hotCache, session.solidified)
+		historyDB2 = rawdb.WithStateHistoryQueryTailCache(baseHistoryDB)
 	}
 	reader2 := state.NewPersistentHistoryReaderWithColdHistory(historyDB2, nil, session.headNum, session.coldHistory)
 	if session.hotHistory != nil {
@@ -11327,32 +11318,13 @@ func (b *TronBackend) historySessionAtContext(ctx context.Context, requiredBlock
 }
 
 func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredBlocks ...uint64) (*archiveStateSession, error) {
-	// Fast path: when direct history (no staging route transitions) is backed
-	// by an MVCC snapshot-capable database (Pebble), capture the read snapshot
-	// under archiveSnapshotMu.RLock() instead of BlockChain.chainmu. This avoids
-	// stalling archive RPCs behind PostingPruneWorker chunks (hundreds of ms),
-	// StageStateHistoryIndex proof checks, or block VM execution.
-	if b.chain.historyStaging.Load() == nil && b.chain.buffer != nil {
+	// Fast path: when backed by an MVCC snapshot-capable database (Pebble),
+	// capture the read snapshot under archiveSnapshotMu.RLock() instead of
+	// BlockChain.chainmu.
+	if b.chain.buffer != nil {
 		if session, handled, err := b.historySessionAtContextFastMVCC(ctx, requiredBlocks...); handled {
 			return session, err
 		}
-	}
-	var releasePublication func()
-	if b.chain.historyStaging.Load() != nil {
-		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
-		if !ok || coldManager == nil {
-			return nil, errors.New("archive history staging requires a pinnable cold manager")
-		}
-		var err error
-		releasePublication, err = snapshots.AcquireHistoryStagingPublicationRead(ctx, coldManager.HistoryStagingDir())
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if releasePublication != nil {
-				releasePublication()
-			}
-		}()
 	}
 	if err := lockMutexContext(ctx, &b.chain.chainmu); err != nil {
 		return nil, err
@@ -11375,7 +11347,6 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 	}
 	headNum := head.Number()
 	var snapshot *blockbuffer.ReadSnapshot
-	var historyView *rawdb.HistoryStagingView
 	readerColdHistory := b.stateColdHistory
 	var releaseDirectCold func()
 	var hotHistory state.HotStateHistoryReader
@@ -11407,8 +11378,7 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 				return err
 			}
 			if pinned != nil {
-				_, coldCache := b.archiveCaches()
-				pinned.SetColdRangeCache(coldCache)
+				pinned.SetColdRangeCache(b.archiveColdRangeCache())
 			}
 			newCold, newRelCold = pinned, release
 		}
@@ -11426,74 +11396,32 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		}
 		return nil
 	}
-	if manager := b.chain.historyStaging.Load(); manager != nil {
-		coldManager, ok := b.stateColdHistory.(*snapshots.Manager)
-		if !ok || coldManager == nil {
+	snapshot, snapshotErr = b.chain.buffer.NewReadSnapshotThrough(headNum)
+	if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
+		if err := pinNonMVCCArchiveViews(headNum); err != nil {
 			b.chain.chainmu.Unlock()
-			return nil, errors.New("archive history staging requires a pinnable cold manager")
+			return nil, err
 		}
-		// The manager captures the hot snapshot under its route-generation lock
-		// while chainmu holds the canonical head fixed. A previously captured hot
-		// snapshot paired with a later route could otherwise lose a transferred
-		// bucket between the two Pebble databases.
-		historyView, snapshotErr = manager.AcquireView(func() (rawdb.StateHistoryReadView, func() error, error) {
-			view, err := b.chain.buffer.NewReadSnapshotThrough(headNum)
-			if err != nil {
-				return nil, nil, err
-			}
-			snapshot = view
-			return view, view.Close, nil
-		}, func() (func() error, error) {
+	} else if snapshotErr == nil {
+		if coldManager, ok := b.stateColdHistory.(*snapshots.Manager); ok && coldManager != nil {
+			// Keep the fixed KV sequence before pinning the cold manifest.
+			// Ordinary publication is durable before history KV pruning.
 			pinned, release, err := coldManager.PinHistoryReadView()
 			if err != nil {
-				return nil, err
-			}
-			if pinned != nil {
-				_, coldCache := b.archiveCaches()
-				pinned.SetColdRangeCache(coldCache)
-			}
-			readerColdHistory = pinned
-			return func() error { release(); return nil }, nil
-		})
-		if snapshotErr != nil {
-			b.chain.chainmu.Unlock()
-			return nil, fmt.Errorf("snapshot staged archive history: %w", snapshotErr)
-		}
-	} else {
-		snapshot, snapshotErr = b.chain.buffer.NewReadSnapshotThrough(headNum)
-		if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
-			if err := pinNonMVCCArchiveViews(headNum); err != nil {
+				if snapshot != nil {
+					_ = snapshot.Close()
+				}
 				b.chain.chainmu.Unlock()
 				return nil, err
 			}
-		} else if snapshotErr == nil {
-			if coldManager, ok := b.stateColdHistory.(*snapshots.Manager); ok && coldManager != nil {
-				// Keep the fixed KV sequence before pinning the cold manifest.
-				// Ordinary publication is durable before history KV pruning.
-				pinned, release, err := coldManager.PinHistoryReadView()
-				if err != nil {
-					if snapshot != nil {
-						_ = snapshot.Close()
-					}
-					b.chain.chainmu.Unlock()
-					return nil, err
-				}
-				if pinned != nil {
-					_, coldCache := b.archiveCaches()
-					pinned.SetColdRangeCache(coldCache)
-				}
-				readerColdHistory, releaseDirectCold = pinned, release
+			if pinned != nil {
+				pinned.SetColdRangeCache(b.archiveColdRangeCache())
 			}
+			readerColdHistory, releaseDirectCold = pinned, release
 		}
 	}
-	if releasePublication != nil {
-		releasePublication()
-		releasePublication = nil
-	}
 	closeSnapshot := func() {
-		if historyView != nil {
-			_ = historyView.Close()
-		} else if snapshot != nil {
+		if snapshot != nil {
 			_ = snapshot.Close()
 		}
 		if releaseHot != nil {
@@ -11539,9 +11467,6 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		chainView = b.newPinnedChainView(snapshot, readerColdHistory)
 		kv = snapshot
 		txRangeKV = snapshot
-		if historyView != nil {
-			txRangeKV = historyView
-		}
 		root, ok, err = stateRootForKnownBlockStrictInView(chainView, snapshot, head)
 	} else if errors.Is(snapshotErr, blockbuffer.ErrReadSnapshotUnsupported) {
 		chainView = b.chain.chaindb
@@ -11582,11 +11507,7 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 	}
 	release := func() { closeSnapshot(); b.chain.chainmu.Unlock() }
 	if snapshotErr == nil {
-		if historyView != nil {
-			historyDB = historyView
-		} else {
-			historyDB = snapshot
-		}
+		historyDB = snapshot
 		if hh := snapshot.HotHistory(); hh != nil {
 			hotHistory = hh
 		}
@@ -11596,8 +11517,7 @@ func (b *TronBackend) historySessionAtContextOnce(ctx context.Context, requiredB
 		release = closeSnapshot
 	}
 	if hotHistory == nil {
-		hotCache, _ := b.archiveCaches()
-		historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, historyDB, hotCache, solidified)
+		historyDB = rawdb.WithStateHistoryQueryTailCache(historyDB)
 	}
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
 	if hotHistory != nil {
@@ -11675,8 +11595,7 @@ func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requi
 			return nil, true, err
 		}
 		if pinned != nil {
-			_, coldCache := b.archiveCaches()
-			pinned.SetColdRangeCache(coldCache)
+			pinned.SetColdRangeCache(b.archiveColdRangeCache())
 		}
 		readerColdHistory, releaseDirectCold = pinned, release
 	}
@@ -11716,8 +11635,7 @@ func (b *TronBackend) historySessionAtContextFastMVCC(ctx context.Context, requi
 	if hh := snapshot.HotHistory(); hh != nil {
 		hotHistory = hh
 	} else {
-		hotCache, _ := b.archiveCaches()
-		historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, snapshot, hotCache, solidified)
+		historyDB = rawdb.WithStateHistoryQueryTailCache(snapshot)
 	}
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, headNum, readerColdHistory)
 	if hotHistory != nil {
@@ -11907,72 +11825,10 @@ func (d *emptyCodeSentinelHistoryDB) IsPinnedKeyValueView() bool {
 	return false
 }
 
-type routedRangeHistoryDB interface {
-	RequireRoutedRange(uint64, uint64) error
-}
-
-type pinnedColdBindingHistoryDB interface {
-	PinnedColdBinding(uint64) (rawdb.HistoryStagingColdBinding, bool, error)
-}
-
-type emptyCodeSentinelRoutedHistoryDB struct {
-	*emptyCodeSentinelHistoryDB
-	routed routedRangeHistoryDB
-}
-
-func (d *emptyCodeSentinelRoutedHistoryDB) RequireRoutedRange(first, last uint64) error {
-	return d.routed.RequireRoutedRange(first, last)
-}
-
-type emptyCodeSentinelRoutedPinnedHistoryDB struct {
-	*emptyCodeSentinelHistoryDB
-	routed  routedRangeHistoryDB
-	binding pinnedColdBindingHistoryDB
-}
-
-func (d *emptyCodeSentinelRoutedPinnedHistoryDB) RequireRoutedRange(first, last uint64) error {
-	return d.routed.RequireRoutedRange(first, last)
-}
-
-func (d *emptyCodeSentinelRoutedPinnedHistoryDB) PinnedColdBinding(bucket uint64) (rawdb.HistoryStagingColdBinding, bool, error) {
-	return d.binding.PinnedColdBinding(bucket)
-}
-
-type emptyCodeSentinelPinnedHistoryDB struct {
-	*emptyCodeSentinelHistoryDB
-	binding pinnedColdBindingHistoryDB
-}
-
-func (d *emptyCodeSentinelPinnedHistoryDB) PinnedColdBinding(bucket uint64) (rawdb.HistoryStagingColdBinding, bool, error) {
-	return d.binding.PinnedColdBinding(bucket)
-}
-
 func wrapEmptyCodeSentinelHistoryDB(base rawdb.StateKVHistoryReader) rawdb.StateKVHistoryReader {
-	wrapped := &emptyCodeSentinelHistoryDB{
+	return &emptyCodeSentinelHistoryDB{
 		StateKVHistoryReader: base,
 		emptyKey:             rawdb.StateCodeKey(backendEmptyCodeHash),
-	}
-	routed, hasRouted := base.(routedRangeHistoryDB)
-	binding, hasBinding := base.(pinnedColdBindingHistoryDB)
-	switch {
-	case hasRouted && hasBinding:
-		return &emptyCodeSentinelRoutedPinnedHistoryDB{
-			emptyCodeSentinelHistoryDB: wrapped,
-			routed:                     routed,
-			binding:                    binding,
-		}
-	case hasRouted:
-		return &emptyCodeSentinelRoutedHistoryDB{
-			emptyCodeSentinelHistoryDB: wrapped,
-			routed:                     routed,
-		}
-	case hasBinding:
-		return &emptyCodeSentinelPinnedHistoryDB{
-			emptyCodeSentinelHistoryDB: wrapped,
-			binding:                    binding,
-		}
-	default:
-		return wrapped
 	}
 }
 
@@ -11993,8 +11849,7 @@ func (b *TronBackend) readHistoricalAccountAt(session *archiveStateSession, addr
 	historyDB := session.historyDB
 	if historyDB == nil {
 		if baseKV, ok := session.kv.(rawdb.StateKVHistoryReader); ok {
-			hotCache, _ := b.archiveCaches()
-			historyDB = rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, baseKV, hotCache, session.solidified)
+			historyDB = rawdb.WithStateHistoryQueryTailCache(baseKV)
 		}
 	}
 	if historyDB == nil {

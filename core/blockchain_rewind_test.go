@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
@@ -547,12 +546,6 @@ func TestRestartSyncFromHeightIncrementalUnwind(t *testing.T) {
 	// head instead of requiring a needless rebuild of the surviving prefix.
 	if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 2 || !row.HasBlockHash || row.BlockHash != blocks[2].Hash() {
 		t.Fatalf("TxLookup stage after incremental rewind = %+v ok=%v err=%v, want block2 hash-bound", row, ok, err)
-	}
-	if result, err := bc.AdvanceTransactionLookupStage(10); err != nil || result.Advanced {
-		t.Fatalf("advance TxLookup after incremental rewind = %+v err=%v, want already complete", result, err)
-	}
-	if row, ok, err := rawdb.ReadStageProgressRow(diskdb, rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 2 || !row.HasBlockHash || row.BlockHash != blocks[2].Hash() {
-		t.Fatalf("TxLookup stage after incremental verification = %+v ok=%v err=%v, want block2 hash-bound", row, ok, err)
 	}
 	headState, err := bc.openState(bc.HeadStateRoot())
 	if err != nil {
@@ -1113,11 +1106,6 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 		t.Fatalf("open hot pebble: %v", err)
 	}
 	defer diskdb.Close()
-	stageDB, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
-	if err != nil {
-		t.Fatalf("open stage pebble: %v", err)
-	}
-	defer stageDB.Close()
 	witness := testInsertAddr(1)
 	owner := testInsertAddr(2)
 	receiver := testInsertAddr(3)
@@ -1154,28 +1142,6 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 		t.Fatal(err)
 	}
 	defer bc.Close()
-
-	// Attach a history staging manager so hsc- completion markers are written and cleaned.
-	stageMgr, err := rawdb.NewHistoryStagingManager(diskdb, stageDB, rawdb.HistoryStagingIdentity{
-		Version:     rawdb.HistoryStagingFormatVersion,
-		GenesisHash: bc.genesisBlock.Hash(),
-		NetworkID:   1,
-		SourceID:    [32]byte{1},
-		TargetID:    [32]byte{2},
-	})
-	if err != nil {
-		t.Fatalf("NewHistoryStagingManager: %v", err)
-	}
-	if err := stageMgr.Initialize(context.Background()); err != nil {
-		t.Fatalf("stageMgr.Initialize: %v", err)
-	}
-	if err := bc.SetHistoryStagingManager(stageMgr); err != nil {
-		t.Fatalf("SetHistoryStagingManager: %v", err)
-	}
-	epoch, err := stageMgr.CurrentEpoch()
-	if err != nil {
-		t.Fatalf("CurrentEpoch: %v", err)
-	}
 
 	makeTransfer := func(amount, ts int64) *types.Transaction {
 		tc := &contractpb.TransferContract{
@@ -1319,10 +1285,6 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 			}
 		}
 	}
-	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || !ok {
-		t.Fatalf("precondition: hsc- missing for block 2: ok=%v err=%v", ok, err)
-	}
-
 	// Incremental unwind to block 1 (RequireIncremental proves incrementalUnwindTo ran).
 	if err := bc.RestartSyncFromHeightWithOptions(1, genesis, nil, nil, RestartSyncOptions{RequireIncremental: true}); err != nil {
 		t.Fatalf("RestartSyncFromHeightWithOptions(1): %v", err)
@@ -1353,9 +1315,6 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	}
 	if remainingAt2 != 0 {
 		t.Fatalf("leaked %d atrace- rows at unwound block 2", remainingAt2)
-	}
-	if _, ok, err := rawdb.ReadHistoryStagingBlockComplete(bc.db, epoch, 2); err != nil || ok {
-		t.Fatalf("leaked hsc- for unwound block 2: ok=%v err=%v", ok, err)
 	}
 
 	// Sync an alternate block at height 2 that does NOT touch contractAddr, and

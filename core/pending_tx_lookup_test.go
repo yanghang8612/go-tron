@@ -10,7 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
@@ -72,7 +71,6 @@ func newSyncedTailTestChain(t *testing.T, historyEnabled bool) (*BlockChain, *Tr
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { bc.Close() })
-	bc.SetTransactionLookupETLOptions(etl.Options{TempDir: t.TempDir(), BufferLimit: 1, BatchSize: 1})
 	return bc, NewTronBackend(bc, nil), diskdb, genesisHash, contractAddr
 }
 
@@ -170,15 +168,11 @@ func TestPendingTxIndexLookupAndPruneGeneration(t *testing.T) {
 }
 
 func TestSyncedTailTxLookupVisibilityAllSevenAPIs(t *testing.T) {
-	bc, backend, diskdb, genesisHash, contractAddr := newSyncedTailTestChain(t, true)
+	bc, backend, _, genesisHash, contractAddr := newSyncedTailTestChain(t, true)
 	block, transferHash, triggerHash := makeSyncedTailTransferAndTriggerBlock(t, 1, 3000, genesisHash, testInsertAddr(2), contractAddr, 5_000_000)
 
 	if err := bc.InsertSyncBlocksWithStageHook([]*types.Block{block}, nil); err != nil {
 		t.Fatalf("InsertSyncBlocksWithStageHook: %v", err)
-	}
-	// Preserve durable StageTxLookup <= durable StageFinish invariant.
-	if result, err := bc.AdvanceTransactionLookupStage(1); err != nil || result.Advanced {
-		t.Fatalf("TxLookup advanced ahead of durable StageFinish=0: result=%+v err=%v", result, err)
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
 		t.Fatalf("durable StageTxLookup = (%+v, %v, %v), want BlockNum=0", row, ok, err)
@@ -242,15 +236,6 @@ func TestSyncedTailTxLookupVisibilityAllSevenAPIs(t *testing.T) {
 	if solidBound := uint64(bc.DynProps().LatestSolidifiedBlockNum()); blockNum <= solidBound {
 		t.Fatalf("unsolidified tx blockNum=%d <= solidBound=%d, want > solidBound", blockNum, solidBound)
 	}
-
-	// Flush + advance durable StageTxLookup and confirm seamless continuity.
-	if err := bc.buffer.FlushUpTo(block.Number(), diskdb); err != nil {
-		t.Fatalf("FlushUpTo: %v", err)
-	}
-	if res, err := bc.AdvanceTransactionLookupStage(1); err != nil || !res.Advanced {
-		t.Fatalf("AdvanceTransactionLookupStage(1) = (%+v, %v), want Advanced=true", res, err)
-	}
-	assertAllSeven("after flush+ETL")
 }
 
 func TestSyncedTailTxLookupRejectsReorgOrphanAndAboveHead(t *testing.T) {

@@ -44,11 +44,32 @@ type verifiedSnapshotFileFingerprint struct {
 
 var testForceNoChangeTime atomic.Bool
 
+func snapshotFileChangeTime(info os.FileInfo) ([2]int64, bool) {
+	value := reflect.ValueOf(info.Sys())
+	if value.Kind() == reflect.Pointer && !value.IsNil() {
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		return [2]int64{}, false
+	}
+	for _, name := range []string{"Ctim", "Ctimespec"} {
+		stamp := value.FieldByName(name)
+		if !stamp.IsValid() || stamp.Kind() != reflect.Struct {
+			continue
+		}
+		sec, nsec := stamp.FieldByName("Sec"), stamp.FieldByName("Nsec")
+		if sec.IsValid() && nsec.IsValid() && sec.CanInt() && nsec.CanInt() {
+			return [2]int64{sec.Int(), nsec.Int()}, true
+		}
+	}
+	return [2]int64{}, false
+}
+
 func snapshotFileFingerprint(info os.FileInfo) verifiedSnapshotFileFingerprint {
 	if info == nil {
 		return verifiedSnapshotFileFingerprint{}
 	}
-	ct, hasCT := historyStagingChangeTime(info)
+	ct, hasCT := snapshotFileChangeTime(info)
 	if testForceNoChangeTime.Load() {
 		ct = [2]int64{}
 		hasCT = false

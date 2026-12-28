@@ -170,21 +170,11 @@ func benchmarkSLOADReadPath(b *testing.B, directHistory bool) {
 	}
 }
 
-// Production uses the fixed hot/history router even for a hot storage row.
-// Keep both engines and the exact block/storage trace in the wrapper variant.
-func newSLOADBenchmarkStore(b *testing.B, directHistory bool) ethdb.KeyValueStore {
+func newSLOADBenchmarkStore(b *testing.B, _ bool) ethdb.KeyValueStore {
 	b.Helper()
 	hot, err := rawdb.NewPebbleDB(b.TempDir(), 16, 16)
 	if err != nil {
 		b.Fatal(err)
 	}
-	if !directHistory {
-		return hot
-	}
-	history, err := rawdb.NewPebbleDB(b.TempDir(), 16, 16)
-	if err != nil {
-		hot.Close()
-		b.Fatal(err)
-	}
-	return rawdb.NewDirectHistoryStore(hot, history)
+	return hot
 }

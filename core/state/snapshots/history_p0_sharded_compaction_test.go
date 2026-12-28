@@ -7,12 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -298,63 +295,3 @@ func TestIrregularStepCompactionFallbackAndCoarseBudget(t *testing.T) {
 	}
 }
 
-func TestHeavyAccountRoutingFairShareAdvancesAlongsideLightRouting(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	var refs []SegmentRef
-	for tx := uint64(1); tx <= 130; tx++ {
-		refs = append(refs, buildRoutingBudgetBenchmarkHistory(t, dir, tx, tx, 1)...)
-	}
-	m := NewManifest(1, 130, refs)
-	if err := PublishManifest(dir, m); err != nil {
-		t.Fatal(err)
-	}
-	// Prime broad system routing so heavy-routing turns focus on account-history-routing.
-	for i := 0; i < 4; i++ {
-		built, err := refreshSystemHistoryRoutingWithStateContext(ctx, dir, false, nil, time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !built {
-			break
-		}
-	}
-
-	runner := NewRunner(&priorityCompactionTestChain{idle: false}, Config{
-		Dir:                dir,
-		Enabled:            true,
-		HistoryDataset:     SegmentDatasetStateDomainChange,
-		HistoryCatchupMode: HistoryCatchupThroughput,
-		CompactMaxSteps:    defaultCompactionMaxSteps,
-		HeavyWorkGate:      maintenance.NewHeavyWorkGate(),
-		MetricsNamespace:   "test/" + strings.ReplaceAll(t.Name(), "/", "_") + "/",
-	})
-	t.Cleanup(runner.cancel)
-
-	accountBuilt := false
-	merged := false
-	for turn := 0; turn < 10; turn++ {
-		runner.compactionBudget.notBefore = time.Time{}
-		runner.cfg.HeavyWorkGate = maintenance.NewHeavyWorkGate()
-		res, err := runner.compactHistory(ctx, true)
-		if err != nil {
-			t.Fatalf("turn %d: %v", turn, err)
-		}
-		if res.Merged {
-			merged = true
-		}
-		cur, err := LoadProductionManifest(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(accountRoutingShards(cur)) > 0 {
-			accountBuilt = true
-		}
-		if accountBuilt && merged {
-			break
-		}
-	}
-	if !accountBuilt || !merged {
-		t.Fatalf("expected both sharded account routing and history compaction to advance under busy light-routing load: accountBuilt=%t merged=%t", accountBuilt, merged)
-	}
-}

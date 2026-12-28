@@ -60,14 +60,20 @@ func assertZeroLegacyHistoryOrHotTxKeys(t *testing.T, db ethdb.Iteratee) {
 		[]byte("ctb-"),
 		[]byte("ctp-"),
 		[]byte("cth-"),
+		[]byte("state-changeset-v2-"),
+		[]byte("state-tx-range-v1-"),
+		[]byte("state-change-posting-v4-"),
+		[]byte("state-change-keys-v3-"),
+		[]byte("state-history-chunk-"),
+		[]byte("state-history-index-meta-v1-"),
+		[]byte("call-trace-block-v1-"),
+		[]byte("call-trace-posting-v1-"),
+		[]byte("call-trace-meta-v1-"),
 	}
 	it := db.NewIterator(nil, nil)
 	defer it.Release()
 	for it.Next() {
 		k := it.Key()
-		if rawdb.IsDirectHistoryKey(k) {
-			t.Fatalf("unexpected direct-history key in Pebble: %q (%x)", string(k), k)
-		}
 		for _, p := range forbiddenPrefixes {
 			if bytes.HasPrefix(k, p) {
 				t.Fatalf("unexpected legacy key prefix %q in Pebble: %x", string(p), k)

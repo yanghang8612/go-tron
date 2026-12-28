@@ -166,9 +166,9 @@ func main() {
 			writeInitialJSON("building as-of reverse-changeset overlay")
 			var historyDB ethdb.KeyValueStore
 			if historyDir != "" {
-				historyDB, err = rawdb.NewDirectHistoryPebbleDB(historyDir, 256, 256, true)
+				historyDB, err = rawdb.NewPebbleDBReadOnly(historyDir, 256, 256)
 				if err != nil {
-					fatal("open gtron direct history read-only", err)
+					fatal("open gtron history read-only", err)
 				}
 				defer historyDB.Close()
 				logf("opened gtron history read-only path=%s", historyDir)

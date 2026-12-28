@@ -190,14 +190,6 @@ func resolveUnderlyingPebbleDatabase(store any) *pebbledb.Database {
 		switch v := cur.(type) {
 		case *pebbledb.Database:
 			return v
-		case *DirectHistoryStore:
-			if v == nil {
-				return nil
-			}
-			v.mu.RLock()
-			hot := v.hot
-			v.mu.RUnlock()
-			cur = hot
 		case *ChainDB:
 			if v == nil {
 				return nil
@@ -343,47 +335,6 @@ func EnablePersistentSidecars(store ethdb.KeyValueStore, opts PersistentSidecarO
 	}
 	dir := pdb.Path()
 
-	if dhs, ok := store.(*DirectHistoryStore); ok && dhs != nil {
-		dhs.mu.Lock()
-		defer dhs.mu.Unlock()
-		cidx := CodeSizeIndexFor(dhs.hot)
-		tracker := StorageFilterTrackerFor(dhs.hot)
-		wantSflt := opts.EnableStorageFilter || hasStorageFilterWrapper(dhs.hot)
-		if hasCodeSizeIndexWrapper(dhs.hot) && cidx != nil && (!wantSflt || (hasStorageFilterWrapper(dhs.hot) && tracker != nil)) {
-			return dhs, &PersistentSidecars{
-				dir:        dir,
-				codeIndex:  cidx,
-				sloadTrack: tracker,
-				target:     pdb,
-			}
-		}
-		newIdx, newTracker := buildOrLoadPersistentSidecars(dhs.hot, dir, opts)
-		if opts.EnableStorageFilter && !hasStorageFilterWrapper(dhs.hot) {
-			if tracker != nil {
-				newTracker = tracker
-			}
-			if newTracker != nil {
-				dhs.hot = WrapStoreWithStorageFilter(dhs.hot, newTracker)
-			}
-		} else {
-			newTracker = tracker
-		}
-		if !hasCodeSizeIndexWrapper(dhs.hot) {
-			if cidx != nil {
-				newIdx = cidx
-			}
-			dhs.hot = WrapStoreWithCodeSizeIndex(dhs.hot, newIdx)
-		} else {
-			newIdx = cidx
-		}
-		return dhs, &PersistentSidecars{
-			dir:        dir,
-			codeIndex:  newIdx,
-			sloadTrack: newTracker,
-			target:     pdb,
-		}
-	}
-
 	// Only wrap direct Pebble chains (or Pebble already wrapped by sidecar stores);
 	// leave custom outer test decorators untouched unless explicitly wrapped.
 	switch store.(type) {
@@ -492,22 +443,4 @@ func InvalidateSidecarsOnDirectMutation(store any) {
 	if foundPDB != nil {
 		removeSidecarFilesBestEffort(foundPDB.Path())
 	}
-}
-
-var _ pebbledb.SSTIngestTargetProvider = (*DirectHistoryStore)(nil)
-
-// SSTIngestTarget lets pebbledb.ResolveSSTIngestStore unwrap DirectHistoryStore's
-// hot Pebble engine for direct latest-state SST ingestion while preserving
-// DirectHistoryStore routing for metadata writes.
-func (d *DirectHistoryStore) SSTIngestTarget() any {
-	if d == nil {
-		return nil
-	}
-	d.mu.RLock()
-	hot := d.hot
-	d.mu.RUnlock()
-	if hot == nil {
-		return nil
-	}
-	return hot
 }

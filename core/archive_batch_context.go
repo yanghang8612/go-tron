@@ -447,7 +447,7 @@ func (b *TronBackend) BeginBatchContext(ctx context.Context) (context.Context, f
 }
 
 func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBlock uint64) (*sharedArchiveBaseSnapshot, bool, error) {
-	if b == nil || b.chain == nil || b.chain.buffer == nil || b.chain.historyStaging.Load() != nil {
+	if b == nil || b.chain == nil || b.chain.buffer == nil {
 		return nil, false, nil
 	}
 	if err := lockRWMutexReadContext(ctx, &b.chain.archiveSnapshotMu); err != nil {
@@ -498,8 +498,7 @@ func (b *TronBackend) captureSharedArchiveBase(ctx context.Context, requiredBloc
 			return nil, true, err
 		}
 		if pinned != nil {
-			_, coldCache := b.archiveCaches()
-			pinned.SetColdRangeCache(coldCache)
+			pinned.SetColdRangeCache(b.archiveColdRangeCache())
 		}
 		readerColdHistory, releaseDirectCold = pinned, release
 	}
@@ -668,8 +667,7 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 	live.SetStateCodeReader(base.snapshot)
 	live.SetAccountKVIndexStore(base.snapshot)
 
-	hotCache, _ := b.archiveCaches()
-	historyDB := rawdb.WithStateHistoryQueryTailCacheWithHotCache(ctx, base.snapshot, hotCache, base.solidified)
+	historyDB := rawdb.WithStateHistoryQueryTailCache(base.snapshot)
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, base.headNum, base.coldHistory)
 	reader.SetContext(ctx)
 	reader.SetSharedFirstMemo(base.sharedMemo)
