@@ -3466,6 +3466,8 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	obj.storage = nil
 	obj.storageHighWater = 0
 	obj.releaseLegacyStorageRows()
+	s.resetObjectStorageCacheTier(obj)
+	obj.storageCacheHits = 0
 	obj.dirtyStorage = nil
 	obj.dirtyStorageHighWater = 0
 	obj.dirtyStoragePhysIdx = nil

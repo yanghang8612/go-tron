@@ -91,6 +91,13 @@ var (
 	baseReadCacheWindowAdmissionThrottledCounter = metrics.NewRegisteredCounter("blockbuffer/base_cache/window/admission_throttled", nil)
 	baseReadCacheWindowAdmissionRelaxedCounter   = metrics.NewRegisteredCounter("blockbuffer/base_cache/window/admission_relaxed", nil)
 	baseReadCachePrefetchUsefulCounter           = metrics.NewRegisteredCounter("blockbuffer/base_cache/prefetch/useful_hits", nil)
+	baseReadCacheNegHitsCounter                  = metrics.NewRegisteredCounter("blockbuffer/base_cache/negative/hits", nil)
+	baseReadCacheNegInsertsCounter               = metrics.NewRegisteredCounter("blockbuffer/base_cache/negative/inserts", nil)
+	baseReadCacheNegEvictionsCounter             = metrics.NewRegisteredCounter("blockbuffer/base_cache/negative/evictions", nil)
+	baseReadCacheNegInvalidationsCounter         = metrics.NewRegisteredCounter("blockbuffer/base_cache/negative/invalidations", nil)
+	baseReadCacheNegEntriesGauge                 = metrics.NewRegisteredGauge("blockbuffer/base_cache/negative/entries", nil)
+	baseReadCacheNegCapacitySlotsGauge           = metrics.NewRegisteredGauge("blockbuffer/base_cache/negative/capacity_slots", nil)
+	baseReadCacheNegBudgetBytesGauge             = metrics.NewRegisteredGauge("blockbuffer/base_cache/negative/budget/bytes", nil)
 	baseReadCacheOccupancyGauges                 = [...][2]*metrics.Gauge{
 		{
 			metrics.NewRegisteredGauge("blockbuffer/base_cache/trunk/entries", nil),

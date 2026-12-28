@@ -571,18 +571,37 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 		recordFreshAccountKVPointReadsAvoided(1)
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
+	txTag := s.currentStorageHitTxTag()
 	if cached, ok := obj.legacyStorageRows[key]; ok {
-		if !cached.hot {
-			cached.hot = true
-			obj.legacyStorageRows[key] = cached
-		}
+		crossTxHit := cached.txTag() == 0 || cached.txTag() != txTag
 		if !cached.exists {
+			if crossTxHit {
+				cached.hot = true
+				cached = cached.withTxTag(txTag)
+				obj.legacyStorageRows[key] = cached
+				obj.recordStorageCacheHit()
+			}
 			return tcommon.Hash{}, nil, false, false, false, nil
 		}
 		if cached.before32 {
+			if crossTxHit {
+				cached.hot = true
+				cached = cached.withTxTag(txTag)
+				obj.legacyStorageRows[key] = cached
+				obj.recordStorageCacheHit()
+			}
 			return cached.value, nil, true, true, true, nil
 		}
-		return cached.value, bytes.Clone(cached.beforeNon32), true, false, true, nil
+		if non32, okNon32 := obj.legacyStorageRowNon32(key); okNon32 {
+			if crossTxHit {
+				cached.hot = true
+				cached = cached.withTxTag(txTag)
+				obj.legacyStorageRows[key] = cached
+				obj.recordStorageCacheHit()
+			}
+			return cached.value, bytes.Clone(non32), true, false, true, nil
+		}
+		delete(obj.legacyStorageRows, key)
 	}
 	// Never cache a filter-derived negative answer onto stateObject: always
 	// re-evaluate overlays (or fall through to durable lookup) on future reads.
@@ -594,7 +613,7 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 		return tcommon.Hash{}, nil, false, false, false, s.recordStateError(fmt.Sprintf("read rooted account kv %s domain=%d key=%x", addr.Hex(), kvdomains.ContractStorage, s.storageRowKeyScratch[:]), err)
 	}
 	if !exists {
-		obj.cacheLegacyStorageRow(key, legacyPhysicalRow{})
+		obj.cacheLegacyStorageRow(key, (legacyPhysicalRow{}).withTxTag(txTag))
 		return tcommon.Hash{}, nil, false, false, false, nil
 	}
 	value, err = decodeStorageValueHash("read legacy TVM row", raw)
@@ -602,19 +621,23 @@ func (s *StateDB) readLegacyTVMStorageRowForObject(obj *stateObject, addr tcommo
 		return tcommon.Hash{}, nil, false, false, false, s.recordStateError("read legacy TVM row", err)
 	}
 	if len(raw) == tcommon.HashLength {
-		obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, exists: true, before32: true})
+		obj.cacheLegacyStorageRow(key, (legacyPhysicalRow{value: value, exists: true, before32: true}).withTxTag(txTag))
 		return value, nil, true, true, true, nil
 	}
 	owned := bytes.Clone(raw)
-	obj.cacheLegacyStorageRow(key, legacyPhysicalRow{value: value, beforeNon32: owned, exists: true, before32: false})
+	obj.cacheLegacyStorageRowNon32WithTxTag(key, value, owned, false, txTag)
 	return value, bytes.Clone(owned), true, false, true, nil
 }
 
 // updateCommittedLegacyStorageRows advances obj.legacyStorageRows with the
 // 32-byte ContractStorage mutations that just committed to durable latest state.
-// All committed items are applied before enforcing maxStateObjectCachedStorageSlots
+// All committed items are applied before enforcing the contract's tier limit
 // via second-chance trimming so surviving hot entries are never left stale.
 func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
+	updateCommittedLegacyStorageRowsForState(nil, obj, items)
+}
+
+func updateCommittedLegacyStorageRowsForState(s *StateDB, obj *stateObject, items []kvCommitItem) {
 	rows := obj.legacyStorageRows
 	for i := range items {
 		item := &items[i]
@@ -623,9 +646,17 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 		}
 		var rowKey tcommon.Hash
 		copy(rowKey[:], item.logicalKey)
-		existed := false
+		// Preserve hot=true only for entries that were either already marked
+		// hot (2+ accesses) or were pre-existing durable rows on disk
+		// (prev.exists == true). One-shot 0->nonzero writes (e.g. new USDT
+		// recipients whose first cold SLOAD inserted exists=false, hot=false)
+		// stay hot=false so Pass 1 of trimLegacyStorageRows evicts them cleanly
+		// instead of evicting genuinely hot contract slots.
+		keepHot := false
 		if rows != nil {
-			_, existed = rows[rowKey]
+			if prev, existed := rows[rowKey]; existed {
+				keepHot = prev.hot || prev.exists
+			}
 		}
 		if item.entry.deleted {
 			if rows == nil {
@@ -635,7 +666,8 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 				// tombstone map when no legacy rows are cached on obj.
 				continue
 			}
-			rows[rowKey] = legacyPhysicalRow{hot: existed}
+			rows[rowKey] = legacyPhysicalRow{hot: keepHot}
+			obj.deleteLegacyStorageNon32(rowKey)
 			if len(rows) > obj.legacyStorageRowsHighWater {
 				obj.legacyStorageRowsHighWater = len(rows)
 			}
@@ -646,25 +678,25 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 			}
 			var val tcommon.Hash
 			copy(val[:], item.entry.val)
-			rows[rowKey] = legacyPhysicalRow{value: val, exists: true, before32: true, hot: existed}
+			rows[rowKey] = legacyPhysicalRow{value: val, exists: true, before32: true, hot: keepHot}
+			obj.deleteLegacyStorageNon32(rowKey)
 			if len(rows) > obj.legacyStorageRowsHighWater {
 				obj.legacyStorageRowsHighWater = len(rows)
 			}
 		} else if val, err := decodeStorageValueHash("cache committed legacy TVM row", item.entry.val); err == nil {
-			if rows == nil {
-				obj.ensureLegacyStorageRows()
-				rows = obj.legacyStorageRows
-			}
-			rows[rowKey] = legacyPhysicalRow{value: val, beforeNon32: bytes.Clone(item.entry.val), exists: true, before32: false, hot: existed}
-			if len(rows) > obj.legacyStorageRowsHighWater {
-				obj.legacyStorageRowsHighWater = len(rows)
-			}
+			obj.cacheLegacyStorageRowNon32(rowKey, val, bytes.Clone(item.entry.val), keepHot)
+			rows = obj.legacyStorageRows
 		} else if rows != nil {
 			delete(rows, rowKey)
+			obj.deleteLegacyStorageNon32(rowKey)
 		}
 	}
-	if len(rows) > maxStateObjectCachedStorageSlots {
-		obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+	if s != nil {
+		s.maybePromoteStorageCacheTier(obj)
+	}
+	tierCap, keepCap := s.effectiveObjectStorageLimits(obj)
+	if len(rows) > tierCap {
+		obj.trimLegacyStorageRowsWithKeepCap(tierCap, keepCap)
 	}
 }
 
@@ -733,17 +765,29 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 			if obj.overrideClearedStorage {
 				err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, true)
 			} else if cached, ok := obj.legacyStorageRows[key]; ok {
-				if !cached.hot {
-					cached.hot = true
-					obj.legacyStorageRows[key] = cached
-				}
 				if !cached.exists {
+					// Do not flip cached.hot here: vm/legacy_storage omits absent
+					// SLOADs from its per-tx clean map (hasBefore=false), so every
+					// same-tx cold SLOAD(miss)+SSTORE lands here at root commit.
 					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, true)
 				} else if cached.before32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
 					prev := cached.value
 					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, prev[:], true, true)
+				} else if non32, okNon32 := obj.legacyStorageRowNon32(key); okNon32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
+					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, non32, true, true)
 				} else {
-					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, cached.beforeNon32, true, true)
+					delete(obj.legacyStorageRows, key)
+					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, false)
 				}
 			} else {
 				err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, false)
@@ -783,17 +827,26 @@ func (c *LegacyTVMStorageCommitter) writeRow(slot tcommon.Hash, recordSlot bool,
 			if obj.overrideClearedStorage {
 				err = s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, true)
 			} else if cached, ok := obj.legacyStorageRows[key]; ok {
-				if !cached.hot {
-					cached.hot = true
-					obj.legacyStorageRows[key] = cached
-				}
 				if !cached.exists {
 					err = s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, true)
 				} else if cached.before32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
 					prev := cached.value
 					err = s.writeLegacyContractStorageRowKV(obj, key, value, false, prev[:], true, true)
+				} else if non32, okNon32 := obj.legacyStorageRowNon32(key); okNon32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
+					err = s.writeLegacyContractStorageRowKV(obj, key, value, false, non32, true, true)
 				} else {
-					err = s.writeLegacyContractStorageRowKV(obj, key, value, false, cached.beforeNon32, true, true)
+					delete(obj.legacyStorageRows, key)
+					err = s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, false)
 				}
 			} else {
 				err = s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, false)
@@ -829,17 +882,29 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 			if obj.overrideClearedStorage {
 				err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, true)
 			} else if cached, ok := obj.legacyStorageRows[key]; ok {
-				if !cached.hot {
-					cached.hot = true
-					obj.legacyStorageRows[key] = cached
-				}
 				if !cached.exists {
+					// Do not flip cached.hot here: vm/legacy_storage omits absent
+					// SLOADs from its per-tx clean map (hasBefore=false), so every
+					// same-tx cold SLOAD(miss)+SSTORE lands here at root commit.
 					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, true)
 				} else if cached.before32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
 					prev := cached.value
 					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, prev[:], true, true)
+				} else if non32, okNon32 := obj.legacyStorageRowNon32(key); okNon32 {
+					if !cached.hot {
+						cached.hot = true
+						obj.legacyStorageRows[key] = cached
+					}
+					obj.recordStorageCacheHit()
+					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, non32, true, true)
 				} else {
-					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, cached.beforeNon32, true, true)
+					delete(obj.legacyStorageRows, key)
+					err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, false)
 				}
 			} else {
 				err = s.writeLegacyContractStorageRowKV(obj, key, tcommon.Hash{}, true, nil, false, false)
@@ -867,18 +932,27 @@ func (s *StateDB) WriteLegacyTVMStorageRow(addr tcommon.Address, key, value tcom
 			return s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, true)
 		}
 		if cached, ok := obj.legacyStorageRows[key]; ok {
-			if !cached.hot {
-				cached.hot = true
-				obj.legacyStorageRows[key] = cached
-			}
 			if !cached.exists {
 				return s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, true)
 			}
 			if cached.before32 {
+				if !cached.hot {
+					cached.hot = true
+					obj.legacyStorageRows[key] = cached
+				}
+				obj.recordStorageCacheHit()
 				prev := cached.value
 				return s.writeLegacyContractStorageRowKV(obj, key, value, false, prev[:], true, true)
 			}
-			return s.writeLegacyContractStorageRowKV(obj, key, value, false, cached.beforeNon32, true, true)
+			if non32, okNon32 := obj.legacyStorageRowNon32(key); okNon32 {
+				if !cached.hot {
+					cached.hot = true
+					obj.legacyStorageRows[key] = cached
+				}
+				obj.recordStorageCacheHit()
+				return s.writeLegacyContractStorageRowKV(obj, key, value, false, non32, true, true)
+			}
+			delete(obj.legacyStorageRows, key)
 		}
 		return s.writeLegacyContractStorageRowKV(obj, key, value, false, nil, false, false)
 	}

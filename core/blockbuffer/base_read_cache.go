@@ -195,9 +195,12 @@ type baseReadCacheShard struct {
 	// freeEntries reuses metadata only after its sole CLOCK token has been
 	// consumed or removed by compaction. Explicit invalidation leaves the
 	// cleared entry queued, so it is deliberately not linked here at that point.
-	freeEntries    *baseReadCacheEntry
-	freeEntryCount int
-	freeValueBytes int
+	freeEntries     *baseReadCacheEntry
+	freeEntryCount  int
+	freeValueBytes  int
+	negSets         []baseReadCacheNegSet
+	negReserveBytes int
+	negEntries      int64
 	// admission is a direct-mapped fingerprint table. A durable miss is
 	// admitted only when the same fingerprint is observed twice without being
 	// displaced. Commitment sync walks a large number of cold branches once,
@@ -361,6 +364,8 @@ func newBaseReadCacheWithTrunkAndTail(sizeBytes, tailBytes, trunkDepth int, flus
 		c.flushAdmissionPrefix = flushAdmissionPrefix[0]
 	}
 	c.invalidations = make([]atomic.Uint64, baseReadCacheInvalidationSlots(sizeBytes))
+	negSetsPerShard := baseReadCacheNegSetsPerShard(sizeBytes)
+	negBytesPerShard := negSetsPerShard * int(unsafe.Sizeof(baseReadCacheNegSet{}))
 	perShard := sizeBytes / baseReadCacheShardCount
 	remainder := sizeBytes % baseReadCacheShardCount
 	for i := range c.shards {
@@ -371,15 +376,25 @@ func newBaseReadCacheWithTrunkAndTail(sizeBytes, tailBytes, trunkDepth int, flus
 		if i < remainder {
 			c.shards[i].limit++
 		}
+		// Size class sub-budgets and power-of-two probation history from gross
+		// baseShardLimit so admission-slot geometry remains unchanged; summed soft
+		// class reserves (1/4 + 1/8 + 1/64 = 25/64) remain strictly below the
+		// post-carve positive limit (>= 7/8 * baseShardLimit).
+		baseShardLimit := c.shards[i].limit
 		if c.flushAdmissionPrefix != "" {
-			c.shards[i].nonCommitmentLimit = c.shards[i].limit / baseReadCacheOtherReserveDivisor
+			c.shards[i].nonCommitmentLimit = baseShardLimit / baseReadCacheOtherReserveDivisor
 			if trunkDepth >= 0 {
-				c.shards[i].trunkLimit = c.shards[i].limit / baseReadCacheTrunkBudgetDivisor
-				c.shards[i].windowLimit = c.shards[i].limit / baseReadCacheWindowBudgetDivisor
+				c.shards[i].trunkLimit = baseShardLimit / baseReadCacheTrunkBudgetDivisor
+				c.shards[i].windowLimit = baseShardLimit / baseReadCacheWindowBudgetDivisor
 			}
 		}
 		c.shards[i].entries = make(map[string]*baseReadCacheEntry)
-		c.shards[i].admission = make([]uint64, baseReadCacheAdmissionSlots(c.shards[i].limit))
+		c.shards[i].admission = make([]uint64, baseReadCacheAdmissionSlots(baseShardLimit))
+		if negSetsPerShard > 0 && negBytesPerShard < c.shards[i].limit {
+			c.shards[i].negSets = make([]baseReadCacheNegSet, negSetsPerShard)
+			c.shards[i].negReserveBytes = negBytesPerShard
+			c.shards[i].limit -= negBytesPerShard
+		}
 		if c.shards[i].nonCommitmentLimit > 0 {
 			// Keep the classes' probation evidence independent without doubling
 			// the existing 4 MiB production table. The protected class receives
@@ -475,6 +490,13 @@ func (c *baseReadCache) getWithEpochMode(key []byte, recordUseful bool) ([]byte,
 		s.mu.RUnlock()
 		return value, true, baseReadCacheEpoch{}
 	}
+	if s.lookupNegUnversionedRLocked(key, recordUseful) {
+		s.mu.RUnlock()
+		if recordUseful {
+			baseReadCacheNegHitsCounter.Inc(1)
+		}
+		return nil, true, baseReadCacheEpoch{}
+	}
 	s.mu.RUnlock()
 	// Compute/load the invalidation slot only on a miss. The dominant cache-hit
 	// path therefore keeps its existing O(1) shard lookup cost.
@@ -509,6 +531,14 @@ func (c *baseReadCache) getAtVersion(key []byte, maxVersion uint64) (value []byt
 		// resident entry with that older value.
 		return nil, false, baseReadCacheEpoch{}, false
 	}
+	if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, true); matched {
+		s.mu.RUnlock()
+		if valid {
+			baseReadCacheNegHitsCounter.Inc(1)
+			return nil, true, baseReadCacheEpoch{}, false
+		}
+		return nil, false, baseReadCacheEpoch{}, false
+	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
 	return nil, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}, true
@@ -535,6 +565,13 @@ func (c *baseReadCache) probeAtVersionForPrefetch(key []byte, maxVersion uint64)
 		s.mu.RUnlock()
 		// The resident row belongs to a flush newer than this session's Pebble
 		// snapshot. Read the pinned snapshot, but never replace the newer row.
+		return false, false, baseReadCacheEpoch{}, false
+	}
+	if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, false); matched {
+		s.mu.RUnlock()
+		if valid {
+			return true, false, baseReadCacheEpoch{}, false
+		}
 		return false, false, baseReadCacheEpoch{}, false
 	}
 	s.mu.RUnlock()
@@ -572,6 +609,11 @@ func (c *baseReadCache) viewWithEpoch(key []byte, fn func(value []byte, stable b
 		}
 		defer s.mu.RUnlock()
 		return true, true, baseReadCacheEpoch{}, fn(e.value, false)
+	}
+	if s.lookupNegUnversionedRLocked(key, true) {
+		s.mu.RUnlock()
+		baseReadCacheNegHitsCounter.Inc(1)
+		return true, false, baseReadCacheEpoch{}, nil
 	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
@@ -617,6 +659,17 @@ func (c *baseReadCache) viewAtVersion(key []byte, maxVersion uint64, fn func(val
 			return true, true, windowHit, usefulPrefetch, baseReadCacheEpoch{}, false, fn(e.value, false)
 		}
 		s.mu.RUnlock()
+		return false, false, false, false, baseReadCacheEpoch{}, false, nil
+	}
+	if matched, valid, useful := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, true); matched {
+		s.mu.RUnlock()
+		if valid {
+			if useful {
+				commitmentParentPrefetchUsefulCounter.Inc(1)
+			}
+			baseReadCacheNegHitsCounter.Inc(1)
+			return true, false, false, useful, baseReadCacheEpoch{}, false, nil
+		}
 		return false, false, false, false, baseReadCacheEpoch{}, false, nil
 	}
 	s.mu.RUnlock()
@@ -718,7 +771,14 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 	diagnosticDepth := baseReadCacheDiagnosticDepth(depth, commitment)
 	charge := len(key) + len(value) + baseReadCacheEntryOverhead
 	s := &c.shards[baseReadCacheShardIndex(key)]
-	if charge > s.limit {
+	if !(missing && !force && s.canStoreNegKey(key)) && charge > s.limit {
+		if !missing && s.canStoreNegKey(key) {
+			s.mu.Lock()
+			if (!checkVersion || c.version.Load() == version) && c.invalidations[epoch.slot].Load() == epoch.value {
+				s.deleteNegBytesLocked(key)
+			}
+			s.mu.Unlock()
+		}
 		return value, false
 	}
 
@@ -781,7 +841,7 @@ func (c *baseReadCache) prefetchBatch(items []baseReadCachePrefetchItem) {
 			other := c.flushAdmissionPrefix != "" && !commitment
 			diagnosticDepth := baseReadCacheDiagnosticDepth(depth, commitment)
 			charge := len(item.key) + len(item.value) + baseReadCacheEntryOverhead
-			if charge > s.limit {
+			if !(item.missing && s.canStoreNegKey(item.key)) && charge > s.limit {
 				continue
 			}
 			if _, _, added := c.insertEntryLocked(s, item.key, item.value, item.missing, false, true, item.epoch, 0, false, depth, commitment, other, diagnosticDepth, charge); added {
@@ -803,6 +863,9 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 	if (checkVersion && c.version.Load() != version) || c.invalidations[epoch.slot].Load() != epoch.value {
 		s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticEpochRejected)
 		return value, false, false
+	}
+	if !missing {
+		s.deleteNegBytesLocked(key)
 	}
 	// Another reader may have observed the same miss/epoch and completed its
 	// durable read while this caller was in Pebble. Reuse that immutable value
@@ -827,6 +890,18 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 			current.exposed.Store(true)
 		}
 		return value, true, false
+	}
+	if missing && s.canStoreNegKey(key) {
+		entryVersion := c.version.Load()
+		if checkVersion {
+			entryVersion = version
+		}
+		if s.insertNegLocked(key, entryVersion, force) {
+			return nil, true, false
+		}
+		if charge > s.limit {
+			return nil, false, false
+		}
 	}
 	trunk := !missing && c.isCommitmentTrunkKey(key) && s.trunkUsed+charge <= s.trunkLimit
 	window := false
@@ -945,6 +1020,7 @@ func (c *baseReadCache) setFlushedAt(key string, value []byte, shard uint32) {
 // setFlushedLocked refreshes one resident value after its invalidation epoch
 // has advanced. The caller owns s.mu.
 func (c *baseReadCache) setFlushedLocked(s *baseReadCacheShard, key string, value []byte) {
+	s.deleteNegStringLocked(key)
 	charge := len(key) + len(value) + baseReadCacheEntryOverhead
 	old, cached := s.entries[key]
 	depth, commitment := c.commitmentKeyDepthString(key)
@@ -1245,6 +1321,7 @@ func (c *baseReadCache) delStringAt(key string, shard uint32) {
 // delStringLocked removes one resident value and its admission history. The
 // caller owns s.mu and has already advanced the key's invalidation epoch.
 func (c *baseReadCache) delStringLocked(s *baseReadCacheShard, key string) {
+	s.deleteNegStringLocked(key)
 	s.censorReuseKey(key, baseReadCacheReuseDeleted)
 	other := c.isOtherKeyString(key)
 	if old, ok := s.entries[key]; ok {
@@ -1295,6 +1372,7 @@ func (c *baseReadCache) clear() {
 		s.windowQueue = s.windowQueue[:0]
 		clear(s.admission)
 		clear(s.nonCommitmentAdmission)
+		s.clearNegLocked()
 		s.head = 0
 		s.nonCommitmentHead = 0
 		s.windowHead = 0
@@ -1802,6 +1880,9 @@ type baseReadCacheStats struct {
 	bytes            [4]int64
 	capacity         int64
 	budgets          [3]int64
+	negEntries       int64
+	negCapacitySlots int64
+	negBudgetBytes   int64
 	windowAdmissions int64
 	diagnostics      [baseReadCacheDiagnosticDepths]baseReadCacheDepthDiagnostics
 	reuse            baseReadCacheReuseStats
@@ -1853,10 +1934,13 @@ func addBaseReadCacheShardStats(stats *baseReadCacheStats, s *baseReadCacheShard
 	stats.bytes[baseReadCacheStatsWindow] += int64(windowBytes)
 	stats.bytes[baseReadCacheStatsTail] += int64(tailBytes)
 	stats.bytes[baseReadCacheStatsOther] += int64(otherBytes)
-	stats.capacity += int64(s.limit)
+	stats.capacity += int64(s.limit + s.negReserveBytes)
 	stats.budgets[0] += int64(s.trunkLimit)
 	stats.budgets[1] += int64(s.windowLimit)
 	stats.budgets[2] += int64(s.nonCommitmentLimit)
+	stats.negEntries += s.negOccupiedEntriesLocked()
+	stats.negCapacitySlots += int64(len(s.negSets) * baseReadCacheNegWays)
+	stats.negBudgetBytes += int64(s.negReserveBytes)
 	stats.windowAdmissions += int64(s.windowAdmissions)
 	addBaseReadCacheDiagnostics(&stats.diagnostics, &s.diagnostics)
 	addBaseReadCacheReuseShardStats(&stats.reuse, s)
@@ -1891,6 +1975,9 @@ func publishBaseReadCacheMetrics(stats baseReadCacheStats) {
 	for tier := range stats.budgets {
 		baseReadCacheBudgetGauges[tier].Update(stats.budgets[tier])
 	}
+	baseReadCacheNegEntriesGauge.Update(stats.negEntries)
+	baseReadCacheNegCapacitySlotsGauge.Update(stats.negCapacitySlots)
+	baseReadCacheNegBudgetBytesGauge.Update(stats.negBudgetBytes)
 	baseReadCacheWindowAdmittedGauge.Update(stats.windowAdmissions)
 	publishBaseReadCacheDiagnostics(stats.diagnostics)
 	publishBaseReadCacheReuseMetrics(stats.reuse)
@@ -1952,6 +2039,7 @@ func (b *Buffer) promoteBaseReadCacheLayer(l *layer) {
 		b.baseReadCache.promoteFlushedShard(s.writes, s.deletes, uint32(i))
 		s.mu.RUnlock()
 	}
+	b.baseReadCache.maybePublishMetrics()
 }
 
 // promoteBaseReadCacheMerged applies the already-coalesced final operations
@@ -1987,6 +2075,7 @@ func (b *Buffer) promoteBaseReadCacheMerged(merged *flushMergedOps) {
 		clear(promotions)
 		merged.promotions[shard] = promotions[:0]
 	}
+	b.baseReadCache.maybePublishMetrics()
 }
 
 func (b *Buffer) clearBaseReadCache() {

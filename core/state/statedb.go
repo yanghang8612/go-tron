@@ -411,6 +411,16 @@ type StateDB struct {
 	// addresses reused across 5-500 blocks.
 	cleanAccountCache     map[tcommon.Address]*stateObject
 	cleanAccountCachePrev map[tcommon.Address]*stateObject
+	// Execution-confined hot-contract storage tiering (Tier 1 / Tier 2) and
+	// demoted clean-contract storage FIFO budget tracking.
+	promotedStorageObjects  map[tcommon.Address]*stateObject
+	promotedTier1Count      int
+	promotedTier2Count      int
+	cleanStorageQueue       []demotedStorageQueueEntry
+	cleanStorageHead        int
+	demotedStorageSlots     int
+	demotedStorageContracts int
+	demotedAttachSeq        uint64
 	// Execution-confined bounded caches for committed TRC10 SystemAsset static
 	// metadata (tags 0x01/0x02) and split mutable bandwidth counters (0x06/0x07).
 	assetStaticCache    map[string]cachedAssetStaticMeta
@@ -3161,6 +3171,10 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 				}
 			}
 			obj.releaseLegacyStorageRows()
+			obj.storageCacheHits = 0
+			obj.storageCacheTier = 0
+			obj.demotedSlots = 0
+			obj.demotedSeq = 0
 			obj.codeReadOnly = nil
 			obj.codeReadOnlyHash = tcommon.Hash{}
 			if !obj.contractMetaDirty {
@@ -3185,6 +3199,7 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	s.defaultPermissionMissCachePrev = nil
 	s.clearLegacyDelegationCache()
 	s.clearCleanAccountCache()
+	s.resetStorageCacheTierTracking()
 	s.clearAssetReadCaches()
 	s.blackholeAddrCached = false
 	s.genesisWitnessDB = nil
@@ -3232,7 +3247,7 @@ func (s *StateDB) clearCleanAccountCache() {
 	s.cleanAccountCachePrev = nil
 }
 
-func prepareCleanAccountForDemotion(obj *stateObject) bool {
+func prepareCleanAccountForDemotion(obj *stateObject, retainStorage bool) bool {
 	if obj == nil || obj.account == nil ||
 		obj.dirty || obj.deleted || obj.created || obj.wrapperEscaped ||
 		obj.accountDirty || obj.codeDirty || obj.contractMetaDirty ||
@@ -3242,9 +3257,13 @@ func prepareCleanAccountForDemotion(obj *stateObject) bool {
 		return false
 	}
 	// Release bulky per-object maps and transient buffers so the 2-gen clean
-	// cache stays strictly memory-bounded across #0-#88M+.
-	obj.releaseStorage()
-	obj.releaseLegacyStorageRows()
+	// cache stays strictly memory-bounded across #0-#88M+. Eligible warm
+	// contracts optionally retain their pointer-free noscan storage cache
+	// under StateDB's 524,288-slot global FIFO budget.
+	if !retainStorage {
+		obj.releaseStorage()
+		obj.releaseLegacyStorageRows()
+	}
 	obj.releaseDirtyStorage()
 	obj.releaseKVDirty()
 	obj.accountProto = nil
@@ -3253,10 +3272,20 @@ func prepareCleanAccountForDemotion(obj *stateObject) bool {
 	obj.codeReadOnly = nil
 	obj.codeReadOnlyHash = tcommon.Hash{}
 	obj.contractMeta = nil
-	obj.contractRuntime = ContractRuntimeMetadata{}
-	obj.contractRuntimeLoaded = false
-	obj.contractRuntimeExists = false
-	obj.invalidateStorageKeyLayout()
+	if !retainStorage {
+		obj.contractRuntime = ContractRuntimeMetadata{}
+		obj.contractRuntimeLoaded = false
+		obj.contractRuntimeExists = false
+		obj.invalidateStorageKeyLayout()
+	} else {
+		obj.dropNon32LegacyRowsForDemotion()
+		if obj.storageLayoutFromMeta || obj.storageLayoutTrxHashLen == 0xff {
+			// Enforce storage_key.go's layout-transition invariant on logical
+			// obj.storage while preserving layout-independent physical
+			// legacyStorageRows.
+			obj.invalidateStorageKeyLayout()
+		}
+	}
 	obj.legacyDelegation = nil
 	obj.trc10PointDomain = 0
 	obj.trc10PointKey = ""
@@ -3315,8 +3344,15 @@ func prepareCleanAccountForDemotion(obj *stateObject) bool {
 }
 
 func (s *StateDB) demoteCleanAccount(addr tcommon.Address, obj *stateObject) bool {
-	if !s.supportsExecutionReadCaches() || !prepareCleanAccountForDemotion(obj) {
+	if !s.supportsExecutionReadCaches() {
 		return false
+	}
+	retainStorage := s.shouldRetainStorageOnDemotion(obj)
+	if !prepareCleanAccountForDemotion(obj, retainStorage) {
+		return false
+	}
+	if !retainStorage {
+		s.resetObjectStorageCacheTier(obj)
 	}
 	if s.cleanAccountCache == nil {
 		s.cleanAccountCache = make(map[tcommon.Address]*stateObject, 256)
@@ -3340,6 +3376,12 @@ func (s *StateDB) demoteCleanAccount(addr tcommon.Address, obj *stateObject) boo
 		s.releaseStateObject(existing)
 	}
 	s.cleanAccountCache[addr] = obj
+	// Decay lifetime hit count by 25% on each 4-block idle demotion so historical
+	// contracts gradually yield Tier 1/2 slots to active contracts in newer eras.
+	obj.storageCacheHits -= obj.storageCacheHits >> 2
+	if retainStorage {
+		s.attachDemotedStorage(addr, obj)
+	}
 	return true
 }
 
@@ -3350,12 +3392,20 @@ func (s *StateDB) promoteCleanAccount(addr tcommon.Address) *stateObject {
 	if len(s.cleanAccountCache) > 0 {
 		if obj, ok := s.cleanAccountCache[addr]; ok {
 			delete(s.cleanAccountCache, addr)
+			if obj != nil && obj.demotedSlots > 0 {
+				s.storageObservability.demotedContractPromotions++
+				s.detachDemotedStorage(obj)
+			}
 			return obj
 		}
 	}
 	if len(s.cleanAccountCachePrev) > 0 {
 		if obj, ok := s.cleanAccountCachePrev[addr]; ok {
 			delete(s.cleanAccountCachePrev, addr)
+			if obj != nil && obj.demotedSlots > 0 {
+				s.storageObservability.demotedContractPromotions++
+				s.detachDemotedStorage(obj)
+			}
 			return obj
 		}
 	}
@@ -3372,6 +3422,8 @@ func (s *StateDB) SetShortLivedReadView() {
 		return
 	}
 	s.shortLivedReadView = true
+	s.clearCleanAccountCache()
+	s.resetStorageCacheTierTracking()
 }
 
 // supportsExecutionReadCaches reports whether this StateDB is reading live
@@ -4811,6 +4863,10 @@ func (s *StateDB) LoadAccount(acc *types.Account) {
 	}
 	if obj := s.getStateObject(addr); obj != nil && !obj.deleted {
 		clearCleanSplitDomainCaches(obj)
+		obj.releaseStorage()
+		obj.releaseLegacyStorageRows()
+		s.resetObjectStorageCacheTier(obj)
+		obj.storageCacheHits = 0
 		obj.invalidateAccountProto()
 		obj.account = acc.Copy()
 		return
@@ -4843,6 +4899,10 @@ func (s *StateDB) LoadAccountReference(acc *types.Account) {
 	}
 	if obj := s.getStateObject(addr); obj != nil && !obj.deleted {
 		clearCleanSplitDomainCaches(obj)
+		obj.releaseStorage()
+		obj.releaseLegacyStorageRows()
+		s.resetObjectStorageCacheTier(obj)
+		obj.storageCacheHits = 0
 		obj.invalidateAccountProto()
 		obj.account = acc
 		return
@@ -7573,10 +7633,13 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 			return value, value != (tcommon.Hash{})
 		}
 	}
+	txTag := s.currentStorageHitTxTag()
 	if slot, cached := obj.storage[key]; cached {
-		if !slot.hot {
+		if _, dirty := obj.dirtyStorage[key]; !dirty && (slot.txTag == 0 || slot.txTag != txTag) {
 			slot.hot = true
+			slot.txTag = txTag
 			obj.storage[key] = slot
+			obj.recordStorageCacheHit()
 		}
 		s.storageObservability.objectCacheHits++
 		return slot.value, slot.exists
@@ -7660,7 +7723,7 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 		if ok {
 			marker = 2
 		}
-		obj.cacheStorageSlot(key, storageSlot{physicalZero: marker})
+		obj.cacheStorageSlot(key, storageSlot{physicalZero: marker, txTag: txTag})
 		s.recordOversizedStorageReload(obj, key)
 		return tcommon.Hash{}, false
 	}
@@ -7673,7 +7736,7 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	copy(h[len(h)-len(raw):], raw)
 	if h == (tcommon.Hash{}) {
 		s.storageObservability.coldMissing++
-		obj.cacheStorageSlot(key, storageSlot{physicalZero: 2 + uint8(len(raw))})
+		obj.cacheStorageSlot(key, storageSlot{physicalZero: 2 + uint8(len(raw)), txTag: txTag})
 		s.recordOversizedStorageReload(obj, key)
 		return tcommon.Hash{}, false
 	}
@@ -7682,7 +7745,7 @@ func (s *StateDB) GetStateWithExist(addr tcommon.Address, key tcommon.Hash) (tco
 	if len(raw) < len(h) {
 		nonZeroLen = uint8(len(raw))
 	}
-	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true, physicalNonZeroLen: nonZeroLen})
+	obj.cacheStorageSlot(key, storageSlot{value: h, exists: true, physicalNonZeroLen: nonZeroLen, txTag: txTag})
 	s.recordOversizedStorageReload(obj, key)
 	return h, true
 }
@@ -7809,6 +7872,8 @@ func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots 
 	}
 	obj.storage = make(map[tcommon.Hash]storageSlot, len(slots))
 	obj.releaseLegacyStorageRows()
+	s.resetObjectStorageCacheTier(obj)
+	obj.storageCacheHits = 0
 	obj.dirtyStorage = make(map[tcommon.Hash]storageOrigin, len(slots))
 	obj.dirtyStoragePhysIdx = nil
 	for mapKey := range obj.kvDirty {
@@ -8000,7 +8065,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 	}
 	if !hasDirtyLegacyKV {
-		prev, prevExists, cached = obj.getStorageWithExist(key)
+		prev, prevExists, cached = obj.getStorageWithExistAtTx(key, s.currentStorageHitTxTag(), prevDirty)
 	}
 	if !cached {
 		prev, prevExists = s.GetStateWithExist(addr, key)
@@ -8975,6 +9040,8 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	obj.invalidateStorageKeyLayout()
 	clearTRC10PointCache(obj)
 	obj.releaseLegacyStorageRows()
+	s.resetObjectStorageCacheTier(obj)
+	obj.storageCacheHits = 0
 	s.markContractMetaDirty(addr)
 	obj.deleted = true
 	delete(s.contractRuntimeCache, addr)
@@ -11049,6 +11116,8 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		obj.contractRuntimeExists = false
 		obj.releaseStorage()
 		obj.releaseLegacyStorageRows()
+		s.resetObjectStorageCacheTier(obj)
+		obj.storageCacheHits = 0
 		obj.releaseDirtyStorage()
 		delete(s.contractRuntimeCache, obj.address)
 		s.invalidateDefaultPermissionMissCache(obj.address)
@@ -11068,6 +11137,8 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 	}
 	if plan.generationDirty || obj.created {
 		obj.releaseLegacyStorageRows()
+		s.resetObjectStorageCacheTier(obj)
+		obj.storageCacheHits = 0
 		delete(s.contractRuntimeCache, obj.address)
 		s.invalidateDefaultPermissionMissCache(obj.address)
 		if obj.address == tcommon.SystemAccountAddress {
@@ -11078,7 +11149,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 			}
 		}
 	} else if plan.kvPlan != nil {
-		updateCommittedLegacyStorageRows(obj, plan.kvPlan.items)
+		updateCommittedLegacyStorageRowsForState(s, obj, plan.kvPlan.items)
 	}
 	if plan.hadKVDirty {
 		obj.releaseKVDirty()
@@ -12178,14 +12249,16 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			if obj == nil {
 				continue
 			}
-			if !obj.dirty && (len(obj.storage) > maxStateObjectCachedStorageSlots || len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots) {
-				if s.stateObjects[obj.address] == obj {
-					if len(obj.storage) > maxStateObjectCachedStorageSlots {
-						s.trimAndRecordOversizedStorage(obj)
-					}
-					if len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
-						obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
-					}
+			if !obj.dirty && s.stateObjects[obj.address] == obj {
+				if obj.storageCacheHits >= storageCacheTier1MinHits {
+					s.maybePromoteStorageCacheTier(obj)
+				}
+				tierCap, keepCap := s.effectiveObjectStorageLimits(obj)
+				if len(obj.storage) > tierCap {
+					s.trimAndRecordOversizedStorageWithLimits(obj, tierCap, keepCap)
+				}
+				if len(obj.legacyStorageRows) > tierCap {
+					obj.trimLegacyStorageRowsWithKeepCap(tierCap, keepCap)
 				}
 			}
 			obj.cacheTouched = false
@@ -12193,16 +12266,26 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 	} else {
 		for _, addr := range current {
 			if obj := s.stateObjects[addr]; obj != nil {
-				if !obj.dirty && len(obj.storage) > maxStateObjectCachedStorageSlots {
-					s.trimAndRecordOversizedStorage(obj)
-				}
-				if !obj.dirty && len(obj.legacyStorageRows) > maxStateObjectCachedStorageSlots {
-					obj.trimLegacyStorageRows(maxStateObjectCachedStorageSlots)
+				if !obj.dirty {
+					if obj.storageCacheHits >= storageCacheTier1MinHits {
+						s.maybePromoteStorageCacheTier(obj)
+					}
+					tierCap, keepCap := s.effectiveObjectStorageLimits(obj)
+					if len(obj.storage) > tierCap {
+						s.trimAndRecordOversizedStorageWithLimits(obj, tierCap, keepCap)
+					}
+					if len(obj.legacyStorageRows) > tierCap {
+						obj.trimLegacyStorageRowsWithKeepCap(tierCap, keepCap)
+					}
 				}
 				obj.cacheTouched = false
 			}
 		}
 	}
+	if s.stateObjectWorkingGeneration&63 == 63 {
+		s.decayPromotedStorageCacheHits()
+	}
+	s.enforceCachedStorageBudget()
 	clear(currentPtrs)
 	s.touchedStateObjectPtrs = currentPtrs[:0]
 	// Give every sampled key a full four-block window, then settle remaining

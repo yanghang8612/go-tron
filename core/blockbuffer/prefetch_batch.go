@@ -758,7 +758,26 @@ func (b *Buffer) recheckPrefetch(cache *baseReadCache, key []byte, epoch baseRea
 	}
 	defer shard.mu.RUnlock()
 	entry, ok := shard.entries[string(key)]
-	if !ok || entry.version != version || cache.invalidations[epoch.slot].Load() != epoch.value || !b.flushMu.TryLock() {
+	if ok {
+		if entry.version != version || cache.invalidations[epoch.slot].Load() != epoch.value || !b.flushMu.TryLock() {
+			return nil, false
+		}
+		defer b.flushMu.Unlock()
+		view := b.readView.Load()
+		if view == nil || view.baseReadCache != cache || cache.version.Load() != version ||
+			cache.invalidations[epoch.slot].Load() != epoch.value {
+			return nil, false
+		}
+		entry.reference(baseReadCacheReferencePrefetch)
+		value := entry.value
+		if value != nil {
+			entry.exposed.Store(true)
+		}
+		return value, true
+	}
+	if cache.invalidations[epoch.slot].Load() != epoch.value ||
+		!shard.lookupNegExactVersionForRecheckRLocked(key, version) ||
+		!b.flushMu.TryLock() {
 		return nil, false
 	}
 	defer b.flushMu.Unlock()
@@ -767,12 +786,7 @@ func (b *Buffer) recheckPrefetch(cache *baseReadCache, key []byte, epoch baseRea
 		cache.invalidations[epoch.slot].Load() != epoch.value {
 		return nil, false
 	}
-	entry.reference(baseReadCacheReferencePrefetch)
-	value := entry.value
-	if value != nil {
-		entry.exposed.Store(true)
-	}
-	return value, true
+	return nil, true
 }
 
 // DurableBaseReader exposes the underlying durable store so read-only sidecars
@@ -812,7 +826,7 @@ func (b *Buffer) ProbeStateKVLatestMemory(prefix []byte, accountID common.Accoun
 			return true, true
 		}
 		if cache := view.baseReadCache; cache != nil {
-			if _, ok, _ := cache.getWithEpoch(key); ok {
+			if _, ok, _ := cache.getWithEpochMode(key, false); ok {
 				return true, true
 			}
 		}
@@ -863,7 +877,7 @@ func (s *StorageReadScope) ProbeStateKVLatestMemory(prefix []byte, accountID com
 		return true, true
 	}
 	if cache := view.baseReadCache; cache != nil {
-		if _, found, _, _ := cache.getAtVersion(key, s.snapshot.cacheVersion); found {
+		if cached, _, _, _ := cache.probeAtVersionForPrefetch(key, s.snapshot.cacheVersion); cached {
 			return true, true
 		}
 	}

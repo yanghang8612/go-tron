@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"math"
 	"sync"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -62,12 +63,30 @@ var storageMapPool sync.Pool
 // values (never uncommitted writes), updated only at successful Commit.
 var legacyStorageRowMapPool sync.Pool
 
+// legacyPhysicalRow is a 37-byte pointer-free (100% noscan) physical row cache
+// entry so large hot-contract maps (e.g. USDT / JustSwap) add zero GC mark
+// scan overhead and zero pointer write barriers. Rare non-32-byte legacy row
+// values (<0.0001% of rows) live in stateObject.legacyStorageNon32.
+// txTagLo/txTagHi store the 16-bit transaction tag of the most recent read so
+// same-transaction double reads (e.g. explicit SLOAD followed by SSTORE energy
+// pricing read) do not mark one-shot cold writes as hot.
 type legacyPhysicalRow struct {
-	value       tcommon.Hash
-	beforeNon32 []byte
-	exists      bool
-	before32    bool
-	hot         bool
+	value    tcommon.Hash
+	exists   bool
+	before32 bool
+	hot      bool
+	txTagLo  uint8
+	txTagHi  uint8
+}
+
+func (r legacyPhysicalRow) txTag() uint16 {
+	return uint16(r.txTagLo) | (uint16(r.txTagHi) << 8)
+}
+
+func (r legacyPhysicalRow) withTxTag(tag uint16) legacyPhysicalRow {
+	r.txTagLo = uint8(tag)
+	r.txTagHi = uint8(tag >> 8)
+	return r
 }
 
 // stateObjectPool is the GC-sensitive fallback for detached stateObjects that
@@ -127,6 +146,8 @@ type storageSlot struct {
 	physicalNonZeroLen uint8
 	// Second-chance CLOCK bit for trimStorage (fits in existing struct padding).
 	hot bool
+	// Transaction tag of last observation so intra-tx repeats count once.
+	txTag uint16
 }
 
 // Bitmask tracking which Account protobuf fields were modified locally on a
@@ -292,6 +313,11 @@ type stateObject struct {
 	storageHighWater           int
 	legacyStorageRows          map[tcommon.Hash]legacyPhysicalRow // cached committed 32-byte physical ContractStorage rows
 	legacyStorageRowsHighWater int
+	legacyStorageNon32         map[tcommon.Hash][]byte // lazy side-map for rare exists && !before32 legacy rows
+	storageCacheHits           uint32
+	storageCacheTier           uint8
+	demotedSlots               uint32
+	demotedSeq                 uint64
 	dirtyStorage               map[tcommon.Hash]storageOrigin // slots written this block and their pre-write values
 	dirtyStorageHighWater      int
 	dirtyStoragePhysIdx        *dirtyStoragePhysicalIndex
@@ -400,6 +426,10 @@ func clearStateObjectForReuse(obj *stateObject) bool {
 	obj.releaseKVDirty()
 	obj.legacyDelegation = nil
 	if obj.wrapperEscaped {
+		obj.storageCacheHits = 0
+		obj.storageCacheTier = 0
+		obj.demotedSlots = 0
+		obj.demotedSeq = 0
 		return false
 	}
 	*obj = stateObject{}
@@ -445,6 +475,7 @@ func (db *StateDB) newEmptyStateObject(addr tcommon.Address) *stateObject {
 }
 
 func (db *StateDB) releaseStateObject(obj *stateObject) {
+	db.detachObjectStorageTracking(obj)
 	if !clearStateObjectForReuse(obj) {
 		return
 	}
@@ -489,6 +520,7 @@ func (s *StateDB) releaseStateObjectMap(m map[tcommon.Address]*stateObject) {
 	}
 	if s.db == nil {
 		for _, obj := range m {
+			s.detachObjectStorageTracking(obj)
 			clearAccountFrozenBandwidthCache(obj)
 			releaseStateObject(obj)
 		}
@@ -497,6 +529,7 @@ func (s *StateDB) releaseStateObjectMap(m map[tcommon.Address]*stateObject) {
 	}
 	var toPool []*stateObject
 	for _, obj := range m {
+		s.detachObjectStorageTracking(obj)
 		clearAccountFrozenBandwidthCache(obj)
 		if !clearStateObjectForReuse(obj) {
 			continue
@@ -567,11 +600,73 @@ func (s *stateObject) releaseStorage() {
 	}
 }
 
+func (s *stateObject) recordStorageCacheHit() {
+	if s != nil && s.storageCacheHits < math.MaxUint32 {
+		s.storageCacheHits++
+	}
+}
+
 // trimStorage enforces the per-contract logical storage cache ceiling with a
 // 1-bit second-chance sweep mirroring trimLegacyStorageRows so hot contract
 // slots (e.g. USDT post-Proposal-108) survive oversized single-hit waves.
 // Evicted keys are optionally sampled into sampleDst for storage observability.
 func (s *stateObject) trimStorage(limit int, sampleDst []tcommon.Hash) (evicted int64, sampled int) {
+	return s.trimStorageWithKeepCap(limit, limit/2, sampleDst)
+}
+
+func shouldCompactStorageMap(curLen, highWater, limit int) bool {
+	if curLen == 0 {
+		return false
+	}
+	return highWater > limit*2 || (highWater >= 256 && curLen*4 <= highWater)
+}
+
+// compactSparseStorageForDemotion shrinks disproportionately sparse map bucket
+// arrays before an idle contract enters cleanAccountCache so retained slot
+// counts reflect actual backing map memory.
+func (s *stateObject) compactSparseStorageForDemotion() {
+	if s == nil {
+		return
+	}
+	if len(s.storage) == 0 {
+		s.releaseStorage()
+	} else if s.storageHighWater >= 64 && len(s.storage)*2 < s.storageHighWater {
+		compact := make(map[tcommon.Hash]storageSlot, len(s.storage))
+		for k, slot := range s.storage {
+			compact[k] = slot
+		}
+		s.storage = compact
+		s.storageHighWater = len(compact)
+	}
+	if len(s.legacyStorageRows) == 0 {
+		s.releaseLegacyStorageRows()
+	} else if s.legacyStorageRowsHighWater >= 64 && len(s.legacyStorageRows)*2 < s.legacyStorageRowsHighWater {
+		compact := make(map[tcommon.Hash]legacyPhysicalRow, len(s.legacyStorageRows))
+		for k, row := range s.legacyStorageRows {
+			compact[k] = row
+		}
+		s.legacyStorageRows = compact
+		s.legacyStorageRowsHighWater = len(compact)
+	}
+}
+
+// dropNon32LegacyRowsForDemotion removes rare pointer-bearing non-32-byte
+// legacy entries before demoting into cleanAccountCache so retained demoted
+// storage is strictly 100% pointer-free (noscan).
+func (s *stateObject) dropNon32LegacyRowsForDemotion() {
+	if s == nil || len(s.legacyStorageNon32) == 0 {
+		return
+	}
+	for k := range s.legacyStorageNon32 {
+		delete(s.legacyStorageRows, k)
+	}
+	s.legacyStorageNon32 = nil
+	if len(s.legacyStorageRows) == 0 {
+		s.releaseLegacyStorageRows()
+	}
+}
+
+func (s *stateObject) trimStorageWithKeepCap(limit, keepCap int, sampleDst []tcommon.Hash) (evicted int64, sampled int) {
 	storage := s.storage
 	if len(storage) <= limit {
 		return 0, 0
@@ -593,7 +688,9 @@ func (s *stateObject) trimStorage(limit int, sampleDst []tcommon.Hash) (evicted 
 		s.releaseStorage()
 		return evicted, sampled
 	}
-	keepCap := limit / 2
+	if keepCap <= 0 {
+		keepCap = limit / 2
+	}
 	if len(storage) > keepCap {
 		for k := range storage {
 			delete(storage, k)
@@ -611,7 +708,7 @@ func (s *stateObject) trimStorage(limit int, sampleDst []tcommon.Hash) (evicted 
 		s.releaseStorage()
 		return evicted, sampled
 	}
-	if s.storageHighWater > limit*2 {
+	if shouldCompactStorageMap(len(storage), s.storageHighWater, limit) {
 		compact := make(map[tcommon.Hash]storageSlot, len(storage))
 		for k, slot := range storage {
 			compact[k] = slot
@@ -633,11 +730,55 @@ func (s *stateObject) ensureLegacyStorageRows() {
 	}
 }
 
+func (s *stateObject) deleteLegacyStorageNon32(key tcommon.Hash) {
+	if len(s.legacyStorageNon32) == 0 {
+		return
+	}
+	delete(s.legacyStorageNon32, key)
+	if len(s.legacyStorageNon32) == 0 {
+		s.legacyStorageNon32 = nil
+	}
+}
+
+func (s *stateObject) legacyStorageRowNon32(key tcommon.Hash) ([]byte, bool) {
+	if len(s.legacyStorageNon32) == 0 {
+		return nil, false
+	}
+	raw, ok := s.legacyStorageNon32[key]
+	return raw, ok
+}
+
 func (s *stateObject) cacheLegacyStorageRow(key tcommon.Hash, row legacyPhysicalRow) {
 	s.ensureLegacyStorageRows()
 	s.legacyStorageRows[key] = row
 	if len(s.legacyStorageRows) > s.legacyStorageRowsHighWater {
 		s.legacyStorageRowsHighWater = len(s.legacyStorageRows)
+	}
+	s.deleteLegacyStorageNon32(key)
+}
+
+func (s *stateObject) cacheLegacyStorageRowNon32(key, value tcommon.Hash, raw []byte, hot bool) {
+	s.cacheLegacyStorageRowNon32WithTxTag(key, value, raw, hot, 0)
+}
+
+func (s *stateObject) cacheLegacyStorageRowNon32WithTxTag(key, value tcommon.Hash, raw []byte, hot bool, txTag uint16) {
+	s.ensureLegacyStorageRows()
+	s.legacyStorageRows[key] = legacyPhysicalRow{
+		value:    value,
+		exists:   true,
+		before32: false,
+		hot:      hot,
+	}.withTxTag(txTag)
+	if len(s.legacyStorageRows) > s.legacyStorageRowsHighWater {
+		s.legacyStorageRowsHighWater = len(s.legacyStorageRows)
+	}
+	if s.legacyStorageNon32 == nil {
+		s.legacyStorageNon32 = make(map[tcommon.Hash][]byte, 1)
+	}
+	if raw == nil {
+		s.legacyStorageNon32[key] = []byte{}
+	} else {
+		s.legacyStorageNon32[key] = raw
 	}
 }
 
@@ -646,6 +787,7 @@ func (s *stateObject) releaseLegacyStorageRows() {
 	highWater := s.legacyStorageRowsHighWater
 	s.legacyStorageRows = nil
 	s.legacyStorageRowsHighWater = 0
+	s.legacyStorageNon32 = nil
 	if rows == nil {
 		return
 	}
@@ -662,49 +804,77 @@ func (s *stateObject) releaseLegacyStorageRows() {
 // ceiling with a 1-bit second-chance sweep instead of discarding the entire
 // map. Single-hit cold mapping slots are evicted while repeatedly accessed hot
 // contract slots survive (demoted to cold for the next cycle). Survivors are
-// additionally capped at limit/2 so amortized trim overhead stays O(1), and an
-// empty post-trim map is released back to the pool.
+// additionally capped at limit/2 (or keepCap for tiered hot contracts) so
+// amortized trim overhead stays O(1), and an empty post-trim map is released
+// back to the pool.
 func (s *stateObject) trimLegacyStorageRows(limit int) {
+	s.trimLegacyStorageRowsWithKeepCap(limit, limit/2)
+}
+
+func (s *stateObject) trimLegacyStorageRowsWithKeepCap(limit, keepCap int) {
 	rows := s.legacyStorageRows
 	if len(rows) <= limit {
 		return
 	}
+	hasNon32 := len(s.legacyStorageNon32) > 0
 	for k, row := range rows {
 		if !row.hot {
 			delete(rows, k)
+			if hasNon32 && !row.before32 {
+				delete(s.legacyStorageNon32, k)
+			}
 			continue
 		}
 		row.hot = false
 		rows[k] = row
 	}
+	if hasNon32 && len(s.legacyStorageNon32) == 0 {
+		s.legacyStorageNon32 = nil
+		hasNon32 = false
+	}
 	if len(rows) == 0 {
 		s.releaseLegacyStorageRows()
 		return
 	}
-	keepCap := limit / 2
+	if keepCap <= 0 {
+		keepCap = limit / 2
+	}
 	if len(rows) > keepCap {
-		for k := range rows {
+		for k, row := range rows {
 			delete(rows, k)
+			if hasNon32 && !row.before32 {
+				delete(s.legacyStorageNon32, k)
+			}
 			if len(rows) <= keepCap {
 				break
 			}
+		}
+		if hasNon32 && len(s.legacyStorageNon32) == 0 {
+			s.legacyStorageNon32 = nil
 		}
 	}
 	if len(rows) == 0 {
 		s.releaseLegacyStorageRows()
 		return
 	}
-	if s.legacyStorageRowsHighWater > limit*2 {
+	if shouldCompactStorageMap(len(rows), s.legacyStorageRowsHighWater, limit) {
 		// Go delete() never shrinks a map's backing bucket array. After a
-		// single-block spike on a persistently hot contract (e.g. USDT), copy
-		// the <= limit/2 survivors into a right-sized map so neither heap nor
-		// GC scan retains the oversized table permanently.
+		// single-block spike or sparse trim on a persistently hot contract,
+		// copy survivors into a right-sized map so neither heap nor GC retains
+		// the oversized table.
 		compact := make(map[tcommon.Hash]legacyPhysicalRow, len(rows))
 		for k, row := range rows {
 			compact[k] = row
 		}
 		s.legacyStorageRows = compact
 		s.legacyStorageRowsHighWater = len(compact)
+		if len(s.legacyStorageNon32) > 0 {
+			compactNon32 := make(map[tcommon.Hash][]byte, len(s.legacyStorageNon32))
+			for k, raw := range s.legacyStorageNon32 {
+				compactNon32[k] = raw
+			}
+			s.legacyStorageNon32 = compactNon32
+		}
 	}
 }
 
@@ -1100,13 +1270,24 @@ func (s *stateObject) getStorage(key tcommon.Hash) tcommon.Hash {
 }
 
 func (s *stateObject) getStorageWithExist(key tcommon.Hash) (tcommon.Hash, bool, bool) {
+	return s.getStorageWithExistAtTx(key, 0, false)
+}
+
+func (s *stateObject) getStorageWithExistAtTx(key tcommon.Hash, txTag uint16, isDirty bool) (tcommon.Hash, bool, bool) {
 	slot, cached := s.storage[key]
 	if !cached {
 		return tcommon.Hash{}, false, false
 	}
-	if !slot.hot {
+	if txTag == 0 {
+		if !slot.hot {
+			slot.hot = true
+			s.storage[key] = slot
+		}
+	} else if !isDirty && (slot.txTag == 0 || slot.txTag != txTag) {
 		slot.hot = true
+		slot.txTag = txTag
 		s.storage[key] = slot
+		s.recordStorageCacheHit()
 	}
 	return slot.value, slot.exists, true
 }

@@ -39,6 +39,15 @@ var (
 	storageOversizedReloadedAge3Counter  = metrics.NewRegisteredCounter("state/storage/cache/oversized_sample/reloaded_age3", nil)
 	storageOversizedReloadedAge4Counter  = metrics.NewRegisteredCounter("state/storage/cache/oversized_sample/reloaded_age4", nil)
 	storageOversizedUnreloadedCounter    = metrics.NewRegisteredCounter("state/storage/cache/oversized_sample/unreloaded", nil)
+
+	storageCacheTier1ContractsGauge      = metrics.NewRegisteredGauge("state/storage/cache/tier1_contracts", nil)
+	storageCacheTier2ContractsGauge      = metrics.NewRegisteredGauge("state/storage/cache/tier2_contracts", nil)
+	storageCacheTier1PromotionsCounter   = metrics.NewRegisteredCounter("state/storage/cache/tier1_promotions", nil)
+	storageCacheTier2PromotionsCounter   = metrics.NewRegisteredCounter("state/storage/cache/tier2_promotions", nil)
+	storageCacheDemotedContractsGauge    = metrics.NewRegisteredGauge("state/storage/cache/demoted_contracts", nil)
+	storageCacheDemotedSlotsGauge        = metrics.NewRegisteredGauge("state/storage/cache/demoted_slots", nil)
+	storageCacheDemotedPromotionsCounter = metrics.NewRegisteredCounter("state/storage/cache/demoted_promote_hits", nil)
+	storageCacheBudgetEvictionsCounter   = metrics.NewRegisteredCounter("state/storage/cache/budget_evictions", nil)
 )
 
 // storageObservabilityBatch is execution-goroutine confined. GetState's hot
@@ -64,6 +73,16 @@ type storageObservabilityBatch struct {
 	oversizedReloaded      int64
 	oversizedReloadedByAge [oversizedStorageSampleMaxAge]int64
 	oversizedUnreloaded    int64
+
+	tier1Promotions           int64
+	tier2Promotions           int64
+	demotedContractPromotions int64
+	budgetEvictions           int64
+	hasGaugeSnapshot          bool
+	tier1Contracts            int64
+	tier2Contracts            int64
+	demotedContracts          int64
+	demotedSlots              int64
 }
 
 func (m storageObservabilityBatch) calls() int64 {
@@ -117,13 +136,27 @@ func (s *StateDB) flushStorageObservability() {
 	incStorageMetric(storageOversizedReloadedAge3Counter, m.oversizedReloadedByAge[2])
 	incStorageMetric(storageOversizedReloadedAge4Counter, m.oversizedReloadedByAge[3])
 	incStorageMetric(storageOversizedUnreloadedCounter, m.oversizedUnreloaded)
+	incStorageMetric(storageCacheTier1PromotionsCounter, m.tier1Promotions)
+	incStorageMetric(storageCacheTier2PromotionsCounter, m.tier2Promotions)
+	incStorageMetric(storageCacheDemotedPromotionsCounter, m.demotedContractPromotions)
+	incStorageMetric(storageCacheBudgetEvictionsCounter, m.budgetEvictions)
+	if m.hasGaugeSnapshot {
+		storageCacheTier1ContractsGauge.Update(m.tier1Contracts)
+		storageCacheTier2ContractsGauge.Update(m.tier2Contracts)
+		storageCacheDemotedContractsGauge.Update(m.demotedContracts)
+		storageCacheDemotedSlotsGauge.Update(m.demotedSlots)
+	}
 	s.storageObservability = storageObservabilityBatch{}
 }
 
 // recordOversizedStorageRelease records an explicit full-map discard sample
 // without mutating obj.storage (used by direct observability contract-bound tests).
 func (s *StateDB) recordOversizedStorageRelease(obj *stateObject) {
-	if s == nil || obj == nil || len(obj.storage) <= maxStateObjectCachedStorageSlots {
+	if s == nil || obj == nil {
+		return
+	}
+	tierCap, _ := s.effectiveObjectStorageLimits(obj)
+	if len(obj.storage) <= tierCap {
 		return
 	}
 	var sampleKeys [oversizedStorageSampleKeyLimit]tcommon.Hash
@@ -142,11 +175,16 @@ func (s *StateDB) recordOversizedStorageRelease(obj *stateObject) {
 // cache with 1-bit second-chance eviction, records the evicted count, and
 // installs an exact sample of at most 128 evicted keys for reload tracking.
 func (s *StateDB) trimAndRecordOversizedStorage(obj *stateObject) {
-	if s == nil || obj == nil || len(obj.storage) <= maxStateObjectCachedStorageSlots {
+	tierCap, keepCap := s.effectiveObjectStorageLimits(obj)
+	s.trimAndRecordOversizedStorageWithLimits(obj, tierCap, keepCap)
+}
+
+func (s *StateDB) trimAndRecordOversizedStorageWithLimits(obj *stateObject, tierCap, keepCap int) {
+	if s == nil || obj == nil || len(obj.storage) <= tierCap {
 		return
 	}
 	var sampleKeys [oversizedStorageSampleKeyLimit]tcommon.Hash
-	slots, sampled := obj.trimStorage(maxStateObjectCachedStorageSlots, sampleKeys[:])
+	slots, sampled := obj.trimStorageWithKeepCap(tierCap, keepCap, sampleKeys[:])
 	if slots == 0 {
 		return
 	}
