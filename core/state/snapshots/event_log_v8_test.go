@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1395,10 +1396,10 @@ func TestChainDBEventLogTxHashResolverBlockTimestampCache(t *testing.T) {
 		return blkInfo{num: uint64(num), hash: blk.Hash(), tsMs: tsMs, txHash: tx.Hash()}
 	}
 
-	b0 := makeBlock(1, 0)                  // zero timestamp edge case
-	b1 := makeBlock(5, 1735000001234)      // same frame as b0
-	b2 := makeBlock(70, 1735000070567)     // frame 1
-	b3 := makeBlock(140, 1735000140890)    // frame 2
+	b0 := makeBlock(1, 0)               // zero timestamp edge case
+	b1 := makeBlock(5, 1735000001234)   // same frame as b0
+	b2 := makeBlock(70, 1735000070567)  // frame 1
+	b3 := makeBlock(140, 1735000140890) // frame 2
 	bUnresolved := makeBlock(200, 1735000200000)
 
 	// Deliberately write b1's bytes under block number 2 to test mismatch fail-closed.
@@ -1882,5 +1883,148 @@ func TestEventLogV8EmitBatchCallerOwnershipAndMultiBatchParity(t *testing.T) {
 				t.Fatalf("pass %d lookup row %d mismatch", pass, i)
 			}
 		}
+	}
+}
+
+func TestEventLogV8FullScanOmittedTxHashExactFitArenaAndRowScratch(t *testing.T) {
+	dir := t.TempDir()
+	const totalRows = 10000 // spans multiple 4,096-row frames and 150+ 64-row sub-chunks
+	addr := common.BytesToAddress([]byte{0x41, 0xaa, 0xbb, 0xcc, 0xdd})
+	topic0 := common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
+	rows := make([]EventLog, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		data := make([]byte, 32)
+		data[31] = byte(i)
+		data[30] = byte(i >> 8)
+		if i%37 == 0 {
+			data = nil // empty payload edge case
+		} else if i%503 == 0 {
+			// > maxArenaPayload (4096B) direct-alloc edge case
+			data = bytes.Repeat([]byte{byte(i)}, 5000)
+		}
+		var t1 common.Hash
+		t1[31] = byte(i % 19)
+		blkNum := uint64(1 + i/5)
+		logMsg := &corepb.TransactionInfo_Log{
+			Address: addr[1:],
+			Topics:  [][]byte{topic0[:], t1[:]},
+			Data:    data,
+		}
+		if i%509 == 0 {
+			// Fallback protobuf payload (unknown field forces eventLogV8PayloadTagProtobuf)
+			unknown := protowire.AppendTag(nil, 9, protowire.VarintType)
+			unknown = protowire.AppendVarint(unknown, uint64(i+1))
+			logMsg.ProtoReflect().SetUnknown(unknown)
+		}
+		rows = append(rows, EventLog{
+			BlockNum:  blkNum,
+			TxIndex:   uint64(i % 5),
+			LogIndex:  0,
+			BlockHash: common.Hash{0: 0x01, 30: byte(blkNum >> 8), 31: byte(blkNum)},
+			Address:   addr,
+			Log:       logMsg,
+		})
+	}
+	maxBlock := rows[len(rows)-1].BlockNum
+	ref, err := BuildEventLogV8SegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, maxBlock)
+	if err != nil {
+		t.Fatalf("BuildEventLogV8SegmentFromReader: %v", err)
+	}
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatalf("OpenEventLogSegment: %v", err)
+	}
+	defer seg.Close()
+
+	// Verify exact parity AND verify streaming compaction does not over-allocate
+	// 64 KiB per 64-row sub-chunk (old path allocated ~64 KiB * 40 = 2.5+ MiB
+	// just in decodeEventLogV8PayloadWithArena for 80 KiB of actual log data).
+	var got []EventLog
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 1, maxBlock, EventLogFilter{}, nil, true, func(ev EventLog) (bool, error) {
+		got = append(got, ev)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("iterateEventLogV8FullScan: %v", err)
+	}
+	if len(got) != len(rows) {
+		t.Fatalf("got %d rows, want %d", len(got), len(rows))
+	}
+	// Mutate even rows (Data, Address, and Topics) to confirm zero aliasing
+	// between emitted EventLog slices across all sub-chunks and frames.
+	for i := 0; i < len(got); i += 2 {
+		if len(got[i].Log.Data) > 0 {
+			got[i].Log.Data[0] ^= 0xff
+		}
+		got[i].Log.Data = append(got[i].Log.Data, 0x99)
+		if len(got[i].Log.Address) > 0 {
+			got[i].Log.Address[0] ^= 0xff
+		}
+		got[i].Log.Address = append(got[i].Log.Address, 0x88)
+		for ti := range got[i].Log.Topics {
+			got[i].Log.Topics[ti][0] ^= 0xff
+			got[i].Log.Topics[ti] = append(got[i].Log.Topics[ti], 0x77)
+		}
+		got[i].Log.Topics = append(got[i].Log.Topics, []byte{0x66})
+	}
+	for i := 1; i < len(got); i += 2 {
+		if !proto.Equal(got[i].Log, rows[i].Log) {
+			t.Fatalf("odd row %d mutated by adjacent even row", i)
+		}
+		if !bytes.Equal(got[i].Log.ProtoReflect().GetUnknown(), rows[i].Log.ProtoReflect().GetUnknown()) {
+			t.Fatalf("odd row %d unknown fields mutated", i)
+		}
+	}
+
+	// Verify mid-frame start/end range spanning across frame boundary [block 800..1250]
+	// and early callback termination (false, nil).
+	var midGot []EventLog
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 800, 1250, EventLogFilter{}, nil, true, func(ev EventLog) (bool, error) {
+		midGot = append(midGot, ev)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("mid-frame full scan: %v", err)
+	}
+	wantMid := 0
+	for _, r := range rows {
+		if r.BlockNum >= 800 && r.BlockNum <= 1250 {
+			if !proto.Equal(midGot[wantMid].Log, r.Log) || midGot[wantMid].BlockNum != r.BlockNum {
+				t.Fatalf("mid-frame row %d mismatch", wantMid)
+			}
+			wantMid++
+		}
+	}
+	if len(midGot) != wantMid {
+		t.Fatalf("mid-frame count = %d, want %d", len(midGot), wantMid)
+	}
+	earlyCount := 0
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 800, 1250, EventLogFilter{}, nil, true, func(ev EventLog) (bool, error) {
+		earlyCount++
+		return earlyCount < 17, nil
+	}); err != nil || earlyCount != 17 {
+		t.Fatalf("early stop = (count=%d, err=%v), want (17, nil)", earlyCount, err)
+	}
+
+	// Measure total bytes allocated for one full omitted-txHash scan across
+	// multiple row frames on warm payload cache. With exact-fit subDataBytes +
+	// reusable row-frame scratch, total allocated bytes per row must stay well
+	// under 550 B/row (vs >1,400 B/row with 64 KiB/sub-chunk over-allocation).
+	var ms0, ms1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms0)
+	count := 0
+	if err := seg.iterateEventLogV8FullScan(context.Background(), 1, maxBlock, EventLogFilter{}, nil, true, func(ev EventLog) (bool, error) {
+		count++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("alloc pass: %v", err)
+	}
+	if count != len(rows) {
+		t.Fatalf("alloc pass count=%d want=%d", count, len(rows))
+	}
+	runtime.ReadMemStats(&ms1)
+	bytesPerRow := float64(ms1.TotalAlloc-ms0.TotalAlloc) / float64(len(rows))
+	t.Logf("omitted-txHash full scan allocated %.1f B/row across %d rows", bytesPerRow, len(rows))
+	if bytesPerRow > 550 {
+		t.Fatalf("omitted-txHash full scan allocated %.1f B/row, want <= 550 B/row", bytesPerRow)
 	}
 }

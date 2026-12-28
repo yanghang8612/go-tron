@@ -243,7 +243,7 @@ func decodeEventLogV8PayloadWithArena(raw []byte, dst *corepb.TransactionInfo_Lo
 		payload := raw[1:]
 		if dataArena != nil && chunkCap > 0 && len(payload) <= maxArenaPayload {
 			if cap(*dataArena)-len(*dataArena) < len(payload) {
-				*dataArena = make([]byte, 0, chunkCap)
+				*dataArena = make([]byte, 0, max(chunkCap, len(payload)))
 			}
 			off := len(*dataArena)
 			*dataArena = append(*dataArena, payload...)
@@ -432,24 +432,35 @@ func appendEventLogV8Rows(dst []byte, rows []eventLogV3Row) ([]byte, error) {
 // decodeEventLogV8Rows decodes a txID-free columnar V8 row frame into count rows.
 // Every decoded row has row.txID == 0.
 func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
+	rows, _, _, topicSlabBytes, err := decodeEventLogV8RowsInto(raw, count, nil, nil, nil)
+	return rows, topicSlabBytes, err
+}
+
+func decodeEventLogV8RowsInto(raw []byte, count int, rowsBuf []eventLogV3Row, topicSlabBuf []uint64, topicCountsBuf []int) ([]eventLogV3Row, []uint64, []int, int, error) {
 	if count == 0 {
 		if len(raw) != 0 {
-			return nil, 0, errors.New("V8 empty row frame has trailing bytes")
+			return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 empty row frame has trailing bytes")
 		}
-		return nil, 0, nil
+		return nil, topicSlabBuf, topicCountsBuf, 0, nil
 	}
-	rows := make([]eventLogV3Row, count)
+	var rows []eventLogV3Row
+	if cap(rowsBuf) >= count {
+		rows = rowsBuf[:count]
+		clear(rows)
+	} else {
+		rows = make([]eventLogV3Row, count)
+	}
 	reader := bytes.NewReader(raw)
 
 	// Column 1: blockID.
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if i > 0 {
 			if math.MaxUint64-rows[i-1].blockID < v {
-				return nil, 0, errors.New("V8 blockID overflow")
+				return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 blockID overflow")
 			}
 			v += rows[i-1].blockID
 		}
@@ -459,11 +470,11 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if i > 0 && rows[i].blockID == rows[i-1].blockID {
 			if math.MaxUint64-rows[i-1].txIndex < v {
-				return nil, 0, errors.New("V8 txIndex overflow")
+				return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 txIndex overflow")
 			}
 			v += rows[i-1].txIndex
 		}
@@ -473,11 +484,11 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if i > 0 && rows[i].blockID == rows[i-1].blockID && rows[i].txIndex == rows[i-1].txIndex {
 			if math.MaxUint64-rows[i-1].logIndex < v {
-				return nil, 0, errors.New("V8 logIndex overflow")
+				return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 logIndex overflow")
 			}
 			v += rows[i-1].logIndex
 		}
@@ -487,13 +498,13 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if i > 0 {
 			var decErr error
 			v, decErr = zigzagDecodeDelta(v, rows[i-1].addressID)
 			if decErr != nil {
-				return nil, 0, fmt.Errorf("V8 addressID: %w", decErr)
+				return nil, topicSlabBuf, topicCountsBuf, 0, fmt.Errorf("V8 addressID: %w", decErr)
 			}
 		}
 		rows[i].addressID = v
@@ -501,16 +512,16 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	// Column 5 (V8): row 0 payloadOffset + payloadFrame deltas.
 	firstPayloadOffset, err := binary.ReadUvarint(reader)
 	if err != nil {
-		return nil, 0, err
+		return nil, topicSlabBuf, topicCountsBuf, 0, err
 	}
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if i > 0 {
 			if math.MaxUint64-rows[i-1].payloadFrame < v {
-				return nil, 0, errors.New("V8 payloadFrame overflow")
+				return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 payloadFrame overflow")
 			}
 			v += rows[i-1].payloadFrame
 		}
@@ -520,7 +531,7 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	for i := 0; i < count; i++ {
 		v, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		rows[i].payloadLength = v
 		if i == 0 {
@@ -528,7 +539,7 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 		} else if rows[i].payloadFrame == rows[i-1].payloadFrame {
 			nextOff, overflow := checkedAdd(rows[i-1].payloadOffset, rows[i-1].payloadLength)
 			if overflow {
-				return nil, 0, errors.New("V8 payloadOffset overflow")
+				return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 payloadOffset overflow")
 			}
 			rows[i].payloadOffset = nextOff
 		} else {
@@ -536,20 +547,31 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 		}
 	}
 	// Column 7 (V8): topic counts + per-position topicIDs.
-	topicCounts := make([]int, count)
+	var (
+		stackTopicCounts [4096]int
+		topicCounts      []int
+	)
+	if cap(topicCountsBuf) >= count {
+		topicCounts = topicCountsBuf[:count]
+	} else if topicCountsBuf == nil && count <= len(stackTopicCounts) {
+		topicCounts = stackTopicCounts[:count]
+	} else {
+		topicCountsBuf = make([]int, count)
+		topicCounts = topicCountsBuf
+	}
 	var totalTopics uint64
 	maxTopics := 0
 	for i := 0; i < count; i++ {
 		tc, err := binary.ReadUvarint(reader)
 		if err != nil {
-			return nil, 0, err
+			return nil, topicSlabBuf, topicCountsBuf, 0, err
 		}
 		if tc > uint64(reader.Len()) || tc > uint64(math.MaxInt) {
-			return nil, 0, errors.New("V8 topic dictionary id count exceeds row frame")
+			return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 topic dictionary id count exceeds row frame")
 		}
 		nextTotal, overflow := checkedAdd(totalTopics, tc)
 		if overflow || nextTotal > uint64(reader.Len()) {
-			return nil, 0, errors.New("V8 total topic ids exceed row frame")
+			return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 total topic ids exceed row frame")
 		}
 		totalTopics = nextTotal
 		n := int(tc)
@@ -560,7 +582,13 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 	}
 	var topicSlab []uint64
 	if totalTopics > 0 {
-		topicSlab = make([]uint64, int(totalTopics))
+		needTopics := int(totalTopics)
+		if cap(topicSlabBuf) >= needTopics {
+			topicSlab = topicSlabBuf[:needTopics]
+		} else {
+			topicSlab = make([]uint64, needTopics)
+			topicSlabBuf = topicSlab
+		}
 		cursor := 0
 		for i := 0; i < count; i++ {
 			n := topicCounts[i]
@@ -578,7 +606,7 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 				}
 				v, err := binary.ReadUvarint(reader)
 				if err != nil {
-					return nil, 0, err
+					return nil, topicSlabBuf, topicCountsBuf, 0, err
 				}
 				if !havePrev {
 					havePrev = true
@@ -586,7 +614,7 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 					var decErr error
 					v, decErr = zigzagDecodeDelta(v, prevTopic)
 					if decErr != nil {
-						return nil, 0, fmt.Errorf("V8 topicID: %w", decErr)
+						return nil, topicSlabBuf, topicCountsBuf, 0, fmt.Errorf("V8 topicID: %w", decErr)
 					}
 				}
 				rows[i].topicIDs[pos] = v
@@ -595,9 +623,9 @@ func decodeEventLogV8Rows(raw []byte, count int) ([]eventLogV3Row, int, error) {
 		}
 	}
 	if reader.Len() != 0 {
-		return nil, 0, errors.New("V8 row frame has trailing bytes")
+		return nil, topicSlabBuf, topicCountsBuf, 0, errors.New("V8 row frame has trailing bytes")
 	}
-	return rows, cap(topicSlab) * 8, nil
+	return rows, topicSlabBuf, topicCountsBuf, cap(topicSlab) * 8, nil
 }
 
 type eventLogV8MatchedRow struct {
@@ -663,8 +691,43 @@ func (s *EventLogSegment) iterateEventLogV8FullScan(ctx context.Context, fromBlo
 	if fromRow >= toRow {
 		return nil
 	}
-	batchRows := make([]eventLogV3Row, 0, min(toRow-fromRow, uint64(eventLogV8MaterializeBatchSize)))
 	var scratch eventLogV8BatchScratch
+	if allowOmittedTxHash {
+		// Streaming V8-to-V8 compaction and verification read row frames
+		// strictly sequentially without revisiting old frames. Decode each
+		// frame into reusable per-scan scratch buffers to bypass row-cache
+		// churn, per-row cacheMu locking, and per-frame []eventLogV3Row /
+		// topicSlab / zstd allocations. emitEventLogV8Batch copies all emitted
+		// fields before returning, so reusing frameScratch across frames is safe.
+		frameRows := s.v3.header.rowFrameRows
+		var frameScratch eventLogV8RowFrameScratch
+		for start := fromRow; start < toRow; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			frameIndex := start / frameRows
+			frameFirstRow := frameIndex * frameRows
+			rows, _, err := s.decodeEventLogV3RowFrameInto(frameIndex, frameRows, &frameScratch)
+			if err != nil {
+				return err
+			}
+			frameEndRow := min(frameFirstRow+uint64(len(rows)), toRow)
+			for subStart := start; subStart < frameEndRow; {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				subEnd := min(subStart+uint64(eventLogV8MaterializeBatchSize), frameEndRow)
+				cont, err := s.emitEventLogV8Batch(ctx, rows[subStart-frameFirstRow:subEnd-frameFirstRow], nil, fromBlock, toBlock, filter, resolver, true, false, &scratch, fn)
+				if err != nil || !cont {
+					return err
+				}
+				subStart = subEnd
+			}
+			start = frameEndRow
+		}
+		return nil
+	}
+	batchRows := make([]eventLogV3Row, 0, min(toRow-fromRow, uint64(eventLogV8MaterializeBatchSize)))
 	for start := fromRow; start < toRow; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -683,7 +746,7 @@ func (s *EventLogSegment) iterateEventLogV8FullScan(ctx context.Context, fromBlo
 		if len(batchRows) == 0 && readErr != nil {
 			return readErr
 		}
-		cont, err := s.emitEventLogV8Batch(ctx, batchRows, nil, fromBlock, toBlock, filter, resolver, allowOmittedTxHash, false, &scratch, fn)
+		cont, err := s.emitEventLogV8Batch(ctx, batchRows, nil, fromBlock, toBlock, filter, resolver, false, false, &scratch, fn)
 		if err != nil || !cont {
 			return err
 		}
@@ -963,9 +1026,13 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 
 			subTopicCount := 0
 			subTopicBytes := 0
+			subDataBytes := 0
 			for i := range sub {
 				subTopicCount += sub[i].topicCount
 				subTopicBytes += sub[i].topicBytesLen
+				if pl := sub[i].row.payloadLength; pl > 1 && pl-1 <= uint64(maxArenaPayload) {
+					subDataBytes += int(pl - 1)
+				}
 			}
 			var (
 				subTopicSliceArena [][]byte
@@ -998,8 +1065,8 @@ func (s *EventLogSegment) emitEventLogV8Batch(
 			}
 			var dataArena []byte
 			chunkDataCap := 0
-			if allowOmittedTxHash || len(sub) >= 4 {
-				chunkDataCap = dataChunkCap
+			if (allowOmittedTxHash || len(sub) >= 4) && subDataBytes > 0 {
+				chunkDataCap = min(dataChunkCap, subDataBytes)
 			}
 			subTopicCursor := 0
 

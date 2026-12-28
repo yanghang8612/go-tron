@@ -2586,21 +2586,7 @@ func readEventLogIndexHeader(r io.Reader) (eventLogIndexHeader, error) {
 }
 
 func readEventLogPayloadAt(file io.ReaderAt, offset, length, maxEnd uint64) ([]byte, error) {
-	end, overflow := checkedAdd(offset, length)
-	if overflow || end > maxEnd {
-		return nil, fmt.Errorf("snapshots: event log payload [%d,%d] exceeds segment bound %d", offset, end, maxEnd)
-	}
-	if length > math.MaxInt {
-		return nil, fmt.Errorf("snapshots: event log payload length %d overflows int", length)
-	}
-	raw := make([]byte, int(length))
-	if _, err := file.ReadAt(raw, int64(offset)); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	return raw, nil
+	return readEventLogPayloadInto(file, offset, length, maxEnd, nil)
 }
 
 func readEventLogUint64At(file io.ReaderAt, offset uint64) (uint64, error) {

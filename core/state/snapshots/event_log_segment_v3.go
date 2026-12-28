@@ -1130,7 +1130,19 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 	}
 }
 
+type eventLogV8RowFrameScratch struct {
+	stored      []byte
+	raw         []byte
+	rows        []eventLogV3Row
+	topicSlab   []uint64
+	topicCounts []int
+}
+
 func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows uint64) ([]eventLogV3Row, int, error) {
+	return s.decodeEventLogV3RowFrameInto(frameIndex, frameRows, nil)
+}
+
+func (s *EventLogSegment) decodeEventLogV3RowFrameInto(frameIndex, frameRows uint64, scratch *eventLogV8RowFrameScratch) ([]eventLogV3Row, int, error) {
 	frame, err := readEventLogV3FrameAt(s.file, s.v3.header.rowDirOffset, frameIndex, s.v3.rowFrameCount)
 	if err != nil {
 		return nil, 0, err
@@ -1147,9 +1159,16 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows 
 	if isRaw && storedLen != frame.rawLen {
 		return nil, 0, fmt.Errorf("snapshots: V8 raw row frame %d length mismatch", frameIndex)
 	}
-	stored, err := readEventLogPayloadAt(s.file, frame.dataOff, uint64(storedLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength)
+	var storedDst []byte
+	if scratch != nil {
+		storedDst = scratch.stored
+	}
+	stored, err := readEventLogPayloadInto(s.file, frame.dataOff, uint64(storedLen), s.v3.header.rowDataOffset+s.v3.header.rowDataLength, storedDst)
 	if err != nil {
 		return nil, 0, err
+	}
+	if scratch != nil {
+		scratch.stored = stored[:0]
 	}
 	raw := stored
 	if !isRaw {
@@ -1157,9 +1176,18 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows 
 		if err != nil {
 			return nil, 0, err
 		}
-		raw, err = dec.DecodeAll(stored, make([]byte, 0, int(frame.rawLen)))
+		var rawDst []byte
+		if scratch != nil && cap(scratch.raw) >= int(frame.rawLen) {
+			rawDst = scratch.raw[:0]
+		} else {
+			rawDst = make([]byte, 0, int(frame.rawLen))
+		}
+		raw, err = dec.DecodeAll(stored, rawDst)
 		if err != nil {
 			return nil, 0, err
+		}
+		if scratch != nil {
+			scratch.raw = raw[:0]
 		}
 	}
 	if uint32(len(raw)) != frame.rawLen {
@@ -1168,9 +1196,24 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameOffLock(frameIndex, frameRows 
 	if crc32.ChecksumIEEE(raw) != frame.checksum {
 		return nil, 0, fmt.Errorf("snapshots: V8 row frame %d checksum mismatch", frameIndex)
 	}
-	rows, topicSlabBytes, err := decodeEventLogV8Rows(raw, int(frame.rowCount))
+	var (
+		rowsBuf        []eventLogV3Row
+		topicSlabBuf   []uint64
+		topicCountsBuf []int
+	)
+	if scratch != nil {
+		rowsBuf = scratch.rows
+		topicSlabBuf = scratch.topicSlab
+		topicCountsBuf = scratch.topicCounts
+	}
+	rows, topicSlab, topicCounts, topicSlabBytes, err := decodeEventLogV8RowsInto(raw, int(frame.rowCount), rowsBuf, topicSlabBuf, topicCountsBuf)
 	if err != nil {
 		return nil, 0, fmt.Errorf("snapshots: V8 row frame %d: %w", frameIndex, err)
+	}
+	if scratch != nil {
+		scratch.rows = rows
+		scratch.topicSlab = topicSlab
+		scratch.topicCounts = topicCounts
 	}
 	slotBytes := cap(rows)*int(unsafe.Sizeof(eventLogV3Row{})) + topicSlabBytes
 	return rows, slotBytes, nil
