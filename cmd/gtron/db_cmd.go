@@ -82,7 +82,6 @@ func dbCommand() *cli.Command {
 			dbInspectCommand(),
 			dbInspectPebbleCompressionCommand(),
 			dbCompactL6Command(),
-			dbDirectHistoryCapabilityCommand(),
 			dbCompactStateHistoryCommand(),
 			dbReclaimEmptyHistoryCommand(),
 			dbOfflineHistoryCommand(),
@@ -2638,11 +2637,17 @@ func dbVerifyMuHashCmd(ctx *cli.Context) error {
 		return err
 	}
 	chaindataPath := chainDataDir(ctx.String("datadir"))
+	if err := ensureGreenfieldNoLegacyHistoryDir(chaindataPath); err != nil {
+		return err
+	}
 	db, err := rawdb.NewPebbleDBReadOnly(chaindataPath, cache, handles)
 	if err != nil {
 		return fmt.Errorf("open chaindata read-only %q (stop gtron before verification): %w", chaindataPath, err)
 	}
 	defer db.Close()
+	if err := ensureGreenfieldChaindataMetadata(db); err != nil {
+		return err
+	}
 
 	started := time.Now()
 	res, err := statedomains.VerifyMuHashCommitment(db)

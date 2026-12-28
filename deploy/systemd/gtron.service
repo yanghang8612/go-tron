@@ -32,17 +32,19 @@ Environment=MALLOC_ARENA_MAX=4
 # Async commit pipeline depth (async commit is enabled by default in v1.0)
 Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 
-# Minimal v1.0 production CLI: storage formats (Ancient V2, tx-index V4,
-# Event-Log V8 + Index V3, History V7+V13, CompactRoutingV2, MuHash3072,
-# hot changeset dedup/shared-chunk cache, posting/range pruning, async commit)
-# are all locked on by default.
-# Keep --history.cross-block-dedup explicit when history_shared_reader_guard.py
-# is installed (use =false during initial reader-only bootstrap before writing
-# the durable reader marker, then =true once active).
+# Greenfield direct-to-cold production CLI:
+#   - Single chaindata/ Pebble (--db.cache 8192 dedicated 100% to chaindata/,
+#     leaving 4 GiB extra Linux page cache for sequential Journal + V7/V13 +
+#     Ancient V2 reads).
+#   - Dual-stream CRC32C Archive Journal (journal/) feeding parallel Tier-0
+#     cold builders (History V7+V13, CallTraces .cti, and single-pass 65k Chain
+#     Epoch Finalizer producing Event-Log V8+V3, Ancient V2, and tx-index V4)
+#     under a shared ResourceScheduler + closed-loop BackpressureController.
+#   - Add --index.call-traces to enable Erigon-style unified CallTraces (.cti)
+#     indexing for trace_filter, ots_*, and gtron_getPrecompileCalls.
 ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --datadir /data/gtron/main/datadir \
     --prune.mode archive \
-    --history.cross-block-dedup=true \
     --p2p.port 18890 \
     --external.ip <YOUR_EXTERNAL_IP> \
     --http.addr 127.0.0.1 \
@@ -59,7 +61,7 @@ ExecStart=/data/gtron/go-tron/build/bin/gtron \
     --metrics.addr 127.0.0.1 \
     --metrics.port 6071 \
     --maxpeers 30 \
-    --db.cache 12288 \
+    --db.cache 8192 \
     --db.handles 8192 \
     --log.file /data/gtron/main/gtron.log \
     --log.file.format json \
@@ -74,7 +76,7 @@ SyslogIdentifier=gtron
 Restart=on-failure
 RestartSec=15
 
-# Large snapshot/ETL passes need time to cancel and close Pebble cleanly.
+# Large snapshot/epoch passes need time to cancel and close stores cleanly.
 TimeoutStopSec=600
 KillSignal=SIGTERM
 

@@ -235,7 +235,9 @@ func TestGtronStartupFailureAfterNetServicesStartsCleansUpCleanly(t *testing.T) 
 		"--datadir", fixture.dir,
 		"--genesis", fixture.genesisPath,
 		"--prune.mode", "archive",
-		"--history.pressure-hot-mib", "18446744073709551615",
+		"--witness",
+		"--witness.key", "0101010101010101010101010101010101010101010101010101010101010101",
+		"--witness.keys-file", filepath.Join(t.TempDir(), "missing-witness-keys.txt"),
 		"--freezer.disable",
 		"--db.cache", "32",
 		"--db.memtable", "8",
@@ -248,8 +250,8 @@ func TestGtronStartupFailureAfterNetServicesStartsCleansUpCleanly(t *testing.T) 
 		"--pprof.port", "0",
 	}
 	err := gtron(storedReplayTestContext(t, args...))
-	if err == nil || !strings.Contains(err.Error(), "history pressure") {
-		t.Fatalf("gtron startup failure error = %v, want history pressure error", err)
+	if err == nil || !strings.Contains(err.Error(), "witness keys file:") {
+		t.Fatalf("gtron startup failure error = %v, want witness keys file error", err)
 	}
 
 	// Database must have been cleanly closed (no lingering lock or panic) and reopenable.

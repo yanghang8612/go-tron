@@ -53,7 +53,6 @@ func dbCompactStateHistoryCommand() *cli.Command {
 		Description: "The node using this datadir must be stopped. This command removes only stale posting frames/directories, then compacts state-history tombstones without deleting live history.",
 		Flags: []cli.Flag{
 			dataDirFlag,
-			historyStoreFlag,
 			snapshotDirFlag,
 			dbCacheFlag,
 			dbHandlesFlag,
@@ -79,17 +78,9 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 	}
 	dataDir := ctx.String("datadir")
 	path := chainDataDir(dataDir)
-	histPath := directHistoryPath(ctx, dataDir)
 	physicalBefore, err := directoryBytes(path)
 	if err != nil {
 		return fmt.Errorf("measure chaindata before state history compaction: %w", err)
-	}
-	if histPath != path {
-		if _, statErr := os.Stat(histPath); statErr == nil {
-			if histBefore, hErr := directoryBytes(histPath); hErr == nil {
-				physicalBefore += histBefore
-			}
-		}
 	}
 	db, err := openPebbleDB(ctx, path)
 	if err != nil {
@@ -160,13 +151,6 @@ func dbCompactStateHistoryCmd(ctx *cli.Context) error {
 	physicalAfter, err := directoryBytes(path)
 	if err != nil {
 		return fmt.Errorf("measure chaindata after state history compaction: %w", err)
-	}
-	if histPath != path {
-		if _, statErr := os.Stat(histPath); statErr == nil {
-			if histAfter, hErr := directoryBytes(histPath); hErr == nil {
-				physicalAfter += histAfter
-			}
-		}
 	}
 	reclaimed := uint64(0)
 	if physicalBefore > physicalAfter {

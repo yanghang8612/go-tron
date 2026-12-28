@@ -136,7 +136,7 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 	}
 	var parentEnd uint64
 	if historyEnabled {
-		parentEnd, err = storedReplayParentTxNum(chain, head)
+		parentEnd, err = storedReplayParentTxNum(bc, chain, head)
 		if err != nil {
 			return fmt.Errorf("stored replay: checkpoint history range: %w", err)
 		}
@@ -222,7 +222,7 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 			return err
 		}
 		if historyEnabled {
-			row.TxRange, ok, err = rawdb.ReadStateTxRange(chain, n)
+			row.TxRange, ok, err = storedReplayReadStateTxRange(bc, chain, n)
 			if err != nil || !ok {
 				return fmt.Errorf("stored replay: audit block %d history range missing or corrupt: %w", n, errors.Join(err, errors.New("history range unavailable")))
 			}
@@ -236,7 +236,7 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 			parentEnd = end
 			digest := sha256.New()
 			historyEncoder := json.NewEncoder(digest)
-			if err := rawdb.IterateStateDomainChanges(chain, n, func(change *rawdb.StateDomainChange) (bool, error) {
+			if err := storedReplayIterateBlockChanges(bc, chain, n, func(change *rawdb.StateDomainChange) (bool, error) {
 				if change.BlockNum != n || (change.BlockHash != (common.Hash{}) && change.BlockHash != block.Hash()) || change.TxNum < begin || change.TxNum > end {
 					return false, fmt.Errorf("stored replay: block %d history change outside canonical tx range", n)
 				}
@@ -345,11 +345,41 @@ func storedReplayReceiptsDigest(chain *rawdb.ChainDB, block *types.Block) (strin
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
+func storedReplayReadStateTxRange(bc *core.BlockChain, chain *rawdb.ChainDB, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if bc != nil && bc.ArchiveJournal() != nil {
+		sv, release := bc.ArchiveJournal().PinStateView(blockNum)
+		rng, ok, err := sv.ReadStateTxRange(blockNum)
+		release()
+		if err != nil || ok {
+			return rng, ok, err
+		}
+	}
+	return rawdb.ReadStateTxRange(chain, blockNum)
+}
+
+func storedReplayIterateBlockChanges(bc *core.BlockChain, chain *rawdb.ChainDB, blockNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if bc != nil && bc.ArchiveJournal() != nil {
+		sv, release := bc.ArchiveJournal().PinStateView(blockNum)
+		_, ok, err := sv.ReadStateTxRange(blockNum)
+		if err != nil {
+			release()
+			return err
+		}
+		if ok {
+			err = sv.IterateBlockChanges(blockNum, fn)
+			release()
+			return err
+		}
+		release()
+	}
+	return rawdb.IterateStateDomainChanges(chain, blockNum, fn)
+}
+
 // A non-genesis checkpoint used with history must carry the canonical range.
 // The normal legacy fallback to blockNum is unsuitable as an A/B credential:
 // replay and audit would otherwise agree on the same incorrect starting txNum.
-func storedReplayParentTxNum(chain *rawdb.ChainDB, head *types.Block) (uint64, error) {
-	row, present, err := rawdb.ReadStateTxRange(chain, head.Number())
+func storedReplayParentTxNum(bc *core.BlockChain, chain *rawdb.ChainDB, head *types.Block) (uint64, error) {
+	row, present, err := storedReplayReadStateTxRange(bc, chain, head.Number())
 	if err != nil {
 		return 0, err
 	}

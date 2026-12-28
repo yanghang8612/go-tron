@@ -123,28 +123,17 @@ func TestReclaimEmptyHistoryFailedAdmissionReopensAndReportsJSON(t *testing.T) {
 	}
 }
 
-func TestReclaimEmptyHistoryInspectsAndCompactsSplitHistoryStore(t *testing.T) {
+func TestReclaimEmptyHistoryRejectsLegacyHistoryDirAndInheritsDatadir(t *testing.T) {
 	dir := t.TempDir()
 	chainDB, err := rawdb.NewPebbleDB(chainDataDir(dir), 16, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
 	seedOfflineBoundary(t, chainDB)
-	// Flush chaindata cleanly so WAL is empty.
 	if err := chainDB.Compact(nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := chainDB.Close(); err != nil {
-		t.Fatal(err)
-	}
-	histDB, err := rawdb.NewDirectHistoryPebbleDB(historyDataDir(dir), 16, 16, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := histDB.Compact(nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := histDB.Close(); err != nil {
 		t.Fatal(err)
 	}
 	manifest := statesnapshots.NewManifest(0, 0, nil)
@@ -161,16 +150,26 @@ func TestReclaimEmptyHistoryInspectsAndCompactsSplitHistoryStore(t *testing.T) {
 		Commands:  []*cli.Command{dbCommand()},
 	}
 	installInheritedFlagPropagation(cliApp.Commands)
-	// Pass --datadir BEFORE subcommand ("gtron --datadir <dir> db reclaim-empty-history ...")
-	// to verify BOTH H-03 flag inheritance AND H-02 split gtron/history/ targeting!
+
+	// Inherited --datadir before subcommand succeeds cleanly on greenfield chaindata.
 	if err := cliApp.Run([]string{"gtron", "--datadir", dir, "db", "reclaim-empty-history", "--through-block", "8", "--min-free-gib", "1", "--allow-wal-replay", "--yes"}); err != nil {
-		t.Fatalf("reclaim-empty-history on split history failed: %v (stderr=%s)", err, stderr.String())
+		t.Fatalf("reclaim-empty-history on greenfield chaindata failed: %v (stderr=%s)", err, stderr.String())
 	}
 	var report reclaimEmptyHistoryReport
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("unmarshal report: %v (%s)", err, stdout.String())
 	}
-	if report.Historydata != historyDataDir(dir) || !report.VerifiedAfterReopen {
-		t.Fatalf("expected split historydata=%q and VerifiedAfterReopen=true, got %+v", historyDataDir(dir), report)
+	if report.Historydata != "" || !report.VerifiedAfterReopen {
+		t.Fatalf("expected greenfield chaindata report with VerifiedAfterReopen=true, got %+v", report)
+	}
+
+	// Presence of legacy <datadir>/gtron/history/ MUST fail closed.
+	if err := os.MkdirAll(historyDataDir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	err = cliApp.Run([]string{"gtron", "--datadir", dir, "db", "reclaim-empty-history", "--through-block", "8"})
+	if err == nil || !strings.Contains(err.Error(), "legacy history/ Pebble") {
+		t.Fatalf("expected fail-closed legacy history/ error, got %v", err)
 	}
 }

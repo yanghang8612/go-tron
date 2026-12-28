@@ -23,7 +23,7 @@ func dbReclaimEmptyHistoryCommand() *cli.Command {
 		Usage:       "Inspect or reclaim an already deleted, bounded history range while the node is stopped",
 		Description: "Prints a read-only JSON plan by default. --yes permits only budgeted physical compaction of a proven empty range. It never starts a node or deletes logical rows. Keep automatic deployment stopped.",
 		Flags: []cli.Flag{
-			dataDirFlag, historyStoreFlag, snapshotDirFlag,
+			dataDirFlag, snapshotDirFlag,
 			&cli.Uint64Flag{Name: "from-block", Usage: "First block in the empty range (inclusive)"},
 			&cli.Uint64Flag{Name: "through-block", Usage: "Last block in the empty range (inclusive); required"},
 			&cli.Uint64Flag{Name: "min-free-gib", Value: 64, Usage: "Free-space reserve, excluding an extra 1 GiB for Pebble control files"},
@@ -85,7 +85,9 @@ func dbReclaimEmptyHistoryCmd(ctx *cli.Context) error {
 		return err
 	}
 	path := chainDataDir(ctx.String("datadir"))
-	histPath := directHistoryPath(ctx, ctx.String("datadir"))
+	if err := ensureGreenfieldNoLegacyHistoryDir(path); err != nil {
+		return err
+	}
 	dir := snapshotDir(ctx, ctx.String("datadir"))
 	digest, err := offlineManifestDigest(dir)
 	if err != nil {
@@ -111,20 +113,8 @@ func dbReclaimEmptyHistoryCmd(ctx *cli.Context) error {
 		return err
 	}
 	defer db.Close()
-	targetDB := db
-	targetPath := path
-	hasSplitHistory := false
-	if histInfo, statErr := os.Stat(histPath); statErr == nil && histInfo.IsDir() {
-		hdb, hErr := pebbledb.OpenMaintenance(histPath, opts)
-		if hErr != nil {
-			return hErr
-		}
-		defer hdb.Close()
-		targetDB = hdb
-		targetPath = histPath
-		hasSplitHistory = true
-	} else if statErr != nil && !os.IsNotExist(statErr) {
-		return statErr
+	if err := ensureGreenfieldChaindataMetadata(db); err != nil {
+		return err
 	}
 	boundary, err := readOfflineChainBoundary(db)
 	if err != nil {
@@ -133,18 +123,15 @@ func dbReclaimEmptyHistoryCmd(ctx *cli.Context) error {
 	if manifest.Progress.HotPruneBlockNum > boundary.SolidifiedBlock {
 		return fmt.Errorf("manifest prune watermark exceeds solidified head")
 	}
-	inspection, err := targetDB.Inspect(start, end)
+	inspection, err := db.Inspect(start, end)
 	if err != nil {
 		return err
 	}
-	free, err := offlineSpaceAvailable(targetPath, 0, 0)
+	free, err := offlineSpaceAvailable(path, 0, 0)
 	if err != nil {
 		return err
 	}
 	report := reclaimEmptyHistoryReport{DryRun: !ctx.Bool("yes"), Chaindata: path, FromBlock: ctx.Uint64("from-block"), ThroughBlock: ctx.Uint64("through-block"), ManifestSHA256: digest, Boundary: boundary, Inspection: inspection, FreeBytesBefore: free}
-	if hasSplitHistory {
-		report.Historydata = histPath
-	}
 	started := time.Now()
 	if ctx.Bool("yes") {
 		if err = contextOrBackground(ctx).Err(); err != nil {
@@ -155,24 +142,14 @@ func dbReclaimEmptyHistoryCmd(ctx *cli.Context) error {
 			return errors.Join(readErr, fmt.Errorf("manifest changed during maintenance preflight"))
 		}
 		fmt.Fprintf(ctx.App.ErrWriter, "Compacting empty history [%d,%d] with reserve=%d and cumulative SST budget=%d; no node is started.\n", report.FromBlock, report.ThroughBlock, floor, budget)
-		result, compactErr := targetDB.CompactEmptyRange(start, end)
+		result, compactErr := db.CompactEmptyRange(start, end)
 		report.Result = &result
-		if hasSplitHistory {
-			err = errors.Join(compactErr, targetDB.Close(), db.Close())
-		} else {
-			err = errors.Join(compactErr, db.Close())
-		}
+		err = errors.Join(compactErr, db.Close())
 		// Reopen even after a failed budget admission: recovery may have made
 		// progress, but logical chain data and the snapshot manifest must agree.
 		check, openErr := pebbledb.OpenMaintenance(path, opts)
 		err = errors.Join(err, openErr)
 		if openErr == nil {
-			checkTarget := check
-			var targetOpenErr error
-			if hasSplitHistory {
-				checkTarget, targetOpenErr = pebbledb.OpenMaintenance(histPath, opts)
-				err = errors.Join(err, targetOpenErr)
-			}
 			after, checkErr := readOfflineChainBoundary(check)
 			if checkErr == nil && after != boundary {
 				checkErr = fmt.Errorf("chain boundary changed across physical compaction")
@@ -181,29 +158,18 @@ func dbReclaimEmptyHistoryCmd(ctx *cli.Context) error {
 			if digestErr == nil && current != digest {
 				digestErr = fmt.Errorf("snapshot manifest changed across physical compaction")
 			}
-			var inspectErr, targetCloseErr error
-			if targetOpenErr == nil {
-				post, iErr := checkTarget.Inspect(start, end)
-				inspectErr = iErr
-				if inspectErr == nil && !post.Empty {
-					inspectErr = fmt.Errorf("empty history range became live")
-				}
-				if hasSplitHistory {
-					targetCloseErr = checkTarget.Close()
-				}
+			post, inspectErr := check.Inspect(start, end)
+			if inspectErr == nil && !post.Empty {
+				inspectErr = fmt.Errorf("empty history range became live")
 			}
 			closeErr := check.Close()
-			report.VerifiedAfterReopen = targetOpenErr == nil && checkErr == nil && digestErr == nil && inspectErr == nil && targetCloseErr == nil && closeErr == nil
-			err = errors.Join(err, checkErr, digestErr, inspectErr, targetCloseErr, closeErr)
+			report.VerifiedAfterReopen = checkErr == nil && digestErr == nil && inspectErr == nil && closeErr == nil
+			err = errors.Join(err, checkErr, digestErr, inspectErr, closeErr)
 		}
 	}
-	if hasSplitHistory {
-		err = errors.Join(err, targetDB.Close(), db.Close())
-	} else {
-		err = errors.Join(err, db.Close())
-	}
+	err = errors.Join(err, db.Close())
 	var freeErr error
-	report.FreeBytesAfter, freeErr = offlineSpaceAvailable(targetPath, 0, 0)
+	report.FreeBytesAfter, freeErr = offlineSpaceAvailable(path, 0, 0)
 	err = errors.Join(err, freeErr)
 	report.ElapsedSeconds = time.Since(started).Seconds()
 	if err != nil {

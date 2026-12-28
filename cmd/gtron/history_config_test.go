@@ -6,11 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statepruning "github.com/tronprotocol/go-tron/core/state/pruning"
-	tnet "github.com/tronprotocol/go-tron/net"
 	"github.com/tronprotocol/go-tron/params"
 	"github.com/urfave/cli/v2"
 )
@@ -384,91 +382,6 @@ func TestShouldEnableDomainStatePruner(t *testing.T) {
 	}
 }
 
-func TestShouldDeferColdSnapshotHistoryWhileSyncing(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		cfg  *params.ChainConfig
-		want bool
-	}{
-		{name: "archive history", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true}, want: true},
-		{name: "archive without capture", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive}},
-		{name: "full history", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryEnabled: true}},
-		{name: "nil config"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldDeferColdSnapshotHistoryWhileSyncing(tc.cfg); got != tc.want {
-				t.Fatalf("shouldDeferColdSnapshotHistoryWhileSyncing = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestMaxDeferredColdHistoryBlocksSaturates(t *testing.T) {
-	if got := maxDeferredColdHistoryBlocks(65_536); got != 262_144 {
-		t.Fatalf("ordinary cap = %d, want 262144", got)
-	}
-	if got := maxDeferredColdHistoryBlocks(^uint64(0)); got != ^uint64(0) {
-		t.Fatalf("overflow cap = %d, want MaxUint64", got)
-	}
-}
-
-func TestMaxBusyDeferredColdHistoryBlocksSaturates(t *testing.T) {
-	if got := maxBusyDeferredColdHistoryBlocks(262_144); got != 524_288 {
-		t.Fatalf("ordinary hard cap = %d, want 524288", got)
-	}
-	if got := maxBusyDeferredColdHistoryBlocks(^uint64(0)); got != ^uint64(0) {
-		t.Fatalf("overflow hard cap = %d, want MaxUint64", got)
-	}
-}
-
-func TestSyncImporterMaintenanceAdmissionRequiresSustainedIdle(t *testing.T) {
-	admission := newSyncImporterMaintenanceAdmission(30 * time.Second)
-	now := time.Unix(100, 0)
-	if !admission.Ready(tnet.SyncStatus{}, now) {
-		t.Fatal("inactive importer should admit maintenance")
-	}
-	if !admission.Ready(tnet.SyncStatus{Active: true, Paused: true, BufferedBlocks: 10}, now) {
-		t.Fatal("paused importer should admit maintenance")
-	}
-
-	idle := tnet.SyncStatus{Active: true, TargetHead: 1_000, AppliedTip: 100, SessionBlocks: 100}
-	if admission.Ready(idle, now) {
-		t.Fatal("first idle observation should establish, not satisfy, quiet period")
-	}
-	if admission.Ready(idle, now.Add(29*time.Second)) {
-		t.Fatal("idle importer admitted before quiet period")
-	}
-	if !admission.Ready(idle, now.Add(30*time.Second)) {
-		t.Fatal("sustained idle importer should admit after quiet period")
-	}
-
-	progressed := idle
-	progressed.AppliedTip++
-	progressed.SessionBlocks++
-	if admission.Ready(progressed, now.Add(time.Minute)) {
-		t.Fatal("new import progress should restart quiet period")
-	}
-	changedTarget := progressed
-	changedTarget.TargetHead++
-	if admission.Ready(changedTarget, now.Add(2*time.Minute)) {
-		t.Fatal("sync target change should restart quiet period")
-	}
-	newSession := changedTarget
-	newSession.SessionBlocks = 0
-	if admission.Ready(newSession, now.Add(3*time.Minute)) {
-		t.Fatal("sync session reset should restart quiet period")
-	}
-	busy := newSession
-	busy.BufferedBlocks = 1
-	if admission.Ready(busy, now.Add(4*time.Minute)) {
-		t.Fatal("buffered foreground work should reject maintenance")
-	}
-	busy.BufferedBlocks = 0
-	if admission.Ready(busy, now.Add(5*time.Minute)) {
-		t.Fatal("first observation after foreground work should restart quiet period")
-	}
-}
-
 func TestShouldEnableChainLookupPruner(t *testing.T) {
 	tests := []struct {
 		name string
@@ -529,20 +442,24 @@ func TestBlockExpiryWindowByMode(t *testing.T) {
 	}
 }
 
-func TestDisableStateHistoryIndexExpiryGuard(t *testing.T) {
+func TestHistoryRetentionWindowByMode(t *testing.T) {
 	tests := []struct {
 		name string
 		cfg  *params.ChainConfig
-		want bool
+		want uint64
 	}{
-		{name: "nil defaults to guarded", cfg: nil, want: false},
-		{name: "history enabled guards expiry", cfg: &params.ChainConfig{HistoryEnabled: true}, want: false},
-		{name: "history disabled bypasses guard", cfg: &params.ChainConfig{HistoryEnabled: false}, want: true},
+		{name: "nil config", cfg: nil, want: 0},
+		{name: "history disabled", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryEnabled: false}, want: 0},
+		{name: "archive retains forever", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeArchive, HistoryEnabled: true}, want: 0},
+		{name: "full default window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryEnabled: true}, want: params.HistoryDefaultPruneWindow},
+		{name: "blocks default window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeBlocks, HistoryEnabled: true}, want: params.HistoryDefaultPruneWindow},
+		{name: "minimal default window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeMinimal, HistoryEnabled: true}, want: params.HistoryMinimalDefaultPruneWindow},
+		{name: "custom full window", cfg: &params.ChainConfig{HistoryMode: params.HistoryModeFull, HistoryEnabled: true, HistoryPruneWindow: 131_072}, want: 131_072},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := disableStateHistoryIndexExpiryGuard(tt.cfg); got != tt.want {
-				t.Fatalf("disableStateHistoryIndexExpiryGuard = %v, want %v", got, tt.want)
+			if got := historyRetentionWindow(tt.cfg); got != tt.want {
+				t.Fatalf("historyRetentionWindow = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -627,29 +544,6 @@ func TestDomainStatePrunePolicyUsesModeDefaultWindow(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestDomainStatePrunerMaxSyncLag(t *testing.T) {
-	policy := statepruning.FullPolicy(12345, 256)
-	for _, mode := range []string{
-		params.HistoryModeFull,
-		params.HistoryModeBlocks,
-		params.HistoryModeMinimal,
-		params.HistoryModeArchive,
-	} {
-		t.Run(mode+" prunes while catching up", func(t *testing.T) {
-			cfg := &params.ChainConfig{HistoryMode: mode}
-			if got := domainStatePrunerMaxSyncLag(cfg, policy); got != 0 {
-				t.Fatalf("max sync lag = %d, want disabled catch-up gate", got)
-			}
-		})
-	}
-
-	t.Run("nil config is conservative", func(t *testing.T) {
-		if got := domainStatePrunerMaxSyncLag(nil, policy); got != policy.HistoryWindow {
-			t.Fatalf("max sync lag = %d, want %d", got, policy.HistoryWindow)
-		}
-	})
 }
 
 func TestDomainStatePrunePolicyCapsReorgWindow(t *testing.T) {
@@ -813,18 +707,6 @@ func TestEnsureHistoryPruneModeLockedBlockExpiryStageCompatibility(t *testing.T)
 				t.Fatalf("mode %s conflict error = %v, want %s", tc.mode, err, tc.wantKind)
 			}
 		})
-	}
-}
-
-func TestSteadyColdHistoryMinBatch(t *testing.T) {
-	if blocks, txs := steadyColdHistoryMinBatch(65536); blocks != snapshotSteadyMinBatchBlocks || txs != snapshotSteadyMinBatchTxNums {
-		t.Fatalf("steadyColdHistoryMinBatch(65536) = (%d, %d), want (%d, %d)", blocks, txs, snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums)
-	}
-	if blocks, txs := steadyColdHistoryMinBatch(1024); blocks != snapshotSteadyMinBatchBlocks || txs != snapshotSteadyMinBatchTxNums {
-		t.Fatalf("steadyColdHistoryMinBatch(1024) = (%d, %d), want (%d, %d)", blocks, txs, snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums)
-	}
-	if blocks, txs := steadyColdHistoryMinBatch(128); blocks != 0 || txs != 0 {
-		t.Fatalf("steadyColdHistoryMinBatch(128) = (%d, %d), want (0, 0)", blocks, txs)
 	}
 }
 

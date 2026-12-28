@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common/fdlimit"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -12,11 +11,10 @@ import (
 )
 
 const (
-	// Production node Pebble defaults calibrated from live mainnet sync tuning:
-	// 4 GiB cache leaves >3 GiB real block cache above 4x256 MiB memtable
-	// reservations (plus 512 MiB for history/ and 512 MiB auto state.trie.cache),
-	// while 4096 handles prevents SST table-cache FD thrashing across chaindata
-	// and history (handles/8 = 512).
+	// Production node Pebble defaults: 100% of --db.cache and --db.handles now
+	// serve chaindata/ Pebble (history/ Pebble is retired in the greenfield
+	// direct-to-cold Archive Journal layout). 4 GiB default cache leaves >3 GiB
+	// real block cache above 4x256 MiB memtables plus 512 MiB auto state.trie.cache.
 	defaultNodeDBCacheMiB = 4096
 	defaultNodeDBHandles  = 4096
 
@@ -28,6 +26,9 @@ const (
 )
 
 func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
+	if err := ensureGreenfieldNoLegacyHistoryDir(path); err != nil {
+		return nil, err
+	}
 	cache, handles, tune, err := makePebbleConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -36,50 +37,11 @@ func openPebbleDB(ctx *cli.Context, path string) (ethdb.KeyValueStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	marked, err := rawdb.DirectHistoryLayoutInitialized(hot)
-	if err != nil {
-		hot.Close()
+	if err := ensureGreenfieldChaindataMetadata(hot); err != nil {
+		_ = hot.Close()
 		return nil, err
 	}
-	if !marked {
-		_, paired, err := rawdb.ReadDirectHistoryPair(hot)
-		if err != nil || paired {
-			hot.Close()
-			if err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("history layout conversion is incomplete; use a pre-v1.0 binary (archive/pre-v1-legacy-cleanup) to finish migrating or resync cleanly")
-		}
-		if err := rawdb.CheckNoLegacyStateChangePostingV3(hot); err != nil {
-			hot.Close()
-			return nil, err
-		}
-		return hot, nil
-	}
-	historyPath := cliString(ctx, historyStoreFlag.Name)
-	if historyPath == "" {
-		historyPath = filepath.Join(filepath.Dir(path), "history")
-	}
-	history, err := rawdb.NewDirectHistoryPebbleDB(historyPath, max(16, cache/8), max(16, handles/8), false)
-	if err != nil {
-		hot.Close()
-		return nil, err
-	}
-	if err := rawdb.EnsureDirectHistoryPair(hot, history, false); err != nil {
-		history.Close()
-		hot.Close()
-		return nil, err
-	}
-	historyMarked, err := rawdb.DirectHistoryLayoutInitialized(history)
-	if err != nil || !historyMarked {
-		history.Close()
-		hot.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("history database is missing its completed layout marker")
-	}
-	return rawdb.NewDirectHistoryStore(hot, history), nil
+	return hot, nil
 }
 
 // resolveOfflineDBCacheHandles returns the Pebble cache (MiB) and file-handle

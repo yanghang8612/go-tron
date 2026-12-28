@@ -15,13 +15,12 @@ func dbInspectPebbleCompressionCommand() *cli.Command {
 		Description: "Opens chaindata (or history) read-only while gtron is stopped and prints a JSON summary of SSTable compression codecs, block sizes, and legacy non-ZSTD / small-block L6 footprint.",
 		Flags: []cli.Flag{
 			dataDirFlag,
-			historyStoreFlag,
 			dbCacheFlag,
 			dbHandlesFlag,
 			&cli.StringFlag{
 				Name:  "db.target",
 				Value: "chaindata",
-				Usage: "Target Pebble database inside datadir (chaindata or history)",
+				Usage: "Target Pebble database inside datadir (chaindata)",
 			},
 			&cli.Uint64Flag{
 				Name:  "db.small-block-cutoff",
@@ -40,13 +39,12 @@ func dbCompactL6Command() *cli.Command {
 		Description: "Opens chaindata (or history) offline with automatic compactions disabled (stop gtron first) and compacts only L6 SSTables using legacy Snappy or <8 KiB data blocks.",
 		Flags: []cli.Flag{
 			dataDirFlag,
-			historyStoreFlag,
 			dbCacheFlag,
 			dbHandlesFlag,
 			&cli.StringFlag{
 				Name:  "db.target",
 				Value: "chaindata",
-				Usage: "Target Pebble database inside datadir (chaindata or history)",
+				Usage: "Target Pebble database inside datadir (chaindata)",
 			},
 			&cli.BoolFlag{
 				Name:  "db.include-small-blocks",
@@ -78,15 +76,18 @@ func resolvePebbleTargetPath(ctx *cli.Context, target string) (string, int, erro
 	case "", "chaindata":
 		return chainDataDir(dataDir), 5, nil
 	case "history":
-		return directHistoryPath(ctx, dataDir), 6, nil
+		return "", 0, fmt.Errorf("unsupported --db.target %q: history/ Pebble is retired in the greenfield archive-journal layout (use chaindata)", target)
 	default:
-		return "", 0, fmt.Errorf("unsupported --db.target %q (want chaindata or history)", target)
+		return "", 0, fmt.Errorf("unsupported --db.target %q (want chaindata)", target)
 	}
 }
 
 func dbInspectPebbleCompressionCmd(ctx *cli.Context) error {
 	path, minZstd, err := resolvePebbleTargetPath(ctx, ctx.String("db.target"))
 	if err != nil {
+		return err
+	}
+	if err := ensureGreenfieldNoLegacyHistoryDir(path); err != nil {
 		return err
 	}
 	cache, handles, err := resolveOfflineDBCacheHandles(ctx)
@@ -101,6 +102,9 @@ func dbInspectPebbleCompressionCmd(ctx *cli.Context) error {
 		return fmt.Errorf("open %q read-only (stop gtron first): %w", path, err)
 	}
 	defer db.Close()
+	if err := ensureGreenfieldChaindataMetadata(db); err != nil {
+		return err
+	}
 
 	report, err := db.InspectSSTCompression(ctx.Uint64("db.small-block-cutoff"))
 	if err != nil {
@@ -117,6 +121,9 @@ func dbInspectPebbleCompressionCmd(ctx *cli.Context) error {
 func dbCompactL6Cmd(ctx *cli.Context) error {
 	path, minZstd, err := resolvePebbleTargetPath(ctx, ctx.String("db.target"))
 	if err != nil {
+		return err
+	}
+	if err := ensureGreenfieldNoLegacyHistoryDir(path); err != nil {
 		return err
 	}
 	cache, handles, err := resolveOfflineDBCacheHandles(ctx)
@@ -137,6 +144,9 @@ func dbCompactL6Cmd(ctx *cli.Context) error {
 		return fmt.Errorf("open %q (stop gtron first): %w", path, err)
 	}
 	defer db.Close()
+	if err := ensureGreenfieldChaindataMetadata(db); err != nil {
+		return err
+	}
 
 	res, err := db.CompactLegacyL6SSTs(ctx.Context, pebbledb.LegacyL6CompactOptions{
 		IncludeSmallBlocks: ctx.Bool("db.include-small-blocks"),

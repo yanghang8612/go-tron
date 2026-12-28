@@ -29,16 +29,20 @@ type dbInspectionOutput struct {
 	ChaindataPhysicalBytes uint64                    `json:"chaindata_physical_bytes"`
 	ScanSeconds            float64                   `json:"scan_seconds"`
 	Chaindata              rawdb.DatabaseInspection  `json:"chaindata"`
-	History                *historyStoreInspection   `json:"history,omitempty"`
+	Journal                *archiveJournalInspection `json:"journal,omitempty"`
 	StateSnapshots         *stateSnapshotsInspection `json:"state_snapshots,omitempty"`
 	Ancient                *ancientInspection        `json:"ancient,omitempty"`
 }
 
-type historyStoreInspection struct {
-	Path          string                   `json:"path"`
-	PhysicalBytes uint64                   `json:"physical_bytes"`
-	ScanSeconds   float64                  `json:"scan_seconds"`
-	Store         rawdb.DatabaseInspection `json:"store"`
+type archiveJournalInspection struct {
+	Path             string `json:"path"`
+	PhysicalBytes    uint64 `json:"physical_bytes"`
+	StateExtents     int    `json:"state_extents"`
+	StateBytes       uint64 `json:"state_bytes"`
+	CallTraceExtents int    `json:"calltrace_extents"`
+	CallTraceBytes   uint64 `json:"calltrace_bytes"`
+	TipChunkFiles    int    `json:"tip_chunk_files"`
+	TipChunkBytes    uint64 `json:"tip_chunk_bytes"`
 }
 
 type stateSnapshotsInspection struct {
@@ -73,9 +77,9 @@ type ancientTableStat struct {
 func dbInspectCommand() *cli.Command {
 	return &cli.Command{
 		Name:        "inspect",
-		Usage:       "Scan an offline database and report storage across chaindata, history, state-snapshots, and ancient",
-		Description: "The node using this datadir must be stopped. Chaindata (and separate history Pebble when present) is opened read-only and scanned by keyspace; state-snapshots and ancient files are summarized by family and table.",
-		Flags:       []cli.Flag{dataDirFlag, snapshotDirFlag, historyStoreFlag, dbCacheFlag, dbHandlesFlag, dbInspectJSONFlag, dbInspectTopFlag, dbInspectProgressFlag},
+		Usage:       "Scan an offline database and report storage across chaindata, archive journal, state-snapshots, and ancient",
+		Description: "The node using this datadir must be stopped. Chaindata is opened read-only and scanned by keyspace; archive journal, state-snapshots, and ancient files are summarized by stream, family, and table.",
+		Flags:       []cli.Flag{dataDirFlag, snapshotDirFlag, dbCacheFlag, dbHandlesFlag, dbInspectJSONFlag, dbInspectTopFlag, dbInspectProgressFlag},
 		Action:      dbInspectCmd,
 	}
 }
@@ -124,14 +128,14 @@ func dbInspectCmd(ctx *cli.Context) error {
 		ScanSeconds:            time.Since(started).Seconds(),
 		Chaindata:              inspection,
 	}
-	historyPath := directHistoryPath(ctx, ctx.String("datadir"))
-	if info, statErr := os.Stat(historyPath); statErr == nil && info.IsDir() {
-		output.History, err = inspectHistoryStore(historyPath, cache, handles, ctx.Duration("progress"), errWriter)
+	journalPath := journalDataDir(ctx.String("datadir"))
+	if info, statErr := os.Stat(journalPath); statErr == nil && info.IsDir() {
+		output.Journal, err = inspectArchiveJournalDir(journalPath)
 		if err != nil {
-			return fmt.Errorf("inspect history %q (stop gtron before inspection): %w", historyPath, err)
+			return fmt.Errorf("inspect journal %q: %w", journalPath, err)
 		}
 	} else if statErr != nil && !os.IsNotExist(statErr) {
-		return fmt.Errorf("stat history %q: %w", historyPath, statErr)
+		return fmt.Errorf("stat journal %q: %w", journalPath, statErr)
 	}
 	snapPath := snapshotDir(ctx, ctx.String("datadir"))
 	if info, statErr := os.Stat(snapPath); statErr == nil && info.IsDir() {
@@ -276,20 +280,13 @@ func writeDBInspectionText(writer io.Writer, output dbInspectionOutput, top int)
 		fmt.Fprintf(writer, "... %d keyspaces omitted; use --top 0 or --json for all.\n", len(output.Chaindata.Keyspaces)-len(spaces))
 	}
 
-	if output.History != nil {
-		fmt.Fprintf(writer, "\nHistory Pebble: %s\n", output.History.Path)
-		fmt.Fprintf(writer, "Physical files: %s\n", formatIEC(output.History.PhysicalBytes))
-		fmt.Fprintf(writer, "Live logical data: %s (%d rows; keys %s, values %s)\n", formatIEC(output.History.Store.LogicalBytes), output.History.Store.Rows, formatIEC(output.History.Store.KeyBytes), formatIEC(output.History.Store.ValueBytes))
-		histSpaces := output.History.Store.Keyspaces
-		if top > 0 && len(histSpaces) > top {
-			histSpaces = histSpaces[:top]
-		}
-		tw = tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "KEYSPACE\tKEY/PREFIX\tROWS\tKEY BYTES\tVALUE BYTES\tLOGICAL\tSHARE")
-		for _, stat := range histSpaces {
-			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%.2f%%\n", stat.Name, stat.KeyPattern, stat.Rows, formatIEC(stat.KeyBytes), formatIEC(stat.ValueBytes), formatIEC(stat.LogicalBytes), stat.Percent)
-		}
-		_ = tw.Flush()
+	if output.Journal != nil {
+		fmt.Fprintf(writer, "\nArchive Journal: %s\n", output.Journal.Path)
+		fmt.Fprintf(writer, "Physical files: %s; state=%d (%s); calltrace=%d (%s); tipChunks=%d (%s)\n",
+			formatIEC(output.Journal.PhysicalBytes),
+			output.Journal.StateExtents, formatIEC(output.Journal.StateBytes),
+			output.Journal.CallTraceExtents, formatIEC(output.Journal.CallTraceBytes),
+			output.Journal.TipChunkFiles, formatIEC(output.Journal.TipChunkBytes))
 	}
 
 	if output.StateSnapshots != nil {
@@ -335,32 +332,39 @@ func formatIEC(bytes uint64) string {
 	return fmt.Sprintf("%.2f %ciB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
-func inspectHistoryStore(path string, cache, handles int, progressInterval time.Duration, errWriter io.Writer) (*historyStoreInspection, error) {
-	physicalBytes, err := directoryBytes(path)
-	if err != nil {
-		return nil, err
-	}
-	db, err := rawdb.NewPebbleDBReadOnly(path, cache, handles)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	started := time.Now()
-	inspection, err := rawdb.InspectDatabase(db, rawdb.InspectOptions{
-		ProgressInterval: progressInterval,
-		Progress: func(progress rawdb.InspectProgress) {
-			fmt.Fprintf(errWriter, "history scanned rows=%d logical=%s elapsed=%s\n", progress.Rows, formatIEC(progress.LogicalBytes), progress.Elapsed.Round(time.Second))
-		},
+func inspectArchiveJournalDir(path string) (*archiveJournalInspection, error) {
+	out := &archiveJournalInspection{Path: path}
+	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		sz := uint64(max(int64(0), info.Size()))
+		out.PhysicalBytes += sz
+		name := entry.Name()
+		switch {
+		case strings.HasSuffix(name, ".sjrn"):
+			out.StateExtents++
+			out.StateBytes += sz
+		case strings.HasSuffix(name, ".cjrn"):
+			out.CallTraceExtents++
+			out.CallTraceBytes += sz
+		case strings.HasSuffix(name, ".ctip"):
+			out.TipChunkFiles++
+			out.TipChunkBytes += sz
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &historyStoreInspection{
-		Path:          path,
-		PhysicalBytes: physicalBytes,
-		ScanSeconds:   time.Since(started).Seconds(),
-		Store:         inspection,
-	}, nil
+	return out, nil
 }
 
 func inspectStateSnapshotsDir(path string) (*stateSnapshotsInspection, error) {

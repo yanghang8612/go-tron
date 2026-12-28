@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,17 +95,23 @@ func TestDBInspectMultiTierAndSnapshotLsManifestAndVerifyMuHash(t *testing.T) {
 		t.Fatalf("close chaindata: %v", err)
 	}
 
-	// Seed separate history Pebble store.
-	histDir := filepath.Join(filepath.Dir(chainDataDir(datadir)), "history")
-	histDB, err := rawdb.NewPebbleDB(histDir, 16, 16)
-	if err != nil {
-		t.Fatalf("open history db: %v", err)
+	// Seed greenfield archive journal directory (<datadir>/gtron/journal/{state,calltrace}).
+	jStateDir := filepath.Join(journalDataDir(datadir), "state")
+	jCTDir := filepath.Join(journalDataDir(datadir), "calltrace")
+	if err := os.MkdirAll(jStateDir, 0o755); err != nil {
+		t.Fatalf("mkdir journal state: %v", err)
 	}
-	if err := histDB.Put([]byte("state-changeset-v2-test"), bytes.Repeat([]byte{0xbb}, 64)); err != nil {
-		t.Fatalf("put history row: %v", err)
+	if err := os.MkdirAll(jCTDir, 0o755); err != nil {
+		t.Fatalf("mkdir journal calltrace: %v", err)
 	}
-	if err := histDB.Close(); err != nil {
-		t.Fatalf("close history db: %v", err)
+	if err := os.WriteFile(filepath.Join(jStateDir, "state-000000000001-0000000001.sjrn"), bytes.Repeat([]byte{0xbb}, 128), 0o600); err != nil {
+		t.Fatalf("seed state journal extent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(jCTDir, "ct-e00000000-000000000001.cjrn"), bytes.Repeat([]byte{0xcc}, 96), 0o600); err != nil {
+		t.Fatalf("seed calltrace journal extent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(jCTDir, "ct-tip-0000000001.ctip"), bytes.Repeat([]byte{0xdd}, 48), 0o600); err != nil {
+		t.Fatalf("seed tip chunk file: %v", err)
 	}
 
 	// Seed state-snapshots with real state-domain-change history + companions.
@@ -153,8 +160,12 @@ func TestDBInspectMultiTierAndSnapshotLsManifestAndVerifyMuHash(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &inspectOut); err != nil {
 		t.Fatalf("unmarshal multi-tier inspect: %v", err)
 	}
-	if inspectOut.History == nil || inspectOut.History.Store.Rows != 1 || inspectOut.History.PhysicalBytes == 0 {
-		t.Fatalf("unexpected history inspection: %+v", inspectOut.History)
+	if inspectOut.Journal == nil ||
+		inspectOut.Journal.StateExtents != 1 || inspectOut.Journal.StateBytes != 128 ||
+		inspectOut.Journal.CallTraceExtents != 1 || inspectOut.Journal.CallTraceBytes != 96 ||
+		inspectOut.Journal.TipChunkFiles != 1 || inspectOut.Journal.TipChunkBytes != 48 ||
+		inspectOut.Journal.PhysicalBytes != 128+96+48 {
+		t.Fatalf("unexpected journal inspection: %+v", inspectOut.Journal)
 	}
 	if inspectOut.StateSnapshots == nil || !inspectOut.StateSnapshots.ManifestFound || inspectOut.StateSnapshots.ActiveFiles != len(refs) || inspectOut.StateSnapshots.ActiveBytes == 0 {
 		t.Fatalf("unexpected state-snapshots inspection: %+v", inspectOut.StateSnapshots)

@@ -6,13 +6,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statepruning "github.com/tronprotocol/go-tron/core/state/pruning"
-	tnet "github.com/tronprotocol/go-tron/net"
 	"github.com/tronprotocol/go-tron/params"
 	"github.com/urfave/cli/v2"
 )
@@ -205,7 +202,7 @@ func shouldBuildEventLogSnapshots(cfg *params.ChainConfig) bool {
 // blockExpiryWindow returns the rolling block-history retention window for
 // Erigon 3.5-aligned modes that expire historical blocks, receipts, and tx
 // indexes without building cold chain snapshots (full = 262,144; minimal =
-// 65,536). Modes that preserve complete block history (blocks, snap, archive)
+// 65,536). Modes that preserve complete block history (blocks, archive)
 // return 0.
 func blockExpiryWindow(cfg *params.ChainConfig) uint64 {
 	if cfg == nil {
@@ -214,93 +211,18 @@ func blockExpiryWindow(cfg *params.ChainConfig) uint64 {
 	return cfg.EffectiveBlockPruneWindow()
 }
 
-// disableStateHistoryIndexExpiryGuard reports whether rolling block expiry
-// should bypass the StageStateHistoryIndex watermark guard because state
-// history capture is explicitly disabled (--history.enabled=false).
-func disableStateHistoryIndexExpiryGuard(cfg *params.ChainConfig) bool {
-	return cfg != nil && !cfg.HistoryEnabled
-}
-
-// shouldDeferColdSnapshotHistoryWhileSyncing lets cold-backed modes accumulate
-// a bounded hot-history backlog while deep sync owns the foreground. The cold
-// builder's MaxDeferredHistoryBlocks high-water mark forces accelerated passes
-// before that backlog can grow without bound; full, blocks, and minimal do not
-// run this state-history snapshot builder.
-func shouldDeferColdSnapshotHistoryWhileSyncing(cfg *params.ChainConfig) bool {
-	if cfg == nil {
-		return false
+// historyRetentionWindow returns the rolling cold V7+V13 state-history retention
+// window passed to HistoryColdWorker: 0 in archive mode (retain forever), or
+// the resolved rolling window in full/blocks/minimal modes (262,144 for
+// full/blocks, 65,536 for minimal, or custom --prune.distance.history).
+func historyRetentionWindow(cfg *params.ChainConfig) uint64 {
+	if cfg == nil || !cfg.HistoryEnabled {
+		return 0
 	}
-	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeArchive:
-		return cfg.HistoryEnabled
-	default:
-		return false
+	if cfg.EffectiveHistoryMode() == params.HistoryModeArchive {
+		return 0
 	}
-}
-
-func maxDeferredColdHistoryBlocks(historyWindow uint64) uint64 {
-	const multiplier = uint64(4)
-	if historyWindow > ^uint64(0)/multiplier {
-		return ^uint64(0)
-	}
-	return historyWindow * multiplier
-}
-
-func maxBusyDeferredColdHistoryBlocks(maxDeferred uint64) uint64 {
-	const multiplier = uint64(2)
-	if maxDeferred > ^uint64(0)/multiplier {
-		return ^uint64(0)
-	}
-	return maxDeferred * multiplier
-}
-
-// syncImporterMaintenanceAdmission requires an active downloader to remain
-// supply-idle across observations before admitting cold history. Comparing the
-// monotonic session progress prevents a transient empty buffer between import
-// batches from looking like sustained spare capacity. The builder's hard
-// backlog cap remains the independent liveness fallback.
-type syncImporterMaintenanceAdmission struct {
-	mu          sync.Mutex
-	quietPeriod time.Duration
-	idleSince   time.Time
-	observed    bool
-	targetHead  uint64
-	appliedTip  uint64
-	blocks      int
-}
-
-func newSyncImporterMaintenanceAdmission(quietPeriod time.Duration) *syncImporterMaintenanceAdmission {
-	if quietPeriod < 0 {
-		quietPeriod = 0
-	}
-	return &syncImporterMaintenanceAdmission{quietPeriod: quietPeriod}
-}
-
-func (a *syncImporterMaintenanceAdmission) Ready(status tnet.SyncStatus, now time.Time) bool {
-	if a == nil {
-		return true
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !status.Active || status.Paused {
-		a.idleSince = time.Time{}
-		a.observed = false
-		return true
-	}
-	progressUnchanged := a.observed && a.targetHead == status.TargetHead && a.appliedTip == status.AppliedTip && a.blocks == status.SessionBlocks
-	a.observed = true
-	a.targetHead = status.TargetHead
-	a.appliedTip = status.AppliedTip
-	a.blocks = status.SessionBlocks
-	if status.BufferedBlocks > 0 || status.Inflight > 0 {
-		a.idleSince = time.Time{}
-		return false
-	}
-	if !progressUnchanged || a.idleSince.IsZero() || now.Before(a.idleSince) {
-		a.idleSince = now
-		return false
-	}
-	return now.Sub(a.idleSince) >= a.quietPeriod
+	return cfg.EffectiveHistoryPruneWindow()
 }
 
 func domainStatePrunePolicy(cfg *params.ChainConfig, targetReorgWindow uint64) statepruning.Policy {
@@ -323,24 +245,6 @@ func domainStatePrunePolicy(cfg *params.ChainConfig, targetReorgWindow uint64) s
 		return statepruning.MinimalPolicy(historyWindow, reorgWindow)
 	default:
 		return statepruning.FullPolicy(historyWindow, reorgWindow)
-	}
-}
-
-// domainStatePrunerMaxSyncLag controls whether the background pruner pauses
-// while the node is catching up. Full, blocks, and minimal modes delete hot
-// history solely by their local retention window, so pruning old rows remains
-// safe during sync and prevents a long replay from accumulating an unbounded
-// hot history backlog. Archive mode is also safe because it only deletes hot
-// duplicate history already covered by verified, published cold segments.
-func domainStatePrunerMaxSyncLag(cfg *params.ChainConfig, policy statepruning.Policy) uint64 {
-	if cfg == nil {
-		return policy.HistoryWindow
-	}
-	switch cfg.EffectiveHistoryMode() {
-	case params.HistoryModeFull, params.HistoryModeBlocks, params.HistoryModeMinimal, params.HistoryModeArchive:
-		return 0
-	default:
-		return policy.HistoryWindow
 	}
 }
 

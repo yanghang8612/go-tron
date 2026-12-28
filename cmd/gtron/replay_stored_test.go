@@ -23,6 +23,7 @@ import (
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -124,6 +125,20 @@ func TestGtronStoredReplayAuditAndOfflineStartup(t *testing.T) {
 			if head := rawdb.ReadHeadBlockHash(db); head != fixture.blocks[1].Hash() {
 				t.Fatalf("durable head = %s, want %s", head.Hex(), fixture.blocks[1].Hash().Hex())
 			}
+			var journal *archivejournal.Journal
+			if history {
+				journal, err = archivejournal.Open(archivejournal.Config{
+					Dir:          journalDataDir(fixture.dir),
+					StateEnabled: true,
+				})
+				if err != nil {
+					t.Fatalf("reopen archive journal: %v", err)
+				}
+				defer storedReplayTestClose(t, journal)
+				if err := journal.Recover(2, 0, 0); err != nil {
+					t.Fatalf("recover archive journal: %v", err)
+				}
+			}
 			for i, block := range fixture.blocks {
 				record := records[i+1]
 				if digest, err := hex.DecodeString(record.ReceiptsSHA256); err != nil || len(digest) != sha256.Size {
@@ -133,13 +148,19 @@ func TestGtronStoredReplayAuditAndOfflineStartup(t *testing.T) {
 				if record.Number != block.Number() || record.Hash != block.Hash().Hex() || record.TransactionCount != len(block.Transactions()) || record.InternalRoot != root.Hex() || root == (common.Hash{}) {
 					t.Fatalf("block %d audit does not describe persisted execution: record=%+v root=%s", block.Number(), record, root.Hex())
 				}
-				rng, ok, err := rawdb.ReadStateTxRange(db, block.Number())
-				if err != nil {
-					t.Fatal(err)
+				// Greenfield direct-to-cold invariant: zero StateTxRange rows in chaindata Pebble.
+				if _, okPebble, err := rawdb.ReadStateTxRange(db, block.Number()); err != nil || okPebble {
+					t.Fatalf("block %d unexpectedly wrote hot StateTxRange into chaindata Pebble (ok=%v err=%v)", block.Number(), okPebble, err)
 				}
 				if history {
+					sv, release := journal.PinStateView(block.Number())
+					rng, ok, err := sv.ReadStateTxRange(block.Number())
+					release()
+					if err != nil {
+						t.Fatal(err)
+					}
 					if !ok || record.TxRange == nil || *record.TxRange != *rng || rng.BlockHash != block.Hash() || rng.BlockNum != block.Number() {
-						t.Fatalf("block %d transaction range: audit=%+v disk=%+v ok=%v", block.Number(), record.TxRange, rng, ok)
+						t.Fatalf("block %d transaction range: audit=%+v journal=%+v ok=%v", block.Number(), record.TxRange, rng, ok)
 					}
 				} else if record.TxRange != nil {
 					t.Fatalf("history-disabled audit has tx_range: %+v", record.TxRange)
@@ -193,7 +214,7 @@ func TestGtronStoredReplayRejectsBadSignature(t *testing.T) {
 }
 
 func TestGtronStoredReplayRejectsUnauthenticatedCheckpointHistoryRange(t *testing.T) {
-	for _, which := range []string{"missing", "wrong hash"} {
+	for _, which := range []string{"missing journal", "corrupt journal"} {
 		t.Run(which, func(t *testing.T) {
 			fixture := seedStoredReplayTestDatadir(t, false)
 			seedAudit := filepath.Join(t.TempDir(), "seed-audit.jsonl")
@@ -201,36 +222,37 @@ func TestGtronStoredReplayRejectsUnauthenticatedCheckpointHistoryRange(t *testin
 			if err := gtron(storedReplayTestContext(t, args...)); err != nil {
 				t.Fatalf("advance history-enabled checkpoint: %v", err)
 			}
-			db, err := openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
-			if err != nil {
-				t.Fatal(err)
+			stateJournalDir := filepath.Join(journalDataDir(fixture.dir), "state")
+			entries, err := os.ReadDir(stateJournalDir)
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("checkpoint journal precondition: entries=%d err=%v", len(entries), err)
 			}
-			rng, present, err := rawdb.ReadStateTxRange(db, 1)
-			if err != nil || !present {
-				storedReplayTestClose(t, db)
-				t.Fatalf("checkpoint range precondition: present=%v err=%v", present, err)
-			}
-			if which == "missing" {
-				err = rawdb.DeleteStateTxRange(db, 1)
+			extentPath := filepath.Join(stateJournalDir, entries[0].Name())
+			if which == "missing journal" {
+				if err := os.Remove(extentPath); err != nil {
+					t.Fatalf("remove journal extent: %v", err)
+				}
 			} else {
-				wrongHash := rng.BlockHash
-				wrongHash[0] ^= 0xff
-				err = rawdb.WriteStateTxRange(db, 1, wrongHash, rng.BeginTxNum, rng.EndTxNum)
-			}
-			closeErr := db.Close()
-			if err != nil || closeErr != nil {
-				t.Fatalf("alter checkpoint range: write=%v close=%v", err, closeErr)
+				raw, err := os.ReadFile(extentPath)
+				if err != nil || len(raw) < 16 {
+					t.Fatalf("read journal extent: len=%d err=%v", len(raw), err)
+				}
+				// Corrupt extent header magic so recovery fails closed.
+				raw[0] ^= 0xff
+				if err := os.WriteFile(extentPath, raw, 0o600); err != nil {
+					t.Fatalf("corrupt journal extent: %v", err)
+				}
 			}
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 			args = append(fixture.args(auditPath, "2"), "--history.enabled")
 			err = gtron(storedReplayTestContext(t, args...))
-			if err == nil || !strings.Contains(err.Error(), "durable commitment HEAD transaction cut") {
-				t.Fatalf("unauthenticated checkpoint range accepted or wrong failure: %v", err)
+			if err == nil || !strings.Contains(err.Error(), "recover archive journal") {
+				t.Fatalf("unauthenticated checkpoint journal accepted or wrong failure: %v", err)
 			}
 			if _, err := os.Stat(auditPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("failed history preflight created an audit: %v", err)
 			}
-			db, err = openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
+			db, err := openPebbleDB(makeDBFlagSet(t, nil), chainDataDir(fixture.dir))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -490,7 +512,7 @@ func seedStoredReplayTestDatadir(t *testing.T, badSignature bool) storedReplayTe
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, _, err := openDirectHistoryRuntime(makeDBFlagSet(t, nil), fixture.dir, chainDataDir(fixture.dir), 32, 32, rawdb.DefaultPebbleOptions())
+	db, _, err := openGreenfieldChaindataDB(makeDBFlagSet(t, nil), fixture.dir, chainDataDir(fixture.dir), 32, 32, rawdb.DefaultPebbleOptions(), false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -65,9 +65,6 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		p2pMaxFastForwardNumFlag,
 		pbftAgreeNodeCountFlag,
 		syncImportBatchFlag,
-		syncETLTempDirFlag,
-		syncETLBufferMiBFlag,
-		syncETLBatchMiBFlag,
 		syncAsyncCommitFlag,
 		vmConstantCallTimeoutFlag,
 		vmSaveInternalTxFlag,
@@ -93,7 +90,6 @@ func makeFreezerConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		freezerDisableFlag,
 		freezerIntervalFlag,
 		freezerMarginFlag,
-		freezerBatchFlag,
 	}
 	set := flag.NewFlagSet("freezer-test", flag.ContinueOnError)
 	for _, cliFlag := range app.Flags {
@@ -107,10 +103,14 @@ func makeFreezerConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 	return cli.NewContext(app, set, nil)
 }
 
-func TestMakeFreezerConfigDirectV2AlwaysOn(t *testing.T) {
-	cfg := makeFreezerConfig(makeFreezerConfigFlagSet(t, nil))
-	if !cfg.Enabled || !cfg.V2Enabled || !cfg.DirectV2 || !cfg.TransactionIndexEnabled {
-		t.Fatalf("default freezer config does not use direct V2: %+v", cfg)
+func TestMakeEpochRunnerConfigDefaults(t *testing.T) {
+	cfg := makeEpochRunnerConfig(makeFreezerConfigFlagSet(t, nil))
+	if !cfg.Enabled || cfg.MarginBlocks != defaultFreezerMargin() || cfg.Interval != defaultFreezerInterval() {
+		t.Fatalf("default epoch runner config mismatch: %+v", cfg)
+	}
+	disabled := makeEpochRunnerConfig(makeFreezerConfigFlagSet(t, []string{"--freezer.disable", "--freezer.margin", "64"}))
+	if disabled.Enabled || disabled.MarginBlocks != 64 {
+		t.Fatalf("override epoch runner config mismatch: %+v", disabled)
 	}
 }
 
@@ -280,35 +280,6 @@ func TestSyncImportBatchEnvironmentAlias(t *testing.T) {
 	}
 	if got != 12 {
 		t.Fatalf("SyncImportBatch environment value = %d, want 12", got)
-	}
-}
-
-func TestSyncTransactionLookupETLOptions(t *testing.T) {
-	tempDir := t.TempDir()
-	cfg := makeConfig(makeNodeConfigFlagSet(t, []string{
-		"--sync.etl.tempdir", tempDir,
-		"--sync.etl.buffer", "12",
-		"--sync.etl.batch", "3",
-	}))
-	opts, err := syncTransactionLookupETLOptions(cfg)
-	if err != nil {
-		t.Fatalf("syncTransactionLookupETLOptions: %v", err)
-	}
-	if opts.TempDir != tempDir || opts.BufferLimit != 12*1024*1024 || opts.BatchSize != 3*1024*1024 {
-		t.Fatalf("sync TxLookup ETL options = %+v", opts)
-	}
-}
-
-func TestSyncTransactionLookupETLOptionsDefaultsAndOverflow(t *testing.T) {
-	opts, err := syncTransactionLookupETLOptions(makeConfig(makeNodeConfigFlagSet(t, nil)))
-	if err != nil {
-		t.Fatalf("default syncTransactionLookupETLOptions: %v", err)
-	}
-	if opts.TempDir != "" || opts.BufferLimit != 0 || opts.BatchSize != 0 {
-		t.Fatalf("default sync TxLookup ETL options = %+v, want zero values", opts)
-	}
-	if _, err := syncTransactionLookupETLOptions(&node.Config{SyncETLBufferMiB: ^uint64(0)}); err == nil {
-		t.Fatal("syncTransactionLookupETLOptions accepted overflowing buffer")
 	}
 }
 

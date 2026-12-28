@@ -25,13 +25,12 @@ import (
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
-	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/producer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	rawdbetl "github.com/tronprotocol/go-tron/core/rawdb/etl"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/state"
-	statepruning "github.com/tronprotocol/go-tron/core/state/pruning"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -55,22 +54,9 @@ import (
 var nodeLog = log.NewModule("node")
 
 const (
-	domainStateReorgWindow           uint64 = 128
-	runtimeSnapshotETLBuffer                = 256 << 20
-	snapshotCatchupBuildInterval            = time.Minute
-	snapshotCatchupHeavyWorkCooldown        = 3 * time.Second
-	snapshotSteadyMinBatchBlocks     uint64 = 500
-	snapshotSteadyMinBatchTxNums     uint64 = 195_312
-	heavyWorkRecoveryCooldown               = 15 * time.Second
-	heavyWorkCooldownMinDuration            = 250 * time.Millisecond
+	domainStateReorgWindow   uint64 = 128
+	runtimeSnapshotETLBuffer        = 256 << 20
 )
-
-func steadyColdHistoryMinBatch(historyWindow uint64) (blocks, txNums uint64) {
-	if historyWindow < 1024 {
-		return 0, 0
-	}
-	return snapshotSteadyMinBatchBlocks, snapshotSteadyMinBatchTxNums
-}
 
 var metricsOnce sync.Once
 
@@ -664,12 +650,6 @@ var (
 		Value:  defaultFreezerMargin(),
 		Hidden: true,
 	}
-	freezerBatchFlag = &cli.Uint64Flag{
-		Name:   "freezer.batch",
-		Usage:  "Maximum blocks frozen per freezer pass",
-		Value:  defaultFreezerBatch(),
-		Hidden: true,
-	}
 	syncRestartFromFlag = &cli.Uint64Flag{
 		Name:  "sync.restart-from",
 		Usage: "Before starting P2P sync, rebuild local state to this canonical historical block height and continue syncing from height+1",
@@ -681,24 +661,6 @@ var (
 	syncRestartOnlyFlag = &cli.BoolFlag{
 		Name:  "sync.restart-only",
 		Usage: "Offline: complete sync.restart-from, close the databases and exit before starting listeners",
-	}
-	syncETLTempDirFlag = &cli.StringFlag{
-		Name:    "sync.etl.tempdir",
-		Usage:   "Parent directory for sorted TxLookup ETL run files during bulk sync",
-		EnvVars: []string{"GTRON_SYNC_ETL_TEMPDIR"},
-		Hidden:  true,
-	}
-	syncETLBufferMiBFlag = &cli.Uint64Flag{
-		Name:    "sync.etl.buffer",
-		Usage:   "TxLookup ETL memory buffer in MiB during bulk sync (0 = default)",
-		EnvVars: []string{"GTRON_SYNC_ETL_BUFFER"},
-		Hidden:  true,
-	}
-	syncETLBatchMiBFlag = &cli.Uint64Flag{
-		Name:    "sync.etl.batch",
-		Usage:   "TxLookup ETL output batch size in MiB during bulk sync (0 = default)",
-		EnvVars: []string{"GTRON_SYNC_ETL_BATCH"},
-		Hidden:  true,
 	}
 	vmConstantCallTimeoutFlag = &cli.Int64Flag{
 		Name:  "vm.constant-call-timeout-ms",
@@ -824,16 +786,11 @@ var app = &cli.App{
 		pruneDistanceHistoryFlag,
 		historyEnabledFlag,
 		indexCallTracesFlag,
-		historyBlockDedupFlag,
 		historyCrossBlockDedupFlag,
-		historyCompressionFormatFlag,
-		historyCatchupModeFlag,
-		historyReferenceContainerFlag,
-		historySharedReadWorkersFlag,
-		historySharedChunkCacheFlag,
-		historyPressureHotFlag,
-		historyPressureFreeFlag,
-		historyBuildMinFreeFlag,
+		maintenanceMemoryBudgetMiBFlag,
+		maintenanceCPUWorkersFlag,
+		backpressureJournalHighMiBFlag,
+		backpressureChainEpochsHighFlag,
 		snapshotBootstrapFlag,
 		snapshotDirFlag,
 		snapshotURLFlag,
@@ -848,8 +805,6 @@ var app = &cli.App{
 		snapshotETLTempDirFlag,
 		snapshotETLBufferMiBFlag,
 		snapshotETLBatchMiBFlag,
-		snapshotCompactEventLogsFlag,
-		snapshotEventLogVersionFlag,
 		snapshotLatestBuildBlocksFlag,
 		snapshotCatalogSigningKeyFileRuntimeFlag,
 		snapshotServeFlag,
@@ -864,7 +819,6 @@ var app = &cli.App{
 		stateLatestCacheFlag,
 		configFileFlag,
 		dbCacheFlag,
-		historyStoreFlag,
 		dbHandlesFlag,
 		dbMemtableFlag,
 		dbTargetFileSizeFlag,
@@ -874,14 +828,10 @@ var app = &cli.App{
 		freezerDisableFlag,
 		freezerIntervalFlag,
 		freezerMarginFlag,
-		freezerBatchFlag,
 		syncRestartFromFlag,
 		syncRestartRequireIncrementalFlag,
 		syncRestartOnlyFlag,
 		syncImportBatchFlag,
-		syncETLTempDirFlag,
-		syncETLBufferMiBFlag,
-		syncETLBatchMiBFlag,
 		syncAsyncCommitFlag,
 		execParallelTransfersFlag,
 		execParallelVMFlag,
@@ -937,7 +887,6 @@ var app = &cli.App{
 			Flags: []cli.Flag{
 				dataDirFlag,
 				snapshotDirFlag,
-				historyStoreFlag,
 				testnetFlag,
 				genesisFileFlag,
 				dbCacheFlag,
@@ -1044,25 +993,6 @@ func initCmd(ctx *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
-	// A new init must create the same physical layout as normal fresh startup.
-	_, hasHead, err := rawdb.ReadHeadBlockHashStrict(db)
-	if err != nil {
-		db.Close()
-		return err
-	}
-	if !hasHead {
-		if err := db.Close(); err != nil {
-			return err
-		}
-		cache, handles, tune, err := makePebbleConfig(ctx)
-		if err != nil {
-			return err
-		}
-		db, _, err = openDirectHistoryRuntime(ctx, cfg.DataDir, dbPath, cache, handles, tune)
-		if err != nil {
-			return err
-		}
-	}
 	defer db.Close()
 	if err := ensurePagedDelegationLayout(db); err != nil {
 		return err
@@ -1160,28 +1090,16 @@ func gtron(ctx *cli.Context) error {
 	if cfg.MetricsEnabled {
 		enableMetrics()
 	}
-	snapshotETL, err := snapshotETLOptions(ctx)
-	if err != nil {
-		return err
-	}
-	snapshotETL = applyRuntimeSnapshotETLDefaults(snapshotETL)
-	historyCatchupMode, err := runtimeHistoryCatchupMode(ctx)
-	if err != nil {
-		return err
-	}
-	historyReads, err := runtimeHistorySharedReadOptions(ctx)
-	if err != nil {
-		return err
-	}
 	if err := validateAndWarnDeprecatedFlags(ctx, nodeLog); err != nil {
 		return err
 	}
-	rawdb.SetStateHistoryBlockDedup(ctx.Bool(historyBlockDedupFlag.Name))
-	if err := validateSyncImportBatch(cfg.SyncImportBatch); err != nil {
+	if err := validateUnsupportedRuntimeSnapshotFlags(ctx); err != nil {
 		return err
 	}
-	txLookupETL, err := syncTransactionLookupETLOptions(cfg)
-	if err != nil {
+	if _, err := snapshotETLOptions(ctx); err != nil {
+		return err
+	}
+	if err := validateSyncImportBatch(cfg.SyncImportBatch); err != nil {
 		return err
 	}
 	dbPath := chainDataDir(cfg.DataDir)
@@ -1242,7 +1160,7 @@ func gtron(ctx *cli.Context) error {
 		releaseSnapshotWriterLock()
 		return err
 	}
-	db, historyPath, err := openDirectHistoryRuntime(ctx, cfg.DataDir, dbPath, cacheMiB, handles, tune)
+	db, syncDB, err := openGreenfieldChaindataDB(ctx, cfg.DataDir, dbPath, cacheMiB, handles, tune, true)
 	if err != nil {
 		releaseSnapshotWriterLock()
 		return err
@@ -1251,13 +1169,21 @@ func gtron(ctx *cli.Context) error {
 		releaseSnapshotWriterLock()
 		return errors.Join(err, db.Close())
 	}
-	nodeLog.Debug("History writes use independent database", "dir", historyPath)
 	var ancientStore *rawdbfreezer.Freezer
 	var stateSnapshotManager *statesnapshots.Manager
+	var journal *archivejournal.Journal
+	var maintRuntime *greenfieldMaintenanceRuntime
 	var storesCloseOnce sync.Once
 	var storesCloseErr error
 	closeStores := func() {
 		storesCloseOnce.Do(func() {
+			if maintRuntime != nil {
+				if err := closeRuntimeStore("maintenance runtime", maintRuntime.Close); err != nil {
+					storesCloseErr = errors.Join(storesCloseErr, err)
+					nodeLog.Error("Maintenance runtime close failed", "err", err)
+				}
+				maintRuntime = nil
+			}
 			if stateSnapshotManager != nil {
 				if err := closeRuntimeStore("state snapshots", stateSnapshotManager.Close); err != nil {
 					storesCloseErr = errors.Join(storesCloseErr, err)
@@ -1271,6 +1197,13 @@ func gtron(ctx *cli.Context) error {
 					nodeLog.Error("State snapshots lock close failed", "err", err)
 				}
 				snapshotWriterLock = nil
+			}
+			if journal != nil {
+				if err := closeRuntimeStore("archive journal", journal.Close); err != nil {
+					storesCloseErr = errors.Join(storesCloseErr, err)
+					nodeLog.Error("Archive journal close failed", "err", err)
+				}
+				journal = nil
 			}
 			if ancientStore != nil {
 				if err := closeRuntimeStore("ancient database", ancientStore.Close); err != nil {
@@ -1286,10 +1219,10 @@ func gtron(ctx *cli.Context) error {
 		})
 	}
 
-	freezerCfg := makeFreezerConfig(ctx)
+	epochCfg := makeEpochRunnerConfig(ctx)
 	ancientReader := rawdb.AncientReader(rawdb.NoopAncient{})
 	ancientPath := ancientDataDir(cfg.DataDir)
-	if shouldOpenFreezer(ancientPath, freezerCfg) {
+	if shouldOpenFreezer(ancientPath, epochCfg.Enabled) {
 		ancientStore, err = rawdbfreezer.NewFreezer(ancientPath, "", false, freezerTableSize, chainfreezer.FreezerTableSet())
 		if err != nil {
 			closeStores()
@@ -1297,17 +1230,14 @@ func gtron(ctx *cli.Context) error {
 		}
 		ancientReader = rawdb.NewFreezerReader(ancientStore)
 	}
-	if snapshotETL.TempDir == "" {
-		stats, cleanupErr := rawdbetl.CleanupStaleCollectors(filepath.Join(stateSnapshotDir, "etl"))
-		if cleanupErr != nil {
-			nodeLog.Warn("Stale snapshot ETL cleanup failed", "dir", filepath.Join(stateSnapshotDir, "etl"), "err", cleanupErr)
-		} else if stats.Directories != 0 {
-			nodeLog.Info("Cleaned stale snapshot ETL scratch",
-				"dir", filepath.Join(stateSnapshotDir, "etl"),
-				"dirs", stats.Directories,
-				"files", stats.Files,
-				"size", log.Bytes(uint64(stats.Bytes)))
-		}
+	if stats, cleanupErr := rawdbetl.CleanupStaleCollectors(filepath.Join(stateSnapshotDir, "etl")); cleanupErr != nil {
+		nodeLog.Warn("Stale snapshot ETL cleanup failed", "dir", filepath.Join(stateSnapshotDir, "etl"), "err", cleanupErr)
+	} else if stats.Directories != 0 {
+		nodeLog.Info("Cleaned stale snapshot ETL scratch",
+			"dir", filepath.Join(stateSnapshotDir, "etl"),
+			"dirs", stats.Directories,
+			"files", stats.Files,
+			"size", log.Bytes(uint64(stats.Bytes)))
 	}
 	if stats, cleanupErr := statesnapshots.CleanupStaleTempFiles(stateSnapshotDir, statesnapshots.DefaultStaleTempFileAge); cleanupErr != nil {
 		nodeLog.Warn("Stale snapshot temp cleanup failed", "dir", stateSnapshotDir, "err", cleanupErr)
@@ -1345,7 +1275,7 @@ func gtron(ctx *cli.Context) error {
 	ancientReader = rawdb.NewFallbackAncientReader(ancientReader, stateSnapshotManager)
 
 	// Setup genesis (idempotent)
-	chainConfig, genesisHash, err := core.SetupGenesisBlockWithAncient(db, ancientReader, genesis)
+	chainConfig, _, err := core.SetupGenesisBlockWithAncient(db, ancientReader, genesis)
 	if err != nil {
 		closeStores()
 		return fmt.Errorf("setup genesis: %w", err)
@@ -1360,73 +1290,32 @@ func gtron(ctx *cli.Context) error {
 		closeStores()
 		return err
 	}
-	crossDedup := effectiveCrossBlockDedupEnabled(ctx, chainConfig, nodeLog)
-	rawdb.SetStateHistoryCrossBlockDedup(crossDedup)
-	nodeLog.Info("History pipeline configured",
-		"mode", chainConfig.EffectiveHistoryMode(),
-		"catchup", historyCatchupMode,
-		"format", "v7+v13",
-		"blockDedup", ctx.Bool(historyBlockDedupFlag.Name),
-		"crossDedup", crossDedup,
-		"chunkCache", historyReads.ChunkCache)
-	nodeLog.Debug("History pipeline details",
-		"sharedReadWorkers", historyReads.Workers,
-		"crossDedupBucketBlocks", rawdb.StateHistoryChunkBucketBlocks,
-		"compressHistory", true,
-		"compressLatest", true)
-	domainPrunerActive := shouldEnableDomainStatePruner(chainConfig)
-	postingPrune := domainPrunerActive
-	historyRangePrune := domainPrunerActive
-	historyRangeQueue := domainPrunerActive
 	if err := ensureHistoryPruneModeLocked(db, chainConfig.EffectiveHistoryMode()); err != nil {
 		closeStores()
 		return err
 	}
-	// Archive mode continuously publishes authenticated event-log segments ahead
-	// of the direct V2 freezer. Once a complete freezer segment is covered, its
-	// receipt rows can omit duplicate logs and reconstruct them from the cold
-	// sidecar. Other modes retain self-contained receipts because they do not
-	// guarantee that lifecycle.
-	freezerCfg.ExternalizeV2ReceiptLogs = chainConfig.EffectiveHistoryMode() == params.HistoryModeArchive && chainConfig.HistoryEnabled
-	freezerCfg.BlockExpiryWindow = blockExpiryWindow(chainConfig)
-	freezerCfg.DisableStateHistoryIndexExpiryGuard = disableStateHistoryIndexExpiryGuard(chainConfig)
-	snapshotCatalogSigningKey, snapshotCatalogSigningEnabled, err := runtimeSnapshotCatalogSigningKey(ctx)
+
+	var syncActive atomicSyncActive
+	var journalDir string
+	journal, journalDir, err = openGreenfieldArchiveJournal(cfg.DataDir, chainConfig, syncActive.Active)
 	if err != nil {
 		closeStores()
 		return err
 	}
-	snapshotCatalogHistoryMode := chainConfig.EffectiveHistoryMode()
-	if snapshotCatalogSigningEnabled && (!chainConfig.HistoryEnabled || snapshotCatalogHistoryMode != params.HistoryModeArchive) {
+	coldStateCovered, coldCTCovered, err := resolveGreenfieldColdCoverage(db, rawdb.NewChainDB(db, ancientReader), stateSnapshotManager)
+	if err != nil {
 		closeStores()
-		return errors.New("--snapshot.catalog-signing-key-file requires archive history mode with history capture enabled")
+		return err
 	}
-	snapshotServeEnabled := ctx.Bool("snapshot.serve")
-	if snapshotServeEnabled && !snapshotCatalogSigningEnabled {
-		closeStores()
-		return errors.New("--snapshot.serve requires --snapshot.catalog-signing-key-file so every hosted generation is signed")
-	}
-	if snapshotServeEnabled {
-		port := ctx.Int("snapshot.serve.port")
-		if port <= 0 || port > 65535 {
-			closeStores()
-			return fmt.Errorf("--snapshot.serve.port must be between 1 and 65535, got %d", port)
-		}
-	}
-	snapshotCatalogRetain := ctx.Int("snapshot.catalog-retain")
-	if snapshotCatalogRetain <= 0 {
-		closeStores()
-		return fmt.Errorf("--snapshot.catalog-retain must be positive, got %d", snapshotCatalogRetain)
-	}
-	snapshotCatalogGrace := ctx.Duration("snapshot.catalog-grace")
-	if snapshotCatalogGrace <= 0 {
-		closeStores()
-		return fmt.Errorf("--snapshot.catalog-grace must be positive, got %s", snapshotCatalogGrace)
-	}
-	var snapshotCatalogChain *statesnapshots.ChainIdentity
-	if snapshotCatalogSigningEnabled {
-		identity := snapshotExpectedChainIdentity(chainConfig, genesis, genesisHash, "")
-		snapshotCatalogChain = &identity
-	}
+	nodeLog.Info("History pipeline configured",
+		"layout", "archive-journal",
+		"mode", chainConfig.EffectiveHistoryMode(),
+		"historyEnabled", chainConfig.HistoryEnabled,
+		"callTraces", chainConfig.CallTracesEnabled,
+		"journalDir", journalDir,
+		"coldStateCovered", coldStateCovered,
+		"coldCallTraceCovered", coldCTCovered)
+
 	// Create blockchain
 	stateDBConfig, err := makeStateDatabaseConfig(ctx)
 	if err != nil {
@@ -1434,12 +1323,16 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	sdb := state.NewDatabaseWithConfig(rawdb.WrapKeyValueStore(db), stateDBConfig)
-	bc, err := core.NewBlockChainWithAncient(db, sdb, chainConfig, ancientReader)
+	bc, err := core.NewBlockChainWithConfig(db, sdb, chainConfig, core.BlockChainConfig{
+		Ancient:              ancientReader,
+		ArchiveJournal:       journal,
+		ColdStateCovered:     coldStateCovered,
+		ColdCallTraceCovered: coldCTCovered,
+	})
 	if err != nil {
 		closeStores()
 		return fmt.Errorf("create blockchain: %w", err)
 	}
-	bc.SetTransactionLookupETLOptions(txLookupETL)
 	bc.SetInternalTransactionPersistence(cfg.SaveInternalTx, cfg.SaveFeaturedInternalTx, cfg.SaveCancelAllUnfreezeV2Details)
 	if cfg.SaveFeaturedInternalTx && !cfg.SaveInternalTx {
 		nodeLog.Warn("Featured internal txs need --vm.save-internal-tx")
@@ -1487,7 +1380,7 @@ func gtron(ctx *cli.Context) error {
 	bc.ChainDB().SetChainIndexReader(stateSnapshotManager)
 	bc.ChainDB().SetBalanceTraceReader(stateSnapshotManager)
 	bc.ChainDB().SetSectionBloomReader(stateSnapshotManager)
-	stateSnapshotManager.SetEventLogCanonicalSource(newStateSnapshotChainSource(bc))
+	stateSnapshotManager.SetEventLogCanonicalSource(newGreenfieldSnapshotChainSource(bc))
 	stateSnapshotManager.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()))
 	bc.ChainDB().SetEventLogReader(stateSnapshotManager)
 	bc.ChainDB().SetCallTraceColdReader(stateSnapshotManager)
@@ -1501,6 +1394,11 @@ func gtron(ctx *cli.Context) error {
 
 	if ctx.IsSet("sync.restart-from") {
 		target := ctx.Uint64("sync.restart-from")
+		if err := preflightGreenfieldRestartSync(db, chainConfig, journal, stateSnapshotManager, target); err != nil {
+			closeErr := bc.Close()
+			closeStores()
+			return errors.Join(err, closeErr, storesCloseErr)
+		}
 		var restartAncient rawdb.AncientWriter
 		if ancientStore != nil {
 			restartAncient = ancientStore
@@ -1525,6 +1423,11 @@ func gtron(ctx *cli.Context) error {
 			// operator re-runs the command.
 			drainAndCloseRestartFailure(bc.WaitForCommitSettled, bc.WaitForFlushSettled, closeStores)
 			return err
+		}
+		if err := reconcileStageSnapshotBuildAfterRewind(db, bc.ChainDB(), syncDB, journal, stateSnapshotDir, target); err != nil {
+			closeErr := bc.Close()
+			closeStores()
+			return errors.Join(err, closeErr, storesCloseErr)
 		}
 		nodeLog.Info("Historical sync restart complete", "head", bc.CurrentBlock().Number(), "hash", bc.CurrentBlock().Hash())
 		if ctx.Bool(syncRestartOnlyFlag.Name) {
@@ -1582,6 +1485,10 @@ func gtron(ctx *cli.Context) error {
 		if syncService != nil {
 			stopSync = syncService.Stop
 		}
+		var stopMaint func() error
+		if maintRuntime != nil {
+			stopMaint = maintRuntime.Close
+		}
 		runStartupFailureTeardown(startupTeardownHooks{
 			netServicesStarted: netServicesStarted,
 			stopBroadcaster:    stopBroadcaster,
@@ -1589,6 +1496,7 @@ func gtron(ctx *cli.Context) error {
 			stopSyncService:    stopSync,
 			stopDiscovery:      stopDisc,
 			stopJSONRPC:        stopJSONRPC,
+			stopMaintenance:    stopMaint,
 			waitReorgRePush:    reorgRePushWG.Wait,
 			closeBlockchain:    bc.Close,
 			closeStores:        closeStores,
@@ -1641,6 +1549,7 @@ func gtron(ctx *cli.Context) error {
 	handler = tnet.NewTronHandler(bc, pool, broadcaster)
 	handler.SetPbftAgreeNodeCount(cfg.PbftAgreeNodeCount)
 	syncService = tnet.NewSyncService(bc, handler)
+	syncActive.Bind(syncService.IsSyncing)
 	if err := syncService.SetImportBatchSize(cfg.SyncImportBatch); err != nil {
 		return err
 	}
@@ -1653,6 +1562,33 @@ func gtron(ctx *cli.Context) error {
 		nodeLog.Info("Sync stop height configured", "target", stopHeight)
 	}
 	handler.SetSyncService(syncService)
+
+	// Construct the greenfield direct-to-cold maintenance control plane and
+	// attach BackpressureController to SyncService strictly BEFORE syncService.Start().
+	maintRuntime, err = newGreenfieldMaintenanceRuntime(makeGreenfieldMaintenanceConfig(
+		ctx,
+		cfg.DataDir,
+		dbPath,
+		journalDir,
+		ancientPath,
+		stateSnapshotDir,
+		chainConfig,
+		db,
+		syncDB,
+		bc,
+		ancientStore,
+		journal,
+		stateSnapshotManager,
+		chainFreezerVerificationCache,
+		syncActive.Active,
+		epochCfg,
+	))
+	if err != nil {
+		return err
+	}
+	if err := maintRuntime.AttachHooks(bc, syncService); err != nil {
+		return err
+	}
 
 	nodeID, err := node.LoadOrCreateNodeID(cfg.DataDir)
 	if err != nil {
@@ -1874,16 +1810,6 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	stack.RegisterLifecycle(p2pServer)
-	if snapshotServeEnabled {
-		addr := strings.TrimSpace(ctx.String("snapshot.serve.addr"))
-		if addr == "" {
-			addr = "127.0.0.1"
-		}
-		stack.RegisterLifecycle(statesnapshots.NewHTTPServer(statesnapshots.HTTPServerConfig{
-			Addr: net.JoinHostPort(addr, strconv.Itoa(ctx.Int("snapshot.serve.port"))),
-			Dir:  stateSnapshotDir,
-		}))
-	}
 	if apiServer != nil {
 		stack.RegisterLifecycle(apiServer)
 	}
@@ -1956,353 +1882,23 @@ func gtron(ctx *cli.Context) error {
 	stack.RegisterLifecycle(handler.PbftHandler())
 	stack.RegisterLifecycle(pbftDataSync)
 
-	chainLookupPruneLifecycleWired := false
-	sectionBloomPruneLifecycleWired := false
-	balanceTracePruneLifecycleWired := false
-	retiredPruneLifecycleWired := false
-	heavyWorkGate := maintenance.NewHeavyWorkGateWithCooldownAfter(heavyWorkRecoveryCooldown, heavyWorkCooldownMinDuration)
-	if stateSnapshotManager != nil {
-		stateSnapshotManager.SetPriorityFence(heavyWorkGate.PriorityFence())
-	}
-	historyResources := newRuntimeHistoryResources(db, dbPath, snapshotETL.BufferLimit)
-	// Register before consumers: node shutdown stops them before the sampler,
-	// and failed startup unwinds the sampler before the stores are closed.
-	stack.RegisterLifecycle(historyResources)
-	historyLoadProbe := historyResources.sampleLoad
-	historyParallelReady := historyResources.parallelReady
-	heavyWorkGate.SetAdmissionCheck(func() bool {
-		return !historyResources.enginePressure().HardLimitReached(time.Now())
-	})
-	var domainLifecycle *statepruning.SnapshotLifecycle
-	if shouldEnableDomainStatePruner(chainConfig) {
-		prunePolicy := domainStatePrunePolicy(chainConfig, domainStateReorgWindow)
-		maxDeferredHistoryBlocks := maxDeferredColdHistoryBlocks(prunePolicy.HistoryWindow)
-		syncHistoryBuildAdmission := newSyncImporterMaintenanceAdmission(30 * time.Second)
-		historyMode := chainConfig.EffectiveHistoryMode()
-		coldStateSnapshotsEnabled := historyMode == params.HistoryModeArchive && chainConfig.HistoryEnabled
-		var pressureProbe func(context.Context) (statesnapshots.HistoryPressure, error)
-		var pressureLimits historyPressureLimits
-		if coldStateSnapshotsEnabled {
-			probe, limits, err := makeRuntimeHistoryPressure(ctx, db, dbPath, stateSnapshotDir, snapshotETL.TempDir)
-			if err != nil {
-				return err
-			}
-			pressureProbe, pressureLimits = probe.read, limits
-		}
-		buildDerivedSnapshots := historyMode == params.HistoryModeArchive
-		buildEventLogSnapshots := shouldBuildEventLogSnapshots(chainConfig)
-		historyDataset := statesnapshots.SegmentDatasetStateDomainChange
-		var syncEventLogTargetBlock func() (uint64, bool, bool)
-		if buildDerivedSnapshots && freezerCfg.Enabled && freezerCfg.V2Enabled && freezerCfg.DirectV2 &&
-			freezerCfg.ExternalizeV2ReceiptLogs && ancientStore != nil && freezerCfg.V2SegmentBlocks > 0 {
-			syncEventLogTargetBlock = makeSyncEventLogTargetBlock(ancientStore, freezerCfg.V2SegmentBlocks, freezerCfg.V2PromotionAllowed)
-		}
-		var chainFreezerBuild statepruning.ChainFreezerBuildFunc
-		if coldStateSnapshotsEnabled && snapshotCatalogSigningEnabled {
-			var freezerSource statesnapshots.ChainFreezerSnapshotSource
-			var tryFreezerStatus func() (uint64, bool)
-			if ancientStore != nil {
-				freezerSource = newChainFreezerSnapshotSource(ancientStore)
-				tryFreezerStatus = func() (uint64, bool) {
-					cov, _, observed := ancientStore.TryDirectV2AppendStatus()
-					return cov, observed
-				}
-			}
-			chainFreezerBuild = func(ctx context.Context) (statesnapshots.ChainFreezerSnapshotPassResult, error) {
-				return statesnapshots.BuildOnlineChainFreezerSnapshotPass(statesnapshots.OnlineChainFreezerSourceConfig{
-					Ancient:          freezerSource,
-					TryAncientStatus: tryFreezerStatus,
-					Chain:            bc.ChainDB(),
-					SolidifiedBlock:  bc.DynProps().LatestSolidifiedBlockNum,
-					Context:          ctx,
-				}, statesnapshots.ChainFreezerSnapshotConfig{
-					Dir:               stateSnapshotDir,
-					ETL:               snapshotETL,
-					HeavyWorkGate:     heavyWorkGate,
-					VerificationCache: chainFreezerVerificationCache,
-				})
-			}
-		}
-		var chainLookupPrune statepruning.ChainLookupPruneFunc
-		var sectionBloomPrune statepruning.SectionBloomPruneFunc
-		var balanceTracePrune statepruning.BalanceTracePruneFunc
-		if shouldEnableChainLookupPruner(chainConfig) {
-			chainLookupPrune = func() (*statesnapshots.PruneHotChainLookupResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
-				if err != nil {
-					if os.IsNotExist(err) {
-						return nil, nil
-					}
-					return nil, err
-				}
-				return statesnapshots.PruneHotChainLookupsWithProgress(rawdb.NewChainDB(db, ancientReader), stateSnapshotDir, manifest)
-			}
-			sectionBloomPrune = func() (*statesnapshots.PruneHotSectionBloomResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
-				if err != nil {
-					if os.IsNotExist(err) {
-						return nil, nil
-					}
-					return nil, err
-				}
-				return statesnapshots.PruneHotSectionBloomsWithProgress(rawdb.NewChainDB(db, ancientReader), stateSnapshotDir, manifest)
-			}
-			balanceTracePrune = func() (*statesnapshots.PruneHotBalanceTraceResult, error) {
-				manifest, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir)
-				if err != nil {
-					if os.IsNotExist(err) {
-						return nil, nil
-					}
-					return nil, err
-				}
-				return statesnapshots.PruneHotBalanceTracesWithProgress(db, stateSnapshotDir, manifest)
-			}
-		}
-		// A full directory sweep cannot race ordinary block/solid flush writes.
-		// Keep it offline; the separately fenced bounded posting worker remains
-		// controlled by postingPrune below.
-		var fullIndexPrune statepruning.StateChangeIndexPruneFunc
-		steadyMinBlocks, steadyMinTxNums := steadyColdHistoryMinBatch(prunePolicy.HistoryWindow)
-		domainLifecycle = statepruning.NewSnapshotLifecycle(newDomainPrunerChainSource(bc, syncService), statepruning.SnapshotLifecycleConfig{
-			Snapshot: statesnapshots.Config{
-				Dir:                         stateSnapshotDir,
-				Enabled:                     coldStateSnapshotsEnabled,
-				HistoryDataset:              historyDataset,
-				HistoryWindow:               prunePolicy.HistoryWindow,
-				MinSteadyBatchBlocks:        steadyMinBlocks,
-				MinSteadyBatchTxNums:        steadyMinTxNums,
-				ETL:                         snapshotETL,
-				CatchupBuildMinInterval:     snapshotCatchupBuildInterval,
-				HistoryCatchupMode:          historyCatchupMode,
-				HistorySharedReadWorkers:    historyReads.Workers,
-				HistorySharedChunkCache:     historyReads.ChunkCache,
-				HistoryReadResourceProbe:    historyResources.sharedReadResources,
-				HistoryLoadProbe:            historyLoadProbe,
-				HistoryRecoveryLoadProbe:    historyResources.postingPressure,
-				ParallelHistoryEventReady:   historyParallelReady,
-				BusyHistoryBuildReady:       historyResources.busyBuildReady,
-				CatchupUnthrottledLagBlocks: prunePolicy.HistoryWindow,
-				CatchupHeavyWorkCooldown:    snapshotCatchupHeavyWorkCooldown,
-				HeavyWorkGate:               heavyWorkGate,
-				HistoryPressureProbe:        pressureProbe,
-				HistoryPressureHotBytes:     pressureLimits.hot,
-				HistoryPressureFreeBytes:    pressureLimits.free,
-				MinHistoryBuildFreeBytes:    pressureLimits.minimum,
-				MaxCompactionPasses:         1,
-				BuildSectionBlooms:          buildDerivedSnapshots,
-				BuildBalanceTraces:          buildDerivedSnapshots,
-				BuildEventLogs:              buildEventLogSnapshots,
-				CompactEventLogs:            buildEventLogSnapshots && ctx.Bool(snapshotCompactEventLogsFlag.Name),
-				EventLogTxHashResolver:      statesnapshots.NewChainDBEventLogTxHashResolver(bc.ChainDB()),
-				ColdChainVerificationCache:  chainFreezerVerificationCache,
-				CatalogSigningKey:           snapshotCatalogSigningKey,
-				CatalogChain:                snapshotCatalogChain,
-				// LatestBuildBlocks controls how often latest-dataset snapshots
-				// (accounts, KV, commitment-branch, etc.) are rebuilt; all latest
-				// datasets share this single coarse cadence. Ordinary non-seeding
-				// nodes disable periodic full-keyspace latest builds by default
-				// unless snapshot catalog signing is enabled or the operator sets
-				// --snapshot.latest-build-blocks explicitly.
-				LatestBuildBlocks:            runtimeSnapshotLatestBuildBlocks(ctx, snapshotCatalogSigningEnabled),
-				DeferLatestBuildWhileSyncing: true,
-				// Periodic sync-time rotation is disabled until immutable-base point
-				// reads and full-base rewrite amortization meet the replay release gate.
-				// A 40k-block cadence can otherwise continuously rewrite a large base.
-				DeferHistoryBuildWhileSyncing: shouldDeferColdSnapshotHistoryWhileSyncing(chainConfig),
-				MaxDeferredHistoryBlocks:      maxDeferredHistoryBlocks,
-				MaxBusyDeferredHistoryBlocks:  maxBusyDeferredColdHistoryBlocks(maxDeferredHistoryBlocks),
-				SyncBuildReady: func() bool {
-					return syncHistoryBuildAdmission.Ready(syncService.Status(), time.Now())
-				},
-				DeferDerivedSidecarsWhileSyncing: buildDerivedSnapshots || buildEventLogSnapshots,
-				BuildEventLogsWhileSyncing:       buildDerivedSnapshots && freezerCfg.ExternalizeV2ReceiptLogs,
-				EventLogIndependentFrontier:      syncEventLogTargetBlock != nil,
-				SyncEventLogCatchupBlocks:        freezerCfg.V2SegmentBlocks,
-				SyncEventLogTargetBlock:          syncEventLogTargetBlock,
-			},
-			Pruner: statepruning.PrunerConfig{
-				HistoryRangePrune:               historyRangePrune,
-				HistoryRangeQueue:               historyRangeQueue,
-				HistorySharedChunkGC:            chainConfig.HistoryEnabled && prunePolicy.Mode == statepruning.ModeArchive,
-				Policy:                          prunePolicy,
-				SnapshotDir:                     stateSnapshotDir,
-				ChainFreezerVerificationCache:   chainFreezerVerificationCache,
-				MaxSyncLag:                      domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
-				DeferStateCodePruneWhileSyncing: prunePolicy.Mode == statepruning.ModeArchive,
-			},
-			ChainFreezerBuild:     chainFreezerBuild,
-			ChainLookupPrune:      chainLookupPrune,
-			SectionBloomPrune:     sectionBloomPrune,
-			BalanceTracePrune:     balanceTracePrune,
-			StateChangeIndexPrune: fullIndexPrune,
-			// Retired-file deletion verifies the complete active manifest first.
-			// Keep that CPU/IO-heavy safety gate off the historical import path;
-			// AddSyncCompleteHook below wakes the lifecycle as soon as sync ends.
-			DeferRetiredPruneWhileSyncing:   true,
-			DeferPruneOnSyncHistoryDeferral: true,
-			RetiredPrune: func(ctx context.Context, verifyActive statesnapshots.ActiveManifestVerifier) (*statesnapshots.PruneRetiredSegmentFilesResult, error) {
-				if _, err := statesnapshots.LoadProductionManifestReadOnly(stateSnapshotDir); err != nil {
-					if os.IsNotExist(err) {
-						return nil, nil
-					}
-					return nil, err
-				}
-				if _, err := statesnapshots.PrunePublishedSnapshotManifests(stateSnapshotDir, snapshotCatalogRetain, snapshotCatalogGrace); err != nil {
-					return nil, err
-				}
-				return statesnapshots.PruneRetiredSegmentFilesContextWithVerifier(ctx, stateSnapshotDir, verifyActive)
-			},
-		})
-		stack.RegisterLifecycle(domainLifecycle)
-		if postingPrune {
-			postingLimits := runtimePostingPruneLimits()
-			idlePostingLimits := runtimeIdlePostingPruneLimits()
-			cursorHintPath := filepath.Join(cfg.DataDir, "posting-prune.cursor")
-			stack.RegisterLifecycle(statepruning.NewPostingPruneWorker(statepruning.PostingPruneWorkerConfig{
-				Boundary:       domainLifecycle.PostingPruneBoundary,
-				Chunk:          runtimePostingPruneChunk(bc, heavyWorkGate, historyResources.postingPressure),
-				DirectoryChunk: runtimeDirectoryPruneChunk(bc, heavyWorkGate, historyResources.postingPressure),
-				DropV4Epochs:   runtimePostingDropV4Epochs(bc, heavyWorkGate, historyResources.enginePressure),
-				CompactSlice:   runtimePostingCompactSlice(bc),
-				LoadCursorHint: func() []byte { return loadPostingPruneCursorHint(cursorHintPath) },
-				SaveCursorHint: func(cursor []byte) { savePostingPruneCursorHint(cursorHintPath, cursor) },
-				Limits:         postingLimits,
-				IdleLimits:     idlePostingLimits,
-				SyncActive:     syncService.IsSyncing,
-				LoadProbe:      historyLoadProbe,
-				HeavyWorkGate:  heavyWorkGate,
-			}))
-			nodeLog.Debug("Bounded posting-only pruning enabled",
-				"interval", log.Duration(time.Second),
-				"scanRows", postingLimits.MaxScannedRows,
-				"scanBytes", log.Bytes(uint64(postingLimits.MaxScannedBytes)),
-				"deleteLogicalBytes", log.Bytes(uint64(postingLimits.MaxDeleteBytes)),
-				"scanDuration", log.Duration(postingLimits.MaxDuration),
-				"directoryChunkPrune", true)
-		}
-		syncService.AddSyncCompleteHook(domainLifecycle.RequestPass)
-		if chainConfig.CallTracesEnabled {
-			callTraceLifecycle := core.NewCallTraceLifecycleWithOptions(bc, stateSnapshotDir, stateSnapshotManager, core.CallTraceLifecycleOptions{
-				Interval:             15 * time.Second,
-				SyncActive:           syncService.IsSyncing,
-				MaxColdEpochsPerPass: 4,
-				HeavyWorkGate:        heavyWorkGate,
-			})
-			domainLifecycle.AddPassCompleteHook(callTraceLifecycle.RequestPass)
-			syncService.AddSyncCompleteHook(callTraceLifecycle.RequestPass)
-			stack.RegisterLifecycle(callTraceLifecycle)
-		}
-		chainLookupPruneLifecycleWired = chainLookupPrune != nil
-		sectionBloomPruneLifecycleWired = sectionBloomPrune != nil
-		balanceTracePruneLifecycleWired = balanceTracePrune != nil
-		retiredPruneLifecycleWired = true
-		nodeLog.Debug("State lifecycle enabled",
-			"mode", prunePolicy.Mode,
-			"snapshots", coldStateSnapshotsEnabled,
-			"historyWindow", prunePolicy.HistoryWindow,
-			"reorgWindow", prunePolicy.ReorgWindow,
-			"postingPrune", postingPrune,
-			"dir", stateSnapshotDir)
-		nodeLog.Debug("State lifecycle policy details",
-			"chainFreezerBuild", chainFreezerBuild != nil,
-			"chainLookupPrune", chainLookupPrune != nil,
-			"sectionBloomPrune", sectionBloomPrune != nil,
-			"balanceTracePrune", balanceTracePrune != nil,
-			"stateChangeIndexPrune", fullIndexPrune != nil,
-			"historyRangePrune", historyRangePrune,
-			"historyRangeQueue", historyRangeQueue,
-			"retiredPrune", true,
-			"dataset", historyDataset,
-			"etlTempDir", snapshotETL.TempDir,
-			"etlBuffer", log.Bytes(uint64(snapshotETL.BufferLimit)),
-			"etlBatch", log.Bytes(uint64(snapshotETL.BatchSize)),
-			"catchupBuildMinInterval", log.Duration(snapshotCatchupBuildInterval),
-			"catchupUnthrottledLagBlocks", prunePolicy.HistoryWindow,
-			"catchupHeavyWorkCooldown", log.Duration(snapshotCatchupHeavyWorkCooldown),
-			"steadyMinBatchBlocks", steadyMinBlocks,
-			"steadyMinBatchTxNums", steadyMinTxNums,
-			"deferHistoryBuildWhileSyncing", shouldDeferColdSnapshotHistoryWhileSyncing(chainConfig),
-			"maxDeferredHistoryBlocks", maxDeferredHistoryBlocks,
-			"maxBusyDeferredHistoryBlocks", maxBusyDeferredColdHistoryBlocks(maxDeferredHistoryBlocks),
-			"historyPressureHot", log.Bytes(pressureLimits.hot),
-			"historyPressureFree", log.Bytes(pressureLimits.free),
-			"historyBuildMinFree", log.Bytes(pressureLimits.minimum),
-			"maxCompactionPasses", 1,
-			"syncBuildRequiresImporterCapacity", true,
-			"deferDerivedSidecarsWhileSyncing", buildDerivedSnapshots,
-			"buildEventLogsWhileSyncing", buildDerivedSnapshots && freezerCfg.ExternalizeV2ReceiptLogs,
-			"eventLogIndependentFrontier", syncEventLogTargetBlock != nil,
-			"syncEventLogCatchupBlocks", freezerCfg.V2SegmentBlocks,
-			"syncEventLogFreezerHandoff", syncEventLogTargetBlock != nil,
-			"maxPruneSyncLag", domainStatePrunerMaxSyncLag(chainConfig, prunePolicy),
-			"deferStateCodePruneWhileSyncing", prunePolicy.Mode == statepruning.ModeArchive,
-			"deferPruneOnSyncHistoryDeferral", true,
-			"heavyWorkRecoveryCooldown", log.Duration(heavyWorkRecoveryCooldown),
-			"heavyWorkCooldownMinDuration", log.Duration(heavyWorkCooldownMinDuration),
-			"sharedHeavyWorkGate", true,
-			"catalogRetain", snapshotCatalogRetain,
-			"catalogGrace", log.Duration(snapshotCatalogGrace))
-	} else {
+	// Register independent greenfield maintenance workers in clean dependency
+	// order (ResourceScheduler -> ManifestPublisher -> HistoryColdWorker ->
+	// CallTraceColdWorker -> EpochRunner -> ColdMaintenanceWorker) so node
+	// shutdown unwinds them strictly in reverse before bc.Close() and journal.Close().
+	maintRuntime.RegisterLifecycles(stack)
+	schedStats := maintRuntime.Scheduler.Stats()
+	nodeLog.Info("Greenfield maintenance control plane configured",
+		"memBudget", log.Bytes(schedStats.MemoryLimitBytes),
+		"cpuBudget", schedStats.CPULimit,
+		"historyWorker", maintRuntime.HistoryWorker != nil,
+		"callTraceWorker", maintRuntime.CallTraceWorker != nil,
+		"epochRunner", maintRuntime.EpochRunner != nil,
+		"maintenanceWorker", maintRuntime.MaintenanceWorker != nil)
+	if !chainConfig.HistoryEnabled {
 		nodeLog.Warn("State history capture disabled via --history.enabled=false; /walletsolidity/* and historical state queries below head will fail", "mode", chainConfig.EffectiveHistoryMode())
 	}
-	if !chainLookupPruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {
-		stack.RegisterLifecycle(statesnapshots.NewChainLookupPruneLifecycle(rawdb.NewChainDB(db, ancientReader), statesnapshots.ChainLookupPruneLifecycleConfig{
-			Dir: stateSnapshotDir,
-		}))
-		nodeLog.Debug("Chain lookup prune lifecycle enabled",
-			"mode", chainConfig.EffectiveHistoryMode(),
-			"dir", stateSnapshotDir)
-	}
-	if !sectionBloomPruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {
-		stack.RegisterLifecycle(statesnapshots.NewSectionBloomPruneLifecycle(rawdb.NewChainDB(db, ancientReader), statesnapshots.SectionBloomPruneLifecycleConfig{
-			Dir: stateSnapshotDir,
-		}))
-		nodeLog.Debug("Section bloom prune lifecycle enabled",
-			"mode", chainConfig.EffectiveHistoryMode(),
-			"dir", stateSnapshotDir)
-	}
-	if !balanceTracePruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {
-		stack.RegisterLifecycle(statesnapshots.NewBalanceTracePruneLifecycle(db, statesnapshots.BalanceTracePruneLifecycleConfig{
-			Dir: stateSnapshotDir,
-		}))
-		nodeLog.Debug("Balance trace prune lifecycle enabled",
-			"mode", chainConfig.EffectiveHistoryMode(),
-			"dir", stateSnapshotDir)
-	}
-	if !retiredPruneLifecycleWired && shouldEnableChainLookupPruner(chainConfig) {
-		stack.RegisterLifecycle(statesnapshots.NewRetiredPruneLifecycle(statesnapshots.RetiredPruneLifecycleConfig{
-			Dir:             stateSnapshotDir,
-			PublishedRetain: snapshotCatalogRetain,
-			PublishedGrace:  snapshotCatalogGrace,
-		}))
-		nodeLog.Debug("Retired snapshot segment prune enabled",
-			"mode", chainConfig.EffectiveHistoryMode(),
-			"dir", stateSnapshotDir)
-	}
-
-	var freezerRunner *chainfreezer.Runner
-	if ancientStore != nil && freezerCfg.Enabled {
-		freezerCfg.SyncActive = syncService.IsSyncing
-		freezerCfg.HeavyWorkGate = heavyWorkGate
-		freezerCfg.TransactionIndexLoadProbe = historyLoadProbe
-		freezerRunner = chainfreezer.New(newFreezerChainSource(bc), newFreezerStore(ancientStore), freezerCfg)
-		if freezerRunner != nil {
-			syncService.AddSyncCompleteHook(freezerRunner.RequestPass)
-			if domainLifecycle != nil {
-				freezerRunner.AddChainFreezerAdvanceHook(domainLifecycle.RequestPass)
-			}
-			stack.RegisterLifecycle(freezerRunner)
-			nodeLog.Info("Chain freezer enabled",
-				"ancient", ancientPath,
-				"margin", freezerCfg.MarginBlocks,
-				"batch", freezerCfg.BatchBlocks,
-				"interval", log.Duration(freezerCfg.Interval),
-				"v2", freezerCfg.V2Enabled,
-				"externalLogs", freezerCfg.ExternalizeV2ReceiptLogs,
-				"txIndex", freezerCfg.TransactionIndexEnabled,
-				"blockExpiryWindow", freezerCfg.BlockExpiryWindow)
-		}
-	} else if ancientStore != nil {
+	if ancientStore != nil && maintRuntime.EpochRunner == nil {
 		nodeLog.Info("Chain freezer disabled (read-only)", "ancient", ancientPath)
 	}
 
@@ -2570,11 +2166,11 @@ func gtron(ctx *cli.Context) error {
 	// Stop network ingress next so live peers cannot deliver frames to already-stopped
 	// handlers/broadcaster/sync or closed Pebble stores.
 	_ = p2pServer.Stop()
-	// Signal freezer cancellation before draining sync. The lifecycle Stop call
-	// below still joins the goroutine before any store is closed, while safe
-	// rollback/fsync work overlaps the active sync-import drain.
-	if freezerRunner != nil {
-		freezerRunner.BeginStop()
+	// Signal epoch runner cancellation before draining sync. The lifecycle Stop
+	// call below still joins all background workers before any store is closed,
+	// while safe rollback/fsync work overlaps the active sync-import drain.
+	if maintRuntime != nil {
+		maintRuntime.BeginStop()
 	}
 	broadcaster.Stop()
 	handler.Stop()
@@ -2648,6 +2244,7 @@ type startupTeardownHooks struct {
 	stopSyncService    func()
 	stopDiscovery      func()
 	stopJSONRPC        func() error
+	stopMaintenance    func() error
 	waitReorgRePush    func()
 	closeBlockchain    func() error
 	closeStores        func()
@@ -2687,6 +2284,11 @@ func runStartupFailureTeardown(h startupTeardownHooks) {
 	}
 	if h.waitReorgRePush != nil {
 		h.waitReorgRePush()
+	}
+	if h.stopMaintenance != nil {
+		if err := h.stopMaintenance(); err != nil {
+			nodeLog.Warn("Maintenance startup-failure stop failed", "err", err)
+		}
 	}
 	if h.closeBlockchain != nil {
 		if err := h.closeBlockchain(); err != nil {

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
@@ -214,9 +213,6 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		NodeDetectEnable:               cliBool(ctx, "p2p.node-detect"),
 		PbftAgreeNodeCount:             cliInt(ctx, "pbft.agree-node-count"),
 		SyncImportBatch:                cliInt(ctx, "sync.import-batch"),
-		SyncETLTempDir:                 strings.TrimSpace(cliString(ctx, "sync.etl.tempdir")),
-		SyncETLBufferMiB:               cliUint64(ctx, "sync.etl.buffer"),
-		SyncETLBatchMiB:                cliUint64(ctx, "sync.etl.batch"),
 		ConstantCallTimeoutMs:          cliInt64(ctx, vmConstantCallTimeoutFlag.Name),
 		SaveInternalTx:                 cliBool(ctx, vmSaveInternalTxFlag.Name),
 		SaveFeaturedInternalTx:         cliBool(ctx, vmSaveFeaturedInternalTxFlag.Name),
@@ -425,21 +421,6 @@ func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {
 	return ratelimit.NewManager(rlCfg)
 }
 
-func syncTransactionLookupETLOptions(cfg *node.Config) (etl.Options, error) {
-	if cfg == nil {
-		return etl.Options{}, fmt.Errorf("sync TxLookup ETL: nil node config")
-	}
-	buffer, err := mibToIntBytes(cfg.SyncETLBufferMiB, "sync.etl.buffer")
-	if err != nil {
-		return etl.Options{}, err
-	}
-	batch, err := mibToIntBytes(cfg.SyncETLBatchMiB, "sync.etl.batch")
-	if err != nil {
-		return etl.Options{}, err
-	}
-	return etl.Options{TempDir: cfg.SyncETLTempDir, BufferLimit: buffer, BatchSize: batch}, nil
-}
-
 func validateSyncImportBatch(size int) error {
 	if size < 1 {
 		return fmt.Errorf("sync import batch must be >= 1")
@@ -470,6 +451,10 @@ func makeGenesis(ctx *cli.Context) (*params.Genesis, error) {
 
 func chainDataDir(dataDir string) string {
 	return filepath.Join(dataDir, "gtron", "chaindata")
+}
+
+func journalDataDir(dataDir string) string {
+	return filepath.Join(dataDir, "gtron", "journal")
 }
 
 func historyDataDir(dataDir string) string {

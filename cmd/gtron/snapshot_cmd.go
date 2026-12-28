@@ -167,7 +167,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "List active and retired cold snapshot segments grouped by family without opening chaindata",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 					dbAlertJSONFlag,
 				},
@@ -178,7 +177,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Print active cold snapshot manifest metadata, progress watermarks, and signed catalog status",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 					dbAlertJSONFlag,
 				},
@@ -189,7 +187,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build authenticated latest-state snapshot segments from local chaindata without modifying the database",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					dbCacheFlag,
@@ -204,7 +201,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Restore latest state and state-domain history from a signed local snapshot catalog",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					dbCacheFlag,
@@ -230,7 +226,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Download a signed remote snapshot catalog, manifest, and mode-selected active segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -250,7 +245,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Incrementally pull newly published immutable snapshot segments into an existing local snapshot dir (OtterSync-style)",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -269,7 +263,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Verify a signed local snapshot catalog, manifest, and mode-selected active segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					snapshotDirFlag,
@@ -286,7 +279,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Fetch a signed remote snapshot and restore it into the local datadir",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					dbCacheFlag,
@@ -315,7 +307,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Sign the local production snapshot manifest as snapshot-catalog.json",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 					snapshotCatalogSigningKeyFlag,
 					snapshotCatalogSigningKeyFileFlag,
@@ -327,7 +318,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a chain-freezer snapshot segment from local ancient rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -349,7 +339,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold account/balance trace snapshot segment from local rawdb trace rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -377,7 +366,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold section-bloom snapshot segment from local rawdb bloom rows",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -405,7 +393,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build a cold event-log snapshot segment from retained blocks and transaction infos",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -421,7 +408,6 @@ func snapshotCommand() *cli.Command {
 					snapshotFromBlockFlag,
 					snapshotToBlockFlag,
 					snapshotFromColdFlag,
-					snapshotEventLogVersionFlag,
 					snapshotForkConfigHashFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
@@ -434,7 +420,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Build cold balance-trace, section-bloom, and event-log snapshot segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -450,7 +435,6 @@ func snapshotCommand() *cli.Command {
 					snapshotFromBlockFlag,
 					snapshotToBlockFlag,
 					snapshotFromColdFlag,
-					snapshotEventLogVersionFlag,
 					snapshotForkConfigHashFlag,
 					snapshotETLTempDirFlag,
 					snapshotETLBufferMiBFlag,
@@ -463,7 +447,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Print event-log address/topic index key and posting statistics",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 				},
 				Action: snapshotEventLogIndexStatsCmd,
@@ -473,7 +456,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot block/transaction lookup indexes covered by verified chain-freezer sidecars",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -497,7 +479,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot account/balance trace rows covered by verified cold balance-trace segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -521,7 +502,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete hot section-bloom rows covered by verified cold section-bloom segments",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -545,7 +525,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Delete retired snapshot segment files that are no longer active",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 					snapshotCatalogRetainFlag,
 					snapshotCatalogGraceFlag,
@@ -557,7 +536,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Offline parallel backfill of unified CallTraces (.cti + GTCTRT01 .ctr, including precompiles) from an existing archive datadir",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					testnetFlag,
 					genesisFileFlag,
 					devFlag,
@@ -577,7 +555,6 @@ func snapshotCommand() *cli.Command {
 				Usage: "Verify and atomically publish backfilled CallTraces (.cti/.ctr) into state-snapshots/manifest.json",
 				Flags: []cli.Flag{
 					dataDirFlag,
-					historyStoreFlag,
 					snapshotDirFlag,
 					backfillInputFlag,
 					backfillPruneHotFlag,
@@ -782,7 +759,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := openSnapshotRestoreDirectHistoryRuntime(ctx, cfg.DataDir, chainDataDir(cfg.DataDir), cacheMiB, handles, tune)
+	db, _, err := openGreenfieldChaindataDB(ctx, cfg.DataDir, chainDataDir(cfg.DataDir), cacheMiB, handles, tune, false)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -941,6 +918,11 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 				return err
 			}
 		}
+		if head.BlockNum > 0 && head.BlockHash != (common.Hash{}) {
+			if err := rawdb.WriteStageProgressWithHash(guarded, rawdb.StageSnapshotBuild, head.BlockNum, head.BlockHash); err != nil {
+				return err
+			}
+		}
 		return guarded.err
 	}
 	result, _, err := statesnapshots.RestoreSnapshotWithSSTIngestFromVerifiedCatalog(db, dir, identity, trustedKeys, statesnapshots.IngestRestoreOptions{
@@ -1045,11 +1027,18 @@ func snapshotBuildLatestCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := rawdb.NewPebbleDBReadOnly(chainDataDir(cfg.DataDir), cacheMiB, handles)
+	chainPath := chainDataDir(cfg.DataDir)
+	if err := ensureGreenfieldNoLegacyHistoryDir(chainPath); err != nil {
+		return err
+	}
+	db, err := rawdb.NewPebbleDBReadOnly(chainPath, cacheMiB, handles)
 	if err != nil {
 		return fmt.Errorf("open read-only chaindata: %w", err)
 	}
 	defer db.Close()
+	if err := ensureGreenfieldChaindataMetadata(db); err != nil {
+		return err
+	}
 
 	head, ok, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
@@ -1376,9 +1365,6 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 	if !ctx.IsSet("snapshot.to-block") {
 		return errors.New("snapshot event log build requires --snapshot.to-block")
 	}
-	if err := validateDeprecatedEventLogVersionFlag(ctx); err != nil {
-		return err
-	}
 	forkConfigHash, err := normaliseSnapshotForkConfigHash(ctx.String("snapshot.fork-config-hash"))
 	if err != nil {
 		return err
@@ -1489,9 +1475,6 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 	}
 	identity, err := snapshotExpectedChainIdentityFromContext(ctx, forkConfigHash)
 	if err != nil {
-		return err
-	}
-	if err := validateDeprecatedEventLogVersionFlag(ctx); err != nil {
 		return err
 	}
 	fromBlock := ctx.Uint64("snapshot.from-block")
@@ -2010,86 +1993,6 @@ func newChainFreezerSnapshotSource(f *rawdbfreezer.Freezer) statesnapshots.Chain
 	}
 }
 
-// snapshotRestoreDirectHistoryDB wraps DirectHistoryStore while exposing the
-// underlying hot chaindata Pebble store to pebbledb.ResolveSSTIngestStore so
-// `gtron snapshot restore` and `gtron snapshot bootstrap` ingest latest-state
-// L6 SSTables directly into chaindata/ with WA = 1.0x.
-type snapshotRestoreDirectHistoryDB struct {
-	*rawdb.DirectHistoryStore
-	hot ethdb.KeyValueStore
-}
-
-func (d *snapshotRestoreDirectHistoryDB) SSTIngestTarget() any {
-	if d == nil {
-		return nil
-	}
-	return d.hot
-}
-
-func openSnapshotRestoreDirectHistoryRuntime(ctx *cli.Context, datadir, hotPath string, cache, handles int, tune rawdb.PebbleOptions) (*snapshotRestoreDirectHistoryDB, error) {
-	path := directHistoryPath(ctx, datadir)
-	if err := rawdb.ValidateHistoryStagingPaths(hotPath, path, snapshotDir(ctx, datadir)); err != nil {
-		return nil, err
-	}
-	hotCache, historyCache, err := directHistoryRuntimeCacheSplit(cache)
-	if err != nil {
-		return nil, err
-	}
-	hot, err := rawdb.NewPebbleDBWithOptions(hotPath, hotCache, handles, tune)
-	if err != nil {
-		return nil, err
-	}
-	marked, err := rawdb.DirectHistoryLayoutInitialized(hot)
-	if err != nil {
-		hot.Close()
-		return nil, err
-	}
-	if !marked {
-		_, hasHead, readErr := rawdb.ReadHeadBlockHashStrict(hot)
-		if readErr != nil || hasHead {
-			hot.Close()
-			return nil, errors.Join(errors.New("existing single-DB layout requires pre-v1.0 migration (archive/pre-v1-legacy-cleanup) or clean resync before startup"), readErr)
-		}
-		if err := rawdb.CheckNoLegacyStateChangePostingV3(hot); err != nil {
-			hot.Close()
-			return nil, err
-		}
-	}
-	history, err := rawdb.NewDirectHistoryPebbleDB(path, historyCache, max(32, handles/8), false)
-	if err != nil {
-		hot.Close()
-		return nil, fmt.Errorf("open history database: %w", err)
-	}
-	historyMarked, err := rawdb.DirectHistoryLayoutInitialized(history)
-	if err == nil {
-		err = rawdb.EnsureDirectHistoryPair(hot, history, !marked)
-	}
-	if err == nil && marked && !historyMarked {
-		err = errors.New("configured history database is missing its format marker")
-	}
-	if err == nil && !marked {
-		err = rawdb.MarkDirectHistoryLayout(history)
-		if err == nil {
-			err = history.SyncKeyValue()
-		}
-		if err == nil {
-			err = rawdb.MarkDirectHistoryLayout(hot)
-		}
-		if err == nil {
-			err = hot.SyncKeyValue()
-		}
-	}
-	if err != nil {
-		history.Close()
-		hot.Close()
-		return nil, err
-	}
-	return &snapshotRestoreDirectHistoryDB{
-		DirectHistoryStore: rawdb.NewDirectHistoryStore(hot, history),
-		hot:                hot,
-	}, nil
-}
-
 type snapshotMetadataWriter struct {
 	ethdb.KeyValueWriter
 	err error
@@ -2225,22 +2128,19 @@ func acquireOfflineSnapshotMigrationLocksWithChainDB(ctx *cli.Context, dir, opNa
 		seenChain[key] = struct{}{}
 		if info, statErr := os.Stat(logicalChainPath); statErr == nil {
 			if info.IsDir() {
+				if err := ensureGreenfieldNoLegacyHistoryDir(logicalChainPath); err != nil {
+					_ = release()
+					return "", false, nil, "", nil, fmt.Errorf("%s rejected legacy datadir %q: %w", opName, logicalChainPath, err)
+				}
 				db, dbErr := rawdb.NewPebbleDBReadOnly(logicalChainPath, 64, 128)
 				if dbErr != nil {
 					_ = release()
 					return "", false, nil, "", nil, fmt.Errorf("%s requires an exclusive database lock (stop gtron first): %w", opName, dbErr)
 				}
 				closers = append(closers, db.Close)
-				// NEW-01: Refuse offline snapshot mutation when durable history
-				// staging metadata is present in chaindata. Offline commands do
-				// not register a HistoryStagingManager, so mutating/deleting
-				// segments here could violate durable staging cold retention.
-				if _, staged, stErr := rawdb.ReadHistoryStagingIdentity(db); stErr != nil {
+				if err := ensureGreenfieldChaindataMetadata(db); err != nil {
 					_ = release()
-					return "", false, nil, "", nil, fmt.Errorf("%s inspect history staging identity in %q: %w", opName, logicalChainPath, stErr)
-				} else if staged {
-					_ = release()
-					return "", false, nil, "", nil, fmt.Errorf("%s refuses offline mutation of staged history inventory in %q (run online or complete staging migration first)", opName, logicalChainPath)
+					return "", false, nil, "", nil, fmt.Errorf("%s rejected legacy chaindata %q: %w", opName, logicalChainPath, err)
 				}
 				// Prefer the canonical owning sibling chaindata when present;
 				// otherwise keep the first locked chaindata (e.g. explicit --datadir).
@@ -2663,7 +2563,7 @@ func openSnapshotRestoreAncientStore(dataDir string) (statesnapshots.ChainFreeze
 		_ = fz.Close()
 		return nil, nil, func() {}, err
 	}
-	store := newFreezerStore(fz)
+	store := newSnapshotAncientStore(fz)
 	return store, reader, func() { _ = fz.Close() }, nil
 }
 

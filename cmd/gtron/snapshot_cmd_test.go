@@ -2843,7 +2843,6 @@ func makeSnapshotRestoreTestContext(t *testing.T, argv []string) *cli.Context {
 		witnessKeyFlag,
 		devFullFeaturesFlag,
 		devMaintenanceIntervalFlag,
-		historyStoreFlag,
 		dbCacheFlag,
 		dbHandlesFlag,
 		dbMemtableFlag,
@@ -3602,15 +3601,18 @@ func TestSnapshotBuildLatestAndCertifiedZeroReplayBootstrapFullWindowed(t *testi
 		t.Fatalf("snapshotVerifyCmd after full-mode manifest reconciliation: %v", err)
 	}
 
-	// Verify the restored datadir opens cleanly through production DirectHistoryRuntime
-	// AND passes ensurePagedDelegationLayout without requiring genesis resync or pre-v1.0 migration!
+	// Verify the restored datadir opens cleanly through greenfield chaindata DB
+	// (no legacy history/ directory) AND passes ensurePagedDelegationLayout!
 	cacheMiB, handles, tune, err := makePebbleConfig(bootCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoredDB, _, err := openDirectHistoryRuntime(bootCtx, dstDataDir, chainDataDir(dstDataDir), cacheMiB, handles, tune)
+	if _, statErr := os.Stat(historyDataDir(dstDataDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("greenfield snapshot bootstrap unexpectedly created legacy history/ directory (statErr=%v)", statErr)
+	}
+	restoredDB, _, err := openGreenfieldChaindataDB(bootCtx, dstDataDir, chainDataDir(dstDataDir), cacheMiB, handles, tune, false)
 	if err != nil {
-		t.Fatalf("openDirectHistoryRuntime on bootstrapped node: %v", err)
+		t.Fatalf("openGreenfieldChaindataDB on bootstrapped node: %v", err)
 	}
 	defer restoredDB.Close()
 	if err := ensurePagedDelegationLayout(restoredDB); err != nil {
@@ -3668,24 +3670,6 @@ func TestSnapshotBuildLatestAndCertifiedZeroReplayBootstrapFullWindowed(t *testi
 	}
 	if _, _, err := rawdb.ReadBlockStrict(rawdb.NewChainDB(restoredDB, fallbackAncient), 2); os.IsNotExist(err) {
 		t.Fatalf("reading expired block #2 surfaced ENOENT from stale snapshot manifest: %v", err)
-	}
-	// S5: verify `gtron snapshot bootstrap` exposes --history.store so operators
-	// can configure the split history store path consistently with restore/daemon.
-	foundHistoryStore := false
-	for _, sub := range snapshotCommand().Subcommands {
-		if sub.Name != "bootstrap" {
-			continue
-		}
-		for _, fl := range sub.Flags {
-			for _, name := range fl.Names() {
-				if name == "history.store" {
-					foundHistoryStore = true
-				}
-			}
-		}
-	}
-	if !foundHistoryStore {
-		t.Fatal("snapshot bootstrap subcommand missing --history.store flag")
 	}
 }
 
@@ -3763,14 +3747,17 @@ func TestStageA_PebbleHistoryStoreAbsentGuard(t *testing.T) {
 	}
 
 	dataDir := t.TempDir()
-	// db compact-l6 --db.target history --history.store <missing> must fail cleanly
-	// without creating an empty database.
-	missingHist := filepath.Join(t.TempDir(), "absent-history-db")
-	if _, err := runCmd("db", "compact-l6", "--datadir", dataDir, "--db.target", "history", "--history.store", missingHist); err == nil {
-		t.Fatal("db compact-l6 succeeded on absent --history.store path")
+	// db compact-l6 --db.target history must fail closed (history/ Pebble retired).
+	if _, err := runCmd("db", "compact-l6", "--datadir", dataDir, "--db.target", "history"); err == nil {
+		t.Fatal("db compact-l6 accepted retired --db.target history")
 	}
-	if _, statErr := os.Stat(missingHist); !os.IsNotExist(statErr) {
-		t.Fatalf("db compact-l6 unexpectedly created absent history directory %q (statErr=%v)", missingHist, statErr)
+	// db compact-l6 --db.target chaindata on absent chaindata must fail cleanly
+	// without creating an empty database.
+	if _, err := runCmd("db", "compact-l6", "--datadir", dataDir, "--db.target", "chaindata"); err == nil {
+		t.Fatal("db compact-l6 succeeded on absent chaindata path")
+	}
+	if _, statErr := os.Stat(chainDataDir(dataDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("db compact-l6 unexpectedly created absent chaindata directory %q (statErr=%v)", chainDataDir(dataDir), statErr)
 	}
 }
 

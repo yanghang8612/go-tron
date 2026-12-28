@@ -1274,7 +1274,9 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	}
 	base := filepath.Join(cfg.DataDir, "gtron")
 	chaindataDir := filepath.Join(base, "chaindata")
-	historyDir := directHistoryPath(c, cfg.DataDir)
+	if err := ensureGreenfieldNoLegacyHistoryDir(chaindataDir); err != nil {
+		return err
+	}
 	ancientDir := filepath.Join(base, "ancient")
 	snapDir := snapshotDir(c, cfg.DataDir)
 
@@ -1283,16 +1285,11 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 		return fmt.Errorf("open chaindata read-only: %w", err)
 	}
 	defer hotDB.Close()
+	if err := ensureGreenfieldChaindataMetadata(hotDB); err != nil {
+		return err
+	}
 
 	var histDB ethdb.KeyValueStore = hotDB
-	if _, err := os.Stat(historyDir); err == nil {
-		hdb, err := rawdb.NewDirectHistoryPebbleDB(historyDir, 256, 256, true)
-		if err != nil {
-			return fmt.Errorf("open history read-only: %w", err)
-		}
-		defer hdb.Close()
-		histDB = hdb
-	}
 
 	var ancientReader rawdb.AncientReader = rawdb.NoopAncient{}
 	var fz *rawdbfreezer.Freezer
@@ -1382,7 +1379,9 @@ func snapshotImportCallTracesCmd(c *cli.Context) error {
 
 	base := filepath.Join(cfg.DataDir, "gtron")
 	chaindataDir := filepath.Join(base, "chaindata")
-	historyDir := directHistoryPath(c, cfg.DataDir)
+	if err := ensureGreenfieldNoLegacyHistoryDir(chaindataDir); err != nil {
+		return err
+	}
 	ancientDir := filepath.Join(base, "ancient")
 
 	hotDB, err := rawdb.NewPebbleDB(chaindataDir, 256, 256)
@@ -1390,16 +1389,11 @@ func snapshotImportCallTracesCmd(c *cli.Context) error {
 		return fmt.Errorf("open chaindata: %w", err)
 	}
 	defer hotDB.Close()
+	if err := ensureGreenfieldChaindataMetadata(hotDB); err != nil {
+		return err
+	}
 
 	var fullDB ethdb.KeyValueStore = hotDB
-	if _, err := os.Stat(historyDir); err == nil {
-		hdb, err := rawdb.NewDirectHistoryPebbleDB(historyDir, 128, 128, false)
-		if err != nil {
-			return fmt.Errorf("open history: %w", err)
-		}
-		defer hdb.Close()
-		fullDB = rawdb.NewDirectHistoryStore(hotDB, hdb)
-	}
 	var ancientReader rawdb.AncientReader = rawdb.NoopAncient{}
 	if _, err := os.Stat(ancientDir); err == nil {
 		fz, err := rawdbfreezer.NewFreezer(ancientDir, "", true, rawdbfreezer.FreezerTableSize, chainfreezer.FreezerTableSet())
