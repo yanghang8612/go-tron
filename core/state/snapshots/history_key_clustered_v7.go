@@ -2536,6 +2536,7 @@ type historyKeyClusteredWriterOptions struct {
 	KnownKeyCount        uint64 // optional (0 = patch at Finish)
 	KnownDictDigest      *[sha256.Size]byte
 	UseBetterCompression bool
+	CompressionWorkers   int // <= 1 synchronous; > 1 bounded ordered parallel page compression
 }
 
 type historyKeyClusteredPendingRecord struct {
@@ -2569,11 +2570,14 @@ type historyKeyClusteredWriter struct {
 
 	dictHash      hash.Hash
 	pageDir       []historyKeyClusteredPageDirEntry
+	nextPageIdx   uint32
 	sumPageRaw    uint64
 	totalRecords  uint64
 	totalKeys     uint64
 	totalKeyBytes uint64
 	prevKey       []byte
+
+	pipe *v7PageCompressPipeline
 
 	// Active key state
 	inKey         bool
@@ -2696,6 +2700,14 @@ func newHistoryKeyClusteredWriter(ctx context.Context, opts historyKeyClusteredW
 	}
 	w.txRangeCount = txCount
 	w.payloadStart = w.segPhysOff
+	if opts.CompressionWorkers > 1 {
+		pipe, err := newV7PageCompressPipeline(w, opts.CompressionWorkers)
+		if err != nil {
+			w.Abort()
+			return nil, err
+		}
+		w.pipe = pipe
+	}
 	return w, nil
 }
 
@@ -2716,6 +2728,10 @@ func (w *historyKeyClusteredWriter) writeSeg(p []byte) error {
 func (w *historyKeyClusteredWriter) Abort() {
 	if w == nil {
 		return
+	}
+	if w.pipe != nil {
+		w.pipe.abort()
+		w.pipe = nil
 	}
 	if w.segFile != nil {
 		_ = w.segFile.Close()
@@ -2757,7 +2773,7 @@ func (w *historyKeyClusteredWriter) BeginKey(key []byte) error {
 	}
 	w.curKey = append(w.curKey[:0], key...)
 	w.curKeyID = uint32(w.totalKeys)
-	w.curKeyFirstPg = uint32(len(w.pageDir))
+	w.curKeyFirstPg = w.nextPageIdx
 	w.curKeyLastPg = w.curKeyFirstPg
 	w.curKeyRecs = 0
 	w.curKeyMinTx = math.MaxUint64
@@ -2791,11 +2807,11 @@ func (w *historyKeyClusteredWriter) AddRecord(txNum uint64, txSubSeq uint32, pre
 			return err
 		}
 		if w.curKeyRecs == 0 {
-			w.curKeyFirstPg = uint32(len(w.pageDir))
+			w.curKeyFirstPg = w.nextPageIdx
 		}
 	}
 
-	pageIdx := uint32(len(w.pageDir))
+	pageIdx := w.nextPageIdx
 	prevOff := len(w.pendingPrev)
 	if len(prev) > 0 {
 		w.pendingPrev = append(w.pendingPrev, prev...)
@@ -2918,6 +2934,31 @@ func (w *historyKeyClusteredWriter) flushPage() error {
 		return errors.New("snapshots: V7 writer page slot walk mismatch")
 	}
 
+	if w.pipe != nil {
+		estLen := 50 + len(w.countsScratch) + len(w.txScratch) + len(w.subFlagScratch) + len(w.prevLenScratch) + len(w.pendingPrev)
+		raw := w.pipe.getBuf(estLen)[:0]
+		raw = binary.AppendUvarint(raw, keySlots)
+		raw = binary.AppendUvarint(raw, uint64(len(w.countsScratch)))
+		raw = binary.AppendUvarint(raw, uint64(len(w.txScratch)))
+		raw = binary.AppendUvarint(raw, uint64(len(w.subFlagScratch)))
+		raw = binary.AppendUvarint(raw, uint64(len(w.prevLenScratch)))
+		raw = append(raw, w.countsScratch...)
+		raw = append(raw, w.txScratch...)
+		raw = append(raw, w.subFlagScratch...)
+		raw = append(raw, w.prevLenScratch...)
+		raw = append(raw, w.pendingPrev...)
+		if uint64(len(raw)) > historyKeyClusteredPageMaxRawBytes {
+			w.pipe.putBuf(raw)
+			return fmt.Errorf("snapshots: V7 page raw size %d exceeds max %d", len(raw), historyKeyClusteredPageMaxRawBytes)
+		}
+		recCount := uint32(len(w.pendingRecs))
+		w.pendingRecs = w.pendingRecs[:0]
+		w.pendingPrev = w.pendingPrev[:0]
+		w.pendingEstRaw = 0
+		w.nextPageIdx++
+		return w.pipe.submit(raw, firstKeyID, lastKeyID, minTx, maxTx, recCount)
+	}
+
 	raw := w.pageRawScratch[:0]
 	raw = binary.AppendUvarint(raw, keySlots)
 	raw = binary.AppendUvarint(raw, uint64(len(w.countsScratch)))
@@ -2974,6 +3015,7 @@ func (w *historyKeyClusteredWriter) flushPage() error {
 		crc32c:     pageCRC,
 		recCount:   uint32(len(w.pendingRecs)),
 	})
+	w.nextPageIdx++
 	w.sumPageRaw += uint64(len(raw))
 
 	w.pendingRecs = w.pendingRecs[:0]
@@ -3043,6 +3085,13 @@ func (w *historyKeyClusteredWriter) Finish() (historyKeyClusteredBuiltFiles, err
 	}
 	if err := w.flushPage(); err != nil {
 		return historyKeyClusteredBuiltFiles{}, err
+	}
+	if w.pipe != nil {
+		pipe := w.pipe
+		w.pipe = nil
+		if err := pipe.finish(); err != nil {
+			return historyKeyClusteredBuiltFiles{}, err
+		}
 	}
 	if err := w.flushKVBlock(); err != nil {
 		return historyKeyClusteredBuiltFiles{}, err
