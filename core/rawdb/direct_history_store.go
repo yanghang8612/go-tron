@@ -897,6 +897,11 @@ type directHistoryPointSnapshot struct {
 	closed       atomic.Bool
 }
 
+// ErrPointReadSnapshotsUnsupported indicates that an underlying KV backend does
+// not support pointread.Snapshot creation, allowing callers to fall back to
+// scalar point reads while still propagating genuine storage errors.
+var ErrPointReadSnapshotsUnsupported = errors.New("rawdb: point read snapshots unsupported")
+
 func (d *DirectHistoryStore) NewPointReadSnapshot() (pointread.Snapshot, error) {
 	return d.NewPointReadSnapshotWithCapacity(0)
 }
@@ -919,7 +924,7 @@ func (d *DirectHistoryStore) NewPointReadSnapshotWithCapacity(capacity int) (_ p
 		if factory, ok := source.(pointread.Snapshotter); ok {
 			return factory.NewPointReadSnapshot()
 		}
-		return nil, errors.New("rawdb: point read snapshots unsupported")
+		return nil, ErrPointReadSnapshotsUnsupported
 	}
 	hot, err := open(d.hot)
 	if err != nil {

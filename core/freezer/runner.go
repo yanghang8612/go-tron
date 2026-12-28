@@ -42,6 +42,8 @@ import (
 	"fmt"
 	"math/bits"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +54,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/maintenance"
+	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
@@ -93,6 +96,8 @@ const (
 	defaultHeavyMaintenanceErrorBackoff = 30 * time.Minute
 	heavyMaintenancePollInterval        = 250 * time.Millisecond
 	txIndexDeleteBatchBytes             = 16 << 20
+	txIndexPruneProbeWindow             = 65536
+	txIndexPruneParallelMin             = 1024
 	transactionIndexMaintenanceBlocks   = rawdbfreezer.TransactionIndexCompactionLeafBlocks
 	defaultMetricsNamespace             = "chain/freezer/"
 )
@@ -1728,6 +1733,133 @@ func (r *Runner) pruneHotTransactionIndexRangeContext(ctx context.Context, start
 	return r.pruneHotTransactionIndexRangeReplay(ctx, start, end, nil)
 }
 
+func (r *Runner) txIndexPruneProbeWorkers(count int) int {
+	if count < txIndexPruneParallelMin {
+		return 1
+	}
+	procs := runtime.GOMAXPROCS(0)
+	if procs <= 1 {
+		return 1
+	}
+	if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
+		return min(max(procs/4, 2), 6)
+	}
+	return min(max(procs/2, 2), 8)
+}
+
+func isCancellationOnlyErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (r *Runner) probeHotTransactionIndexWindow(ctx context.Context, snapshotter pointread.Snapshotter, end uint64, hashes [][32]byte, keep []bool) (retErr error) {
+	if len(hashes) == 0 {
+		return nil
+	}
+	workers := min(r.txIndexPruneProbeWorkers(len(hashes)), len(hashes))
+	var (
+		snap pointread.Snapshot
+		err  error
+	)
+	if capSnap, ok := snapshotter.(pointread.CapacitySnapshotter); ok {
+		snap, err = capSnap.NewPointReadSnapshotWithCapacity(workers)
+	} else {
+		snap, err = snapshotter.NewPointReadSnapshot()
+	}
+	if err != nil {
+		return err
+	}
+	txPrefix := rawdb.TransactionIndexPrefix()
+	cursors := make([]pointread.Cursor, 0, workers)
+	var wg sync.WaitGroup
+	// Always join worker goroutines before closing cursors and snapshot, even
+	// on panic, so a short-lived Pebble snapshot can never leak.
+	defer func() {
+		wg.Wait()
+		var closeErr error
+		for _, cur := range cursors {
+			closeErr = errors.Join(closeErr, cur.Close())
+		}
+		closeErr = errors.Join(closeErr, snap.Close())
+		if closeErr != nil {
+			if isCancellationOnlyErr(retErr) && !isCancellationOnlyErr(closeErr) {
+				// Never let expected cancellation mask a real cleanup/storage error.
+				retErr = closeErr
+			} else {
+				retErr = errors.Join(retErr, closeErr)
+			}
+		}
+	}()
+	for i := 0; i < workers; i++ {
+		cur, curErr := pointread.NewCursorWithPurpose(snap, txPrefix, pointread.CursorPurposeTxIndex)
+		if curErr != nil {
+			return curErr
+		}
+		cursors = append(cursors, cur)
+	}
+
+	probeRange := func(probeCtx context.Context, cur pointread.Cursor, lo, hi int) error {
+		for i := lo; i < hi; i++ {
+			if i&255 == 0 {
+				if err := probeCtx.Err(); err != nil {
+					return err
+				}
+				if err := r.checkStopping(); err != nil {
+					return err
+				}
+			}
+			hotBlock, hasHot, hotErr := rawdb.ReadHotTransactionIndexWithCursorStrict(cur, hashes[i][:])
+			if hotErr != nil {
+				return hotErr
+			}
+			// Preserve exact parity with the scalar prune path: skip deletion
+			// only when a hot row exists at or above the pruned range end.
+			keep[i] = hasHot && hotBlock >= end
+		}
+		return nil
+	}
+
+	if workers == 1 {
+		return probeRange(ctx, cursors[0], 0, len(hashes))
+	}
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	var (
+		errMu    sync.Mutex
+		probeErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		// Prefer genuine storage/decode errors over sibling cancellation so
+		// sync-activation cancellation never masks a real DB failure.
+		if probeErr == nil || (isCancellationOnlyErr(probeErr) && !isCancellationOnlyErr(err)) {
+			probeErr = err
+		}
+		errMu.Unlock()
+		cancelProbe()
+	}
+	chunk := (len(hashes) + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		lo := w * chunk
+		if lo >= len(hashes) {
+			break
+		}
+		hi := min(lo+chunk, len(hashes))
+		cur := cursors[w]
+		wg.Add(1)
+		go func(cur pointread.Cursor, lo, hi int) {
+			defer wg.Done()
+			if err := probeRange(probeCtx, cur, lo, hi); err != nil {
+				recordErr(err)
+			}
+		}(cur, lo, hi)
+	}
+	wg.Wait()
+	return probeErr
+}
+
 func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start, end uint64, replay *transactionHashReplay) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1745,13 +1877,21 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		return nil
 	}
 	var deleteKeyBuf [64]byte
-	deleteHash := func(hash []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	snapshotter, useSnapshot := r.chain.DB().(pointread.Snapshotter)
+	var (
+		window       [][32]byte
+		keep         []bool
+		windowSorted = true
+	)
+	initWindowCap := min(txIndexPruneProbeWindow, 1024)
+	if replay != nil && replay.sealed && replay.rows > 0 {
+		if replay.rows < uint64(txIndexPruneProbeWindow) {
+			initWindowCap = int(replay.rows)
+		} else {
+			initWindowCap = txIndexPruneProbeWindow
 		}
-		if err := r.checkStopping(); err != nil {
-			return err
-		}
+	}
+	scalarDeleteHash := func(hash []byte) error {
 		if hotBlock, hasHot, hotErr := rawdb.ReadHotTransactionIndexStrict(r.chain.DB(), hash); hotErr != nil {
 			return hotErr
 		} else if hasHot && hotBlock >= end {
@@ -1761,11 +1901,101 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 			return err
 		}
 		if batch.ValueSize() >= txIndexDeleteBatchBytes {
-			if err := flush(); err != nil {
-				return err
-			}
+			return flush()
 		}
 		return nil
+	}
+	flushWindow := func() error {
+		if len(window) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.checkStopping(); err != nil {
+			return err
+		}
+		if !windowSorted && len(window) > 1 {
+			slices.SortFunc(window, func(a, b [32]byte) int {
+				return bytes.Compare(a[:], b[:])
+			})
+		}
+		if cap(keep) < len(window) {
+			keep = make([]bool, len(window))
+		} else {
+			keep = keep[:len(window)]
+			clear(keep)
+		}
+		if err := r.probeHotTransactionIndexWindow(ctx, snapshotter, end, window, keep); err != nil {
+			if errors.Is(err, rawdb.ErrPointReadSnapshotsUnsupported) {
+				useSnapshot = false
+				for i := range window {
+					if i&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if err := r.checkStopping(); err != nil {
+							return err
+						}
+					}
+					if err := scalarDeleteHash(window[i][:]); err != nil {
+						return err
+					}
+				}
+				window = window[:0]
+				windowSorted = true
+				return nil
+			}
+			return err
+		}
+		for i := range window {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := r.checkStopping(); err != nil {
+					return err
+				}
+			}
+			if keep[i] {
+				continue
+			}
+			if err := rawdb.DeleteTransactionIndexInto(batch, deleteKeyBuf[:], window[i][:]); err != nil {
+				return err
+			}
+			if batch.ValueSize() >= txIndexDeleteBatchBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+		window = window[:0]
+		windowSorted = true
+		return nil
+	}
+	deleteHash := func(hash []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := r.checkStopping(); err != nil {
+			return err
+		}
+		if useSnapshot && len(hash) == len([32]byte{}) {
+			if window == nil {
+				window = make([][32]byte, 0, initWindowCap)
+			}
+			var h [32]byte
+			copy(h[:], hash)
+			if len(window) > 0 && bytes.Compare(window[len(window)-1][:], h[:]) > 0 {
+				windowSorted = false
+			}
+			window = append(window, h)
+			if len(window) >= txIndexPruneProbeWindow {
+				return flushWindow()
+			}
+			return nil
+		}
+		return scalarDeleteHash(hash)
 	}
 	var rows uint64
 	var err error
@@ -1781,6 +2011,9 @@ func (r *Runner) pruneHotTransactionIndexRangeReplay(ctx context.Context, start,
 		})
 	}
 	if err != nil {
+		return 0, err
+	}
+	if err := flushWindow(); err != nil {
 		return 0, err
 	}
 	return rows, flush()

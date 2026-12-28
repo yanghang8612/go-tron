@@ -1206,6 +1206,20 @@ func ReadHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint
 	return readHotTransactionIndexStrict(db, txHash)
 }
 
+// ReadHotTransactionIndexWithCursorStrict retrieves the block number for a tx
+// hash from the hot KV store using an existing point-read cursor, avoiding
+// per-key snapshot/table lookup overhead on sorted batch probes.
+func ReadHotTransactionIndexWithCursorStrict(txCursor pointread.Cursor, txHash []byte) (uint64, bool, error) {
+	if txCursor == nil {
+		return 0, false, errors.New("rawdb: nil transaction index cursor")
+	}
+	if err := validateTransactionHashKey(txHash, "read transaction index"); err != nil {
+		return 0, false, err
+	}
+	blockNum, _, _, ok, err := readHotTransactionLocationWithCursorStrict(txCursor, txHash)
+	return blockNum, ok, err
+}
+
 func readHotTransactionIndexStrict(db ethdb.KeyValueReader, txHash []byte) (uint64, bool, error) {
 	blockNum, _, _, ok, err := readHotTransactionLocationStrict(db, txHash)
 	return blockNum, ok, err
