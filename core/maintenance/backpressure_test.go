@@ -1,0 +1,400 @@
+package maintenance
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestBackpressure_ConfigValidation(t *testing.T) {
+	if _, err := NewBackpressureController(BackpressureConfig{
+		Enabled:               true,
+		StateJournalHighBytes: 4 << 30,
+		StateJournalLowBytes:  4 << 30,
+	}); err == nil {
+		t.Fatal("expected error when low == high")
+	}
+	if _, err := NewBackpressureController(BackpressureConfig{
+		Enabled:             true,
+		ChainEpochLowEpochs: 1,
+	}); err == nil {
+		t.Fatal("expected error when low set without high")
+	}
+	if _, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MinFreeHighBytes: 4 << 30,
+		MinFreeLowBytes:  2 << 30,
+	}); err == nil {
+		t.Fatal("expected error when min_free_low <= min_free_high")
+	}
+}
+
+func TestBackpressure_DisabledPassthrough(t *testing.T) {
+	var called atomic.Bool
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          false,
+		MetricsNamespace: "test/backpressure/disabled/",
+		Probes: BackpressureProbes{
+			StateJournalBacklog: func() (uint64, uint64) {
+				called.Store(true)
+				return 100 << 30, 100
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+	if !ctrl.AdmissionReady() || ctrl.HoldingFast() {
+		t.Fatal("disabled controller must always admit")
+	}
+	if err := ctrl.WaitUntilReady(context.Background()); err != nil {
+		t.Fatalf("WaitUntilReady on disabled controller: %v", err)
+	}
+	if called.Load() {
+		t.Fatal("disabled controller must not invoke probes on AdmissionReady/WaitUntilReady")
+	}
+}
+
+func TestBackpressure_StateJournalHysteresis(t *testing.T) {
+	var bytes, steps atomic.Uint64
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MetricsNamespace: "test/backpressure/state_journal/",
+		Probes: BackpressureProbes{
+			StateJournalBacklog: func() (uint64, uint64) {
+				return bytes.Load(), steps.Load()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	// Early mainnet: 15 sealed extents @ 300 MiB total must NOT hold (high = 16 steps / 8 GiB).
+	bytes.Store(300 << 20)
+	steps.Store(15)
+	if !ctrl.AdmissionReady() {
+		t.Fatal("15 steps / 300 MiB must remain admitted")
+	}
+	if !ctrl.HasTier0Backlog() {
+		t.Fatal("expected HasTier0Backlog=true with 15 steps")
+	}
+
+	// 16 sealed steps trips High latch.
+	steps.Store(16)
+	if ctrl.AdmissionReady() || !ctrl.HoldingFast() {
+		t.Fatal("16 sealed steps must trigger hold")
+	}
+	if got := ctrl.Snapshot().Reasons; got != BackpressureStateJournal {
+		t.Fatalf("unexpected reason: %v", got)
+	}
+
+	// Dropping to 9 steps stays latched (low = 8).
+	steps.Store(9)
+	if ctrl.AdmissionReady() {
+		t.Fatal("9 steps must remain latched above low=8")
+	}
+
+	// Dropping to 8 steps AND <= 4 GiB releases.
+	steps.Store(8)
+	if !ctrl.AdmissionReady() || ctrl.HoldingFast() {
+		t.Fatal("8 steps and 300 MiB must release latch")
+	}
+
+	// Byte-driven latch: 8 GiB with 4 steps holds, 5 GiB stays held, 4 GiB releases.
+	steps.Store(4)
+	bytes.Store(8 << 30)
+	if ctrl.AdmissionReady() {
+		t.Fatal("8 GiB must trigger hold")
+	}
+	bytes.Store(5 << 30)
+	if ctrl.AdmissionReady() {
+		t.Fatal("5 GiB must remain latched above 4 GiB low")
+	}
+	bytes.Store(4 << 30)
+	if !ctrl.AdmissionReady() {
+		t.Fatal("4 GiB and 4 steps must release latch")
+	}
+}
+
+func TestBackpressure_CallTraceAndChainEpochHysteresis(t *testing.T) {
+	var ctBytes, ctEpochs, chainEpochs, chainBytes atomic.Uint64
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MetricsNamespace: "test/backpressure/ct_chain/",
+		Probes: BackpressureProbes{
+			CallTraceJournalBacklog: func() (uint64, uint64) {
+				return ctBytes.Load(), ctEpochs.Load()
+			},
+			ChainEpochBacklog: func() (uint64, uint64) {
+				return chainEpochs.Load(), chainBytes.Load()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	// 2 CallTrace epochs and 1 ready ChainEpoch must remain admitted.
+	ctEpochs.Store(2)
+	chainEpochs.Store(1)
+	if !ctrl.AdmissionReady() {
+		t.Fatal("below-high CallTrace (2<3) and ChainEpoch (1<2) must remain admitted")
+	}
+
+	// Trip both simultaneously: CallTrace=3, ChainEpoch=2.
+	ctEpochs.Store(3)
+	chainEpochs.Store(2)
+	if ctrl.AdmissionReady() {
+		t.Fatal("expected hold when both CallTrace and ChainEpoch hit high")
+	}
+	if got := ctrl.Snapshot().Reasons; got != BackpressureCallTraceJournal|BackpressureChainEpoch {
+		t.Fatalf("unexpected reasons: %v", got)
+	}
+
+	// Clear ChainEpoch (1 <= low 1), keep CallTrace at 2 (> low 1) -> still holding on CallTrace only.
+	chainEpochs.Store(1)
+	ctEpochs.Store(2)
+	if ctrl.AdmissionReady() {
+		t.Fatal("CallTrace=2 must keep hold latched")
+	}
+	if got := ctrl.Snapshot().Reasons; got != BackpressureCallTraceJournal {
+		t.Fatalf("expected only CallTrace reason remaining, got %v", got)
+	}
+
+	// Clear CallTrace to 1 -> releases!
+	ctEpochs.Store(1)
+	if !ctrl.AdmissionReady() {
+		t.Fatal("expected release once both CallTrace<=1 and ChainEpoch<=1")
+	}
+	if got := ctrl.Snapshot().HoldTransitions; got != 1 {
+		t.Fatalf("expected 1 hold transition, got %d", got)
+	}
+}
+
+func TestBackpressure_ChainDataPebbleAndDiskSpace(t *testing.T) {
+	now := time.Now()
+	var pressureMu sync.Mutex
+	pressure := StoragePressure{
+		Available:                   true,
+		SampledAt:                   now,
+		L0Sublevels:                 10,
+		L0StopWritesThreshold:       64,
+		MemTableCount:               1,
+		MemTableStopWritesThreshold: 4,
+	}
+	var diskAvail atomic.Uint64
+	diskAvail.Store(50 << 30)
+
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MetricsNamespace: "test/backpressure/pebble_disk/",
+		Now:              func() time.Time { return now },
+		Probes: BackpressureProbes{
+			ChainDataPressure: func() StoragePressure {
+				pressureMu.Lock()
+				defer pressureMu.Unlock()
+				return pressure
+			},
+			DiskAvailBytes: func() (uint64, uint64, bool) {
+				return diskAvail.Load(), 100 << 30, true // auto high=2GiB, low=4GiB
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	if !ctrl.AdmissionReady() {
+		t.Fatal("healthy chaindata and 50 GiB free must admit")
+	}
+
+	// L0 hits 3/4 of 64 = 48 -> holds.
+	pressureMu.Lock()
+	pressure.L0Sublevels = 48
+	pressureMu.Unlock()
+	if ctrl.AdmissionReady() {
+		t.Fatal("L0=48/64 must trigger chaindata hold")
+	}
+	if got := ctrl.Snapshot().Reasons; got != BackpressureChainDataPebble {
+		t.Fatalf("expected BackpressureChainDataPebble, got %v", got)
+	}
+
+	// L0 drops to 33 (> 64/2=32) -> stays held.
+	pressureMu.Lock()
+	pressure.L0Sublevels = 33
+	pressureMu.Unlock()
+	if ctrl.AdmissionReady() {
+		t.Fatal("L0=33 must stay latched above low=32")
+	}
+
+	// L0 drops to 32 -> releases.
+	pressureMu.Lock()
+	pressure.L0Sublevels = 32
+	pressureMu.Unlock()
+	if !ctrl.AdmissionReady() {
+		t.Fatal("L0=32 must release latch")
+	}
+
+	// Disk drops below 2 GiB (2% of 100 GiB) -> holds until >= 4 GiB.
+	diskAvail.Store((2 << 30) - 1)
+	if ctrl.AdmissionReady() {
+		t.Fatal("disk < 2 GiB must trigger disk-space hold")
+	}
+	if got := ctrl.Snapshot().Reasons; got != BackpressureDiskSpace {
+		t.Fatalf("expected BackpressureDiskSpace, got %v", got)
+	}
+	diskAvail.Store(3 << 30)
+	if ctrl.AdmissionReady() {
+		t.Fatal("disk 3 GiB must remain latched below 4 GiB low")
+	}
+	diskAvail.Store(4 << 30)
+	if !ctrl.AdmissionReady() {
+		t.Fatal("disk 4 GiB must release latch")
+	}
+}
+
+func TestBackpressure_NotifyProgressSubMillisecondWakeup(t *testing.T) {
+	var epochs atomic.Uint64
+	epochs.Store(2) // triggers ChainEpoch High=2
+
+	var releaseCount atomic.Int32
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		PollInterval:     10 * time.Second, // deliberately huge to prove NotifyProgress wakes immediately
+		MetricsNamespace: "test/backpressure/wakeup/",
+		Probes: BackpressureProbes{
+			ChainEpochBacklog: func() (uint64, uint64) {
+				return epochs.Load(), 0
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+	ctrl.OnRelease(func() {
+		// Verify callback runs outside c.mu by calling Snapshot & HoldingFast.
+		_ = ctrl.HoldingFast()
+		_ = ctrl.Snapshot()
+		releaseCount.Add(1)
+	})
+
+	if ctrl.AdmissionReady() {
+		t.Fatal("expected initial hold")
+	}
+
+	wokeAt := make(chan time.Time, 1)
+	go func() {
+		if werr := ctrl.WaitUntilReady(context.Background()); werr != nil {
+			t.Errorf("WaitUntilReady failed: %v", werr)
+			return
+		}
+		wokeAt <- time.Now()
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	epochs.Store(1)
+	notifiedAt := time.Now()
+	ctrl.NotifyProgress()
+
+	select {
+	case ts := <-wokeAt:
+		latency := ts.Sub(notifiedAt)
+		if latency > 50*time.Millisecond {
+			t.Fatalf("NotifyProgress wakeup latency too high: %v (want <50ms, far below 10s poll)", latency)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitUntilReady did not wake on NotifyProgress")
+	}
+	if got := releaseCount.Load(); got != 1 {
+		t.Fatalf("expected 1 OnRelease callback, got %d", got)
+	}
+
+	// Context cancellation unblocks WaitUntilReady cleanly.
+	epochs.Store(2)
+	_ = ctrl.AdmissionReady()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := ctrl.WaitUntilReady(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestBackpressure_ConcurrentRaceStress(t *testing.T) {
+	var stateBytes, stateSteps, chainEpochs atomic.Uint64
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		PollInterval:     5 * time.Millisecond,
+		MetricsNamespace: "test/backpressure/race_stress/",
+		Probes: BackpressureProbes{
+			StateJournalBacklog: func() (uint64, uint64) {
+				return stateBytes.Load(), stateSteps.Load()
+			},
+			ChainEpochBacklog: func() (uint64, uint64) {
+				return chainEpochs.Load(), 0
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	var releases atomic.Int64
+	ctrl.OnRelease(func() {
+		releases.Add(1)
+		_ = ctrl.HoldingFast()
+		_ = ctrl.Snapshot()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	// Simulated foreground import checkers + WaitUntilReady callers.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				_ = ctrl.AdmissionReady()
+				_ = ctrl.HoldingFast()
+				_ = ctrl.HasTier0Backlog()
+				_ = ctrl.WaitUntilReady(ctx)
+			}
+		}()
+	}
+	// Simulated Tier-0 producer/consumer oscillating across High/Low caps.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ctx.Err() == nil; i++ {
+			if i%2 == 0 {
+				stateSteps.Store(16)
+				stateBytes.Store(8 << 30)
+				chainEpochs.Store(2)
+				ctrl.Evaluate()
+			} else {
+				stateSteps.Store(0)
+				stateBytes.Store(0)
+				chainEpochs.Store(0)
+				ctrl.NotifyProgress()
+			}
+			time.Sleep(time.Millisecond)
+		}
+		stateSteps.Store(0)
+		stateBytes.Store(0)
+		chainEpochs.Store(0)
+		ctrl.NotifyProgress()
+	}()
+
+	wg.Wait()
+	if ctrl.HoldingFast() {
+		t.Fatal("expected controller to be released after final drain")
+	}
+	if releases.Load() == 0 {
+		t.Fatal("expected at least one hold->release transition during stress test")
+	}
+}
