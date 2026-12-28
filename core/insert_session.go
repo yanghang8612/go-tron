@@ -297,8 +297,15 @@ func (s *InsertSession) finishLocked() (err error) {
 	s.bc.chainmu.Lock()
 	defer s.bc.chainmu.Unlock()
 	s.bc.WaitForCommitSettled()
-	if errPtr := s.bc.commitErr.Load(); errPtr != nil && err == nil {
-		err = fmt.Errorf("async commit failed: %w", *errPtr)
+	if errPtr := s.bc.commitErr.Load(); errPtr != nil {
+		if cur := s.bc.CurrentBlock(); cur != nil {
+			s.bc.pendingTxIndex.RewindAfter(cur.Number())
+			s.bc.recentTxBloom.RewindAfter(cur.Number())
+			s.bc.khaosDB.SetCanonicalHead(cur)
+		}
+		if err == nil {
+			err = fmt.Errorf("async commit failed: %w", *errPtr)
+		}
 	}
 	if closeErr := s.executor.Close(); closeErr != nil && err == nil {
 		err = closeErr

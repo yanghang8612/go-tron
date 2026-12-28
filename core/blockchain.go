@@ -295,6 +295,7 @@ type BlockChain struct {
 	// paths are never recycled because their ownership may remain external.
 	dynPropsCacheMu             sync.RWMutex
 	pendingTxIndex              pendingTxIndex
+	recentTxBloom               recentTxBloom
 	nonDeferredTxLookupMaxBlock atomic.Uint64
 	permUpdatedOwners           permUpdatedOwnerSet
 	dynPropsCache               *state.DynamicProperties
@@ -738,6 +739,7 @@ func NewBlockChainWithAncient(db ethdb.KeyValueStore, stateDB *state.Database, c
 	if err := bc.hydratePendingTxIndexLocked(); err != nil {
 		return nil, err
 	}
+	bc.recentTxBloom.ResetAfter(head.Number())
 
 	// Seed the dynprops cache now that the head is known: rooted keys load from
 	// the system-KV at the head root, derived keys from the buffer.
@@ -1300,6 +1302,7 @@ func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, hook Sta
 			if errPtr := bc.commitErr.Load(); errPtr != nil {
 				if cur := bc.CurrentBlock(); cur != nil {
 					bc.pendingTxIndex.RewindAfter(cur.Number())
+					bc.recentTxBloom.RewindAfter(cur.Number())
 					bc.khaosDB.SetCanonicalHead(cur)
 				}
 				err = errors.Join(err, fmt.Errorf("async commit failed: %w", *errPtr))
@@ -1774,6 +1777,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 				}
 				if cur := bc.CurrentBlock(); cur != nil {
 					bc.pendingTxIndex.RewindAfter(cur.Number())
+					bc.recentTxBloom.RewindAfter(cur.Number())
 					bc.khaosDB.SetCanonicalHead(cur)
 				}
 			}
@@ -2469,6 +2473,7 @@ func (bc *BlockChain) applyBlockWithPlan(block *types.Block, plan *canonicalBloc
 	}
 	bc.buffer.CommitBlock()
 	published = true
+	bc.recentTxBloom.AddBlock(block.Number(), block.Transactions())
 	if plan.deferTransactionLookup {
 		bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
 	} else {
@@ -3733,6 +3738,7 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	bc.clearWitnessBlockCache()
 	bc.clearForkStatsCache()
 	bc.pendingTxIndex.RewindAfter(lcaBlock.Number())
+	bc.recentTxBloom.RewindAfter(lcaBlock.Number())
 	bc.permUpdatedOwners.RecordDroppedBlocks(lcaBlock.Number(), dropBlocks)
 	bc.proposalCache.reset()
 	bc.versionPassCache.Reset()
@@ -5042,6 +5048,15 @@ func (bc *BlockChain) hasTransactionInChainDBBefore(txHash tcommon.Hash, blockNu
 	var minBlock uint64
 	if blockNum > recentTxWindowBlocks {
 		minBlock = blockNum - recentTxWindowBlocks
+	}
+	if blockNum > 0 {
+		if covered, mayContain := bc.recentTxBloom.MayContainInRange(txHash, minBlock, blockNum-1); covered {
+			if !mayContain {
+				txDupBloomHitsCounter.Inc(1)
+				return false, nil
+			}
+			txDupBloomFallthroughCounter.Inc(1)
+		}
 	}
 	num, found, err := rawdb.ReadTransactionIndexSinceStrict(bc.chaindb, txHash[:], minBlock)
 	if err != nil {

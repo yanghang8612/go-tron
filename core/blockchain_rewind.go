@@ -1475,6 +1475,7 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	}
 	bc.currentBlock.Store(head)
 	bc.pendingTxIndex.Reset()
+	bc.recentTxBloom.ResetAfter(head.Number())
 	bc.nonDeferredTxLookupMaxBlock.Store(0)
 	if err := bc.hydratePendingTxIndexLocked(); err != nil {
 		return fmt.Errorf("hydrate pending tx index after reset: %w", err)

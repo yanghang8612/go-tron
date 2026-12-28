@@ -287,6 +287,10 @@ func startBlockSignaturePrewarmWithDupPrecheck(blocks []*types.Block, engine hea
 }
 
 func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, closed *atomic.Bool) *SignaturePrewarmRun {
+	return startBlockSignaturePrewarmWithBloom(blocks, engine, strictEcdsa, signerSrc, chaindb, pendingIdx, nil, closed)
+}
+
+func startBlockSignaturePrewarmWithBloom(blocks []*types.Block, engine headerSignaturePrewarmer, strictEcdsa bool, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, pendingIdx *pendingTxIndex, txBloom *recentTxBloom, closed *atomic.Bool) *SignaturePrewarmRun {
 	if ParallelSigVerifyMinTxs <= 0 || len(blocks) == 0 {
 		return nil
 	}
@@ -390,7 +394,8 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 	var txSnap pointread.Snapshot
 	var txPrefix []byte
 	var chainIndexView rawdb.ChainIndexSinceView
-	if enableDupPrecheck && hasDupJob && workers > 0 {
+	bloomFastPath := txBloom != nil && txBloom.IsCoveredFrom(batchMinBlock)
+	if enableDupPrecheck && hasDupJob && workers > 0 && !bloomFastPath {
 		if snap, err := chaindb.OpenPointReadSnapshotWithCapacity(workers); err == nil {
 			txSnap = snap
 			txPrefix = rawdb.TransactionIndexPrefix()
@@ -451,7 +456,7 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 				if idx >= n {
 					return
 				}
-				runSigJob(jobs[idx], engine, signerSrc, chaindb, txCursor, workerChainIndexView, closed)
+				runSigJob(jobs[idx], engine, signerSrc, chaindb, txCursor, workerChainIndexView, txBloom, closed)
 				if run.remaining.Add(-1) == 0 {
 					elapsed := time.Since(run.started).Nanoseconds()
 					run.wallNanos.Store(elapsed)
@@ -502,9 +507,9 @@ func (bc *BlockChain) startSignaturePrewarmWithModeAndDupPrecheck(blocks []*type
 	}
 	signerSrc := bc.signerCacheSource()
 	if enableDupPrecheck && bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
-		return startBlockSignaturePrewarmFull(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, bc.chaindb, &bc.pendingTxIndex, &bc.closed)
+		return startBlockSignaturePrewarmWithBloom(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, bc.chaindb, &bc.pendingTxIndex, &bc.recentTxBloom, &bc.closed)
 	}
-	return startBlockSignaturePrewarmFull(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, nil, nil, nil)
+	return startBlockSignaturePrewarmWithBloom(blocks, bc.headerSigPrewarmer(), strictEcdsa, signerSrc, nil, nil, nil, nil)
 }
 
 // signaturePrewarmForBlocks validates an optional reusable run and falls back
@@ -551,7 +556,7 @@ func signaturePrewarmWorkerCount(jobCount int) int {
 // runSigJob executes one immutable preprocessing job. Errors are intentionally
 // discarded here: the serial path consumes the same memo and returns them at
 // the original ordered validation boundary.
-func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, chainIndexView rawdb.ChainIndexSinceReader, closed *atomic.Bool) {
+func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerSrc SignerCacheSource, chaindb *rawdb.ChainDB, txCursor pointread.Cursor, chainIndexView rawdb.ChainIndexSinceReader, txBloom *recentTxBloom, closed *atomic.Bool) {
 	if sigPrewarmJobHook != nil {
 		sigPrewarmJobHook()
 	}
@@ -592,6 +597,17 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerS
 		var minBlock uint64
 		if job.blockNum > recentTxWindowBlocks {
 			minBlock = job.blockNum - recentTxWindowBlocks
+		}
+		if txBloom != nil {
+			if covered, mayContain := txBloom.MayContainInWindow(job.dupSlot.hash, minBlock); covered {
+				if !mayContain {
+					txDupBloomHitsCounter.Inc(1)
+					job.dupSlot.state.Store(txDupPrecheckMiss)
+					blockPreprocessTransactionsCounter.Inc(1)
+					return
+				}
+				txDupBloomFallthroughCounter.Inc(1)
+			}
 		}
 		num, found, err := rawdb.ReadTransactionIndexSinceStrictWithCursorAndChainIndex(chaindb, txCursor, chainIndexView, job.dupSlot.hash[:], minBlock)
 		if err != nil {

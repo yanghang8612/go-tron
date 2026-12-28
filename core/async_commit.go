@@ -336,6 +336,7 @@ func (bc *BlockChain) commitAsync(
 	//    pendingTxIndex, permUpdatedOwners, and KhaosDB window only after
 	//    CommitStateCapture and NewestInflight have succeeded so a foreground
 	//    commit error never leaks partial mutations into those caches.
+	bc.recentTxBloom.AddBlock(block.Number(), block.Transactions())
 	bc.pendingTxIndex.AddBlock(block.Number(), block.Transactions())
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
 	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
