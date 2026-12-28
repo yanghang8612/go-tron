@@ -55,7 +55,12 @@ func TestMaintenanceMetricsMatchesEngineTransitions(t *testing.T) {
 		t.Helper()
 		got := d.MaintenanceMetrics()
 		full := d.Metrics()
-		want := MaintenanceMetrics{full.Levels[0].Sublevels, full.MemTable.Count, full.Compact.EstimatedDebt}
+		want := MaintenanceMetrics{
+			L0Sublevels:    full.Levels[0].Sublevels,
+			MemTableCount:  full.MemTable.Count,
+			MemTableBytes:  full.MemTable.Size,
+			CompactionDebt: full.Compact.EstimatedDebt,
+		}
 		if got != want {
 			t.Fatalf("%s: lightweight %+v differs from full %+v", stage, got, want)
 		}

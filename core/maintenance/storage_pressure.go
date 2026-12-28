@@ -20,6 +20,8 @@ type StoragePressure struct {
 	L0CompactionThreshold       int
 	L0StopWritesThreshold       int
 	MemTableCount               int64
+	MemTableBytes               uint64
+	MemTableSizeBytes           uint64
 	MemTableStopWritesThreshold int
 	CompactionDebt              uint64
 
@@ -48,8 +50,23 @@ func (p StoragePressure) HardLimitReached(now time.Time) bool {
 	if p.WriteStalled {
 		return true
 	}
-	if p.MemTableStopWritesThreshold > 0 && p.MemTableCount >= int64(max(1, p.MemTableStopWritesThreshold-1)) {
-		return true
+	if p.MemTableStopWritesThreshold > 0 {
+		limitMultiplier := max(1, p.MemTableStopWritesThreshold-1)
+		// Pebble's makeRoomForWrite enforces memtable stop-writes on total
+		// queued bytes (MemTableStopWritesThreshold * MemTableSize), NOT raw
+		// queue length: during initial startup ramp (256 KiB -> 512 KiB -> ...
+		// -> 16 MiB) on a 256 MiB MemTableSize, len(mem.queue) legitimately
+		// reaches 7+ while total queued bytes remain below passedFlushThreshold
+		// (MemTableSize/2 = 128 MiB). Checking count alone would deadlock
+		// foreground writers waiting for Pebble to flush while Pebble waits for
+		// more writes to reach MemTableSize/2.
+		if p.MemTableSizeBytes > 0 {
+			if p.MemTableBytes/p.MemTableSizeBytes >= uint64(limitMultiplier) {
+				return true
+			}
+		} else if p.MemTableCount >= int64(limitMultiplier) {
+			return true
+		}
 	}
 	if p.L0StopWritesThreshold > 0 {
 		// Compute floor(3*stop/4) without overflowing an otherwise valid int.

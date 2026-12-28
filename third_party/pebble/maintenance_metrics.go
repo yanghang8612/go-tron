@@ -9,6 +9,7 @@ package pebble
 type MaintenanceMetrics struct {
 	L0Sublevels    int32
 	MemTableCount  int64
+	MemTableBytes  uint64
 	CompactionDebt uint64
 }
 
@@ -18,9 +19,16 @@ type MaintenanceMetrics struct {
 func (d *DB) MaintenanceMetrics() MaintenanceMetrics {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var memBytes uint64
+	for i := range d.mu.mem.queue {
+		if m := d.mu.mem.queue[i]; m != nil && m.flushable != nil {
+			memBytes += m.totalBytes()
+		}
+	}
 	return MaintenanceMetrics{
 		L0Sublevels:    d.mu.versions.metrics.Levels[0].Sublevels,
 		MemTableCount:  int64(len(d.mu.mem.queue)),
+		MemTableBytes:  memBytes,
 		CompactionDebt: d.mu.versions.picker.estimatedCompactionDebt(0),
 	}
 }

@@ -341,6 +341,8 @@ func (bp *syncBackpressure) logTransition(snap maintenance.BackpressureSnapshot)
 			"chainUnfrozenBytes", snap.ChainUnfrozenBytes,
 			"chainDataStalled", snap.ChainDataStalled,
 			"chainDataL0", snap.ChainDataL0Sublevels,
+			"chainDataMemTableBytes", snap.ChainDataMemTableBytes,
+			"chainDataMemTableCount", snap.ChainDataMemTableCount,
 			"diskAvailBytes", snap.DiskAvailBytes,
 			"holdTransitions", snap.HoldTransitions)
 	}

@@ -2,6 +2,7 @@ package pebbledb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"sync"
 	"testing"
 	"time"
@@ -54,8 +55,8 @@ func TestMaintenancePressureReflectsEngineAndOptions(t *testing.T) {
 				t.Fatalf("wrong opened thresholds: %+v", got)
 			}
 			engine := db.db.Metrics()
-			if got.L0Sublevels < 2 || got.L0Sublevels != int(engine.Levels[0].Sublevels) || got.MemTableCount != engine.MemTable.Count || got.CompactionDebt != engine.Compact.EstimatedDebt {
-				t.Fatalf("pressure differs from engine: %+v; L0=%d memtables=%d debt=%d", got, engine.Levels[0].Sublevels, engine.MemTable.Count, engine.Compact.EstimatedDebt)
+			if got.L0Sublevels < 2 || got.L0Sublevels != int(engine.Levels[0].Sublevels) || got.MemTableCount != engine.MemTable.Count || got.MemTableBytes != engine.MemTable.Size || got.MemTableSizeBytes == 0 || got.CompactionDebt != engine.Compact.EstimatedDebt {
+				t.Fatalf("pressure differs from engine: %+v; L0=%d memtables=%d memBytes=%d debt=%d", got, engine.Levels[0].Sublevels, engine.MemTable.Count, engine.MemTable.Size, engine.Compact.EstimatedDebt)
 			}
 			if got.WriteStalled || got.StallCount != 0 || got.StallDuration != 0 {
 				t.Fatalf("unexpected stall pressure: %+v", got)
@@ -158,5 +159,48 @@ func TestMaintenancePressureConcurrentClose(t *testing.T) {
 	done.Wait()
 	if got := db.MaintenancePressure(); got.Available || !got.SampledAt.IsZero() {
 		t.Fatalf("closed database reported pressure: %+v", got)
+	}
+}
+
+func TestMaintenancePressureStartupMemTableRampDoesNotTriggerHardLimit(t *testing.T) {
+	// Production MemTableSize (256 MiB) ramps from 256 KiB -> 512 KiB -> 1 MiB
+	// -> 2 MiB -> 4 MiB -> 8 MiB -> 16 MiB (7 memtables, ~31.75 MiB total) while
+	// Pebble intentionally defers flushing until queued bytes >= MemTableSize/2
+	// (128 MiB). HardLimitReached must use byte-based accounting matching
+	// Pebble's makeRoomForWrite so foreground sync never deadlocks during ramp.
+	db, err := New(t.TempDir(), 512, 64, "test/maintenance-pressure/ramp/", false, Options{
+		MemTableSizeBytes: 256 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	val := bytes.Repeat([]byte{0xAB}, 64<<10)
+	var key [8]byte
+	for i := uint64(0); i < 320; i++ { // ~20 MiB -> spans 256K..16M ramp (7 memtables)
+		binary.BigEndian.PutUint64(key[:], i)
+		if err := db.Put(key[:], val); err != nil {
+			t.Fatal(err)
+		}
+		if i%16 == 15 {
+			p := db.MaintenancePressure()
+			if p.MemTableCount >= 7 {
+				if p.MemTableSizeBytes != 256<<20 {
+					t.Fatalf("unexpected MemTableSizeBytes=%d", p.MemTableSizeBytes)
+				}
+				if p.HardLimitReached(time.Now()) {
+					t.Fatalf("startup memtable ramp falsely triggered HardLimitReached: %+v", p)
+				}
+				return
+			}
+		}
+	}
+	p := db.MaintenancePressure()
+	if p.MemTableCount < 7 {
+		t.Fatalf("expected startup ramp to reach >=7 memtables, got %+v", p)
+	}
+	if p.HardLimitReached(time.Now()) {
+		t.Fatalf("startup memtable ramp falsely triggered HardLimitReached: %+v", p)
 	}
 }

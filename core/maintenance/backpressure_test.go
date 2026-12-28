@@ -255,6 +255,39 @@ func TestBackpressure_ChainDataPebbleAndDiskSpace(t *testing.T) {
 	if !ctrl.AdmissionReady() {
 		t.Fatal("disk 4 GiB must release latch")
 	}
+
+	// Byte-based memtable pressure: 7 tiny startup ramp memtables (32 MiB on
+	// 256 MiB configured MemTableSize, stop=8) must NOT trigger hold, while
+	// 7 full memtables (1.75 GiB) must hold until drained to <= 4 * 256 MiB.
+	pressureMu.Lock()
+	pressure.L0Sublevels = 0
+	pressure.MemTableStopWritesThreshold = 8
+	pressure.MemTableSizeBytes = 256 << 20
+	pressure.MemTableCount = 7
+	pressure.MemTableBytes = 32 << 20
+	pressureMu.Unlock()
+	if !ctrl.AdmissionReady() {
+		t.Fatal("startup memtable ramp (32 MiB across 7 tables) must not hold")
+	}
+
+	pressureMu.Lock()
+	pressure.MemTableBytes = 7 * (256 << 20)
+	pressureMu.Unlock()
+	if ctrl.AdmissionReady() {
+		t.Fatal("7 full memtables (1.75 GiB) must trigger chaindata hold")
+	}
+	pressureMu.Lock()
+	pressure.MemTableBytes = 4*(256<<20) + 1
+	pressureMu.Unlock()
+	if ctrl.AdmissionReady() {
+		t.Fatal("memtables above low (1 GiB + 1B) must remain latched")
+	}
+	pressureMu.Lock()
+	pressure.MemTableBytes = 4 * (256 << 20)
+	pressureMu.Unlock()
+	if !ctrl.AdmissionReady() {
+		t.Fatal("memtables at low (1 GiB) must release latch")
+	}
 }
 
 func TestBackpressure_NotifyProgressSubMillisecondWakeup(t *testing.T) {

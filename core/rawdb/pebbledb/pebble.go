@@ -1179,6 +1179,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool, t
 	db.pressureThresholds = storagePressureThresholds{
 		l0Compaction: opt.L0CompactionThreshold,
 		l0StopWrites: opt.L0StopWritesThreshold,
+		memTableSize: opt.MemTableSize,
 		memTableStop: opt.MemTableStopWritesThreshold,
 	}
 

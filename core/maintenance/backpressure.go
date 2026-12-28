@@ -141,22 +141,24 @@ type BackpressureConfig struct {
 // BackpressureSnapshot is an immutable point-in-time observation of all
 // backpressure latches and underlying probe readings.
 type BackpressureSnapshot struct {
-	Enabled              bool
-	Holding              bool
-	Reasons              BackpressureReason
-	StateJournalBytes    uint64
-	StateJournalSteps    uint64
-	CallTraceBytes       uint64
-	CallTraceEpochs      uint64
-	ChainReadyEpochs     uint64
-	ChainUnfrozenBytes   uint64
-	ChainDataStalled     bool
-	ChainDataL0Sublevels int
-	DiskAvailBytes       uint64
-	HoldTransitions      uint64
-	HoldDuration         time.Duration
-	Since                time.Time
-	EvaluatedAt          time.Time
+	Enabled                bool
+	Holding                bool
+	Reasons                BackpressureReason
+	StateJournalBytes      uint64
+	StateJournalSteps      uint64
+	CallTraceBytes         uint64
+	CallTraceEpochs        uint64
+	ChainReadyEpochs       uint64
+	ChainUnfrozenBytes     uint64
+	ChainDataStalled       bool
+	ChainDataL0Sublevels   int
+	ChainDataMemTableBytes uint64
+	ChainDataMemTableCount int64
+	DiskAvailBytes         uint64
+	HoldTransitions        uint64
+	HoldDuration           time.Duration
+	Since                  time.Time
+	EvaluatedAt            time.Time
 }
 
 type backpressureMetrics struct {
@@ -573,22 +575,24 @@ func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool)
 	}
 
 	snap := BackpressureSnapshot{
-		Enabled:              true,
-		Holding:              holding,
-		Reasons:              nextReasons,
-		StateJournalBytes:    stateBytes,
-		StateJournalSteps:    stateSteps,
-		CallTraceBytes:       ctBytes,
-		CallTraceEpochs:      ctEpochs,
-		ChainReadyEpochs:     chainEpochs,
-		ChainUnfrozenBytes:   chainBytes,
-		ChainDataStalled:     chainPressure.WriteStalled,
-		ChainDataL0Sublevels: chainPressure.L0Sublevels,
-		DiskAvailBytes:       diskAvail,
-		HoldTransitions:      c.holdTransitions,
-		HoldDuration:         totalHold,
-		Since:                c.holdSince,
-		EvaluatedAt:          now,
+		Enabled:                true,
+		Holding:                holding,
+		Reasons:                nextReasons,
+		StateJournalBytes:      stateBytes,
+		StateJournalSteps:      stateSteps,
+		CallTraceBytes:         ctBytes,
+		CallTraceEpochs:        ctEpochs,
+		ChainReadyEpochs:       chainEpochs,
+		ChainUnfrozenBytes:     chainBytes,
+		ChainDataStalled:       chainPressure.WriteStalled,
+		ChainDataL0Sublevels:   chainPressure.L0Sublevels,
+		ChainDataMemTableBytes: chainPressure.MemTableBytes,
+		ChainDataMemTableCount: chainPressure.MemTableCount,
+		DiskAvailBytes:         diskAvail,
+		HoldTransitions:        c.holdTransitions,
+		HoldDuration:           totalHold,
+		Since:                  c.holdSince,
+		EvaluatedAt:            now,
 	}
 	c.lastSnap = snap
 	var ch chan struct{}
@@ -704,8 +708,19 @@ func isChainDataPressureLow(p StoragePressure) bool {
 	if p.WriteStalled {
 		return false
 	}
-	if p.MemTableStopWritesThreshold > 0 && p.MemTableCount > int64(p.MemTableStopWritesThreshold/2) {
-		return false
+	if p.MemTableStopWritesThreshold > 0 {
+		lowMultiplier := uint64(p.MemTableStopWritesThreshold / 2)
+		if p.MemTableSizeBytes > 0 {
+			if lowMultiplier == 0 {
+				if p.MemTableBytes > 0 {
+					return false
+				}
+			} else if q, rem := p.MemTableBytes/p.MemTableSizeBytes, p.MemTableBytes%p.MemTableSizeBytes; q > lowMultiplier || (q == lowMultiplier && rem > 0) {
+				return false
+			}
+		} else if p.MemTableCount > int64(lowMultiplier) {
+			return false
+		}
 	}
 	if p.L0StopWritesThreshold > 0 && p.L0Sublevels > p.L0StopWritesThreshold/2 {
 		return false

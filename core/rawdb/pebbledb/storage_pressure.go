@@ -11,6 +11,7 @@ import (
 type storagePressureThresholds struct {
 	l0Compaction int
 	l0StopWrites int
+	memTableSize uint64
 	memTableStop int
 }
 
@@ -43,6 +44,8 @@ func (d *Database) MaintenancePressure() maintenance.StoragePressure {
 		L0CompactionThreshold:       d.pressureThresholds.l0Compaction,
 		L0StopWritesThreshold:       d.pressureThresholds.l0StopWrites,
 		MemTableCount:               stats.MemTableCount,
+		MemTableBytes:               stats.MemTableBytes,
+		MemTableSizeBytes:           d.pressureThresholds.memTableSize,
 		MemTableStopWritesThreshold: d.pressureThresholds.memTableStop,
 		CompactionDebt:              stats.CompactionDebt,
 	}
