@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"math/bits"
+	"sync"
 
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -17,6 +18,12 @@ const (
 	getCursorTableLimit    = 4
 	getCursorMaxTableLimit = 128
 )
+
+type getCursorExtended124 [getCursorMaxTableLimit - getCursorTableLimit]getCursorTable
+
+var getCursorExtended124Pool = sync.Pool{
+	New: func() any { return new(getCursorExtended124) },
+}
 
 // GetCursorStats counts cursor-local table iterator construction and reuse.
 // TableOpens counts successful newIters calls, not physical file opens or IO.
@@ -56,7 +63,10 @@ type GetCursor struct {
 	// extendedTables holds only overflow slots. It is allocated once when a
 	// compatible miss needs a fifth retained table. Inline slots never move,
 	// and overflow is never resized: wrappers and filters borrow both arrays.
+	// When tableLimit == getCursorMaxTableLimit, extendedTables aliases the
+	// pooled extended124 array returned on clean Close.
 	extendedTables []getCursorTable
+	extended124    *getCursorExtended124
 	tableLimit     int
 	// leasedMask tracks slots leased by the active Get (bits 0..3 = inline
 	// tables, bits 4..127 = extendedTables[0..123]) so ReleaseValue clears only
@@ -211,6 +221,8 @@ func (c *GetCursor) ReleaseValue() error {
 		// Do all cleanup in the failing operation, so a speculative read error
 		// cannot reappear later as an unrelated session-close error.
 		err = errors.Join(err, c.closeTables())
+		c.extended124 = nil
+		c.extendedTables = nil
 		c.err = err
 	}
 	return err
@@ -235,6 +247,13 @@ func (c *GetCursor) Close() error {
 	c.tableIters = nil
 	c.iter = nil
 	c.closed = true
+	if c.extended124 != nil {
+		if err == nil && c.err == nil {
+			*c.extended124 = getCursorExtended124{}
+			getCursorExtended124Pool.Put(c.extended124)
+		}
+		c.extended124 = nil
+	}
 	c.extendedTables = nil
 	return err
 }
@@ -339,7 +358,13 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 			// capacity before lending its first address, without moving any
 			// inline wrapper, filter backing or whole-Get lease.
 			if c.extendedTables == nil && c.tableLimit > getCursorTableLimit {
-				c.extendedTables = make([]getCursorTable, c.tableLimit-getCursorTableLimit)
+				if c.tableLimit == getCursorMaxTableLimit {
+					ext := getCursorExtended124Pool.Get().(*getCursorExtended124)
+					c.extended124 = ext
+					c.extendedTables = ext[:]
+				} else {
+					c.extendedTables = make([]getCursorTable, c.tableLimit-getCursorTableLimit)
+				}
 			}
 			if extra, eidx := availableGetCursorTable(c.extendedTables); extra != nil &&
 				(extra.file == nil || slot == nil || extra.lastUsed < slot.lastUsed) {

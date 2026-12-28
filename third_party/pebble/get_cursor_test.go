@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 
 	"github.com/cockroachdb/pebble/internal/keyspan"
@@ -217,5 +218,116 @@ func TestGetCursorInheritsIteratorMergeErrorPrecedence(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("reported error repeated: %v", err)
+	}
+}
+
+func TestGetCursorExtendedTablesPoolReuseAndCleanIsolation(t *testing.T) {
+	db, err := Open("extended-pool", &Options{FS: vfs.NewMem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Flush 8 distinct SSTs so a 128-table cursor spills past its 4 inline slots
+	// into the pooled 124-slot extendedTables backing.
+	const numTables = 8
+	keys := make([][]byte, numTables)
+	vals := make([][]byte, numTables)
+	for i := 0; i < numTables; i++ {
+		k := []byte{byte('a' + i), 0x01, 0x02}
+		v := []byte{byte('A' + i), byte(i)}
+		keys[i] = k
+		vals[i] = v
+		if err := db.Set(k, v, NoSync); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap := db.NewSnapshot()
+	defer snap.Close()
+
+	// Verify clean isolation, zeroed slots, and deterministic sync.Pool reuse
+	// across consecutive 128-table cursors on the same OS thread / P.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	openReadClose := func() *getCursorExtended124 {
+		c, err := snap.NewGetCursorWithOptions(GetCursorOptions{UseL6Filters: true, MaxRetainedTables: 128})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < numTables; i++ {
+			got, gErr := c.Get(keys[i])
+			if gErr != nil || string(got) != string(vals[i]) {
+				t.Fatalf("Get(%x) = (%x, %v), want %x", keys[i], got, gErr, vals[i])
+			}
+		}
+		extPtr := c.extended124
+		if extPtr == nil || len(c.extendedTables) != getCursorMaxTableLimit-getCursorTableLimit {
+			t.Fatalf("expected pooled extended124 backing, got ext124=%v len=%d", extPtr != nil, len(c.extendedTables))
+		}
+		// Unused tail slots of any reused extended124 backing must stay zeroed.
+		for i := numTables; i < len(c.extendedTables); i++ {
+			slot := &c.extendedTables[i]
+			if slot.file != nil || slot.leased || slot.point.internalIterator != nil || slot.rangeDel.FragmentIterator != nil {
+				t.Fatalf("stale state in reused extendedTables[%d]: %+v", i, *slot)
+			}
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if c.extended124 != nil || c.extendedTables != nil {
+			t.Fatal("Close did not clear extendedTables references")
+		}
+		return extPtr
+	}
+
+	reused := 0
+	prev := openReadClose()
+	for i := 0; i < 32; i++ {
+		cur := openReadClose()
+		if cur == prev {
+			reused++
+		}
+		prev = cur
+	}
+	if reused == 0 {
+		t.Fatal("expected getCursorExtended124Pool to reuse backing across consecutive 128-table GetCursors")
+	}
+
+	// Verify a poisoned cursor (c.err != nil from ReleaseValue / closeTables)
+	// never returns its extended124 backing to getCursorExtended124Pool on Close.
+	poisoned, err := snap.NewGetCursorWithOptions(GetCursorOptions{UseL6Filters: true, MaxRetainedTables: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < numTables; i++ {
+		if _, gErr := poisoned.Get(keys[i]); gErr != nil {
+			t.Fatalf("poisoned setup Get(%d): %v", i, gErr)
+		}
+	}
+	poisonedPtr := poisoned.extended124
+	if poisonedPtr == nil {
+		t.Fatal("expected extended124 backing before poisoning")
+	}
+	// Inject a close fault on an extended slot and trigger ReleaseValue failure.
+	poisoned.extendedTables[0].point.internalIterator = &cursorFaultPoint{closeErr: errors.New("slot close fault")}
+	poisoned.active = true
+	poisoned.iter = &Iterator{valueCloser: &cursorValueCloser{err: errors.New("value close fault")}}
+	if rErr := poisoned.ReleaseValue(); rErr == nil {
+		t.Fatal("expected ReleaseValue error on poisoned cursor")
+	}
+	if poisoned.err == nil || poisoned.extended124 != nil {
+		t.Fatalf("expected poisoned cursor to record err and drop extended124, got err=%v ext124=%v", poisoned.err, poisoned.extended124 != nil)
+	}
+	if cErr := poisoned.Close(); cErr != nil {
+		t.Fatalf("Close after poisoned ReleaseValue should not repeat err: %v", cErr)
+	}
+	nextPtr := openReadClose()
+	if nextPtr == poisonedPtr {
+		t.Fatal("poisoned cursor extended124 backing was unexpectedly recycled by pool")
 	}
 }
