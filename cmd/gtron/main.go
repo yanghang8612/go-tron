@@ -1961,6 +1961,9 @@ func gtron(ctx *cli.Context) error {
 	balanceTracePruneLifecycleWired := false
 	retiredPruneLifecycleWired := false
 	heavyWorkGate := maintenance.NewHeavyWorkGateWithCooldownAfter(heavyWorkRecoveryCooldown, heavyWorkCooldownMinDuration)
+	if stateSnapshotManager != nil {
+		stateSnapshotManager.SetPriorityFence(heavyWorkGate.PriorityFence())
+	}
 	historyResources := newRuntimeHistoryResources(db, dbPath, snapshotETL.BufferLimit)
 	// Register before consumers: node shutdown stops them before the sampler,
 	// and failed startup unwinds the sampler before the stores are closed.
@@ -2183,6 +2186,7 @@ func gtron(ctx *cli.Context) error {
 				Interval:             15 * time.Second,
 				SyncActive:           syncService.IsSyncing,
 				MaxColdEpochsPerPass: 4,
+				HeavyWorkGate:        heavyWorkGate,
 			})
 			domainLifecycle.AddPassCompleteHook(callTraceLifecycle.RequestPass)
 			syncService.AddSyncCompleteHook(callTraceLifecycle.RequestPass)

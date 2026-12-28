@@ -517,7 +517,14 @@ func buildStateDomainChangeHistoryV7DirectFromDBRangeContext(
 	defer keyDict.Close()
 
 	// Pass 1: Collect unique logical keys into bounded sorted dictionary.
+	var pass1Seen uint64
 	if err := iterateStateDomainChangeHistoryChanges(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, func(change *rawdb.StateDomainChange) (bool, error) {
+		if pass1Seen&4095 == 0 {
+			if err := yieldForForegroundContext(ctx); err != nil {
+				return false, err
+			}
+		}
+		pass1Seen++
 		if change == nil {
 			return false, errors.New("snapshots: nil state-domain-change history key")
 		}
@@ -613,6 +620,11 @@ func buildStateDomainChangeHistoryV7DirectFromDBRangeContext(
 
 	borrowedStream := blockRange != nil && cfg.IterateHotHistoryBlockTxBorrowed != nil
 	streamErr := iterateStateDomainChangeHistoryChanges(db, cfg, ref.FromTxNum, ref.ToTxNum, blockRange, func(change *rawdb.StateDomainChange) (bool, error) {
+		if recordCount&4095 == 0 {
+			if err := yieldForForegroundContext(ctx); err != nil {
+				return false, err
+			}
+		}
 		if err := collectOne(kcCollector, change, !borrowedStream); err != nil {
 			return false, err
 		}
@@ -744,7 +756,11 @@ func buildStateDomainChangeHistoryV7DirectFromDBRangeContext(
 
 	etlSink := &funcETLWriter{
 		put: func(k, v []byte) error {
-			if emittedRecs&1023 == 0 {
+			if emittedRecs&4095 == 0 {
+				if err := yieldForForegroundContext(ctx); err != nil {
+					return err
+				}
+			} else if emittedRecs&1023 == 0 {
 				if err := contextError(ctx); err != nil {
 					return err
 				}

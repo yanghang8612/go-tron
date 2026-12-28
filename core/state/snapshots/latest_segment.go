@@ -20,6 +20,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/maintenance"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
@@ -76,6 +77,33 @@ type Manager struct {
 	prewarmClosed           bool
 	prewarmCancel           context.CancelFunc
 	prewarmDone             chan struct{}
+	priorityFence           atomic.Pointer[maintenance.BlockInsertPriorityFence]
+}
+
+// SetPriorityFence attaches an optional foreground priority fence consulted by
+// low-priority read-only background tasks owned by m (such as startup
+// EventLogVerificationPrewarm). Passing nil disables yielding.
+func (m *Manager) SetPriorityFence(fence *maintenance.BlockInsertPriorityFence) {
+	if m == nil {
+		return
+	}
+	m.priorityFence.Store(fence)
+}
+
+func (m *Manager) yieldForForeground(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if m == nil {
+		return nil
+	}
+	fence := m.priorityFence.Load()
+	if fence == nil || !fence.ShouldYield() {
+		return nil
+	}
+	return fence.YieldForForeground(ctx)
 }
 
 // EnableImmutableReadCache attaches an opt-in, bounded, manifest-identity-bound

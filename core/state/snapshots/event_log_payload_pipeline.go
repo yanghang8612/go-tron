@@ -36,10 +36,18 @@ func newEventLogV3PayloadWriter(file *os.File, workers int) *eventLogV3PayloadWr
 }
 
 func newEventLogV3PayloadWriterWithOptions(file *os.File, workers, target int, betterZstd bool) *eventLogV3PayloadWriter {
+	return newEventLogV3PayloadWriterWithContextOptions(context.Background(), file, workers, target, betterZstd)
+}
+
+func newEventLogV3PayloadWriterWithContextOptions(ctx context.Context, file *os.File, workers, target int, betterZstd bool) *eventLogV3PayloadWriter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if target <= 0 {
 		target = eventLogV3PayloadTarget
 	}
 	return &eventLogV3PayloadWriter{
+		ctx:  ctx,
 		file: file, buf: make([]byte, 0, target),
 		target:     target,
 		betterZstd: betterZstd,
@@ -73,7 +81,11 @@ func (w *eventLogV3PayloadWriter) startPipeline() error {
 			return enc.EncodeAll(raw, dst), ctx.Err()
 		}
 	}
-	w.pipeline = newCDCCompressionPipeline(context.Background(), w.workers, encode)
+	pipelineCtx := w.ctx
+	if pipelineCtx == nil {
+		pipelineCtx = context.Background()
+	}
+	w.pipeline = newCDCCompressionPipeline(pipelineCtx, w.workers, encode)
 	w.pending = make([]eventLogPayloadPending, 0, w.pipeline.limit)
 	return nil
 }
@@ -129,7 +141,11 @@ func (w *eventLogV3PayloadWriter) drainOne() error {
 		return nil
 	}
 	item := w.pending[0]
-	encoded, err := w.pipeline.result(context.Background(), item.job)
+	resultCtx := w.ctx
+	if resultCtx == nil {
+		resultCtx = context.Background()
+	}
+	encoded, err := w.pipeline.result(resultCtx, item.job)
 	if err != nil {
 		return err
 	}

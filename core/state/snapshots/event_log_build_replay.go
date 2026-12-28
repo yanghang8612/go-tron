@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"context"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -110,6 +111,16 @@ func buildEventLogCompactPairChainReplay(chain *rawdb.ChainDB, dir string, from,
 }
 
 func buildEventLogCompactPairChainReplayWithScope(chain *rawdb.ChainDB, dir string, from, to uint64, ownerScope *pendingOutputScope) (eventRef, indexRef SegmentRef, err error) {
+	return buildEventLogCompactPairChainReplayContextWithScope(context.Background(), chain, dir, from, to, 0, ownerScope)
+}
+
+func buildEventLogCompactPairChainReplayContextWithScope(ctx context.Context, chain *rawdb.ChainDB, dir string, from, to uint64, workers int, ownerScope *pendingOutputScope) (eventRef, indexRef SegmentRef, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if workers <= 0 {
+		workers = eventLogPayloadWorkers()
+	}
 	installScope := ownerScope
 	var tempScope *pendingOutputScope
 	if installScope == nil {
@@ -126,22 +137,34 @@ func buildEventLogCompactPairChainReplayWithScope(chain *rawdb.ChainDB, dir stri
 	snapshot, err := chain.NewKeyValueSnapshot()
 	if errors.Is(err, pointread.ErrKeyValueSnapshotUnsupported) {
 		eventReplayMetrics.unavailable.Inc(1)
-		return buildEventLogCompactPairFromReaderWorkersWithScope(eventLogV3ChainReader{chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, eventLogPayloadWorkers(), installScope)
+		return buildEventLogCompactPairFromReaderWorkersContextWithScope(ctx, eventLogV3ChainReader{ctx: ctx, chain: chain, identities: newEventLogChainIdentityCache()}, dir, from, to, workers, installScope)
 	}
 	if err != nil {
 		return eventRef, indexRef, err
 	}
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
 	defer func() {
-		if closeErr := snapshot.Close(); closeErr != nil {
+		if closeErr := closeSnapshot(); closeErr != nil {
 			eventRef, indexRef = SegmentRef{}, SegmentRef{}
 			err = errors.Join(err, closeErr)
 		}
 	}()
 	view := *chain
 	view.KeyValueStore = eventLogSnapshotStore{KeyValueStore: chain.KeyValueStore, snapshot: snapshot}
-	replay := &eventLogBuildReplay{EventLogReader: eventLogV3ChainReader{chain: &view, identities: newEventLogChainIdentityCache()}, limit: eventLogReplayMemory}
+	replay := &eventLogBuildReplay{
+		EventLogReader:   eventLogV3ChainReader{ctx: ctx, chain: &view, identities: newEventLogChainIdentityCache()},
+		limit:            eventLogReplayMemory,
+		onPass1CleanDone: closeSnapshot,
+	}
 	defer eventReplayMetrics.record(replay)
-	return buildEventLogCompactPairFromReaderWorkersWithScope(replay, dir, from, to, eventLogPayloadWorkers(), installScope)
+	return buildEventLogCompactPairFromReaderWorkersContextWithScope(ctx, replay, dir, from, to, workers, installScope)
 }
 
 // A build-local cache of owned verified rows. Exceeding the charged budget
@@ -158,13 +181,14 @@ type eventLogBuildReplay struct {
 	peakCharge, sourceRows uint64
 	sourcePasses           int
 	replayed               bool
+	onPass1CleanDone       func() error
 }
 
 func (r *eventLogBuildReplay) IterateEventLogs(from, to uint64, filter EventLogFilter, fn func(EventLog) (bool, error)) error {
 	r.passes++
 	if r.passes == 1 {
 		r.sourcePasses++
-		return r.EventLogReader.IterateEventLogs(from, to, filter, func(row EventLog) (bool, error) {
+		err := r.EventLogReader.IterateEventLogs(from, to, filter, func(row EventLog) (bool, error) {
 			r.sourceRows++
 			cont, err := fn(row)
 			if err != nil || !cont {
@@ -188,6 +212,15 @@ func (r *eventLogBuildReplay) IterateEventLogs(from, to uint64, filter EventLogF
 			}
 			return true, nil
 		})
+		if err == nil && !r.overflow && r.onPass1CleanDone != nil {
+			// Pass 2 will replay exclusively from r.rows in RAM; release the
+			// pinned chaindata Pebble MVCC snapshot immediately so SSTs and
+			// tombstones are not pinned across Pass 2 / LookupV5 / IndexV3.
+			if closeErr := r.onPass1CleanDone(); closeErr != nil {
+				return closeErr
+			}
+		}
+		return err
 	}
 	if r.passes != 2 {
 		return errors.New("snapshots: event-log replay used outside two-pass build")

@@ -130,7 +130,7 @@ func (m *Manager) StartEventLogVerificationPrewarm(ctx context.Context) func() {
 			totalBytes    uint64
 		)
 		for _, indexRef := range indexRefs {
-			if runCtx.Err() != nil {
+			if err := m.yieldForForeground(runCtx); err != nil {
 				return
 			}
 			curManifest, mErr := m.currentManifest()
@@ -321,7 +321,7 @@ func (m *Manager) runEventLogVerificationBackfill(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			for {
-				if ctx.Err() != nil {
+				if err := m.yieldForForeground(ctx); err != nil {
 					return
 				}
 				idx := int(nextIdx.Add(1) - 1)

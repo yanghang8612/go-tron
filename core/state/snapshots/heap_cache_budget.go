@@ -26,6 +26,7 @@ var (
 	heapCacheAccountRoutingGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_account_routing_bytes", nil)
 	heapCacheColdRangeBudgetGauge    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/cold_range_budget_bytes", nil)
 	heapCacheEventLogBudgetGauge     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/event_log_budget_bytes", nil)
+	heapCacheCallTraceBudgetGauge    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/call_trace_budget_bytes", nil)
 	heapCacheManifestDefaultGauge    = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/manifest_default_budget_bytes", nil)
 	heapCacheSharedRoutingBudget     = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"heap_cache/shared_routing_budget_bytes", nil)
 	activeSnapshotHeapCacheBudgetPtr atomic.Pointer[SnapshotHeapCacheBudget]
@@ -175,6 +176,7 @@ func ApplySnapshotHeapCacheBudgetForHeapLimit(heapLimitBytes int64) SnapshotHeap
 	heapCacheTotalBudgetGauge.Update(budget.TotalBudgetBytes)
 	heapCacheColdRangeBudgetGauge.Update(int64(budget.ColdRangeCacheBytes))
 	heapCacheEventLogBudgetGauge.Update(int64(budget.ImmutableReadCache.EventLogMaxBytes))
+	heapCacheCallTraceBudgetGauge.Update(int64(budget.ImmutableReadCache.CallTraceMaxBytes))
 	heapCacheManifestDefaultGauge.Update(manifestCacheMetricBytes(budget.ManifestCacheBytes))
 	heapCacheSharedRoutingBudget.Update(int64(budget.StorageRoutingMetadataBytes) +
 		int64(budget.AuxKVRoutingMetadataBytes) +

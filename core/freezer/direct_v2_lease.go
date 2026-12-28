@@ -13,6 +13,7 @@ import (
 const directV2LeaseQuantum = 10 * time.Second
 const directV2HistoryFresh = 10 * time.Second
 const directV2HistoryOpportunity = 3 * time.Second
+const directV2MaxYieldWait = 30 * time.Second
 
 // Recovery diagnostics reuse the fixed txindex health reasons 0..15, plus 16.
 const directV2HealthRepeatedEvidence transactionIndexHealthReason = 16
@@ -167,9 +168,29 @@ func (l *directV2Lease) hooks() *rawdbfreezer.V2CooperativeYield {
 	if l == nil || l.r.cfg.HeavyWorkGate == nil {
 		return nil
 	}
-	return &rawdbfreezer.V2CooperativeYield{Due: func() bool {
-		return l.release != nil && time.Since(l.since) >= directV2LeaseQuantum && l.r.cfg.HeavyWorkGate.HistoryContended(directV2HistoryFresh)
-	}, Yield: l.yield, Phase: l.phase}
+	return &rawdbfreezer.V2CooperativeYield{
+		Due: func() bool {
+			return l.release != nil && time.Since(l.since) >= directV2LeaseQuantum && l.r.cfg.HeavyWorkGate.HistoryContended(directV2HistoryFresh)
+		},
+		Yield: l.yield,
+		ForegroundShouldYield: func() bool {
+			// Pause briefly for live-tip blocks (96-99.5% duty cycle) without
+			// throttling sync-critical direct V2 freezing during bulk sync.
+			syncing := l.r.cfg.SyncActive != nil && l.r.cfg.SyncActive()
+			return l.release != nil && !syncing && l.r.cfg.HeavyWorkGate.ShouldYieldForForeground()
+		},
+		ForegroundYield: func(ctx context.Context) error {
+			waitStart := time.Now()
+			err := l.r.cfg.HeavyWorkGate.YieldForForeground(ctx)
+			if waited := time.Since(waitStart); waited > 0 {
+				// Exclude foreground pause time from the lease quantum so tip
+				// yields do not prematurely trigger History handoff.
+				l.since = l.since.Add(waited)
+			}
+			return err
+		},
+		Phase: l.phase,
+	}
 }
 func (l *directV2Lease) yield(ctx context.Context) error {
 	g := l.r.cfg.HeavyWorkGate
@@ -191,7 +212,11 @@ func (l *directV2Lease) yield(ctx context.Context) error {
 			l.metric("history_handoffs", metrics.GetOrRegisterGauge(normalizeMetricNamespace(l.r.cfg.MetricsNamespace)+"v2/cooperative/history_handoffs", nil).Snapshot().Value()+1)
 			break
 		}
-		if !g.CanTryAcquire() {
+		if time.Since(started) >= directV2MaxYieldWait {
+			l.metric("history_timeouts", metrics.GetOrRegisterGauge(normalizeMetricNamespace(l.r.cfg.MetricsNamespace)+"v2/cooperative/history_timeouts", nil).Snapshot().Value()+1)
+			break
+		}
+		if !g.CanTryAcquireIgnoringForeground() {
 			opportunity = time.Time{}
 		} else if opportunity.IsZero() {
 			opportunity = time.Now().Add(directV2HistoryOpportunity)

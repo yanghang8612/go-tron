@@ -15,6 +15,11 @@ import (
 type V2CooperativeYield struct {
 	Due   func() bool
 	Yield func(context.Context) error
+	// ForegroundShouldYield and ForegroundYield provide a lightweight live-tip
+	// pause hook that temporarily drops freezer locks while foreground tip
+	// blocks execute without releasing the shared HeavyWorkGate token.
+	ForegroundShouldYield func() bool
+	ForegroundYield       func(context.Context) error
 	// Phase reports a fixed internal phase; it must not perform work or yield.
 	Phase func(string)
 }

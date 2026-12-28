@@ -321,7 +321,11 @@ func compactPureV7SourcesToKeyClustered(
 	inKey := false
 	var processed uint64
 	for h.Len() > 0 {
-		if processed&1023 == 0 {
+		if processed&4095 == 0 {
+			if err := yieldForForegroundContext(ctx); err != nil {
+				return historyKeyClusteredBuiltFiles{}, err
+			}
+		} else if processed&1023 == 0 {
 			if err := contextError(ctx); err != nil {
 				return historyKeyClusteredBuiltFiles{}, err
 			}

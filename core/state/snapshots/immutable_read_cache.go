@@ -67,6 +67,19 @@ const (
 	// caches inside the coordinated snapshot heap cache budget.
 	DefaultImmutableEventLogCacheBytes = 104 << 20
 
+	// DefaultImmutableCallTraceCacheReaders bounds simultaneously open read-only
+	// .cti CallTraces segment descriptors retained across cold trace queries.
+	DefaultImmutableCallTraceCacheReaders = defaultCallTraceMaxReaders
+
+	// DefaultImmutableCallTraceRoutingCacheReaders bounds simultaneously open
+	// read-only .ctr CallTraces routing descriptors.
+	DefaultImmutableCallTraceRoutingCacheReaders = defaultCallTraceRoutingMaxReaders
+
+	// DefaultImmutableCallTraceCacheBytes bounds estimated Go heap retained
+	// across cached .cti and .ctr readers (including lazily loaded blockTxTable
+	// slices) inside the coordinated snapshot heap cache budget.
+	DefaultImmutableCallTraceCacheBytes = defaultCallTraceMaxBytes
+
 	immutableAccountRoutingMaxOpenFiles      = 256
 	immutableStorageRoutingMaxOpenFiles      = 512
 	immutableAuxKVRoutingMaxOpenFiles        = 256
@@ -87,72 +100,83 @@ const (
 )
 
 var (
-	immutableCacheMetaHits             = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/hits", nil)
-	immutableCacheMetaMisses           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/misses", nil)
-	immutableCacheMetaBytes            = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/bytes", nil)
-	immutableCacheSystemHits           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/hits", nil)
-	immutableCacheSystemMisses         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/misses", nil)
-	immutableCacheSystemBytes          = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/bytes", nil)
-	immutableCacheAccountHits          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/hits", nil)
-	immutableCacheAccountMisses        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/misses", nil)
-	immutableCacheAccountOpenFDs       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/open_fds", nil)
-	immutableCacheStorageHits          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/hits", nil)
-	immutableCacheStorageMisses        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/misses", nil)
-	immutableCacheStorageOpenFDs       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/open_fds", nil)
-	immutableCacheAuxKVHits            = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/hits", nil)
-	immutableCacheAuxKVMisses          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/misses", nil)
-	immutableCacheAuxKVOpenFDs         = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/open_fds", nil)
-	immutableCacheAccessorHits         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/hits", nil)
-	immutableCacheAccessorMisses       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
-	immutableCacheAccessorOpenFDs      = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
-	immutableCacheAccessorBytes        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/bytes", nil)
-	immutableCacheSegmentHits          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/hits", nil)
-	immutableCacheSegmentMisses        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/misses", nil)
-	immutableCacheSegmentOpenFDs       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/open_fds", nil)
-	immutableCacheSegmentBytes         = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/bytes", nil)
-	immutableCacheEventLogHits         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/hits", nil)
-	immutableCacheEventLogMisses       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/misses", nil)
-	immutableCacheEventLogOpenFDs      = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/open_fds", nil)
-	immutableCacheEventLogBytes        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/bytes", nil)
-	immutableCacheEventLogRetiredBytes = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/retired_bytes", nil)
-	immutableCacheBudgetBytes          = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/budget_bytes", nil)
-	immutableCacheEvictions            = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/evictions", nil)
+	immutableCacheMetaHits              = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/hits", nil)
+	immutableCacheMetaMisses            = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/misses", nil)
+	immutableCacheMetaBytes             = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/metadata_routing/bytes", nil)
+	immutableCacheSystemHits            = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/hits", nil)
+	immutableCacheSystemMisses          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/misses", nil)
+	immutableCacheSystemBytes           = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/system_routing/bytes", nil)
+	immutableCacheAccountHits           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/hits", nil)
+	immutableCacheAccountMisses         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/misses", nil)
+	immutableCacheAccountOpenFDs        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/account_routing/open_fds", nil)
+	immutableCacheStorageHits           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/hits", nil)
+	immutableCacheStorageMisses         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/misses", nil)
+	immutableCacheStorageOpenFDs        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/storage_routing/open_fds", nil)
+	immutableCacheAuxKVHits             = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/hits", nil)
+	immutableCacheAuxKVMisses           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/misses", nil)
+	immutableCacheAuxKVOpenFDs          = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/aux_kv_routing/open_fds", nil)
+	immutableCacheAccessorHits          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/hits", nil)
+	immutableCacheAccessorMisses        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/misses", nil)
+	immutableCacheAccessorOpenFDs       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/open_fds", nil)
+	immutableCacheAccessorBytes         = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/accessor/bytes", nil)
+	immutableCacheSegmentHits           = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/hits", nil)
+	immutableCacheSegmentMisses         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/segment/misses", nil)
+	immutableCacheSegmentOpenFDs        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/open_fds", nil)
+	immutableCacheSegmentBytes          = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/segment/bytes", nil)
+	immutableCacheEventLogHits          = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/hits", nil)
+	immutableCacheEventLogMisses        = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/misses", nil)
+	immutableCacheEventLogOpenFDs       = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/open_fds", nil)
+	immutableCacheEventLogBytes         = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/bytes", nil)
+	immutableCacheEventLogRetiredBytes  = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/event_log/retired_bytes", nil)
+	immutableCacheCallTraceHits         = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/call_trace/hits", nil)
+	immutableCacheCallTraceMisses       = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/call_trace/misses", nil)
+	immutableCacheCallTraceOpenFDs      = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/call_trace/open_fds", nil)
+	immutableCacheCallTraceBytes        = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/call_trace/bytes", nil)
+	immutableCacheCallTraceRetiredBytes = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/call_trace/retired_bytes", nil)
+	immutableCacheBudgetBytes           = metrics.GetOrRegisterGauge(defaultColdSnapshotMetrics+"immutable_read_cache/budget_bytes", nil)
+	immutableCacheEvictions             = metrics.GetOrRegisterCounter(defaultColdSnapshotMetrics+"immutable_read_cache/evictions", nil)
 )
 
 // ImmutableReadCacheConfig configures bounded in-process caching of
 // content-addressed immutable cold-history routing and .kv accessor artifacts.
 // Zero fields use production defaults; negative fields disable that sub-cache.
 type ImmutableReadCacheConfig struct {
-	MetadataRoutingMaxBytes int
-	SystemRoutingMaxBytes   int
-	AccountRoutingPageBytes int
-	StorageRoutingPageBytes int
-	AuxKVRoutingPageBytes   int
-	AccessorMaxReaders      int
-	AccessorMaxBytes        int
-	SegmentMaxReaders       int
-	SegmentMaxBytes         int
-	EventLogMaxReaders      int
-	EventLogMaxBytes        int
-	DecodedBlockCacheBytes  int
+	MetadataRoutingMaxBytes    int
+	SystemRoutingMaxBytes      int
+	AccountRoutingPageBytes    int
+	StorageRoutingPageBytes    int
+	AuxKVRoutingPageBytes      int
+	AccessorMaxReaders         int
+	AccessorMaxBytes           int
+	SegmentMaxReaders          int
+	SegmentMaxBytes            int
+	EventLogMaxReaders         int
+	EventLogMaxBytes           int
+	CallTraceMaxReaders        int
+	CallTraceRoutingMaxReaders int
+	CallTraceMaxBytes          int
+	DecodedBlockCacheBytes     int
 }
 
 // DefaultImmutableReadCacheConfig returns bounded production defaults suitable
 // for archive RPC serving with zero disk overhead.
 func DefaultImmutableReadCacheConfig() ImmutableReadCacheConfig {
 	return ImmutableReadCacheConfig{
-		MetadataRoutingMaxBytes: DefaultImmutableMetadataRoutingCacheBytes,
-		SystemRoutingMaxBytes:   DefaultImmutableSystemRoutingCacheBytes,
-		AccountRoutingPageBytes: DefaultImmutableAccountRoutingPageBytes,
-		StorageRoutingPageBytes: DefaultImmutableStorageRoutingPageBytes,
-		AuxKVRoutingPageBytes:   DefaultImmutableAuxKVRoutingPageBytes,
-		AccessorMaxReaders:      DefaultImmutableAccessorCacheReaders,
-		AccessorMaxBytes:        DefaultImmutableAccessorCacheBytes,
-		SegmentMaxReaders:       DefaultImmutableSegmentCacheReaders,
-		SegmentMaxBytes:         DefaultImmutableSegmentCacheBytes,
-		EventLogMaxReaders:      DefaultImmutableEventLogCacheReaders,
-		EventLogMaxBytes:        DefaultImmutableEventLogCacheBytes,
-		DecodedBlockCacheBytes:  DefaultImmutableDecodedBlockCacheBytes,
+		MetadataRoutingMaxBytes:    DefaultImmutableMetadataRoutingCacheBytes,
+		SystemRoutingMaxBytes:      DefaultImmutableSystemRoutingCacheBytes,
+		AccountRoutingPageBytes:    DefaultImmutableAccountRoutingPageBytes,
+		StorageRoutingPageBytes:    DefaultImmutableStorageRoutingPageBytes,
+		AuxKVRoutingPageBytes:      DefaultImmutableAuxKVRoutingPageBytes,
+		AccessorMaxReaders:         DefaultImmutableAccessorCacheReaders,
+		AccessorMaxBytes:           DefaultImmutableAccessorCacheBytes,
+		SegmentMaxReaders:          DefaultImmutableSegmentCacheReaders,
+		SegmentMaxBytes:            DefaultImmutableSegmentCacheBytes,
+		EventLogMaxReaders:         DefaultImmutableEventLogCacheReaders,
+		EventLogMaxBytes:           DefaultImmutableEventLogCacheBytes,
+		CallTraceMaxReaders:        DefaultImmutableCallTraceCacheReaders,
+		CallTraceRoutingMaxReaders: DefaultImmutableCallTraceRoutingCacheReaders,
+		CallTraceMaxBytes:          DefaultImmutableCallTraceCacheBytes,
+		DecodedBlockCacheBytes:     DefaultImmutableDecodedBlockCacheBytes,
 	}
 }
 
@@ -170,6 +194,7 @@ func (cfg ImmutableReadCacheConfig) TotalBudgetBytes() int {
 		norm.AccessorMaxBytes,
 		norm.SegmentMaxBytes,
 		norm.EventLogMaxBytes,
+		norm.CallTraceMaxBytes,
 		norm.DecodedBlockCacheBytes,
 	} {
 		if b > 0 {
@@ -206,18 +231,21 @@ func ImmutableReadCacheConfigForHeapLimit(heapLimitBytes int64) ImmutableReadCac
 		return scaled
 	}
 	return ImmutableReadCacheConfig{
-		MetadataRoutingMaxBytes: scale(def.MetadataRoutingMaxBytes, 12<<20),
-		SystemRoutingMaxBytes:   scale(def.SystemRoutingMaxBytes, 10<<20),
-		AccountRoutingPageBytes: scale(def.AccountRoutingPageBytes, 4<<20),
-		StorageRoutingPageBytes: scale(def.StorageRoutingPageBytes, 6<<20),
-		AuxKVRoutingPageBytes:   scale(def.AuxKVRoutingPageBytes, 4<<20),
-		AccessorMaxReaders:      scale(def.AccessorMaxReaders, 256),
-		AccessorMaxBytes:        scale(def.AccessorMaxBytes, 20<<20),
-		SegmentMaxReaders:       scale(def.SegmentMaxReaders, 32),
-		SegmentMaxBytes:         scale(def.SegmentMaxBytes, 12<<20),
-		EventLogMaxReaders:      scale(def.EventLogMaxReaders, 8),
-		EventLogMaxBytes:        scale(def.EventLogMaxBytes, 8<<20),
-		DecodedBlockCacheBytes:  scale(def.DecodedBlockCacheBytes, 8<<20),
+		MetadataRoutingMaxBytes:    scale(def.MetadataRoutingMaxBytes, 12<<20),
+		SystemRoutingMaxBytes:      scale(def.SystemRoutingMaxBytes, 10<<20),
+		AccountRoutingPageBytes:    scale(def.AccountRoutingPageBytes, 4<<20),
+		StorageRoutingPageBytes:    scale(def.StorageRoutingPageBytes, 6<<20),
+		AuxKVRoutingPageBytes:      scale(def.AuxKVRoutingPageBytes, 4<<20),
+		AccessorMaxReaders:         scale(def.AccessorMaxReaders, 256),
+		AccessorMaxBytes:           scale(def.AccessorMaxBytes, 20<<20),
+		SegmentMaxReaders:          scale(def.SegmentMaxReaders, 32),
+		SegmentMaxBytes:            scale(def.SegmentMaxBytes, 12<<20),
+		EventLogMaxReaders:         scale(def.EventLogMaxReaders, 8),
+		EventLogMaxBytes:           scale(def.EventLogMaxBytes, 8<<20),
+		CallTraceMaxReaders:        scale(def.CallTraceMaxReaders, 8),
+		CallTraceRoutingMaxReaders: scale(def.CallTraceRoutingMaxReaders, 4),
+		CallTraceMaxBytes:          scale(def.CallTraceMaxBytes, 8<<20),
+		DecodedBlockCacheBytes:     scale(def.DecodedBlockCacheBytes, 8<<20),
 	}
 }
 
@@ -261,6 +289,15 @@ func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableRe
 	if cfg.EventLogMaxBytes == 0 {
 		cfg.EventLogMaxBytes = DefaultImmutableEventLogCacheBytes
 	}
+	if cfg.CallTraceMaxReaders == 0 {
+		cfg.CallTraceMaxReaders = DefaultImmutableCallTraceCacheReaders
+	}
+	if cfg.CallTraceRoutingMaxReaders == 0 {
+		cfg.CallTraceRoutingMaxReaders = DefaultImmutableCallTraceRoutingCacheReaders
+	}
+	if cfg.CallTraceMaxBytes == 0 {
+		cfg.CallTraceMaxBytes = DefaultImmutableCallTraceCacheBytes
+	}
 	if cfg.DecodedBlockCacheBytes == 0 {
 		cfg.DecodedBlockCacheBytes = DefaultImmutableDecodedBlockCacheBytes
 	}
@@ -270,47 +307,53 @@ func normalizeImmutableReadCacheConfig(cfg ImmutableReadCacheConfig) ImmutableRe
 // ImmutableReadCacheStats summarizes current occupancy and lifetime hit/miss
 // counters for one ImmutableReadCache instance.
 type ImmutableReadCacheStats struct {
-	MetadataHits         uint64
-	MetadataMisses       uint64
-	MetadataEntries      int
-	MetadataBytes        int
-	SystemHits           uint64
-	SystemMisses         uint64
-	SystemEntries        int
-	SystemBytes          int
-	AccountHits          uint64
-	AccountMisses        uint64
-	AccountOpenFDs       int
-	AccountPageHits      uint64
-	AccountPageMisses    uint64
-	StorageHits          uint64
-	StorageMisses        uint64
-	StorageOpenFDs       int
-	StoragePageHits      uint64
-	StoragePageMisses    uint64
-	AuxKVHits            uint64
-	AuxKVMisses          uint64
-	AuxKVOpenFDs         int
-	AuxKVPageHits        uint64
-	AuxKVPageMisses      uint64
-	AccessorHits         uint64
-	AccessorMisses       uint64
-	AccessorOpenFDs      int
-	AccessorBytes        int
-	SegmentHits          uint64
-	SegmentMisses        uint64
-	SegmentOpenFDs       int
-	SegmentBytes         int
-	EventLogHits         uint64
-	EventLogMisses       uint64
-	EventLogOpenFDs      int
-	EventLogBytes        int
-	EventLogRetiredFDs   int
-	EventLogRetiredBytes int
-	DecodedBlockHits     uint64
-	DecodedBlockMisses   uint64
-	DecodedBlockBytes    int
-	Evictions            uint64
+	MetadataHits          uint64
+	MetadataMisses        uint64
+	MetadataEntries       int
+	MetadataBytes         int
+	SystemHits            uint64
+	SystemMisses          uint64
+	SystemEntries         int
+	SystemBytes           int
+	AccountHits           uint64
+	AccountMisses         uint64
+	AccountOpenFDs        int
+	AccountPageHits       uint64
+	AccountPageMisses     uint64
+	StorageHits           uint64
+	StorageMisses         uint64
+	StorageOpenFDs        int
+	StoragePageHits       uint64
+	StoragePageMisses     uint64
+	AuxKVHits             uint64
+	AuxKVMisses           uint64
+	AuxKVOpenFDs          int
+	AuxKVPageHits         uint64
+	AuxKVPageMisses       uint64
+	AccessorHits          uint64
+	AccessorMisses        uint64
+	AccessorOpenFDs       int
+	AccessorBytes         int
+	SegmentHits           uint64
+	SegmentMisses         uint64
+	SegmentOpenFDs        int
+	SegmentBytes          int
+	EventLogHits          uint64
+	EventLogMisses        uint64
+	EventLogOpenFDs       int
+	EventLogBytes         int
+	EventLogRetiredFDs    int
+	EventLogRetiredBytes  int
+	CallTraceHits         uint64
+	CallTraceMisses       uint64
+	CallTraceOpenFDs      int
+	CallTraceBytes        int
+	CallTraceRetiredFDs   int
+	CallTraceRetiredBytes int
+	DecodedBlockHits      uint64
+	DecodedBlockMisses    uint64
+	DecodedBlockBytes     int
+	Evictions             uint64
 }
 
 type immutableMetadataRoutingKey struct {
@@ -730,7 +773,7 @@ func newImmutableReadCache(dir string, cfg ImmutableReadCacheConfig) *ImmutableR
 		kvByPath:      make(map[string]map[immutableAccessorKey]struct{}),
 		segEntries:    make(map[immutableAccessorKey]*list.Element),
 		segLRU:        list.New(),
-		callTrace:     newCallTraceReaderCache(normalizeImmutableReadCacheDir(dir), defaultCallTraceMaxReaders, defaultCallTraceRoutingMaxReaders),
+		callTrace:     newCallTraceReaderCacheWithBudget(normalizeImmutableReadCacheDir(dir), norm.CallTraceMaxReaders, norm.CallTraceRoutingMaxReaders, norm.CallTraceMaxBytes),
 		segByPath:     make(map[string]map[immutableAccessorKey]struct{}),
 		evLogEntries:  make(map[immutableAccessorKey]*list.Element),
 		evLogLRU:      list.New(),
@@ -751,49 +794,56 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refreshEvLogChargesLocked()
+	ctHits, ctMisses, ctOpenFDs, ctBytes, ctRetiredFDs, ctRetiredBytes, ctEvictions := c.callTrace.stats()
 	decHits, decMisses, decBytes := c.decodedBlocks.stats()
 	return ImmutableReadCacheStats{
-		MetadataHits:         c.statsMetaHits.Load(),
-		MetadataMisses:       c.statsMetaMisses.Load(),
-		MetadataEntries:      len(c.metaEntries),
-		MetadataBytes:        c.metaBytes,
-		SystemHits:           c.statsSysHits.Load(),
-		SystemMisses:         c.statsSysMisses.Load(),
-		SystemEntries:        len(c.sysEntries),
-		SystemBytes:          c.sysBytes,
-		AccountHits:          c.statsAccHits.Load(),
-		AccountMisses:        c.statsAccMisses.Load(),
-		AccountOpenFDs:       len(c.accEntries),
-		AccountPageHits:      c.statsAccPageHits.Load(),
-		AccountPageMisses:    c.statsAccPageMisses.Load(),
-		StorageHits:          c.statsStorHits.Load(),
-		StorageMisses:        c.statsStorMisses.Load(),
-		StorageOpenFDs:       len(c.storEntries),
-		StoragePageHits:      c.statsStorPageHits.Load(),
-		StoragePageMisses:    c.statsStorPageMisses.Load(),
-		AuxKVHits:            c.statsAuxHits.Load(),
-		AuxKVMisses:          c.statsAuxMisses.Load(),
-		AuxKVOpenFDs:         len(c.auxEntries),
-		AuxKVPageHits:        c.statsAuxPageHits.Load(),
-		AuxKVPageMisses:      c.statsAuxPageMisses.Load(),
-		AccessorHits:         c.statsKVHits.Load(),
-		AccessorMisses:       c.statsKVMisses.Load(),
-		AccessorOpenFDs:      len(c.kvEntries),
-		AccessorBytes:        c.kvBytes,
-		SegmentHits:          c.statsSegHits.Load(),
-		SegmentMisses:        c.statsSegMisses.Load(),
-		SegmentOpenFDs:       len(c.segEntries),
-		SegmentBytes:         c.segBytes,
-		EventLogHits:         c.statsEvLogHits.Load(),
-		EventLogMisses:       c.statsEvLogMisses.Load(),
-		EventLogOpenFDs:      len(c.evLogEntries),
-		EventLogBytes:        c.evLogBytes,
-		EventLogRetiredFDs:   len(c.evLogRetired),
-		EventLogRetiredBytes: c.evLogRetiredBytes,
-		DecodedBlockHits:     decHits,
-		DecodedBlockMisses:   decMisses,
-		DecodedBlockBytes:    decBytes,
-		Evictions:            c.statsEvictions.Load(),
+		MetadataHits:          c.statsMetaHits.Load(),
+		MetadataMisses:        c.statsMetaMisses.Load(),
+		MetadataEntries:       len(c.metaEntries),
+		MetadataBytes:         c.metaBytes,
+		SystemHits:            c.statsSysHits.Load(),
+		SystemMisses:          c.statsSysMisses.Load(),
+		SystemEntries:         len(c.sysEntries),
+		SystemBytes:           c.sysBytes,
+		AccountHits:           c.statsAccHits.Load(),
+		AccountMisses:         c.statsAccMisses.Load(),
+		AccountOpenFDs:        len(c.accEntries),
+		AccountPageHits:       c.statsAccPageHits.Load(),
+		AccountPageMisses:     c.statsAccPageMisses.Load(),
+		StorageHits:           c.statsStorHits.Load(),
+		StorageMisses:         c.statsStorMisses.Load(),
+		StorageOpenFDs:        len(c.storEntries),
+		StoragePageHits:       c.statsStorPageHits.Load(),
+		StoragePageMisses:     c.statsStorPageMisses.Load(),
+		AuxKVHits:             c.statsAuxHits.Load(),
+		AuxKVMisses:           c.statsAuxMisses.Load(),
+		AuxKVOpenFDs:          len(c.auxEntries),
+		AuxKVPageHits:         c.statsAuxPageHits.Load(),
+		AuxKVPageMisses:       c.statsAuxPageMisses.Load(),
+		AccessorHits:          c.statsKVHits.Load(),
+		AccessorMisses:        c.statsKVMisses.Load(),
+		AccessorOpenFDs:       len(c.kvEntries),
+		AccessorBytes:         c.kvBytes,
+		SegmentHits:           c.statsSegHits.Load(),
+		SegmentMisses:         c.statsSegMisses.Load(),
+		SegmentOpenFDs:        len(c.segEntries),
+		SegmentBytes:          c.segBytes,
+		EventLogHits:          c.statsEvLogHits.Load(),
+		EventLogMisses:        c.statsEvLogMisses.Load(),
+		EventLogOpenFDs:       len(c.evLogEntries),
+		EventLogBytes:         c.evLogBytes,
+		EventLogRetiredFDs:    len(c.evLogRetired),
+		EventLogRetiredBytes:  c.evLogRetiredBytes,
+		CallTraceHits:         ctHits,
+		CallTraceMisses:       ctMisses,
+		CallTraceOpenFDs:      ctOpenFDs,
+		CallTraceBytes:        ctBytes,
+		CallTraceRetiredFDs:   ctRetiredFDs,
+		CallTraceRetiredBytes: ctRetiredBytes,
+		DecodedBlockHits:      decHits,
+		DecodedBlockMisses:    decMisses,
+		DecodedBlockBytes:     decBytes,
+		Evictions:             c.statsEvictions.Load() + ctEvictions,
 	}
 }
 

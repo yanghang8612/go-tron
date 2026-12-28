@@ -25,7 +25,7 @@ const (
 	callTraceRoutingSourceEntry     = 40 // sha256(sourcePath/checksum)(32) + toBlock(8)
 	callTraceRoutingRootEntry       = 40 // firstKeyHash(8) + dirPageSHA256(32)
 	callTraceRoutingDirPageBytes    = 4096
-	callTraceRoutingDirEntry        = 56 // firstKeyHash(8) + dataRelOff(8) + compLen(4) + rawLen(4) + pageSHA256(32)
+	callTraceRoutingDirEntry        = 56                                                      // firstKeyHash(8) + dataRelOff(8) + compLen(4) + rawLen(4) + pageSHA256(32)
 	callTraceRoutingDirEntries      = callTraceRoutingDirPageBytes / callTraceRoutingDirEntry // 73
 	callTraceRoutingPageRecords     = 1024
 	callTraceRoutingMaxSources      = 2048
@@ -409,6 +409,19 @@ type CallTraceRoutingReader struct {
 	dirOffset  uint64
 	dataOffset uint64
 	roots      [][callTraceRoutingRootEntry]byte
+}
+
+const callTraceRoutingBaseChargeBytes = 16 << 10
+
+// CachedBytes returns an estimated Go heap footprint for r.
+func (r *CallTraceRoutingReader) CachedBytes() int {
+	if r == nil {
+		return 0
+	}
+	return callTraceRoutingBaseChargeBytes +
+		len(r.sources)*32 +
+		len(r.sourceTo)*8 +
+		len(r.roots)*callTraceRoutingRootEntry
 }
 
 // OpenCallTraceRouting opens and verifies a .ctr routing shard against ref.LookupRoot.

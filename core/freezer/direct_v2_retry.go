@@ -22,6 +22,9 @@ func (r *Runner) deferDirectV2Admission() {
 	reason := int64(1) // Active owner, reservation, or pressure: no known deadline.
 	if after > 0 {
 		reason = 2
+	} else if fgDelay := r.cfg.HeavyWorkGate.ForegroundRetryDelay(); fgDelay > 0 {
+		after = fgDelay
+		reason = 3
 	} else {
 		after = directV2RetryInterval
 	}

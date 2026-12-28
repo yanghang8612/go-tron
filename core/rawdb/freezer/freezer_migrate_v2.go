@@ -365,7 +365,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 	var checkpoint func() error
 	if options.CooperativeYield != nil {
 		checkpoint = func() error {
-			if !options.CooperativeYield.Due() {
+			dueHistory := options.CooperativeYield.Due != nil && options.CooperativeYield.Due()
+			dueForeground := !dueHistory &&
+				options.CooperativeYield.ForegroundShouldYield != nil &&
+				options.CooperativeYield.ForegroundYield != nil &&
+				options.CooperativeYield.ForegroundShouldYield()
+			if !dueHistory && !dueForeground {
 				return options.Context.Err()
 			}
 			f.writeLock.Unlock()
@@ -374,7 +379,12 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 			v2MigrateLocked = false
 			f.tailMutation.Unlock()
 			tailLocked = false
-			yieldErr := options.CooperativeYield.Yield(options.Context)
+			var yieldErr error
+			if dueHistory {
+				yieldErr = options.CooperativeYield.Yield(options.Context)
+			} else {
+				yieldErr = options.CooperativeYield.ForegroundYield(options.Context)
+			}
 			f.tailMutation.Lock()
 			tailLocked = true
 			f.v2Migrate.Lock()
@@ -594,12 +604,14 @@ func (f *Freezer) MigrateV2(options V2MigrationOptions) (result V2MigrationResul
 				}
 				return data, nil
 			}
+			var readExpectedCalls uint64
 			readExpected := func(number uint64) ([]byte, error) {
-				if checkpoint != nil {
+				if checkpoint != nil && readExpectedCalls&15 == 0 {
 					if err := checkpoint(); err != nil {
 						return nil, err
 					}
 				}
+				readExpectedCalls++
 				data, err := readSource(number)
 				if err != nil {
 					return nil, err

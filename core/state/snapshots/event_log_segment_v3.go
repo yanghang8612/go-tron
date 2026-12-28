@@ -202,6 +202,7 @@ type eventLogV3Block struct {
 }
 
 type eventLogV3ChainReader struct {
+	ctx        context.Context
 	chain      *rawdb.ChainDB
 	identities *eventLogChainIdentityCache
 }
@@ -221,6 +222,11 @@ func (r eventLogV3ChainReader) IterateEventLogs(fromBlock, toBlock uint64, filte
 		return fmt.Errorf("snapshots: V8 chain event-log range [%d,%d] is inverted", fromBlock, toBlock)
 	}
 	for blockNum := fromBlock; ; blockNum++ {
+		if r.ctx != nil && (blockNum-fromBlock)&255 == 0 {
+			if err := yieldForForegroundContext(r.ctx); err != nil {
+				return err
+			}
+		}
 		identity, infos, err := r.readBlock(blockNum)
 		if err != nil {
 			return err
@@ -260,6 +266,13 @@ func buildEventLogCompactPairFromReaderWorkers(reader rawdb.EventLogReader, dir 
 }
 
 func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	return buildEventLogCompactPairFromReaderWorkersContextWithScope(context.Background(), reader, dir, fromBlock, toBlock, workers, ownerScope)
+}
+
+func buildEventLogCompactPairFromReaderWorkersContextWithScope(ctx context.Context, reader rawdb.EventLogReader, dir string, fromBlock, toBlock uint64, workers int, ownerScope *pendingOutputScope) (SegmentRef, SegmentRef, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var localScope *pendingOutputScope
 	installScope := ownerScope
 	if installScope == nil {
@@ -278,8 +291,11 @@ func buildEventLogCompactPairFromReaderWorkersWithScope(reader rawdb.EventLogRea
 		created := localScope.ReleaseForCleanup()
 		reclaimUnreferencedBuiltOutputs(dir, nil, created...)
 	}()
-	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysAndScope(reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, workers, installScope)
+	eventRef, addressKeys, topicKeys, err := buildEventLogCompactSegmentWithKeysContextAndScope(ctx, reader, dir, EventLogSegmentPath(fromBlock, toBlock), fromBlock, toBlock, workers, installScope)
 	if err != nil {
+		return SegmentRef{}, SegmentRef{}, err
+	}
+	if err := yieldForForegroundContext(ctx); err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
 	indexRef, err := writeEventLogIndexV3SegmentWithScope(dir, SegmentRef{
@@ -301,6 +317,16 @@ func buildEventLogCompactSegmentWithKeys(reader rawdb.EventLogReader, dir, relPa
 }
 
 func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int, ownerScope *pendingOutputScope) (SegmentRef, []string, []string, error) {
+	return buildEventLogCompactSegmentWithKeysContextAndScope(context.Background(), reader, dir, relPath, fromBlock, toBlock, workers, ownerScope)
+}
+
+func buildEventLogCompactSegmentWithKeysContextAndScope(ctx context.Context, reader rawdb.EventLogReader, dir, relPath string, fromBlock, toBlock uint64, workers int, ownerScope *pendingOutputScope) (SegmentRef, []string, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SegmentRef{}, nil, nil, err
+	}
 	if reader == nil {
 		return SegmentRef{}, nil, nil, errors.New("snapshots: nil event log reader")
 	}
@@ -325,7 +351,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 		return SegmentRef{}, nil, nil, err
 	}
 
-	blocks, addressCounts, topicCounts, rowCount, err := scanEventLogV8Dictionaries(reader, fromBlock, toBlock)
+	blocks, addressCounts, topicCounts, rowCount, err := scanEventLogV8Dictionaries(ctx, reader, fromBlock, toBlock)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
@@ -386,7 +412,7 @@ func buildEventLogCompactSegmentWithKeysAndScope(reader rawdb.EventLogReader, di
 	}
 	defer func() { _ = payloadData.Close(); _ = os.Remove(payloadName) }()
 
-	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV8Frames(reader, fromBlock, toBlock, rowCount, blocks, blockIDs, addressKeys, topicKeys, addressIDByAddr, topicIDByHash, topicPosIDByKey, addressCounts, topicCounts, rowData, payloadData, workers)
+	rowFrames, payloadFrames, addressPostings, topicPostings, err := writeEventLogV8Frames(ctx, reader, fromBlock, toBlock, rowCount, blocks, blockIDs, addressKeys, topicKeys, addressIDByAddr, topicIDByHash, topicPosIDByKey, addressCounts, topicCounts, rowData, payloadData, workers)
 	if err != nil {
 		return SegmentRef{}, nil, nil, err
 	}
@@ -494,7 +520,7 @@ func makeEventLogTopicLookupKeyBytes(position uint64, topic common.Hash) eventLo
 	return key
 }
 
-func scanEventLogV8Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, map[common.Address]uint64, map[eventLogTopicLookupKeyBytes]uint64, uint64, error) {
+func scanEventLogV8Dictionaries(ctx context.Context, reader rawdb.EventLogReader, fromBlock, toBlock uint64) ([]eventLogV3Block, map[common.Address]uint64, map[eventLogTopicLookupKeyBytes]uint64, uint64, error) {
 	var blocks []eventLogV3Block
 	addresses := make(map[common.Address]uint64)
 	topics := make(map[eventLogTopicLookupKeyBytes]uint64)
@@ -503,6 +529,11 @@ func scanEventLogV8Dictionaries(reader rawdb.EventLogReader, fromBlock, toBlock 
 	havePrev := false
 	blockSeen := make(map[uint64]common.Hash)
 	err := iterateEventLogBuildSource(reader, fromBlock, toBlock, true, func(row EventLog) (bool, error) {
+		if count&2047 == 0 {
+			if err := yieldForForegroundContext(ctx); err != nil {
+				return false, err
+			}
+		}
 		if err := validateEventLogV3SourceRow(row, fromBlock, toBlock); err != nil {
 			return false, err
 		}
@@ -552,9 +583,10 @@ func validateEventLogV3SourceRow(row EventLog, fromBlock, toBlock uint64) error 
 }
 
 type eventLogV3PayloadWriter struct {
-	file       *os.File
-	buf        []byte
-	target     int
+	ctx         context.Context
+	file        *os.File
+	buf         []byte
+	target      int
 	betterZstd  bool
 	frames      []eventLogV3Frame
 	rows        uint32
@@ -668,6 +700,7 @@ func (w *eventLogV3PayloadWriter) flushSerial(firstRow uint64) error {
 }
 
 func writeEventLogV8Frames(
+	ctx context.Context,
 	reader rawdb.EventLogReader,
 	fromBlock, toBlock, wantRows uint64,
 	blocks []eventLogV3Block,
@@ -685,7 +718,7 @@ func writeEventLogV8Frames(
 	rowBuf := make([]eventLogV3Row, 0, eventLogV8RowFrameRows)
 	var topicArena []uint64
 	var rowRawScratch, rowCompScratch []byte
-	payload := newEventLogV3PayloadWriterWithOptions(payloadData, workers, eventLogV8PayloadTarget, true)
+	payload := newEventLogV3PayloadWriterWithContextOptions(ctx, payloadData, workers, eventLogV8PayloadTarget, true)
 	defer payload.close()
 	addressPostingsSlice := make([][]uint64, len(addressKeys))
 	topicPostingsSlice := make([][]uint64, len(topicKeys))
@@ -795,6 +828,21 @@ func writeEventLogV8Frames(
 		if uint64(len(rowBuf)) == eventLogV8RowFrameRows {
 			if err := flushRows(); err != nil {
 				return false, err
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				if foregroundShouldYield(ctx) {
+					// Drain in-flight Zstd compression workers before yielding so
+					// background payload encoders stay 100% idle during tip blocks.
+					if err := payload.drain(); err != nil {
+						return false, err
+					}
+					if err := yieldForForegroundContext(ctx); err != nil {
+						return false, err
+					}
+				}
 			}
 		}
 		return true, nil

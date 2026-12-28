@@ -2963,6 +2963,13 @@ func (r *Runner) appendDirectV2SegmentWithStateRootsOpts(ctx context.Context, ap
 		sourceReturnsOwned = true
 	}
 	transform := directV2Transform(ctx, start, hashes, externalizeReceiptLogs)
+	compressionWorkers := 0
+	if r.cfg.SyncActive != nil && r.cfg.SyncActive() {
+		// Cap background Zstd compression concurrency during bulk sync so
+		// foreground import keeps CPU/GC headroom without throttling direct V2
+		// freezing to an 11% fence duty cycle.
+		compressionWorkers = 2
+	}
 	options := rawdbfreezer.V2MigrationOptions{
 		Tables:                      []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots},
 		SegmentBlocks:               end - start,
@@ -2975,6 +2982,7 @@ func (r *Runner) appendDirectV2SegmentWithStateRootsOpts(ctx context.Context, ap
 		SourceReturnsOwned:          sourceReturnsOwned,
 		Transform:                   transform,
 		PreparationWorkers:          workers,
+		CompressionWorkers:          compressionWorkers,
 		TransactionIndexPrefixBits:  r.cfg.TransactionIndexPrefixBits,
 		AllowRestoreAlignmentBridge: allowRestoreBridge,
 	}

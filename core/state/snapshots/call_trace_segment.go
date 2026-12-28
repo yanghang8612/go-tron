@@ -649,7 +649,7 @@ func BuildCallTraceSegmentFromRawDB(
 	)
 	for i := uint64(0); i < blockCount; i++ {
 		if ctx != nil && i&255 == 0 {
-			if err := ctx.Err(); err != nil {
+			if err := yieldForForegroundContext(ctx); err != nil {
 				return SegmentRef{}, err
 			}
 		}
@@ -713,6 +713,7 @@ func BuildCallTraceSegmentFromRawDB(
 		hasCur      bool
 		curAddr     common.AccountID
 		curPostings []callTracePosting
+		emittedKeys uint64
 	)
 	if _, err := collector.Iterate(func(k, _ []byte) error {
 		if len(k) != callTraceSegETLKeyBytes {
@@ -725,10 +726,15 @@ func BuildCallTraceSegmentFromRawDB(
 
 		if hasCur && addr != curAddr {
 			if ctx != nil {
-				if err := ctx.Err(); err != nil {
+				if emittedKeys&255 == 0 {
+					if err := yieldForForegroundContext(ctx); err != nil {
+						return err
+					}
+				} else if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
+			emittedKeys++
 			if err := builder.writeKey(curAddr, curPostings); err != nil {
 				return err
 			}
@@ -754,13 +760,13 @@ func BuildCallTraceSegmentFromRawDB(
 }
 
 type callTraceSegmentBuilder struct {
-	dir              string
-	tracesDir        string
-	fromBlock        uint64
-	toBlock          uint64
-	fromTxNum        uint64
-	toTxNum          uint64
-	precompileMask   uint64
+	dir               string
+	tracesDir         string
+	fromBlock         uint64
+	toBlock           uint64
+	fromTxNum         uint64
+	toTxNum           uint64
+	precompileMask    uint64
 	sourceBlockHash   common.Hash
 	aggregationSteps  uint64
 	blockTable        []callTraceBlockTxEntry
@@ -1486,6 +1492,26 @@ func (s *CallTraceSegment) FromBlock() uint64 { return s.header.fromBlock }
 func (s *CallTraceSegment) ToBlock() uint64   { return s.header.toBlock }
 func (s *CallTraceSegment) FromTxNum() uint64 { return s.header.fromTxNum }
 func (s *CallTraceSegment) ToTxNum() uint64   { return s.header.toTxNum }
+
+const callTraceSegmentBaseChargeBytes = 32 << 10
+
+// CachedBytes returns an estimated Go heap footprint for s, including its
+// lazily materialized blockTxTable when resident.
+func (s *CallTraceSegment) CachedBytes() int {
+	if s == nil {
+		return 0
+	}
+	// callTraceKeyDir (~56B), callTracePackedFrame (16B), callTraceBigChunk (48B),
+	// callTraceBlockTxEntry (16B).
+	bytes := callTraceSegmentBaseChargeBytes +
+		len(s.keyDirs)*56 +
+		len(s.packedFrames)*16 +
+		len(s.bigChunks)*48
+	if tbl := s.blockTxTable.Load(); tbl != nil {
+		bytes += len(*tbl) * 16
+	}
+	return bytes
+}
 
 // ResolveTxNum maps an absolute global txNum inside this segment back to
 // (blockNum, txIndex) via binary search on blockTxTable.
@@ -2366,13 +2392,21 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 	}
 	heap.Init(&h)
 
-	var scratch []callTracePosting
+	var (
+		scratch    []callTracePosting
+		mergedKeys uint64
+	)
 	return buildCallTraceSegmentStream(dir, mergedFromBlk, mergedToBlk, mergedFromTx, mergedToTx, precompileMask, sourceHash, totalSteps, nil, encodedBlockTx, func() (common.AccountID, []callTracePosting, bool, error) {
 		if ctx != nil {
-			if err := ctx.Err(); err != nil {
+			if mergedKeys&255 == 0 {
+				if err := yieldForForegroundContext(ctx); err != nil {
+					return common.AccountID{}, nil, false, err
+				}
+			} else if err := ctx.Err(); err != nil {
 				return common.AccountID{}, nil, false, err
 			}
 		}
+		mergedKeys++
 		if len(h) == 0 {
 			return common.AccountID{}, nil, false, nil
 		}

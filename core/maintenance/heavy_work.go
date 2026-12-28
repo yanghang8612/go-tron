@@ -112,6 +112,18 @@ func (g *HeavyWorkGate) CanTryAcquire() bool {
 	if g.ShouldYieldForForeground() {
 		return false
 	}
+	return g.CanTryAcquireIgnoringForeground()
+}
+
+// CanTryAcquireIgnoringForeground reports whether the gate token, reservation,
+// and cooldown would currently allow an acquisition, independent of foreground
+// priority preemption. Cooperative handoff loops (such as direct V2 yielding to
+// History) use this so continuous bulk-sync foreground bursts do not reset
+// handoff opportunity windows and livelock.
+func (g *HeavyWorkGate) CanTryAcquireIgnoringForeground() bool {
+	if g == nil {
+		return true
+	}
 	if !g.reservationMu.TryRLock() {
 		return false
 	}
@@ -121,6 +133,19 @@ func (g *HeavyWorkGate) CanTryAcquire() bool {
 		return false
 	}
 	return !g.coolingDown(now) && len(g.token) == 0
+}
+
+// ForegroundRetryDelay returns a short bounded retry delay when g would
+// currently admit work except for active foreground priority preemption.
+// Returns 0 when rejection is due to another owner, reservation, or cooldown.
+func (g *HeavyWorkGate) ForegroundRetryDelay() time.Duration {
+	if g == nil {
+		return 0
+	}
+	if g.ShouldYieldForForeground() && g.CanTryAcquireIgnoringForeground() {
+		return DefaultPriorityMaxHold + DefaultMinBackgroundGrant
+	}
+	return 0
 }
 
 // TryAcquireWithCooldown is TryAcquire with a per-lease recovery window. It
@@ -216,7 +241,7 @@ func (g *HeavyWorkGate) tryAcquireReservedPolicy(recoveryCooldown time.Duration,
 			return nil, false
 		}
 		name := HeavyWorkUnspecified
-		if len(names) > 0 && names[0] <= HeavyWorkTransactionIndex {
+		if len(names) > 0 && names[0] <= HeavyWorkCallTrace {
 			name = names[0]
 		}
 		acquiredAt := g.currentTime()

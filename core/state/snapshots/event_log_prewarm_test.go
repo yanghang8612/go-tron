@@ -27,8 +27,11 @@ func TestImmutableReadCacheBudgetRebalanceInvariants(t *testing.T) {
 	if def.EventLogMaxReaders != 64 || def.EventLogMaxBytes != 104<<20 {
 		t.Fatalf("EventLog defaults = (%d readers, %d bytes), want (64, 104 MiB)", def.EventLogMaxReaders, def.EventLogMaxBytes)
 	}
-	if got := def.TotalBudgetBytes(); got != 864<<20 {
-		t.Fatalf("TotalBudgetBytes = %d, want exact 864 MiB (%d)", got, 864<<20)
+	if def.CallTraceMaxReaders != 64 || def.CallTraceRoutingMaxReaders != 16 || def.CallTraceMaxBytes != 64<<20 {
+		t.Fatalf("CallTrace defaults = (%d seg, %d routing, %d bytes), want (64, 16, 64 MiB)", def.CallTraceMaxReaders, def.CallTraceRoutingMaxReaders, def.CallTraceMaxBytes)
+	}
+	if got := def.TotalBudgetBytes(); got != 928<<20 {
+		t.Fatalf("TotalBudgetBytes = %d, want exact 928 MiB (%d)", got, 928<<20)
 	}
 }
 

@@ -17,7 +17,11 @@ func (r *Runner) deferHistoryForHeavyWork(result *PassResult) {
 	}
 	after := r.cfg.HeavyWorkGate.CooldownRemaining()
 	if after <= 0 {
-		after = 3 * time.Second
+		if fgDelay := r.cfg.HeavyWorkGate.ForegroundRetryDelay(); fgDelay > 0 {
+			after = fgDelay
+		} else {
+			after = 3 * time.Second
+		}
 	}
 	result.extendHistoryRetryDeadline(now, after)
 	if deadline := r.historyNotBefore.Load(); deadline > result.HistoryRetryDeadline.UnixNano() {

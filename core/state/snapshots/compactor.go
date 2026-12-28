@@ -71,6 +71,7 @@ type HistoryCompactionResult struct {
 	// MergePasses is one for CompactHistoryDomain. Runner summaries may drain
 	// multiple ready ranges and aggregate every emitted output for work metrics.
 	MergePasses       int
+	yieldWaitDuration time.Duration
 	Dataset           SegmentDataset
 	FromTxNum         uint64
 	ToTxNum           uint64
@@ -98,12 +99,12 @@ type historyCompactionCandidate struct {
 }
 
 type historyCompactionSelection struct {
-	candidates           []historyCompactionCandidate
-	fromTxNum            uint64
-	toTxNum              uint64
-	aggregationSteps     uint64
-	inputBytes           uint64
-	inputLogicalBytes    uint64
+	candidates         []historyCompactionCandidate
+	fromTxNum          uint64
+	toTxNum            uint64
+	aggregationSteps   uint64
+	inputBytes         uint64
+	inputLogicalBytes  uint64
 	inputRecords       uint64
 	sourceWorkers      int
 	etlBufferLimit     int

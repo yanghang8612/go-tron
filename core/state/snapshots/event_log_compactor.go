@@ -512,7 +512,7 @@ func buildAnchoredEventLogCompactPairContextWithProofAndScope(ctx context.Contex
 			hook(dir, sources)
 		}
 	}
-	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkersWithScope(reader, dir, fromBlock, toBlock, eventLogPayloadWorkers(), ownerScope)
+	evRef, idxRef, err := buildEventLogCompactPairFromReaderWorkersContextWithScope(ctx, reader, dir, fromBlock, toBlock, eventLogPayloadWorkers(), ownerScope)
 	if err == nil && len(mergeProofs) > 0 {
 		err = verifyEventLogMergeSourcesAfterBuild(ctx, mergeProofs)
 	}

@@ -860,7 +860,11 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		}
 		retry := r.cfg.HeavyWorkGate.CooldownRemaining()
 		if retry <= 0 {
-			retry = 3 * time.Second
+			if fgDelay := r.cfg.HeavyWorkGate.ForegroundRetryDelay(); fgDelay > 0 {
+				retry = fgDelay
+			} else {
+				retry = 3 * time.Second
+			}
 		}
 		now := time.Now()
 		deadline := now.Add(retry)
@@ -881,10 +885,18 @@ func (r *Runner) compactHistoryWithRoutingLimits(ctx context.Context, catchingUp
 		return HistoryCompactionResult{Deferred: true, DeferReason: "heavy-work-gate", RetryAfter: retry, RetryDeadline: deadline}, nil
 	}
 	started := time.Now()
+	yieldWaited := func() time.Duration { return 0 }
+	if !busy && r.cfg.HeavyWorkGate != nil {
+		// Cooperative live-tip yielding only when idle/tip-draining (96-99.5%
+		// duty cycle); busy catch-up compaction skips fence sleep while holding
+		// HeavyWorkGate so it never monopolizes the token across 9x stretches.
+		ctx, yieldWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
+	}
 	defer func() {
 		// Release the heavy-work lease before recording recovery/retry
 		// deadlines so CooldownRemaining reflects the newly installed pause.
 		release()
+		total.yieldWaitDuration = yieldWaited()
 		if busy && (total.Merged || total.RoutingBuilt || total.EventLogsCompacted || err != nil || total.Deferred) {
 			total.Recovery = historyCompactionRecovery(time.Since(started), err != nil)
 			if err == nil && !total.Merged && !total.RoutingBuilt && !total.EventLogsCompacted && total.DeferReason != "import-load" {

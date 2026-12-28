@@ -47,6 +47,7 @@ type AggregatorBuildDerivedOptions struct {
 type EventLogBuildOptions struct {
 	ETL            RestoreETLOptions
 	TxHashResolver EventLogTxHashResolver
+	Workers        int
 }
 
 type AggregatorBuildResult struct {
@@ -697,6 +698,13 @@ func buildEventLogPairFromChain(chain *rawdb.ChainDB, dir string, fromBlock, toB
 }
 
 func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions, pending *pendingOutputScope) (refs []SegmentRef, buildErr error) {
+	return buildEventLogPairFromChainContextWithScope(context.Background(), chain, dir, fromBlock, toBlock, opts, pending)
+}
+
+func buildEventLogPairFromChainContextWithScope(ctx context.Context, chain *rawdb.ChainDB, dir string, fromBlock, toBlock uint64, opts EventLogBuildOptions, pending *pendingOutputScope) (refs []SegmentRef, buildErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	anchor, err := requireSnapshotStageBoundaryHash(chain, rawdb.StageSnapshotEventLogBuild, toBlock)
 	if err != nil {
 		return nil, err
@@ -723,7 +731,7 @@ func buildEventLogPairFromChainWithScope(chain *rawdb.ChainDB, dir string, fromB
 	}()
 	endDirBuild := beginPendingSnapshotBuild(dir)
 	defer endDirBuild()
-	ref, indexRef, err := buildEventLogCompactPairChainReplayWithScope(chain, dir, fromBlock, toBlock, pending)
+	ref, indexRef, err := buildEventLogCompactPairChainReplayContextWithScope(ctx, chain, dir, fromBlock, toBlock, opts.Workers, pending)
 	if err != nil {
 		return nil, err
 	}

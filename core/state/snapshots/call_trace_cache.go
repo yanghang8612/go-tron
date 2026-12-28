@@ -18,6 +18,7 @@ import (
 const (
 	defaultCallTraceMaxReaders        = 64
 	defaultCallTraceRoutingMaxReaders = 16
+	defaultCallTraceMaxBytes          = 64 << 20
 )
 
 type callTraceCacheKey struct {
@@ -28,6 +29,7 @@ type callTraceCacheKey struct {
 type cachedCallTraceSeg struct {
 	key     callTraceCacheKey
 	seg     *CallTraceSegment
+	charge  int
 	refs    int
 	retired bool
 }
@@ -35,185 +37,400 @@ type cachedCallTraceSeg struct {
 type cachedCallTraceRouting struct {
 	key     callTraceCacheKey
 	reader  *CallTraceRoutingReader
+	charge  int
 	refs    int
 	retired bool
 }
 
 // callTraceReaderCache bounds open read-only .cti and .ctr file descriptors
+// and estimated Go heap memory (including lazily loaded blockTxTable arrays)
 // with reference-counted LRU eviction so concurrent queries never race with
 // manifest advancement or Close.
 type callTraceReaderCache struct {
 	dir        string
 	maxSegs    int
 	maxRouting int
+	maxBytes   int
 
-	mu         sync.Mutex
-	closed     bool
-	segMap     map[callTraceCacheKey]*list.Element
-	segLRU     *list.List
-	routingMap map[callTraceCacheKey]*list.Element
-	routingLRU *list.List
+	mu              sync.Mutex
+	closed          bool
+	evictEpoch      uint64
+	segMap          map[callTraceCacheKey]*list.Element
+	segLRU          *list.List
+	segBytes        int
+	routingMap      map[callTraceCacheKey]*list.Element
+	routingLRU      *list.List
+	routingBytes    int
+	retiredSegs     map[*cachedCallTraceSeg]struct{}
+	retiredRoutings map[*cachedCallTraceRouting]struct{}
+	retiredBytes    int
+
+	hits      uint64
+	misses    uint64
+	evictions uint64
 }
 
 func newCallTraceReaderCache(dir string, maxSegs, maxRouting int) *callTraceReaderCache {
-	if maxSegs <= 0 {
+	return newCallTraceReaderCacheWithBudget(dir, maxSegs, maxRouting, defaultCallTraceMaxBytes)
+}
+
+func newCallTraceReaderCacheWithBudget(dir string, maxSegs, maxRouting, maxBytes int) *callTraceReaderCache {
+	if maxSegs == 0 {
 		maxSegs = defaultCallTraceMaxReaders
 	}
-	if maxRouting <= 0 {
+	if maxRouting == 0 {
 		maxRouting = defaultCallTraceRoutingMaxReaders
 	}
-	return &callTraceReaderCache{
-		dir:        dir,
-		maxSegs:    maxSegs,
-		maxRouting: maxRouting,
-		segMap:     make(map[callTraceCacheKey]*list.Element),
-		segLRU:     list.New(),
-		routingMap: make(map[callTraceCacheKey]*list.Element),
-		routingLRU: list.New(),
+	if maxBytes == 0 {
+		maxBytes = defaultCallTraceMaxBytes
 	}
+	return &callTraceReaderCache{
+		dir:             dir,
+		maxSegs:         maxSegs,
+		maxRouting:      maxRouting,
+		maxBytes:        maxBytes,
+		segMap:          make(map[callTraceCacheKey]*list.Element),
+		segLRU:          list.New(),
+		routingMap:      make(map[callTraceCacheKey]*list.Element),
+		routingLRU:      list.New(),
+		retiredSegs:     make(map[*cachedCallTraceSeg]struct{}),
+		retiredRoutings: make(map[*cachedCallTraceRouting]struct{}),
+	}
+}
+
+func (c *callTraceReaderCache) totalBytesLocked() int {
+	return c.segBytes + c.routingBytes
+}
+
+func (c *callTraceReaderCache) updateMetricsLocked() {
+	immutableCacheCallTraceOpenFDs.Update(int64(len(c.segMap) + len(c.routingMap)))
+	immutableCacheCallTraceBytes.Update(int64(c.totalBytesLocked()))
+	immutableCacheCallTraceRetiredBytes.Update(int64(c.retiredBytes))
+}
+
+func (c *callTraceReaderCache) syncSegChargeLocked(entry *cachedCallTraceSeg) {
+	if entry == nil || entry.seg == nil {
+		return
+	}
+	next := entry.seg.CachedBytes()
+	if next == entry.charge {
+		return
+	}
+	delta := next - entry.charge
+	entry.charge = next
+	if entry.retired {
+		c.retiredBytes += delta
+		if c.retiredBytes < 0 {
+			c.retiredBytes = 0
+		}
+	} else {
+		c.segBytes += delta
+		if c.segBytes < 0 {
+			c.segBytes = 0
+		}
+	}
+}
+
+func (c *callTraceReaderCache) syncRoutingChargeLocked(entry *cachedCallTraceRouting) {
+	if entry == nil || entry.reader == nil {
+		return
+	}
+	next := entry.reader.CachedBytes()
+	if next == entry.charge {
+		return
+	}
+	delta := next - entry.charge
+	entry.charge = next
+	if entry.retired {
+		c.retiredBytes += delta
+		if c.retiredBytes < 0 {
+			c.retiredBytes = 0
+		}
+	} else {
+		c.routingBytes += delta
+		if c.routingBytes < 0 {
+			c.routingBytes = 0
+		}
+	}
+}
+
+func (c *callTraceReaderCache) retireSegLocked(elem *list.Element, evictedSegs *[]*CallTraceSegment) {
+	old := elem.Value.(*cachedCallTraceSeg)
+	c.segLRU.Remove(elem)
+	delete(c.segMap, old.key)
+	c.segBytes -= old.charge
+	if c.segBytes < 0 {
+		c.segBytes = 0
+	}
+	old.retired = true
+	if old.refs == 0 {
+		*evictedSegs = append(*evictedSegs, old.seg)
+		return
+	}
+	c.retiredSegs[old] = struct{}{}
+	c.retiredBytes += old.charge
+}
+
+func (c *callTraceReaderCache) retireRoutingLocked(elem *list.Element, evictedRoutings *[]*CallTraceRoutingReader) {
+	old := elem.Value.(*cachedCallTraceRouting)
+	c.routingLRU.Remove(elem)
+	delete(c.routingMap, old.key)
+	c.routingBytes -= old.charge
+	if c.routingBytes < 0 {
+		c.routingBytes = 0
+	}
+	old.retired = true
+	if old.refs == 0 {
+		*evictedRoutings = append(*evictedRoutings, old.reader)
+		return
+	}
+	c.retiredRoutings[old] = struct{}{}
+	c.retiredBytes += old.charge
+}
+
+// evictOverBudgetLocked enforces reader caps and the shared byte budget.
+// To prevent large .cti segments (up to ~16 MiB lazy blockTxTable) from
+// thrashing tiny hot .ctr routing shards, unreferenced .cti entries are always
+// evicted before .ctr routing entries when trimming for maxBytes.
+func (c *callTraceReaderCache) evictOverBudgetLocked(evictedSegs *[]*CallTraceSegment, evictedRoutings *[]*CallTraceRoutingReader) {
+	for c.maxSegs > 0 && c.segLRU.Len() > c.maxSegs {
+		back := c.segLRU.Back()
+		if back == nil {
+			break
+		}
+		c.retireSegLocked(back, evictedSegs)
+		c.evictions++
+		immutableCacheEvictions.Inc(1)
+	}
+	for c.maxRouting > 0 && c.routingLRU.Len() > c.maxRouting {
+		back := c.routingLRU.Back()
+		if back == nil {
+			break
+		}
+		c.retireRoutingLocked(back, evictedRoutings)
+		c.evictions++
+		immutableCacheEvictions.Inc(1)
+	}
+	if c.maxBytes <= 0 {
+		return
+	}
+	for c.totalBytesLocked() > c.maxBytes && c.segLRU.Len() > 0 {
+		back := c.segLRU.Back()
+		if back == nil {
+			break
+		}
+		c.retireSegLocked(back, evictedSegs)
+		c.evictions++
+		immutableCacheEvictions.Inc(1)
+	}
+	for c.totalBytesLocked() > c.maxBytes && c.routingLRU.Len() > 0 {
+		back := c.routingLRU.Back()
+		if back == nil {
+			break
+		}
+		c.retireRoutingLocked(back, evictedRoutings)
+		c.evictions++
+		immutableCacheEvictions.Inc(1)
+	}
+}
+
+func (c *callTraceReaderCache) stats() (hits, misses uint64, openFDs, residentBytes, retiredFDs, retiredBytes int, evictions uint64) {
+	if c == nil {
+		return 0, 0, 0, 0, 0, 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for elem := c.segLRU.Front(); elem != nil; elem = elem.Next() {
+		c.syncSegChargeLocked(elem.Value.(*cachedCallTraceSeg))
+	}
+	for entry := range c.retiredSegs {
+		c.syncSegChargeLocked(entry)
+	}
+	for elem := c.routingLRU.Front(); elem != nil; elem = elem.Next() {
+		c.syncRoutingChargeLocked(elem.Value.(*cachedCallTraceRouting))
+	}
+	for entry := range c.retiredRoutings {
+		c.syncRoutingChargeLocked(entry)
+	}
+	c.updateMetricsLocked()
+	return c.hits, c.misses, len(c.segMap) + len(c.routingMap), c.totalBytesLocked(), len(c.retiredSegs) + len(c.retiredRoutings), c.retiredBytes, c.evictions
 }
 
 func (c *callTraceReaderCache) borrowSegment(ref SegmentRef) (*CallTraceSegment, func(), error) {
 	key := callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}
 	c.mu.Lock()
-	if !c.closed {
+	disabled := c.closed || c.maxSegs < 0 || c.maxBytes < 0
+	openEpoch := c.evictEpoch
+	if !disabled {
 		if elem, ok := c.segMap[key]; ok {
 			entry := elem.Value.(*cachedCallTraceSeg)
+			c.syncSegChargeLocked(entry)
 			entry.refs++
 			c.segLRU.MoveToFront(elem)
+			c.hits++
+			immutableCacheCallTraceHits.Inc(1)
+			c.updateMetricsLocked()
 			c.mu.Unlock()
 			return entry.seg, func() { c.releaseSegment(entry) }, nil
 		}
 	}
+	c.misses++
+	immutableCacheCallTraceMisses.Inc(1)
 	c.mu.Unlock()
 
 	seg, err := OpenCallTraceSegment(c.dir, ref)
 	if err != nil {
 		return nil, nil, err
 	}
+	charge := seg.CachedBytes()
 
-	var closeOld *CallTraceSegment
-	var evicted []*CallTraceSegment
+	var evictedSegs []*CallTraceSegment
+	var evictedRoutings []*CallTraceRoutingReader
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.maxSegs < 0 || c.maxBytes < 0 || c.evictEpoch != openEpoch || (c.maxBytes > 0 && charge > c.maxBytes) {
 		c.mu.Unlock()
 		return seg, func() { _ = seg.Close() }, nil
 	}
 	if elem, ok := c.segMap[key]; ok {
 		entry := elem.Value.(*cachedCallTraceSeg)
+		c.syncSegChargeLocked(entry)
 		entry.refs++
 		c.segLRU.MoveToFront(elem)
+		c.updateMetricsLocked()
 		c.mu.Unlock()
 		_ = seg.Close()
 		return entry.seg, func() { c.releaseSegment(entry) }, nil
 	}
-	entry := &cachedCallTraceSeg{key: key, seg: seg, refs: 1}
+	entry := &cachedCallTraceSeg{key: key, seg: seg, charge: charge, refs: 1}
 	elem := c.segLRU.PushFront(entry)
 	c.segMap[key] = elem
-	for c.segLRU.Len() > c.maxSegs {
-		back := c.segLRU.Back()
-		if back == nil {
-			break
-		}
-		old := back.Value.(*cachedCallTraceSeg)
-		c.segLRU.Remove(back)
-		delete(c.segMap, old.key)
-		old.retired = true
-		if old.refs == 0 {
-			evicted = append(evicted, old.seg)
-		}
-	}
+	c.segBytes += charge
+	c.evictOverBudgetLocked(&evictedSegs, &evictedRoutings)
+	c.updateMetricsLocked()
 	c.mu.Unlock()
 
-	if closeOld != nil {
-		_ = closeOld.Close()
-	}
-	for _, s := range evicted {
+	for _, s := range evictedSegs {
 		_ = s.Close()
+	}
+	for _, r := range evictedRoutings {
+		_ = r.Close()
 	}
 	return entry.seg, func() { c.releaseSegment(entry) }, nil
 }
 
 func (c *callTraceReaderCache) releaseSegment(entry *cachedCallTraceSeg) {
-	var toClose *CallTraceSegment
+	var toClose []*CallTraceSegment
+	var toCloseRoutings []*CallTraceRoutingReader
 	c.mu.Lock()
+	c.syncSegChargeLocked(entry)
 	entry.refs--
 	if entry.refs == 0 && entry.retired {
-		toClose = entry.seg
+		delete(c.retiredSegs, entry)
+		c.retiredBytes -= entry.charge
+		if c.retiredBytes < 0 {
+			c.retiredBytes = 0
+		}
+		toClose = append(toClose, entry.seg)
+	} else if !entry.retired && c.maxBytes > 0 && c.totalBytesLocked() > c.maxBytes {
+		// Re-enforce byte budget immediately if ensureBlockTxTable() expanded
+		// resident memory while this segment was borrowed.
+		c.evictOverBudgetLocked(&toClose, &toCloseRoutings)
 	}
+	c.updateMetricsLocked()
 	c.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+	for _, r := range toCloseRoutings {
+		_ = r.Close()
 	}
 }
 
 func (c *callTraceReaderCache) borrowRouting(ref SegmentRef) (*CallTraceRoutingReader, func(), error) {
 	key := callTraceCacheKey{path: ref.Path, checksum: ref.Checksum}
 	c.mu.Lock()
-	if !c.closed {
+	disabled := c.closed || c.maxRouting < 0 || c.maxBytes < 0
+	openEpoch := c.evictEpoch
+	if !disabled {
 		if elem, ok := c.routingMap[key]; ok {
 			entry := elem.Value.(*cachedCallTraceRouting)
+			c.syncRoutingChargeLocked(entry)
 			entry.refs++
 			c.routingLRU.MoveToFront(elem)
+			c.hits++
+			immutableCacheCallTraceHits.Inc(1)
+			c.updateMetricsLocked()
 			c.mu.Unlock()
 			return entry.reader, func() { c.releaseRouting(entry) }, nil
 		}
 	}
+	c.misses++
+	immutableCacheCallTraceMisses.Inc(1)
 	c.mu.Unlock()
 
 	reader, err := OpenCallTraceRouting(c.dir, ref)
 	if err != nil {
 		return nil, nil, err
 	}
+	charge := reader.CachedBytes()
 
-	var evicted []*CallTraceRoutingReader
+	var evictedSegs []*CallTraceSegment
+	var evictedRoutings []*CallTraceRoutingReader
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.maxRouting < 0 || c.maxBytes < 0 || c.evictEpoch != openEpoch || (c.maxBytes > 0 && charge > c.maxBytes) {
 		c.mu.Unlock()
 		return reader, func() { _ = reader.Close() }, nil
 	}
 	if elem, ok := c.routingMap[key]; ok {
 		entry := elem.Value.(*cachedCallTraceRouting)
+		c.syncRoutingChargeLocked(entry)
 		entry.refs++
 		c.routingLRU.MoveToFront(elem)
+		c.updateMetricsLocked()
 		c.mu.Unlock()
 		_ = reader.Close()
 		return entry.reader, func() { c.releaseRouting(entry) }, nil
 	}
-	entry := &cachedCallTraceRouting{key: key, reader: reader, refs: 1}
+	entry := &cachedCallTraceRouting{key: key, reader: reader, charge: charge, refs: 1}
 	elem := c.routingLRU.PushFront(entry)
 	c.routingMap[key] = elem
-	for c.routingLRU.Len() > c.maxRouting {
-		back := c.routingLRU.Back()
-		if back == nil {
-			break
-		}
-		old := back.Value.(*cachedCallTraceRouting)
-		c.routingLRU.Remove(back)
-		delete(c.routingMap, old.key)
-		old.retired = true
-		if old.refs == 0 {
-			evicted = append(evicted, old.reader)
-		}
-	}
+	c.routingBytes += charge
+	c.evictOverBudgetLocked(&evictedSegs, &evictedRoutings)
+	c.updateMetricsLocked()
 	c.mu.Unlock()
-	for _, r := range evicted {
+	for _, s := range evictedSegs {
+		_ = s.Close()
+	}
+	for _, r := range evictedRoutings {
 		_ = r.Close()
 	}
 	return entry.reader, func() { c.releaseRouting(entry) }, nil
 }
 
 func (c *callTraceReaderCache) releaseRouting(entry *cachedCallTraceRouting) {
-	var toClose *CallTraceRoutingReader
+	var toClose []*CallTraceRoutingReader
+	var toCloseSegs []*CallTraceSegment
 	c.mu.Lock()
+	c.syncRoutingChargeLocked(entry)
 	entry.refs--
 	if entry.refs == 0 && entry.retired {
-		toClose = entry.reader
+		delete(c.retiredRoutings, entry)
+		c.retiredBytes -= entry.charge
+		if c.retiredBytes < 0 {
+			c.retiredBytes = 0
+		}
+		toClose = append(toClose, entry.reader)
+	} else if !entry.retired && c.maxBytes > 0 && c.totalBytesLocked() > c.maxBytes {
+		c.evictOverBudgetLocked(&toCloseSegs, &toClose)
 	}
+	c.updateMetricsLocked()
 	c.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	for _, s := range toCloseSegs {
+		_ = s.Close()
+	}
+	for _, r := range toClose {
+		_ = r.Close()
 	}
 }
 
@@ -226,28 +443,18 @@ func (c *callTraceReaderCache) EvictPath(relPath string) {
 	var closeRoutings []*CallTraceRoutingReader
 
 	c.mu.Lock()
+	c.evictEpoch++
 	for k, elem := range c.segMap {
 		if filepath.ToSlash(k.path) == norm {
-			entry := elem.Value.(*cachedCallTraceSeg)
-			c.segLRU.Remove(elem)
-			delete(c.segMap, k)
-			entry.retired = true
-			if entry.refs == 0 {
-				closeSegs = append(closeSegs, entry.seg)
-			}
+			c.retireSegLocked(elem, &closeSegs)
 		}
 	}
 	for k, elem := range c.routingMap {
 		if filepath.ToSlash(k.path) == norm {
-			entry := elem.Value.(*cachedCallTraceRouting)
-			c.routingLRU.Remove(elem)
-			delete(c.routingMap, k)
-			entry.retired = true
-			if entry.refs == 0 {
-				closeRoutings = append(closeRoutings, entry.reader)
-			}
+			c.retireRoutingLocked(elem, &closeRoutings)
 		}
 	}
+	c.updateMetricsLocked()
 	c.mu.Unlock()
 
 	for _, s := range closeSegs {
@@ -278,28 +485,18 @@ func (c *callTraceReaderCache) PruneToManifest(manifest *Manifest) {
 	var closeRoutings []*CallTraceRoutingReader
 
 	c.mu.Lock()
+	c.evictEpoch++
 	for k, elem := range c.segMap {
 		if _, keep := activeSegs[k]; !keep {
-			entry := elem.Value.(*cachedCallTraceSeg)
-			c.segLRU.Remove(elem)
-			delete(c.segMap, k)
-			entry.retired = true
-			if entry.refs == 0 {
-				closeSegs = append(closeSegs, entry.seg)
-			}
+			c.retireSegLocked(elem, &closeSegs)
 		}
 	}
 	for k, elem := range c.routingMap {
 		if _, keep := activeRoutings[k]; !keep {
-			entry := elem.Value.(*cachedCallTraceRouting)
-			c.routingLRU.Remove(elem)
-			delete(c.routingMap, k)
-			entry.retired = true
-			if entry.refs == 0 {
-				closeRoutings = append(closeRoutings, entry.reader)
-			}
+			c.retireRoutingLocked(elem, &closeRoutings)
 		}
 	}
+	c.updateMetricsLocked()
 	c.mu.Unlock()
 
 	for _, s := range closeSegs {
@@ -323,24 +520,16 @@ func (c *callTraceReaderCache) Close() error {
 		return nil
 	}
 	c.closed = true
-	for k, elem := range c.segMap {
-		entry := elem.Value.(*cachedCallTraceSeg)
-		delete(c.segMap, k)
-		entry.retired = true
-		if entry.refs == 0 {
-			closeSegs = append(closeSegs, entry.seg)
-		}
+	c.evictEpoch++
+	for _, elem := range c.segMap {
+		c.retireSegLocked(elem, &closeSegs)
 	}
 	c.segLRU.Init()
-	for k, elem := range c.routingMap {
-		entry := elem.Value.(*cachedCallTraceRouting)
-		delete(c.routingMap, k)
-		entry.retired = true
-		if entry.refs == 0 {
-			closeRoutings = append(closeRoutings, entry.reader)
-		}
+	for _, elem := range c.routingMap {
+		c.retireRoutingLocked(elem, &closeRoutings)
 	}
 	c.routingLRU.Init()
+	c.updateMetricsLocked()
 	c.mu.Unlock()
 
 	var firstErr error

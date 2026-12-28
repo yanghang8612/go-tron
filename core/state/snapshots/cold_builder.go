@@ -404,6 +404,7 @@ type PassResult struct {
 	DerivedSidecarDuration  time.Duration
 	PublishDuration         time.Duration
 	BuildDuration           time.Duration
+	yieldWaitDuration       time.Duration
 	CompactionDuration      time.Duration
 	LatestDuration          time.Duration
 }
@@ -1178,7 +1179,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 	// dependent sidecar can ever run while continuous sync keeps history ready.
 	syncCriticalAttempted := false
 	if err == nil && !spaceDeferred && !prioritizeMerge && !r.historyLoad.hard && (r.historySyncBudgetActive() || r.cfg.EventLogIndependentFrontier) && r.syncEventLogCatchupEnabled() {
-		syncCriticalAttempted, err = r.derivedSidecarCatchupPass(&result, true)
+		syncCriticalAttempted, err = r.derivedSidecarCatchupPass(ctx, &result, true)
 		// Preserve an already admitted sidecar pass even if sync status changed
 		// while planning it. A later history result must not overwrite its work.
 		syncCriticalAttempted = syncCriticalAttempted || result.HistoryEventAttempted || result.DerivedSidecarCatchup
@@ -1205,7 +1206,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 		} else {
 			phaseStart := time.Now()
 			result, err = r.onePassWithPressureContext(ctx, pressure)
-			result.BuildDuration = coldSnapshotPhaseDuration(phaseStart)
+			result.BuildDuration = subtractYieldWait(coldSnapshotPhaseDuration(phaseStart), result.yieldWaitDuration)
 		}
 		if err == nil {
 			err = ctx.Err()
@@ -1242,7 +1243,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 			}
 		}
 		result.Compaction, err = r.compactHistory(ctx, compactionCatchingUp)
-		result.CompactionDuration = coldSnapshotPhaseDuration(phaseStart)
+		result.CompactionDuration = subtractYieldWait(coldSnapshotPhaseDuration(phaseStart), result.Compaction.yieldWaitDuration)
 		r.recordCompactionBudget(result.Compaction)
 		if prioritizeMerge && err == nil {
 			// Refresh the non-persisted wake hint after compaction completes so a
@@ -1264,7 +1265,7 @@ func (r *Runner) onePassWithMaintenanceContext(ctx context.Context, beforeMerge 
 	// remaining rebuildable sidecar gaps. Sync-critical event-log work already
 	// ran above and must not execute twice in one lifecycle pass.
 	if err == nil && !spaceDeferred && historyPassRan && !result.Built && !result.HistoryDeferred {
-		_, err = r.derivedSidecarCatchupPass(&result, false)
+		_, err = r.derivedSidecarCatchupPass(ctx, &result, false)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -1857,6 +1858,19 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			failedCleanup.AddCandidates(productionManifest, created...)
 		}
 	}()
+	historyCtx := ctx
+	eventCtx := ctx
+	historyWaited := func() time.Duration { return 0 }
+	eventWaited := func() time.Duration { return 0 }
+	eventWorkers := 0
+	if result.historyWasSyncing {
+		eventWorkers = min(eventLogPayloadWorkers(), 2)
+	} else if r.cfg.HeavyWorkGate != nil {
+		// Give history and event-log builds independent yield accumulators so
+		// parallel execution can never double-count overlapping pauses.
+		historyCtx, historyWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
+		eventCtx, eventWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
+	}
 	buildHistory := func() ([]SegmentRef, error) {
 		relPath := historyCfg.HistoryPath(fromTxNum, toTxNum)
 		if historyCfg.Dataset == SegmentDatasetStateDomainChange && productionManifest != nil && productionManifest.HistoryStagingResetEpoch != 0 {
@@ -1867,7 +1881,7 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 			relPath = filepath.Join(fmt.Sprintf("history-staging-epoch-%d", productionManifest.HistoryStagingResetEpoch), relPath)
 		}
 		if historyCfg.BuildHistoryBlockRangeContext != nil {
-			return historyCfg.BuildHistoryBlockRangeContext(ctx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
+			return historyCfg.BuildHistoryBlockRangeContext(historyCtx, historyDB, r.cfg.Dir, fromTxNum, toTxNum, startBlock, cutoffBlock, relPath, readOptions)
 		}
 		if readOptions.enabled() {
 			return nil, errors.New("snapshots: enhanced history reader requires a context-aware bounded builder")
@@ -1887,7 +1901,10 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		return built, err
 	}
 	buildEvents := func() ([]SegmentRef, error) {
-		return buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{ETL: r.cfg.ETL}, pendingScope)
+		return buildEventLogPairFromChainContextWithScope(eventCtx, chainDB, r.cfg.Dir, startBlock, cutoffBlock, EventLogBuildOptions{
+			ETL:     r.cfg.ETL,
+			Workers: eventWorkers,
+		}, pendingScope)
 	}
 	historyBuildStarted := time.Now()
 	if coldSnapshotLog.DebugEnabled() {
@@ -1948,8 +1965,15 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 		err = errors.Join(historyOutput.err, ctx.Err())
 	}
 	refs = historyOutput.refs
-	result.HistoryDuration = historyOutput.duration
-	result.EventLogDuration = eventOutput.duration
+	hWaited := historyWaited()
+	eWaited := eventWaited()
+	if result.HistoryEventParallel {
+		result.yieldWaitDuration = max(hWaited, eWaited)
+	} else {
+		result.yieldWaitDuration = hWaited
+	}
+	result.HistoryDuration = subtractYieldWait(historyOutput.duration, hWaited)
+	result.EventLogDuration = subtractYieldWait(eventOutput.duration, eWaited)
 	if releaseReadSource != nil {
 		err = errors.Join(err, releaseReadSource())
 		releaseReadSource = nil
@@ -2017,8 +2041,11 @@ func (r *Runner) onePassWithPressureContext(ctx context.Context, pressure Histor
 				return result, err
 			}
 			buildProgress.SetPhase("event-log")
+			waitedBeforeEvents := eventWaited()
 			eventOutput = buildColdSnapshotFiles(buildEvents)
-			result.EventLogDuration = eventOutput.duration
+			evWaited := eventWaited() - waitedBeforeEvents
+			result.yieldWaitDuration += evWaited
+			result.EventLogDuration = subtractYieldWait(eventOutput.duration, evWaited)
 			if eventOutput.err != nil {
 				return result, eventOutput.err
 			}
@@ -3025,7 +3052,10 @@ func (r *Runner) syncEventLogMinUncappedBlocks() uint64 {
 // The boolean reports that a sync-critical event-log gap claimed this lifecycle
 // pass, including a gate deferral, so the caller does not let history take the
 // same admission.
-func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (claimed bool, passErr error) {
+func (r *Runner) derivedSidecarCatchupPass(ctx context.Context, result *PassResult, eventOnly bool) (claimed bool, passErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if r == nil || result == nil || !r.cfg.Enabled || !r.derivedSidecarsConfigured() {
 		return false, nil
 	}
@@ -3118,11 +3148,24 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	defer release()
 
 	started := time.Now()
+	eventCtx := ctx
+	eventWaited := func() time.Duration { return 0 }
+	eventWorkers := 0
+	if syncActive {
+		// Cap background Zstd payload concurrency during bulk sync so
+		// foreground import keeps CPU/GC headroom without throttling
+		// sync-critical EventLog V8 below segment arrival rate.
+		eventWorkers = min(eventLogPayloadWorkers(), 2)
+	} else if r.cfg.HeavyWorkGate != nil {
+		eventCtx, eventWaited = WithForegroundYield(ctx, r.cfg.HeavyWorkGate.PriorityFence())
+	}
 	if plan.event != nil && r.throughputCatchup() {
 		result.HistoryEventAttempted = true
 		result.historyWasSyncing = syncActive
 		result.historyEventBatchBlocks = plan.event.to - plan.event.from + 1
-		defer func() { result.DerivedSidecarDuration = coldSnapshotPhaseDuration(started) }()
+		defer func() {
+			result.DerivedSidecarDuration = subtractYieldWait(coldSnapshotPhaseDuration(started), eventWaited())
+		}()
 	}
 	if syncCriticalEventLog {
 		coldSnapshotLog.Info("Sync-critical event-log catch-up started",
@@ -3178,22 +3221,24 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}()
 	if plan.event != nil {
 		phaseStarted := time.Now()
+		waitedBefore := eventWaited()
 		displacedEventAll = eventLogRefsInRange(baseManifest, plan.event.from, plan.event.to)
 		if len(displacedEventAll) > 0 {
 			var prepErr error
-			displacedEventProofs, prepErr = verifyEventLogSourcesBeforeV8Build(context.Background(), r.cfg.Dir, displacedEventAll)
+			displacedEventProofs, prepErr = verifyEventLogSourcesBeforeV8Build(eventCtx, r.cfg.Dir, displacedEventAll)
 			if prepErr != nil {
 				return syncCriticalEventLog, prepErr
 			}
 		}
-		eventRefs, buildErr := buildEventLogPairFromChainWithScope(chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
-			ETL: r.cfg.ETL,
+		eventRefs, buildErr := buildEventLogPairFromChainContextWithScope(eventCtx, chainDB, r.cfg.Dir, plan.event.from, plan.event.to, EventLogBuildOptions{
+			ETL:     r.cfg.ETL,
+			Workers: eventWorkers,
 		}, sidecarPending)
 		if buildErr != nil {
 			return syncCriticalEventLog, buildErr
 		}
 		if len(displacedEventProofs) > 0 {
-			if postErr := verifyEventLogMergeSourcesAfterBuild(context.Background(), displacedEventProofs); postErr != nil {
+			if postErr := verifyEventLogMergeSourcesAfterBuild(eventCtx, displacedEventProofs); postErr != nil {
 				return syncCriticalEventLog, postErr
 			}
 		}
@@ -3203,7 +3248,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 		}
 		refs = append(refs, eventRefs...)
 		result.EventLogBuilt = true
-		result.EventLogDuration = coldSnapshotPhaseDuration(phaseStarted)
+		result.EventLogDuration = subtractYieldWait(coldSnapshotPhaseDuration(phaseStarted), eventWaited()-waitedBefore)
 	}
 	if plan.section != nil {
 		phaseStarted := time.Now()
@@ -3227,7 +3272,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	if len(refs) == 0 {
 		// Balance-trace source coverage can be temporarily incomplete. Leave its
 		// hot rows and debt intact, but do not spin immediate catch-up passes.
-		result.DerivedSidecarDuration = coldSnapshotPhaseDuration(started)
+		result.DerivedSidecarDuration = subtractYieldWait(coldSnapshotPhaseDuration(started), eventWaited())
 		return syncCriticalEventLog, nil
 	}
 
@@ -3289,7 +3334,7 @@ func (r *Runner) derivedSidecarCatchupPass(result *PassResult, eventOnly bool) (
 	}
 	result.PublishDuration += coldSnapshotPhaseDuration(publishStarted)
 	result.DerivedSidecarCatchup = true
-	result.DerivedSidecarDuration = coldSnapshotPhaseDuration(started)
+	result.DerivedSidecarDuration = subtractYieldWait(coldSnapshotPhaseDuration(started), eventWaited())
 	result.Segments = append(result.Segments, refs...)
 	result.Manifest = updated
 	nextPlan, err := r.derivedSidecarCatchupPlan(updated, publishedBlock, eventOnly)

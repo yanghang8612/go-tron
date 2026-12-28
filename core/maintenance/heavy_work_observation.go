@@ -13,6 +13,7 @@ const (
 	HeavyWorkDirectV2
 	HeavyWorkHistory
 	HeavyWorkTransactionIndex
+	HeavyWorkCallTrace
 )
 
 type HeavyWorkObservation struct {

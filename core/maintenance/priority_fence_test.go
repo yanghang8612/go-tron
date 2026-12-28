@@ -563,3 +563,54 @@ func BenchmarkPriorityFenceHotPath(b *testing.B) {
 		exit()
 	}
 }
+
+func TestHeavyWorkGateCanTryAcquireIgnoringForegroundAndRetryDelay(t *testing.T) {
+	f := NewBlockInsertPriorityFenceWithConfig(200*time.Millisecond, 25*time.Millisecond)
+	g := NewHeavyWorkGateWithCooldown(time.Second)
+	g.SetPriorityFence(f)
+
+	// Idle gate: both hints true, foreground retry delay 0.
+	if !g.CanTryAcquire() || !g.CanTryAcquireIgnoringForeground() {
+		t.Fatal("expected idle gate to allow acquisition")
+	}
+	if got := g.ForegroundRetryDelay(); got != 0 {
+		t.Fatalf("idle ForegroundRetryDelay = %v, want 0", got)
+	}
+
+	// Active foreground hold: CanTryAcquire is false, CanTryAcquireIgnoringForeground
+	// stays true (preventing directV2Lease.yield livelock), and ForegroundRetryDelay
+	// returns the short 225ms fence cycle delay.
+	exitFG := f.EnterForegroundBlockInsert()
+	if g.CanTryAcquire() {
+		exitFG()
+		t.Fatal("expected CanTryAcquire=false during active foreground hold")
+	}
+	if !g.CanTryAcquireIgnoringForeground() {
+		exitFG()
+		t.Fatal("expected CanTryAcquireIgnoringForeground=true during active foreground hold")
+	}
+	if got := g.ForegroundRetryDelay(); got != DefaultPriorityMaxHold+DefaultMinBackgroundGrant {
+		exitFG()
+		t.Fatalf("ForegroundRetryDelay = %v, want %v", got, DefaultPriorityMaxHold+DefaultMinBackgroundGrant)
+	}
+	exitFG()
+
+	// Verify HeavyWorkCallTrace owner identity is preserved (not clamped).
+	release, ok := g.TryAcquireNamed(HeavyWorkCallTrace)
+	if !ok {
+		t.Fatal("expected TryAcquireNamed(HeavyWorkCallTrace) to succeed when idle")
+	}
+	if obs := g.Observation(); obs.Owner != HeavyWorkCallTrace {
+		release()
+		t.Fatalf("Observation.Owner = %v, want HeavyWorkCallTrace (%v)", obs.Owner, HeavyWorkCallTrace)
+	}
+	if g.CanTryAcquireIgnoringForeground() {
+		release()
+		t.Fatal("expected CanTryAcquireIgnoringForeground=false while gate token is held")
+	}
+	if got := g.ForegroundRetryDelay(); got != 0 {
+		release()
+		t.Fatalf("held gate ForegroundRetryDelay = %v, want 0", got)
+	}
+	release()
+}
