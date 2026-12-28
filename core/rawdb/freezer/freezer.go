@@ -85,13 +85,16 @@ type Freezer struct {
 	datadir string
 	head    atomic.Uint64 // Number of items stored (always equals durable V2 coverage)
 
-	// Lock hierarchy: v2BuildMu -> tailMutation -> v2Migrate -> writeLock -> v2Mu -> txIndexMu.
+	// Lock hierarchy: v2BuildMu -> txCompactMu -> tailMutation -> v2Migrate -> writeLock -> v2Mu -> txIndexMu.
 	// v2BuildMu serializes long-running V2 segment builds and Close()
 	// (including across cooperative Yield handoffs so orphan temp cleanup stays
-	// exclusive). tailMutation serializes V2 tail expiry and builds. v2Migrate
-	// serializes V2/tx-index metadata mutations and TruncateHead. writeLock
+	// exclusive). txCompactMu serializes off-lock tx-index geometric merges so
+	// multi-second merges never block V2 builds, tail expiry, or readers.
+	// tailMutation serializes V2 tail expiry and builds. v2Migrate
+	// serializes brief V2/tx-index manifest commits and TruncateHead. writeLock
 	// serializes logical head/layout mutations and readers inspecting layout.
 	v2BuildMu          sync.Mutex
+	txCompactMu        sync.Mutex
 	tailMutation       sync.Mutex
 	v2Migrate          sync.Mutex
 	writeLock          sync.RWMutex
@@ -1420,6 +1423,8 @@ func (f *Freezer) Close() error {
 	}
 	f.v2BuildMu.Lock()
 	defer f.v2BuildMu.Unlock()
+	f.txCompactMu.Lock()
+	defer f.txCompactMu.Unlock()
 	f.v2Migrate.Lock()
 	defer f.v2Migrate.Unlock()
 	f.writeLock.Lock()
@@ -1644,6 +1649,22 @@ func (f *Freezer) CompactTransactionIndexBoundedWithStatsContext(ctx context.Con
 	return f.compactTransactionIndexWithStatsContext(ctx, maxRows)
 }
 
+// TransactionIndexRunCount returns the number of active immutable .gtxi runs
+// installed in the live TransactionIndexStore.
+func (f *Freezer) TransactionIndexRunCount() int {
+	if f == nil {
+		return 0
+	}
+	f.v2Mu.RLock()
+	defer f.v2Mu.RUnlock()
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
+	if f.txIndex == nil {
+		return 0
+	}
+	return len(f.txIndex.runs)
+}
+
 func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, maxRows uint64) (TransactionIndexCompactStats, error) {
 	var stats TransactionIndexCompactStats
 	if ctx == nil {
@@ -1652,88 +1673,135 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	f.v2Migrate.Lock()
-	defer f.v2Migrate.Unlock()
+	// Serialize concurrent tx-index compactions on txCompactMu rather than
+	// holding v2Migrate across the entire multi-second read/merge/verify phase.
+	// v2Migrate is acquired only briefly for initial reconciliation and final
+	// manifest CAS + live run swap.
+	f.txCompactMu.Lock()
+	defer f.txCompactMu.Unlock()
 	if f.readonly {
 		return stats, errReadOnly
 	}
-	var current *TransactionIndexStore
-	if err := f.withRecoveryCheckReadLock(false, func() error {
-		current = f.txIndex
-		var reloadedFloor uint64
-		reloadedAuthorized := false
-		if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
-			var prevTail, prevCov uint64
-			if current != nil {
-				prevTail, prevCov = current.Tail(), current.Coverage()
-			}
-			if durCov := f.v2DurableTxIndexCoverage.Load(); durCov > prevCov {
-				prevCov = durCov
-			}
-			v2Cov := f.V2Coverage()
-			maxAuthorizedTail := f.V2Tail()
-			if prevTail > maxAuthorizedTail {
-				maxAuthorizedTail = prevTail
-			}
-			pendingExp, hasPending, pErr := readTransactionIndexPendingExpiry(f.datadir)
-			if pErr != nil {
-				return pErr
-			}
-			if hasPending {
-				if pendingExp.AuthorizedTail > v2Cov {
-					return fmt.Errorf("transaction index pending expiry tail %d exceeds ancient V2 coverage %d", pendingExp.AuthorizedTail, v2Cov)
+
+	// Phase 1: brief v2Migrate lock to reconcile any pending reload or orphan cleanup.
+	if err := func() error {
+		f.v2Migrate.Lock()
+		defer f.v2Migrate.Unlock()
+		return f.withRecoveryCheckReadLock(false, func() error {
+			current := f.txIndex
+			var reloadedFloor uint64
+			reloadedAuthorized := false
+			if err := validateSelectedTransactionIndexStoreContext(ctx, f.datadir, current); err != nil {
+				var prevTail, prevCov uint64
+				if current != nil {
+					prevTail, prevCov = current.Tail(), current.Coverage()
 				}
-				if pendingExp.AuthorizedTail > maxAuthorizedTail {
-					maxAuthorizedTail = pendingExp.AuthorizedTail
+				if durCov := f.v2DurableTxIndexCoverage.Load(); durCov > prevCov {
+					prevCov = durCov
 				}
-			}
-			var openErr error
-			current, openErr = OpenTransactionIndexStore(f.datadir)
-			if openErr != nil {
-				return openErr
-			}
-			expectedTail := prevTail
-			minCov := prevCov
-			if gotTail := current.Tail(); gotTail > prevTail && gotTail <= maxAuthorizedTail {
-				expectedTail = gotTail
-				if expectedTail > minCov {
-					minCov = expectedTail
+				v2Cov := f.V2Coverage()
+				maxAuthorizedTail := f.V2Tail()
+				if prevTail > maxAuthorizedTail {
+					maxAuthorizedTail = prevTail
 				}
-				reloadedFloor = expectedTail
-				reloadedAuthorized = true
+				pendingExp, hasPending, pErr := readTransactionIndexPendingExpiry(f.datadir)
+				if pErr != nil {
+					return pErr
+				}
+				if hasPending {
+					if pendingExp.AuthorizedTail > v2Cov {
+						return fmt.Errorf("transaction index pending expiry tail %d exceeds ancient V2 coverage %d", pendingExp.AuthorizedTail, v2Cov)
+					}
+					if pendingExp.AuthorizedTail > maxAuthorizedTail {
+						maxAuthorizedTail = pendingExp.AuthorizedTail
+					}
+				}
+				var openErr error
+				current, openErr = OpenTransactionIndexStore(f.datadir)
+				if openErr != nil {
+					return openErr
+				}
+				expectedTail := prevTail
+				minCov := prevCov
+				if gotTail := current.Tail(); gotTail > prevTail && gotTail <= maxAuthorizedTail {
+					expectedTail = gotTail
+					if expectedTail > minCov {
+						minCov = expectedTail
+					}
+					reloadedFloor = expectedTail
+					reloadedAuthorized = true
+				}
+				if err := validateReplacementTxIndex("transaction index compact reload", current, expectedTail, minCov, v2Cov); err != nil {
+					_ = current.Close()
+					return err
+				}
+				if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
+					_ = current.Close()
+					return syncErr
+				}
+				f.replaceTransactionIndexStore(current)
+				f.recordDurableTxIndexCoverage(current.Coverage())
 			}
-			if err := validateReplacementTxIndex("transaction index compact reload", current, expectedTail, minCov, v2Cov); err != nil {
-				_ = current.Close()
-				return err
+			prePending := f.txIndexCleanupPending.Load() || reloadedAuthorized
+			cleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, reloadedFloor, prePending)
+			stats.CleanedFiles = cleanup.Files
+			if cleanupErr != nil {
+				f.txIndexCleanupPending.Store(true)
+				return cleanupErr
 			}
-			if syncErr := syncPublishedTransactionIndexDirs(f.datadir, current); syncErr != nil {
-				_ = current.Close()
-				return syncErr
+			if prePending {
+				f.txIndexCleanupPending.Store(false)
 			}
-			f.replaceTransactionIndexStore(current)
-			f.recordDurableTxIndexCoverage(current.Coverage())
-		}
-		prePending := f.txIndexCleanupPending.Load() || reloadedAuthorized
-		cleanup, cleanupErr := f.cleanupTxIndexOrphansWithPending(ctx, current, reloadedFloor, prePending)
-		stats.CleanedFiles = cleanup.Files
-		if cleanupErr != nil {
-			f.txIndexCleanupPending.Store(true)
-			return cleanupErr
-		}
-		if prePending {
-			f.txIndexCleanupPending.Store(false)
-		}
-		return nil
-	}); err != nil {
+			return nil
+		})
+	}(); err != nil {
 		return stats, err
 	}
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	outcome, merged, err := compactTransactionIndexWithPublishContext(ctx, f.datadir, maxRows, func(pub func() error) error {
-		return f.withRecoveryCheckReadLock(false, pub)
-	})
-	if err != nil || !merged {
+
+	// Phase 2: build + verify merged .gtxi COMPLETELY OFF v2Migrate & writeLock.
+	prepared, ok, err := prepareTransactionIndexMergeContext(ctx, f.datadir, maxRows)
+	if err != nil {
+		f.txIndexCleanupPending.Store(true)
+		return stats, err
+	}
+	if !ok {
+		return stats, nil
+	}
+
+	// Phase 3: brief v2Migrate lock for block-range CAS manifest publish + live swap + cleanup.
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	published := false
+	defer func() {
+		if !published {
+			if cleanErr := cleanupUnreferencedTransactionIndexRun(f.datadir, prepared.result.Path); cleanErr != nil {
+				f.txIndexCleanupPending.Store(true)
+			}
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	var outcome transactionIndexMergeOutcome
+	if err := f.withRecoveryCheckReadLock(false, func() error {
+		mergedDecl, mergeIdx, pubErr := publishPreparedTransactionIndexMergeContext(ctx, f.datadir, prepared)
+		if pubErr != nil {
+			return pubErr
+		}
+		published = true
+		outcome = transactionIndexMergeOutcome{
+			result:     prepared.result,
+			mergeAt:    mergeIdx,
+			left:       prepared.left,
+			right:      prepared.right,
+			mergedDecl: mergedDecl,
+			obsolete:   prepared.obsolete,
+		}
+		return nil
+	}); err != nil {
 		return stats, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -1741,27 +1809,27 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		return stats, err
 	}
 	if err := f.withRecoveryCheckReadLock(false, func() error {
+		current := f.txIndex
 		swapped := false
 		if mergedRun, openErr := OpenTransactionIndexRun(outcome.result.Path); openErr == nil {
 			var oldLeft, oldRight *TransactionIndexRun
 			f.v2Mu.Lock()
 			f.txIndexMu.Lock()
-			if f.txIndex == current && outcome.mergeAt >= 0 && outcome.mergeAt+1 < len(current.runs) &&
-				len(current.runs) == len(current.manifestRuns) &&
-				current.manifestRuns[outcome.mergeAt] == outcome.left &&
-				current.manifestRuns[outcome.mergeAt+1] == outcome.right {
-				oldLeft, oldRight = current.runs[outcome.mergeAt], current.runs[outcome.mergeAt+1]
-				newRuns := make([]*TransactionIndexRun, 0, len(current.runs)-1)
-				newRuns = append(newRuns, current.runs[:outcome.mergeAt]...)
-				newRuns = append(newRuns, mergedRun)
-				newRuns = append(newRuns, current.runs[outcome.mergeAt+2:]...)
-				newManifest := make([]transactionIndexManifestRun, 0, len(current.manifestRuns)-1)
-				newManifest = append(newManifest, current.manifestRuns[:outcome.mergeAt]...)
-				newManifest = append(newManifest, outcome.mergedDecl)
-				newManifest = append(newManifest, current.manifestRuns[outcome.mergeAt+2:]...)
-				current.runs = newRuns
-				current.manifestRuns = newManifest
-				swapped = true
+			if f.txIndex == current && current != nil && len(current.runs) == len(current.manifestRuns) {
+				if liveIdx, found := findAdjacentTransactionIndexRuns(current.manifestRuns, outcome.left, outcome.right); found {
+					oldLeft, oldRight = current.runs[liveIdx], current.runs[liveIdx+1]
+					newRuns := make([]*TransactionIndexRun, 0, len(current.runs)-1)
+					newRuns = append(newRuns, current.runs[:liveIdx]...)
+					newRuns = append(newRuns, mergedRun)
+					newRuns = append(newRuns, current.runs[liveIdx+2:]...)
+					newManifest := make([]transactionIndexManifestRun, 0, len(current.manifestRuns)-1)
+					newManifest = append(newManifest, current.manifestRuns[:liveIdx]...)
+					newManifest = append(newManifest, outcome.mergedDecl)
+					newManifest = append(newManifest, current.manifestRuns[liveIdx+2:]...)
+					current.runs = newRuns
+					current.manifestRuns = newManifest
+					swapped = true
+				}
 			}
 			f.txIndexMu.Unlock()
 			f.v2Mu.Unlock()
