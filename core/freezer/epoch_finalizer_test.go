@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1373,4 +1375,357 @@ func TestFinalizeChainEpoch_RecoverTxIndexLaggingBehindV2Tail(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFinalizeChainEpoch_EventLogManifestDirSyncFaultInjection(t *testing.T) {
+	// P0-03 regression: if a prior EventLog publish renamed manifest.json on disk
+	// and failed its parent-directory fsync, the next pass MUST invoke
+	// EnsureManifestDirSynced and REFUSE to skip publication, externalize receipt
+	// logs, commit V2, or prune hot receipts until directory fsync succeeds.
+	const (
+		segBlocks   uint64 = 32
+		frameBlocks uint32 = 8
+	)
+
+	rootDir := t.TempDir()
+	pebbleDir := filepath.Join(rootDir, "chaindata")
+	ancientDir := filepath.Join(rootDir, "ancient")
+	snapDir := filepath.Join(rootDir, "state-snapshots")
+
+	pdb, err := pebbledb.New(pebbleDir, 16, 64, "dirsync-test", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("pebbledb.New: %v", err)
+	}
+	defer pdb.Close()
+	fz, err := rawdbfreezer.NewFreezer(ancientDir, "", false, 0, FreezerTableSet())
+	if err != nil {
+		t.Fatalf("NewFreezer: %v", err)
+	}
+	defer fz.Close()
+	chainDB := rawdb.NewChainDB(pdb, rawdb.NewFreezerReader(fz))
+	verCache := snapshots.NewChainFreezerVerificationCache(snapDir)
+	snapMgr, err := snapshots.OpenManagerWithChainVerificationCache(snapDir, verCache)
+	if err != nil {
+		t.Fatalf("OpenManagerWithChainVerificationCache: %v", err)
+	}
+	defer snapMgr.Close()
+	snapMgr.SetEventLogTxHashResolver(snapshots.NewChainDBEventLogTxHashResolver(chainDB))
+	chainDB.SetEventLogReader(snapMgr)
+
+	// Fail ManifestPublisher's post-rename directory fsync on snapDir (only after
+	// manifest.json exists on disk, so nested leaf dir syncs succeed).
+	dirSyncErr := errors.New("injected post-rename manifest dirsync failure")
+	var failPubDirSync atomic.Bool
+	failPubDirSync.Store(true)
+	manifestPub := snapshots.NewManifestPublisher(snapshots.ManifestPublisherConfig{
+		Dir:            snapDir,
+		CoalesceWindow: -1,
+		SyncDir: func(d string) error {
+			if failPubDirSync.Load() {
+				if _, statErr := os.Stat(filepath.Join(d, snapshots.ManifestFile)); statErr == nil {
+					return dirSyncErr
+				}
+			}
+			return nil
+		},
+	})
+	if err := manifestPub.Start(); err != nil {
+		t.Fatalf("ManifestPublisher.Start: %v", err)
+	}
+	defer manifestPub.Close()
+
+	source := &pebbleEpochChainSource{db: pdb, chainDB: chainDB}
+	eventPub, err := NewManifestEventLogPublisher(ManifestEventLogPublisherConfig{
+		Dir:               snapDir,
+		Publisher:         manifestPub,
+		Manager:           snapMgr,
+		VerificationCache: verCache,
+		DB:                pdb,
+		CanonicalHash:     source.ReadBlockHashByNumberStrict,
+		Priority:          snapshots.PublishImmediate,
+	})
+	if err != nil {
+		t.Fatalf("NewManifestEventLogPublisher: %v", err)
+	}
+	defer eventPub.Close()
+
+	env := &epochTestEnv{
+		t:           t,
+		rootDir:     rootDir,
+		pebbleDir:   pebbleDir,
+		ancientDir:  ancientDir,
+		snapDir:     snapDir,
+		pdb:         pdb,
+		fz:          fz,
+		chainDB:     chainDB,
+		source:      source,
+		manifestPub: manifestPub,
+		verCache:    verCache,
+		snapMgr:     snapMgr,
+		eventPub:    eventPub,
+		blocks:      make(map[uint64]seededEpochBlock),
+	}
+	env.seedBlocks(0, segBlocks-1)
+
+	runOpts := ChainEpochFinalizeOptions{
+		StartBlock:                 0,
+		Count:                      segBlocks,
+		FrameBlocks:                frameBlocks,
+		Workers:                    2,
+		TransactionIndexPrefixBits: 8,
+		BuildEventLogs:             true,
+		ExternalizeV2ReceiptLogs:   true,
+		EventLogPublisher:          eventPub,
+		Source:                     source,
+		Freezer:                    fz,
+	}
+
+	// Pass 1: EventLog manifest.json is renamed on disk, then parent dirsync fails!
+	_, err = FinalizeChainEpoch(context.Background(), runOpts)
+	if !errors.Is(err, dirSyncErr) {
+		t.Fatalf("Pass 1 err = %v, want %v", err, dirSyncErr)
+	}
+	// manifest.json ALREADY covers [1, segBlocks-1] on disk, yet V2 MUST NOT commit
+	// and hot receipts MUST NOT be pruned!
+	if fz.V2Coverage() != 0 {
+		t.Fatalf("Pass 1 committed V2 (%d) despite post-rename dirsync failure", fz.V2Coverage())
+	}
+	if hasHot, _ := rawdb.HasHotTransactionInfos(pdb, 1); !hasHot {
+		t.Fatal("Pass 1 pruned hot receipts despite post-rename dirsync failure")
+	}
+
+	// Pass 2: Simulate dirsync STILL failing when EnsureManifestDirSynced is retried.
+	prevEnsure := ensureManifestDirSyncedFn
+	var ensureCalls atomic.Int32
+	ensureManifestDirSyncedFn = func(dir string) error {
+		ensureCalls.Add(1)
+		return dirSyncErr
+	}
+	t.Cleanup(func() { ensureManifestDirSyncedFn = prevEnsure })
+
+	_, err = FinalizeChainEpoch(context.Background(), runOpts)
+	if !errors.Is(err, dirSyncErr) {
+		t.Fatalf("Pass 2 err = %v, want %v (must refuse covered manifest while dirsync fails)", err, dirSyncErr)
+	}
+	if ensureCalls.Load() == 0 {
+		t.Fatal("Pass 2 never called EnsureManifestDirSynced before trusting covered EventLog manifest")
+	}
+	if fz.V2Coverage() != 0 {
+		t.Fatalf("Pass 2 committed V2 (%d) while manifest dirsync still failed", fz.V2Coverage())
+	}
+	if hasHot, _ := rawdb.HasHotTransactionInfos(pdb, 1); !hasHot {
+		t.Fatal("Pass 2 pruned hot receipts while manifest dirsync still failed")
+	}
+
+	// Pass 3: Restore real snapshots.EnsureManifestDirSynced -> clears pending
+	// post-rename sync on disk, skips EventLog rebuild, commits V2, and prunes hot receipts!
+	var realEnsureCalls atomic.Int32
+	ensureManifestDirSyncedFn = func(dir string) error {
+		realEnsureCalls.Add(1)
+		return snapshots.EnsureManifestDirSynced(dir)
+	}
+	res, err := FinalizeChainEpoch(context.Background(), runOpts)
+	if err != nil {
+		t.Fatalf("Pass 3 after dirsync recovery failed: %v", err)
+	}
+	if realEnsureCalls.Load() == 0 {
+		t.Fatal("Pass 3 did not invoke snapshots.EnsureManifestDirSynced")
+	}
+	if !res.EventLogSkippedCovered || !res.V2Committed || !res.HotPruned {
+		t.Fatalf("Pass 3 unexpected result: %+v", res)
+	}
+	if fz.V2Coverage() != segBlocks {
+		t.Fatalf("Pass 3 V2Coverage = %d, want %d", fz.V2Coverage(), segBlocks)
+	}
+
+	// Also verify lagging hot prune path (v2Cov >= end) refuses destructive hot
+	// receipt prune when EnsureManifestDirSynced fails.
+	if err := rawdb.WriteTransactionInfosRaw(pdb, 1, env.blocks[1].rawTxInfo); err != nil {
+		t.Fatal(err)
+	}
+	ensureManifestDirSyncedFn = func(dir string) error { return dirSyncErr }
+	if _, err := FinalizeChainEpoch(context.Background(), runOpts); !errors.Is(err, dirSyncErr) {
+		t.Fatalf("lagging hot prune with failing dirsync err = %v, want %v", err, dirSyncErr)
+	}
+	if hasHot, _ := rawdb.HasHotTransactionInfos(pdb, 1); !hasHot {
+		t.Fatal("lagging hot prune deleted hot receipt despite dirsync failure")
+	}
+}
+
+func TestFinalizeChainEpoch_StateRootFallbackAndConflictRefusal(t *testing.T) {
+	// P1-06 regression: construct a block whose BlockHeader.raw_data carries
+	// out-of-order unknown protobuf fields so CanonicalJavaBlockHash(blk) != blk.Hash().
+	const (
+		segBlocks   uint64 = 16
+		frameBlocks uint32 = 4
+		specialNum  uint64 = 5
+	)
+
+	makeReorderedHeaderBlock := func(num uint64, parentHash tcommon.Hash) (*coretypes.Block, []byte, tcommon.Hash, tcommon.Hash) {
+		var unk []byte
+		unk = protowire.AppendTag(unk, 99, protowire.VarintType)
+		unk = protowire.AppendVarint(unk, 7)
+		unk = protowire.AppendTag(unk, 50, protowire.VarintType)
+		unk = protowire.AppendVarint(unk, 3)
+
+		hdrRaw := &corepb.BlockHeaderRaw{
+			Timestamp:  int64(1_700_000_000_000 + num*3000),
+			ParentHash: append([]byte(nil), parentHash[:]...),
+			Number:     int64(num),
+		}
+		hdrRaw.ProtoReflect().SetUnknown(unk)
+		blkPB := &corepb.Block{
+			BlockHeader: &corepb.BlockHeader{RawData: hdrRaw},
+		}
+		blk := coretypes.NewBlockFromPB(blkPB)
+		rawBody, err := blk.Marshal()
+		if err != nil {
+			t.Fatalf("marshal reordered-header block: %v", err)
+		}
+		canonHash := coretypes.CanonicalJavaBlockHash(blk)
+		rawHash := blk.Hash()
+		if canonHash == rawHash {
+			t.Fatalf("expected distinct canonHash and rawHash, both %s", canonHash.Hex())
+		}
+		return blk, rawBody, canonHash, rawHash
+	}
+
+	seedWithSpecial := func(t *testing.T, writeCanon, writeRaw bool, canonRoot, rawRoot tcommon.Hash) (*epochTestEnv, tcommon.Hash, tcommon.Hash) {
+		t.Helper()
+		env := newEpochTestEnv(t, func() bool { return false })
+		env.seedBlocks(0, segBlocks-1)
+
+		blk, _, canonHash, rawHash := makeReorderedHeaderBlock(specialNum, env.blocks[specialNum-1].hash)
+		oldSB := env.blocks[specialNum]
+		batch := env.pdb.NewBatch()
+		defer batch.Close()
+		// Remove previously seeded bsr-/bh- for old block 5, replace with reordered-header block 5.
+		rawdb.DeleteBlockStateRoot(batch, oldSB.hash)
+		if err := rawdb.DeleteBlockNumber(batch, oldSB.hash); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteBlock(batch, blk); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteBlockNumber(batch, canonHash, specialNum); err != nil {
+			t.Fatal(err)
+		}
+		// Empty tx infos matching 0 txs on special block 5.
+		emptyRet, err := proto.Marshal(&corepb.TransactionRet{BlockNumber: int64(specialNum)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteTransactionInfosRaw(batch, specialNum, emptyRet); err != nil {
+			t.Fatal(err)
+		}
+		if writeCanon {
+			if err := rawdb.WriteBlockStateRoot(batch, canonHash, canonRoot); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if writeRaw {
+			if err := rawdb.WriteBlockStateRoot(batch, rawHash, rawRoot); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := batch.Write(); err != nil {
+			t.Fatal(err)
+		}
+		return env, canonHash, rawHash
+	}
+
+	rootA := tcommon.BytesToHash(bytes.Repeat([]byte{0xA1}, 32))
+	rootB := tcommon.BytesToHash(bytes.Repeat([]byte{0xB2}, 32))
+
+	t.Run("fallback_to_raw_block_hash_preserves_state_root", func(t *testing.T) {
+		env, _, rawHash := seedWithSpecial(t, false, true, tcommon.Hash{}, rootA)
+		res, err := FinalizeChainEpoch(context.Background(), ChainEpochFinalizeOptions{
+			StartBlock:                 0,
+			Count:                      segBlocks,
+			FrameBlocks:                frameBlocks,
+			Workers:                    2,
+			TransactionIndexPrefixBits: 8,
+			Source:                     env.source,
+			Freezer:                    env.fz,
+		})
+		if err != nil {
+			t.Fatalf("FinalizeChainEpoch fallback failed: %v", err)
+		}
+		if !res.V2Committed || !res.HotPruned {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		gotAncient, err := env.fz.Ancient(rawdbAncientStateRoots, specialNum)
+		if err != nil || !bytes.Equal(gotAncient, rootA[:]) {
+			t.Fatalf("ancient state_roots[%d] = %x (err=%v), want %x", specialNum, gotAncient, err, rootA[:])
+		}
+		if hasRaw, err := rawdb.HasHotBlockStateRoot(env.pdb, rawHash); err != nil || hasRaw {
+			t.Fatalf("hot bsr-<rawHash> should be pruned, has=%v err=%v", hasRaw, err)
+		}
+	})
+
+	t.Run("equal_canonical_and_raw_state_roots_succeed", func(t *testing.T) {
+		env, _, _ := seedWithSpecial(t, true, true, rootA, rootA)
+		res, err := FinalizeChainEpoch(context.Background(), ChainEpochFinalizeOptions{
+			StartBlock:                 0,
+			Count:                      segBlocks,
+			FrameBlocks:                frameBlocks,
+			Workers:                    2,
+			TransactionIndexPrefixBits: 8,
+			Source:                     env.source,
+			Freezer:                    env.fz,
+		})
+		if err != nil || !res.V2Committed {
+			t.Fatalf("FinalizeChainEpoch equal roots: res=%+v err=%v", res, err)
+		}
+		gotAncient, err := env.fz.Ancient(rawdbAncientStateRoots, specialNum)
+		if err != nil || !bytes.Equal(gotAncient, rootA[:]) {
+			t.Fatalf("ancient state_roots[%d] = %x (err=%v), want %x", specialNum, gotAncient, err, rootA[:])
+		}
+	})
+
+	t.Run("conflicting_canonical_and_raw_state_roots_refuse_prune", func(t *testing.T) {
+		env, canonHash, rawHash := seedWithSpecial(t, true, true, rootA, rootB)
+		_, err := FinalizeChainEpoch(context.Background(), ChainEpochFinalizeOptions{
+			StartBlock:                 0,
+			Count:                      segBlocks,
+			FrameBlocks:                frameBlocks,
+			Workers:                    2,
+			TransactionIndexPrefixBits: 8,
+			Source:                     env.source,
+			Freezer:                    env.fz,
+		})
+		if err == nil || !strings.Contains(err.Error(), "conflicting hot state roots") {
+			t.Fatalf("expected conflicting state roots error, got: %v", err)
+		}
+		if env.fz.V2Coverage() != 0 {
+			t.Fatalf("V2 must not commit on conflicting state roots, got cov=%d", env.fz.V2Coverage())
+		}
+		if hasCanon, _ := rawdb.HasHotBlockStateRoot(env.pdb, canonHash); !hasCanon {
+			t.Fatal("hot bsr-<canonHash> was pruned despite conflict")
+		}
+		if hasRaw, _ := rawdb.HasHotBlockStateRoot(env.pdb, rawHash); !hasRaw {
+			t.Fatal("hot bsr-<rawHash> was pruned despite conflict")
+		}
+	})
+}
+
+func TestPartitionEpochWorkers_NeverExceedsBudget(t *testing.T) {
+	for _, buildEv := range []bool{false, true} {
+		for budget := 0; budget <= 32; budget++ {
+			plan := partitionEpochWorkers(budget, buildEv)
+			if plan.decode < 1 || plan.bodies < 1 || plan.txInfos < 1 || plan.eventLogs < 1 {
+				t.Fatalf("budget=%d buildEv=%v produced zero/negative stage worker: %+v", budget, buildEv, plan)
+			}
+			wantCap := max(1, budget)
+			if peak := plan.peakConcurrent(buildEv); peak > wantCap {
+				t.Fatalf("budget=%d buildEv=%v peakConcurrent=%d exceeds budget %d: %+v",
+					budget, buildEv, peak, wantCap, plan)
+			}
+		}
+	}
+	// Specifically assert 4-CPU grant stays <= 4 active workers (never 4x4=16).
+	p4 := partitionEpochWorkers(4, true)
+	if peak := p4.peakConcurrent(true); peak > 4 {
+		t.Fatalf("4-CPU grant oversubscribed to %d workers: %+v", peak, p4)
+	}
 }

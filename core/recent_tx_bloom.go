@@ -177,8 +177,13 @@ func (b *recentTxBloom) AddBlock(blockNum uint64, txs []*types.Transaction) {
 		seg.words = make([]uint64, recentTxBloomSegmentWords)
 	}
 	for _, tx := range txs {
-		if tx != nil {
-			recentTxBloomInsert(seg.words, tx.Hash())
+		if tx == nil {
+			continue
+		}
+		h := tx.Hash()
+		recentTxBloomInsert(seg.words, h)
+		if canon := types.CanonicalJavaTransactionHash(tx); canon != (tcommon.Hash{}) && canon != h {
+			recentTxBloomInsert(seg.words, canon)
 		}
 	}
 }

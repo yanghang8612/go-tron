@@ -415,3 +415,141 @@ func TestUnfrozenTxIndex_ConcurrentStressRace(t *testing.T) {
 		t.Fatalf("final lookup mismatch: %+v", got)
 	}
 }
+
+func TestUnfrozenTxIndex_FinalPrefixBucketFFFF(t *testing.T) {
+	const finalPrefix uint16 = 0xFFFF
+
+	t.Run("mixed_buckets_small_and_large_binary_search", func(t *testing.T) {
+		idx := NewUnfrozenTxIndex(0)
+
+		// Sub-epoch 0 [0, 4096): mixed prefixes including a small <=32 bucket at 0xFFFF.
+		hZero := makeUnfrozenTestHash(0x0000, 0x101, 1)
+		hMid := makeUnfrozenTestHash(0x1234, 0x202, 2)
+		hFFSmall1 := makeUnfrozenTestHash(finalPrefix, 0x303, 3)
+		hFFSmall2 := makeUnfrozenTestHash(finalPrefix, 0x404, 4)
+		hFFMiss := makeUnfrozenTestHash(finalPrefix, 0x999, 9)
+
+		idx.AddBlockHashes(10, []tcommon.Hash{hZero, hFFSmall1})
+		idx.AddBlockHashes(200, []tcommon.Hash{hMid, hFFSmall2})
+
+		// Sub-epoch 1 [4096, 8192): mixed prefix + >32 entries in 0xFFFF to exercise binary search.
+		largeFF := make([]tcommon.Hash, 48)
+		for i := range largeFF {
+			largeFF[i] = makeUnfrozenTestHash(finalPrefix, uint64(i*13+5), uint64(i+500))
+		}
+		idx.AddBlockHashes(4100, []tcommon.Hash{makeUnfrozenTestHash(0x0042, 0x55, 55)})
+		idx.AddBlockHashes(5000, largeFF[:24])
+		idx.AddBlockHashes(6000, largeFF[24:])
+
+		idx.SealUpTo(8191)
+
+		// Verify 0xFFFF hits in small bucket without slice-bounds panic.
+		if got := idx.LookupCandidates(hFFSmall1, 0, 8191, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 10, TxIndex: 1}) {
+			t.Fatalf("hFFSmall1 = %+v, want {10, 1}", got)
+		}
+		if got := idx.LookupCandidates(hFFSmall2, 0, 8191, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 200, TxIndex: 1}) {
+			t.Fatalf("hFFSmall2 = %+v, want {200, 1}", got)
+		}
+		if got := idx.LookupCandidates(hFFMiss, 0, 8191, nil); len(got) != 0 {
+			t.Fatalf("hFFMiss = %+v, want empty", got)
+		}
+		if got, ok := idx.HasCandidateBefore(hFFSmall2, 0, 200); ok || len(got) != 0 {
+			t.Fatalf("HasCandidateBefore(hFFSmall2, 200) = (%+v, %v), want empty/false", got, ok)
+		}
+		if got, ok := idx.HasCandidateBefore(hFFSmall2, 0, 201); !ok || len(got) != 1 || got[0].BlockNum != 200 {
+			t.Fatalf("HasCandidateBefore(hFFSmall2, 201) = (%+v, %v), want block 200", got, ok)
+		}
+
+		// Verify every 0xFFFF entry in the large (>32) binary-searched bucket.
+		for i, h := range largeFF {
+			got := idx.LookupCandidates(h, 0, 8191, nil)
+			wantBlk := uint64(5000)
+			wantIdx := uint16(i)
+			if i >= 24 {
+				wantBlk = 6000
+				wantIdx = uint16(i - 24)
+			}
+			if len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: wantBlk, TxIndex: wantIdx}) {
+				t.Fatalf("largeFF[%d] = %+v, want {%d, %d}", i, got, wantBlk, wantIdx)
+			}
+		}
+	})
+
+	t.Run("isolated_FFFF_only_subepoch", func(t *testing.T) {
+		idx := NewUnfrozenTxIndex(0)
+		h1 := makeUnfrozenTestHash(finalPrefix, 0x1111, 1)
+		h2 := makeUnfrozenTestHash(finalPrefix, 0x2222, 2)
+		hMiss := makeUnfrozenTestHash(finalPrefix, 0x3333, 3)
+
+		idx.AddBlockHashes(100, []tcommon.Hash{h1})
+		idx.AddBlockHashes(4095, []tcommon.Hash{h2})
+		idx.SealUpTo(4095)
+
+		// Previously lo==0 and offsets[uint16(0xFFFF+1)]==offsets[0]==0 silently dropped all entries!
+		if got := idx.LookupCandidates(h1, 0, 4095, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 100, TxIndex: 0}) {
+			t.Fatalf("isolated 0xFFFF h1 = %+v, want {100, 0}", got)
+		}
+		if got := idx.LookupCandidates(h2, 0, 4095, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 4095, TxIndex: 0}) {
+			t.Fatalf("isolated 0xFFFF h2 = %+v, want {4095, 0}", got)
+		}
+		if got := idx.LookupCandidates(hMiss, 0, 4095, nil); len(got) != 0 {
+			t.Fatalf("isolated 0xFFFF miss = %+v, want empty", got)
+		}
+	})
+
+	t.Run("rewind_after_partial_reseal_and_restart_rehydration", func(t *testing.T) {
+		idx := NewUnfrozenTxIndex(0)
+		h100 := makeUnfrozenTestHash(finalPrefix, 0x100, 1)
+		h2000 := makeUnfrozenTestHash(finalPrefix, 0x2000, 2)
+		h5000 := makeUnfrozenTestHash(finalPrefix, 0x5000, 3)
+		hOther := makeUnfrozenTestHash(0x0001, 0x10, 4)
+
+		idx.AddBlockHashes(100, []tcommon.Hash{hOther, h100})
+		idx.AddBlockHashes(2000, []tcommon.Hash{h2000})
+		idx.AddBlockHashes(5000, []tcommon.Hash{h5000})
+		idx.SealUpTo(8191)
+
+		// Rewind into middle of sub-epoch 0: keeps 100, drops 2000 & 5000.
+		idx.RewindAfter(1500)
+		if got := idx.LookupCandidates(h100, 0, 8191, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 100, TxIndex: 1}) {
+			t.Fatalf("post-rewind h100 = %+v, want {100, 1}", got)
+		}
+		if got := idx.LookupCandidates(h2000, 0, 8191, nil); len(got) != 0 {
+			t.Fatalf("post-rewind dropped h2000 still found: %+v", got)
+		}
+		if got := idx.LookupCandidates(h5000, 0, 8191, nil); len(got) != 0 {
+			t.Fatalf("post-rewind dropped h5000 still found: %+v", got)
+		}
+
+		// Re-add fork blocks with 0xFFFF entries and re-seal the partial sub-epoch.
+		h2500New := makeUnfrozenTestHash(finalPrefix, 0x2500, 5)
+		idx.AddBlockHashes(2500, []tcommon.Hash{h2500New})
+		idx.SealUpTo(4095)
+		if got := idx.LookupCandidates(h100, 0, 4095, nil); len(got) != 1 || got[0].BlockNum != 100 {
+			t.Fatalf("post-reseal h100 = %+v, want block 100", got)
+		}
+		if got := idx.LookupCandidates(h2500New, 0, 4095, nil); len(got) != 1 || got[0].BlockNum != 2500 {
+			t.Fatalf("post-reseal h2500New = %+v, want block 2500", got)
+		}
+
+		// Straddling AdvanceFrozenCoverage(1000) drops 100, retains 2500.
+		idx.AdvanceFrozenCoverage(1000)
+		if got := idx.LookupCandidates(h100, 0, 4095, nil); len(got) != 0 {
+			t.Fatalf("post-advance dropped h100 still found: %+v", got)
+		}
+		if got := idx.LookupCandidates(h2500New, 0, 4095, nil); len(got) != 1 || got[0].BlockNum != 2500 {
+			t.Fatalf("post-advance retained h2500New = %+v, want block 2500", got)
+		}
+
+		// Restart rehydration from frozenCoverage=1000 reproduces identical 0xFFFF lookup.
+		rehydrated := NewUnfrozenTxIndex(1000)
+		rehydrated.AddBlockHashes(2500, []tcommon.Hash{h2500New})
+		rehydrated.SealUpTo(4095)
+		if got := rehydrated.LookupCandidates(h2500New, 1000, 4095, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 2500, TxIndex: 0}) {
+			t.Fatalf("rehydrated h2500New = %+v, want {2500, 0}", got)
+		}
+		if got := rehydrated.LookupCandidates(h100, 1000, 4095, nil); len(got) != 0 {
+			t.Fatalf("rehydrated unexpected h100 hit: %+v", got)
+		}
+	})
+}

@@ -561,3 +561,208 @@ func TestCompactTransactionIndex_OffLockConcurrentPublishAndTailExpiry(t *testin
 		}
 	})
 }
+
+func TestV2EpochWriter_ReconcileUnresolvedV2Publication(t *testing.T) {
+	t.Run("fused_txindex_publish_failure_recovers_in_process", func(t *testing.T) {
+		dir := t.TempDir()
+		f := newV2EpochTestFreezer(t, dir)
+		defer f.Close()
+
+		epoch0 := makeEpochFixtureBlocks(0, 64)
+		epoch1 := makeEpochFixtureBlocks(64, 64)
+
+		// Fail fused tx-index publish strictly AFTER V2 manifest [0, 64) becomes durable.
+		injectErr := errors.New("injected fused tx-index publish failure")
+		w0, err := f.BeginDirectV2Epoch(context.Background(), V2EpochWriterOptions{
+			StartBlock:                    0,
+			Count:                         64,
+			FrameBlocks:                   16,
+			CompressionWorkers:            2,
+			TransactionIndexPrefixBits:    8,
+			BeforeTransactionIndexPublish: func() error { return injectErr },
+		})
+		if err != nil {
+			t.Fatalf("BeginDirectV2Epoch(0): %v", err)
+		}
+		for i, blk := range epoch0 {
+			if err := w0.AppendBlock(uint64(i), blk.body, blk.txInfo, blk.stateRoot, blk.txHashes); err != nil {
+				t.Fatalf("AppendBlock(%d): %v", i, err)
+			}
+		}
+		if _, err := w0.CommitAndInstall(context.Background()); !errors.Is(err, injectErr) {
+			t.Fatalf("CommitAndInstall err = %v, want %v", err, injectErr)
+		}
+
+		// Precondition for P1-04: v2PublishPending == true while live V2Coverage == live txCov == 0!
+		if !f.HasUnresolvedV2Publication() || f.V2Coverage() != 0 || f.TransactionIndexCoverage() != 0 {
+			t.Fatalf("post-failure state: unresolved=%v v2Cov=%d txCov=%d, want true/0/0",
+				f.HasUnresolvedV2Publication(), f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		if _, err := f.BeginDirectV2Epoch(context.Background(), V2EpochWriterOptions{
+			StartBlock: 0, Count: 64, FrameBlocks: 16, TransactionIndexPrefixBits: 8,
+		}); !errors.Is(err, ErrUnresolvedV2Publication) {
+			t.Fatalf("BeginDirectV2Epoch while unresolved err = %v, want ErrUnresolvedV2Publication", err)
+		}
+
+		// ReconcileUnresolvedV2Publication MUST install durable V2 [0, 64) in-process
+		// and clear v2PublishPending so tx-index recovery & subsequent epochs proceed!
+		reconciled, err := f.ReconcileUnresolvedV2Publication(context.Background())
+		if err != nil || !reconciled {
+			t.Fatalf("ReconcileUnresolvedV2Publication = (%v, %v), want (true, nil)", reconciled, err)
+		}
+		if f.HasUnresolvedV2Publication() || f.V2Coverage() != 64 || f.TransactionIndexCoverage() != 0 {
+			t.Fatalf("post-reconcile state: unresolved=%v v2Cov=%d txCov=%d, want false/64/0",
+				f.HasUnresolvedV2Publication(), f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		// Idempotent second call is a clean no-op.
+		if again, err := f.ReconcileUnresolvedV2Publication(context.Background()); err != nil || again {
+			t.Fatalf("second ReconcileUnresolvedV2Publication = (%v, %v), want (false, nil)", again, err)
+		}
+
+		// Rebuild & publish missing [0, 64) tx-index run, then freeze epoch 1 [64, 128) on the SAME Freezer.
+		var entries []TransactionIndexEntry
+		for i, blk := range epoch0 {
+			for ord, h := range blk.txHashes {
+				entries = append(entries, TransactionIndexEntry{
+					Hash:     h,
+					Location: transactionLocationMarker | (uint64(i) << transactionLocationOrdinalBits) | uint64(ord),
+				})
+			}
+		}
+		txRes, err := BuildTransactionIndexRun(TransactionIndexRunPath(dir, 0, 64), TransactionIndexBuildOptions{
+			PrefixBits: 8,
+			StartBlock: 0,
+			EndBlock:   64,
+			Iterate:    transactionIndexTestIterator(entries),
+		})
+		if err != nil {
+			t.Fatalf("BuildTransactionIndexRun(0,64): %v", err)
+		}
+		if err := f.PublishTransactionIndexRun(txRes); err != nil {
+			t.Fatalf("PublishTransactionIndexRun(0,64): %v", err)
+		}
+		writeTestV2Epoch(t, f, 64, 64, 16, epoch1, false)
+		if f.V2Coverage() != 128 || f.TransactionIndexCoverage() != 128 {
+			t.Fatalf("post-epoch1 cov/txCov = %d/%d, want 128/128", f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		assertFreezerBlocksAndTxIndex(t, f, 0, epoch0)
+		assertFreezerBlocksAndTxIndex(t, f, 64, epoch1)
+	})
+
+	t.Run("txindex_published_then_install_failed_recovers_both", func(t *testing.T) {
+		dir := t.TempDir()
+		f := newV2EpochTestFreezer(t, dir)
+		defer f.Close()
+
+		epoch0 := makeEpochFixtureBlocks(0, 64)
+		w0, err := f.BeginDirectV2Epoch(context.Background(), V2EpochWriterOptions{
+			StartBlock:                 0,
+			Count:                      64,
+			FrameBlocks:                16,
+			CompressionWorkers:         2,
+			TransactionIndexPrefixBits: 8,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, blk := range epoch0 {
+			if err := w0.AppendBlock(uint64(i), blk.body, blk.txInfo, blk.stateRoot, blk.txHashes); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Force the reload branch (liveTxStore == nil) and fail reload strictly
+		// AFTER BOTH V2 manifest and tx-index manifest become durable on disk.
+		f.v2Mu.Lock()
+		if f.txIndex != nil {
+			_ = f.txIndex.Close()
+			f.txIndex = nil
+		}
+		f.v2Mu.Unlock()
+		reloadErr := errors.New("injected tx-index reload failure")
+		prevReload := openTransactionIndexStoreForReload
+		openTransactionIndexStoreForReload = func(string) (*TransactionIndexStore, error) {
+			return nil, reloadErr
+		}
+		_, commitErr := w0.CommitAndInstall(context.Background())
+		openTransactionIndexStoreForReload = prevReload
+		if !errors.Is(commitErr, reloadErr) {
+			t.Fatalf("CommitAndInstall err = %v, want %v", commitErr, reloadErr)
+		}
+		if !f.HasUnresolvedV2Publication() || f.V2Coverage() != 0 || f.TransactionIndexCoverage() != 0 {
+			t.Fatalf("post-reload-fail state: unresolved=%v v2Cov=%d txCov=%d",
+				f.HasUnresolvedV2Publication(), f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+
+		reconciled, err := f.ReconcileUnresolvedV2Publication(context.Background())
+		if err != nil || !reconciled {
+			t.Fatalf("ReconcileUnresolvedV2Publication = (%v, %v), want (true, nil)", reconciled, err)
+		}
+		if f.HasUnresolvedV2Publication() || f.V2Coverage() != 64 || f.TransactionIndexCoverage() != 64 {
+			t.Fatalf("post-reconcile state: unresolved=%v v2Cov=%d txCov=%d, want false/64/64",
+				f.HasUnresolvedV2Publication(), f.V2Coverage(), f.TransactionIndexCoverage())
+		}
+		assertFreezerBlocksAndTxIndex(t, f, 0, epoch0)
+	})
+
+	t.Run("unrecoverable_corrupt_segment_surfaces_clear_error", func(t *testing.T) {
+		dir := t.TempDir()
+		f := newV2EpochTestFreezer(t, dir)
+		defer f.Close()
+
+		epoch0 := makeEpochFixtureBlocks(0, 64)
+		injectErr := errors.New("injected tx-index failure")
+		w0, err := f.BeginDirectV2Epoch(context.Background(), V2EpochWriterOptions{
+			StartBlock:                    0,
+			Count:                         64,
+			FrameBlocks:                   16,
+			CompressionWorkers:            1,
+			TransactionIndexPrefixBits:    8,
+			BeforeTransactionIndexPublish: func() error { return injectErr },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, blk := range epoch0 {
+			if err := w0.AppendBlock(uint64(i), blk.body, blk.txInfo, blk.stateRoot, blk.txHashes); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := w0.CommitAndInstall(context.Background()); !errors.Is(err, injectErr) {
+			t.Fatalf("CommitAndInstall err = %v, want %v", err, injectErr)
+		}
+
+		// Corrupt the published bodies segment on disk so recovery MUST fail closed.
+		segPath := filepath.Join(dir, "v2", v2EpochTableBodies, v2SegmentName(0, 64))
+		if err := os.WriteFile(segPath, []byte("corrupt-v2-segment"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reconciled, err := f.ReconcileUnresolvedV2Publication(context.Background())
+		if err == nil || reconciled {
+			t.Fatalf("expected unrecoverable error on corrupt segment, got reconciled=%v err=%v", reconciled, err)
+		}
+		if !f.HasUnresolvedV2Publication() || f.V2Coverage() != 0 {
+			t.Fatalf("failed reconcile must keep unresolved=true and v2Cov=0, got %v/%d",
+				f.HasUnresolvedV2Publication(), f.V2Coverage())
+		}
+	})
+}
+
+func TestResolveV2EpochCompressionWorkers_NeverDoublesBudget(t *testing.T) {
+	for _, budget := range []int{1, 2, 3, 4, 5, 6, 8, 12} {
+		bodiesW, txInfoW := resolveV2EpochCompressionWorkers(budget, 0)
+		if bodiesW < 1 || txInfoW < 1 {
+			t.Fatalf("budget=%d produced invalid workers (%d, %d)", budget, bodiesW, txInfoW)
+		}
+		bg := 0
+		if bodiesW > 1 {
+			bg += bodiesW
+		}
+		if txInfoW > 1 {
+			bg += txInfoW
+		}
+		if bg > budget {
+			t.Fatalf("budget=%d spawned %d background workers (bodies=%d, txInfo=%d)", budget, bg, bodiesW, txInfoW)
+		}
+	}
+}

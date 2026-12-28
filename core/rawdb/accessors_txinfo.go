@@ -364,6 +364,35 @@ func findTransactionInBlock(block *types.Block, txID []byte, ordinal int, hasOrd
 	return nil, -1, false
 }
 
+// findCanonicalTransactionInBlock matches txID strictly against
+// types.CanonicalJavaTransactionHash(tx), matching the keys indexed in Ancient
+// tx-index V4 while preserving intentional rejection of non-canonical wire
+// hash aliases.
+func findCanonicalTransactionInBlock(block *types.Block, txID []byte, ordinal int, hasOrdinal bool) (*types.Transaction, int, bool) {
+	txs := block.Transactions()
+	if hasOrdinal && ordinal >= 0 && ordinal < len(txs) {
+		if tx := txs[ordinal]; tx != nil {
+			txHash := types.CanonicalJavaTransactionHash(tx)
+			if bytes.Equal(txHash[:], txID) {
+				return tx, ordinal, true
+			}
+		}
+	}
+	for txIndex, tx := range txs {
+		if hasOrdinal && txIndex == ordinal {
+			continue
+		}
+		if tx == nil {
+			continue
+		}
+		txHash := types.CanonicalJavaTransactionHash(tx)
+		if bytes.Equal(txHash[:], txID) {
+			return tx, txIndex, true
+		}
+	}
+	return nil, -1, false
+}
+
 func transactionIndexInReadableBlock(db *ChainDB, txID []byte, blockNum uint64) (uint32, bool, error) {
 	return transactionIndexInReadableBlockWithHint(db, txID, blockNum, 0, false)
 }
@@ -1153,7 +1182,7 @@ func readAncientTransactionHitSinceStrict(db *ChainDB, txHash []byte, minBlock u
 		if !hasBlock {
 			continue
 		}
-		tx, txIndex, found := findTransactionInBlock(block, txHash, ordinal, hasOrdinal)
+		tx, txIndex, found := findCanonicalTransactionInBlock(block, txHash, ordinal, hasOrdinal)
 		if found {
 			return ancientTxHit{
 				blockNum: blockNum,

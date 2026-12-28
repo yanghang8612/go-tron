@@ -506,3 +506,159 @@ func TestEventLogV8Stream_PreValidationSourceHashAndStickyError(t *testing.T) {
 	}
 	assertNoEventLogTempFiles(t, dirSticky)
 }
+
+func TestEventLogV8Stream_MultiChunkInitialSpillByteForByteParity(t *testing.T) {
+	// P0-02 regression: use SpoolMemBytes = 512 KiB (> 256 KiB chunk size) and
+	// enough logs (> 600 KiB serialized provisional descriptors) so the FIRST
+	// spill flushes multiple 256 KiB chunks at once. Previously flushChunks()
+	// sliced s.buf at raw 256 KiB byte offsets, splitting variable-length rows
+	// across chunks and failing decode.
+	const (
+		fromBlock     uint64 = 10_000
+		toBlock       uint64 = 16_999 // 7,000 blocks -> ~65,000 logs (>850 KiB spool rows, >=3 disk chunks before seal)
+		spoolMemBytes int    = 512 << 10
+	)
+	blocks, flatRows := buildStreamV8ParityCorpus(fromBlock, toBlock)
+	if len(flatRows) < 60_000 {
+		t.Fatalf("expected >= 60,000 rows to exceed 768 KiB spilled spool data, got %d", len(flatRows))
+	}
+
+	goldenDir := t.TempDir()
+	wantEv, wantIdx, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: flatRows}, goldenDir, fromBlock, toBlock, 2)
+	if err != nil {
+		t.Fatalf("golden V8 build: %v", err)
+	}
+	wantSegBytes, err := os.ReadFile(filepath.Join(goldenDir, filepath.FromSlash(wantEv.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIdxBytes, err := os.ReadFile(filepath.Join(goldenDir, filepath.FromSlash(wantIdx.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	streamDir := t.TempDir()
+	srcHash := blocks[len(blocks)-1].hash
+	w, err := NewEventLogV8StreamWriter(context.Background(), EventLogV8StreamConfig{
+		Dir:             streamDir,
+		FromBlock:       fromBlock,
+		ToBlock:         toBlock,
+		Workers:         2,
+		SpoolMemBytes:   spoolMemBytes,
+		SourceBlockHash: srcHash,
+	})
+	if err != nil {
+		t.Fatalf("NewEventLogV8StreamWriter: %v", err)
+	}
+	defer w.Abort()
+
+	maxInMemChunks := 0
+	maxInMemBytes := 0
+	for _, blk := range blocks {
+		if err := w.AddBlock(blk.num, blk.hash, blk.infos); err != nil {
+			t.Fatalf("AddBlock(%d): %v", blk.num, err)
+		}
+		if !w.spool.spilled {
+			if n := len(w.spool.chunks); n > maxInMemChunks {
+				maxInMemChunks = n
+			}
+			if w.spool.memBytes > maxInMemBytes {
+				maxInMemBytes = w.spool.memBytes
+			}
+		}
+	}
+	// With SpoolMemBytes=512 KiB (> 256 KiB chunk size), the in-memory spool must
+	// hold >= 1 full 256 KiB chunk plus a second partial chunk (> 256 KiB total)
+	// before triggering a multi-chunk initial spill!
+	if maxInMemChunks < 1 || maxInMemBytes <= eventLogV8SpoolChunkBytes {
+		t.Fatalf("expected multi-chunk in-memory buffer (>256 KiB) before initial 512 KiB spill, got chunks=%d bytes=%d",
+			maxInMemChunks, maxInMemBytes)
+	}
+	if !w.spool.spilled {
+		t.Fatalf("expected spool to spill to disk with SpoolMemBytes=%d (%d rows)", spoolMemBytes, len(flatRows))
+	}
+
+	// Verify the spilled temp file actually exceeds 600 KiB (>2x chunk size).
+	if st, err := w.spool.file.Stat(); err != nil || st.Size() < 600<<10 {
+		var sz int64
+		if st != nil {
+			sz = st.Size()
+		}
+		t.Fatalf("spilled spool file size = %d (err=%v), want >= %d", sz, err, 600<<10)
+	}
+
+	gotEv, gotIdx, err := w.Finish(context.Background())
+	if err != nil {
+		t.Fatalf("Finish after multi-chunk initial spill: %v", err)
+	}
+	assertNoEventLogTempFiles(t, streamDir)
+
+	if gotEv.Path != wantEv.Path || gotEv.Size != wantEv.Size || gotEv.Checksum != wantEv.Checksum {
+		t.Fatalf("evRef mismatch:\ngot  %+v\nwant %+v", gotEv, wantEv)
+	}
+	if gotIdx.Path != wantIdx.Path || gotIdx.Size != wantIdx.Size || gotIdx.Checksum != wantIdx.Checksum {
+		t.Fatalf("idxRef mismatch:\ngot  %+v\nwant %+v", gotIdx, wantIdx)
+	}
+	gotSegBytes, err := os.ReadFile(filepath.Join(streamDir, filepath.FromSlash(gotEv.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotSegBytes, wantSegBytes) {
+		t.Fatalf(".seg mismatch after multi-chunk initial spill: got %d bytes, want %d bytes", len(gotSegBytes), len(wantSegBytes))
+	}
+	gotIdxBytes, err := os.ReadFile(filepath.Join(streamDir, filepath.FromSlash(gotIdx.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotIdxBytes, wantIdxBytes) {
+		t.Fatalf(".idx mismatch after multi-chunk initial spill: got %d bytes, want %d bytes", len(gotIdxBytes), len(wantIdxBytes))
+	}
+
+	// Also exercise oversized single record (> 256 KiB) both before and after spill.
+	t.Run("oversized_record_before_and_after_spill", func(t *testing.T) {
+		spool := newEventLogV8RowSpool(t.TempDir(), 512<<10)
+		defer spool.close()
+
+		// Build a single row with 140,000 topics (> 280 KiB serialized uvarints).
+		bigTopics := make([]uint64, 140_000)
+		for i := range bigTopics {
+			bigTopics[i] = uint64(i + 128) // >=2 bytes per uvarint -> >=280 KiB
+		}
+		bigRow := provisionalEventLogRow{blockID: 1, txIndex: 2, logIndex: 3, provTopicIDs: bigTopics}
+		bigRec := appendProvisionalEventLogRow(nil, bigRow)
+		if len(bigRec) <= eventLogV8SpoolChunkBytes {
+			t.Fatalf("expected oversized record > %d bytes, got %d", eventLogV8SpoolChunkBytes, len(bigRec))
+		}
+		smallRow := provisionalEventLogRow{blockID: 2, txIndex: 1, logIndex: 0, provTopicIDs: []uint64{7, 9}}
+		smallRec := appendProvisionalEventLogRow(nil, smallRow)
+
+		// Append small, then oversized (in-memory), then oversized again (triggers spill > 512 KiB), then small.
+		for _, rec := range [][]byte{smallRec, bigRec, bigRec, smallRec} {
+			if err := spool.appendRecord(rec); err != nil {
+				t.Fatalf("appendRecord(len=%d): %v", len(rec), err)
+			}
+		}
+		if !spool.spilled {
+			t.Fatal("expected oversized records to trigger disk spill")
+		}
+		if err := spool.seal(); err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+		var gotTopicLens []int
+		if err := spool.iterate(context.Background(), func(r provisionalEventLogRow) error {
+			gotTopicLens = append(gotTopicLens, len(r.provTopicIDs))
+			return nil
+		}); err != nil {
+			t.Fatalf("iterate oversized spill: %v", err)
+		}
+		wantLens := []int{2, 140_000, 140_000, 2}
+		if len(gotTopicLens) != len(wantLens) {
+			t.Fatalf("decoded %d rows, want %d", len(gotTopicLens), len(wantLens))
+		}
+		for i := range wantLens {
+			if gotTopicLens[i] != wantLens[i] {
+				t.Fatalf("row[%d] topic len = %d, want %d", i, gotTopicLens[i], wantLens[i])
+			}
+		}
+	})
+}

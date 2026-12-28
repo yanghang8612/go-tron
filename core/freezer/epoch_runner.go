@@ -461,9 +461,101 @@ func (r *EpochRunner) NotifyStageFinish(blockNum uint64) {
 	}
 }
 
+// freezeCeilingFrom computes the inclusive freeze/expiry ceiling for a given
+// solidified height using lock-free watermarks (solid - MarginBlocks clamped by
+// VerifiedFinish when configured, or finishBlockAtomic). When clampBoth is true
+// (used after RefreshWatermarks in FinalizeNextEpochOnce), both the refreshed
+// DB StageFinish watermark and VerifiedFinish are enforced.
+func (r *EpochRunner) freezeCeilingFrom(solid uint64, clampBoth bool) (freezeTo uint64, hasFreezeCeiling bool) {
+	if solid < r.cfg.MarginBlocks {
+		return 0, false
+	}
+	freezeTo = solid - r.cfg.MarginBlocks
+	usedVerifiedFinish := false
+	if r.cfg.VerifiedFinish != nil {
+		if fin, ok := r.cfg.VerifiedFinish(); ok {
+			usedVerifiedFinish = true
+			if fin < freezeTo {
+				freezeTo = fin
+			}
+		}
+	}
+	if (clampBoth || !usedVerifiedFinish) && r.finishValidAtomic.Load() {
+		if fin := r.finishBlockAtomic.Load(); fin < freezeTo {
+			freezeTo = fin
+		}
+	}
+	return freezeTo, true
+}
+
+// isDirectExpiryEpoch reports whether a non-bridge epoch ending at epEnd is
+// already past the rolling BlockExpiryWindow and will be handled by O(1)
+// direct hot expiry instead of V2 compression.
+func (r *EpochRunner) isDirectExpiryEpoch(solid, epEnd uint64, isRestoreBridge bool) bool {
+	return r.cfg.BlockExpiryWindow > 0 && !isRestoreBridge && solid > r.cfg.BlockExpiryWindow && epEnd <= solid-r.cfg.BlockExpiryWindow
+}
+
+// epochEligible is the single eligibility rule shared by ChainEpochBacklog and
+// FinalizeNextEpochOnce. Standard V2 freeze requires all blocks in
+// [epStart, epEnd) to be <= freezeTo (epEnd-1 <= freezeTo); O(1) direct hot
+// expiry additionally requires the exclusive boundary block epEnd itself to be
+// <= freezeTo so StageChainBlockExpiry anchors to a verified canonical block.
+func (r *EpochRunner) epochEligible(solid, freezeTo uint64, hasFreezeCeiling bool, epStart, epEnd uint64, isRestoreBridge bool) (eligible bool, directExpiry bool) {
+	if !hasFreezeCeiling || epEnd <= epStart {
+		return false, false
+	}
+	if epEnd-1 > freezeTo {
+		return false, false
+	}
+	if r.isDirectExpiryEpoch(solid, epEnd, isRestoreBridge) {
+		return epEnd <= freezeTo, true
+	}
+	return true, false
+}
+
+// countReadyEpochs computes in O(1) the exact number of complete epochs above
+// v2Cov currently eligible under epochEligible.
+func (r *EpochRunner) countReadyEpochs(solid, freezeTo uint64, hasFreezeCeiling bool, v2Cov, bridgeEnd uint64) uint64 {
+	seg := r.cfg.SegmentBlocks
+	if !hasFreezeCeiling || seg == 0 {
+		return 0
+	}
+	var ready uint64
+	cur := v2Cov
+	if cur%seg != 0 {
+		if bridgeEnd <= cur || bridgeEnd%seg != 0 {
+			return 0
+		}
+		if ok, _ := r.epochEligible(solid, freezeTo, true, cur, bridgeEnd, true); !ok {
+			return 0
+		}
+		ready = 1
+		cur = bridgeEnd
+	}
+	var maxFreezeEnd uint64
+	if freezeTo == math.MaxUint64 {
+		maxFreezeEnd = (math.MaxUint64 / seg) * seg
+	} else {
+		maxFreezeEnd = ((freezeTo + 1) / seg) * seg
+	}
+	if maxFreezeEnd <= cur {
+		return ready
+	}
+	// Only the final aligned epoch ending at maxFreezeEnd can have
+	// epEnd == freezeTo+1 > freezeTo while falling inside direct expiry.
+	if ok, _ := r.epochEligible(solid, freezeTo, true, maxFreezeEnd-seg, maxFreezeEnd, false); !ok {
+		maxFreezeEnd -= seg
+	}
+	if maxFreezeEnd > cur {
+		ready += (maxFreezeEnd - cur) / seg
+	}
+	return ready
+}
+
 // ChainEpochBacklog returns the O(1), 100% lock-free count of COMPLETE ready
-// SegmentBlocks epochs strictly <= min(solidified - margin, verifiedFinish)
-// above V2Coverage, together with the lock-free unfrozen chaindata byte count.
+// SegmentBlocks epochs eligible to execute right now under
+// (solidifiedAtomic, MarginBlocks, verifiedFinish, BlockExpiryWindow) above
+// V2Coverage, together with the lock-free unfrozen chaindata byte count.
 // Safe to wire directly into maintenance.BackpressureProbes.ChainEpochBacklog.
 func (r *EpochRunner) ChainEpochBacklog() (readyEpochs, unfrozenBytes uint64) {
 	if r == nil {
@@ -476,48 +568,11 @@ func (r *EpochRunner) ChainEpochBacklog() (readyEpochs, unfrozenBytes uint64) {
 		return 0, unfrozenBytes
 	}
 	solid := r.solidifiedAtomic.Load()
-	if r.source != nil {
-		if s := r.source.LatestSolidifiedBlockNum(); s > 0 && uint64(s) > solid {
-			solid = uint64(s)
-		}
-	}
-	if solid < r.cfg.MarginBlocks {
+	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid, false)
+	if !hasFreezeCeiling {
 		return 0, unfrozenBytes
 	}
-	maxInclusive := solid - r.cfg.MarginBlocks
-	if r.cfg.VerifiedFinish != nil {
-		if fin, ok := r.cfg.VerifiedFinish(); ok && fin < maxInclusive {
-			maxInclusive = fin
-		}
-	} else if r.finishValidAtomic.Load() {
-		if fin := r.finishBlockAtomic.Load(); fin < maxInclusive {
-			maxInclusive = fin
-		}
-	}
-	if maxInclusive == math.MaxUint64 {
-		maxInclusive--
-	}
-	targetExclusive := maxInclusive + 1
-	v2Cov := r.v2CoverageAtomic.Load()
-	if targetExclusive <= v2Cov {
-		return 0, unfrozenBytes
-	}
-
-	seg := r.cfg.SegmentBlocks
-	if v2Cov%seg == 0 {
-		alignedTarget := (targetExclusive / seg) * seg
-		if alignedTarget > v2Cov {
-			readyEpochs = (alignedTarget - v2Cov) / seg
-		}
-		return readyEpochs, unfrozenBytes
-	}
-
-	// Restore alignment bridge: count the bridge segment once targetExclusive
-	// crosses its aligned end plus any full aligned epochs after it.
-	bridgeEnd := r.restoreBridgeTarget.Load()
-	if bridgeEnd > v2Cov && targetExclusive >= bridgeEnd {
-		readyEpochs = 1 + (targetExclusive-bridgeEnd)/seg
-	}
+	readyEpochs = r.countReadyEpochs(solid, freezeTo, true, r.v2CoverageAtomic.Load(), r.restoreBridgeTarget.Load())
 	return readyEpochs, unfrozenBytes
 }
 
@@ -726,6 +781,29 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 	if err := r.RefreshWatermarks(); err != nil {
 		return zero, false, err
 	}
+
+	// Step 0: Reconcile any in-process unresolved V2 manifest/tail publication
+	// (e.g. V2 manifest durable on disk while fused tx-index publication failed,
+	// leaving live txCov == live V2Coverage with v2PublishPending == true)
+	// strictly BEFORE comparing txCov < v2Cov so recovery never gets skipped.
+	if r.freezer.HasUnresolvedV2Publication() {
+		lease, err := r.acquireEpochLease(ctx)
+		if err != nil {
+			return zero, false, err
+		}
+		reconciled, recErr := r.freezer.ReconcileUnresolvedV2Publication(ctx)
+		lease.Release()
+		if recErr != nil {
+			return zero, false, fmt.Errorf("freezer: reconcile unresolved V2 publication: %w", recErr)
+		}
+		if reconciled {
+			r.v2CoverageAtomic.Store(r.freezer.V2Coverage())
+			if tail := r.freezer.V2Tail(); tail > r.blockExpiryTail.Load() {
+				r.blockExpiryTail.Store(tail)
+			}
+		}
+	}
+
 	v2Cov := r.freezer.V2Coverage()
 	r.v2CoverageAtomic.Store(v2Cov)
 
@@ -772,33 +850,7 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 		return zero, false, nil
 	}
 	solid := uint64(solidSigned)
-
-	// Authoritative verified StageFinish ceiling (never freeze/expire past StageFinish).
-	var (
-		hasFinish   bool
-		finishBlock uint64
-	)
-	if r.finishValidAtomic.Load() {
-		hasFinish = true
-		finishBlock = r.finishBlockAtomic.Load()
-	}
-
-	var (
-		hasFreezeCeiling bool
-		freezeTo         uint64
-	)
-	if solid >= r.cfg.MarginBlocks {
-		freezeTo = solid - r.cfg.MarginBlocks
-		if hasFinish && finishBlock < freezeTo {
-			freezeTo = finishBlock
-		}
-		if r.cfg.VerifiedFinish != nil {
-			if vf, ok := r.cfg.VerifiedFinish(); ok && vf < freezeTo {
-				freezeTo = vf
-			}
-		}
-		hasFreezeCeiling = true
-	}
+	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid, true)
 
 	// Step 3: Rolling expiry of already-retained Ancient V2 segments when
 	// BlockExpiryWindow > 0 (ZERO StageTxLookup / StageStateHistoryIndex guards).
@@ -842,23 +894,19 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 		frameBlocks = bridgeFrame
 		allowRestoreBridge = true
 	}
-	if freezeTo == math.MaxUint64 {
-		freezeTo--
-	}
-	capExclusive := freezeTo + 1
-	if capExclusive <= nextStart || capExclusive-nextStart < nextCount {
+	if nextStart > math.MaxUint64-nextCount {
 		return zero, false, nil
 	}
 	nextEnd := nextStart + nextCount
+	eligible, directExpiry := r.epochEligible(solid, freezeTo, hasFreezeCeiling, nextStart, nextEnd, allowRestoreBridge)
+	if !eligible {
+		return zero, false, nil
+	}
 
 	// Step 4: O(1) direct hot block expiry when BlockExpiryWindow > 0 and the
-	// entire next epoch [nextStart, nextEnd) is already past the rolling window.
-	// If StageFinish does not yet cover boundary block nextEnd, return didWork=false
-	// to wait cleanly instead of spinning or compressing an expirable epoch into V2.
-	if r.cfg.BlockExpiryWindow > 0 && !allowRestoreBridge && solid > r.cfg.BlockExpiryWindow && nextEnd <= solid-r.cfg.BlockExpiryWindow {
-		if nextEnd > freezeTo {
-			return zero, false, nil
-		}
+	// entire next epoch [nextStart, nextEnd) (including exclusive boundary
+	// block nextEnd) is eligible for direct expiry.
+	if directExpiry {
 		res, didWork, err := r.expireDirectHotEpochO1(ctx, nextStart, nextEnd)
 		if err != nil {
 			r.blockExpiryErrors.Add(1)
@@ -1355,7 +1403,7 @@ func (r *EpochRunner) expireDirectHotEpochO1(ctx context.Context, start, end uin
 	r.source.OnEpochFrozen(end)
 
 	// 4. Reclaim hot b-, tib-, bh-, bsr- via 4x O(1) DeleteRange (preserving #0).
-	usedO1, pruned, err := pruneFrozenEpochHotRows(db, deleteLo, hi, lastExpiredHash, allCanonical, fallbackHashes, fallbackSRMask, false)
+	usedO1, pruned, err := pruneFrozenEpochHotRows(db, deleteLo, hi, lastExpiredHash, allCanonical, fallbackHashes, fallbackSRMask, nil, false)
 	if err != nil {
 		return res, false, err
 	}
@@ -1385,7 +1433,7 @@ func advanceEpochExpiryStage(db ethdb.KeyValueStore, newTail uint64, boundaryHas
 		return err
 	}
 	if ok && cur.BlockNum > newTail {
-		if !cur.HasBlockHash {
+		if !cur.HasBlockHash || cur.BlockHash == (tcommon.Hash{}) {
 			return fmt.Errorf("freezer: existing %s stage %d ahead of %d lacks block hash", rawdb.StageChainBlockExpiry, cur.BlockNum, newTail)
 		}
 		if lookupHash != nil {
@@ -1393,7 +1441,10 @@ func advanceEpochExpiryStage(db ethdb.KeyValueStore, newTail uint64, boundaryHas
 			if hErr != nil {
 				return fmt.Errorf("freezer: verify existing %s stage %d: %w", rawdb.StageChainBlockExpiry, cur.BlockNum, hErr)
 			}
-			if !found || got != cur.BlockHash {
+			// If cur.BlockNum was already expired (!found), trust the persisted
+			// stage hash and sync rather than wedging expiry permanently when a
+			// target is lowered (e.g. larger BlockExpiryWindow).
+			if found && got != cur.BlockHash {
 				return fmt.Errorf("freezer: existing %s stage %d hash %s does not match canonical hash %s",
 					rawdb.StageChainBlockExpiry, cur.BlockNum, cur.BlockHash.Hex(), got.Hex())
 			}

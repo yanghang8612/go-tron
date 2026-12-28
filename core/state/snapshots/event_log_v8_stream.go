@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -37,12 +38,16 @@ type EventLogV8StreamConfig struct {
 }
 
 // eventLogV8RowSpool retains compact provisional row descriptors in memory up
-// to memLimit bytes, spilling transparently to CRC32C-checksummed sequential
-// chunks on disk when dense epochs exceed the memory cap.
+// to memLimit bytes in record-aligned <=256 KiB chunks, spilling transparently
+// to CRC32C-checksummed sequential chunks on disk when dense epochs exceed the
+// memory cap. Every chunk (in memory and on disk) begins and ends on an exact
+// complete record boundary.
 type eventLogV8RowSpool struct {
 	dir      string
 	memLimit int
+	chunks   [][]byte
 	buf      []byte
+	memBytes int
 	file     *os.File
 	path     string
 	rows     uint64
@@ -60,64 +65,110 @@ func newEventLogV8RowSpool(dir string, memLimit int) *eventLogV8RowSpool {
 	}
 }
 
+func (s *eventLogV8RowSpool) flushCurrentBufToDisk() error {
+	if len(s.buf) == 0 {
+		return nil
+	}
+	if err := s.writeChunk(s.buf); err != nil {
+		return err
+	}
+	s.buf = s.buf[:0]
+	return nil
+}
+
+func (s *eventLogV8RowSpool) spillInMemoryChunks() error {
+	file, err := os.CreateTemp(s.dir, ".event-log-v8-spool-*.tmp")
+	if err != nil {
+		return err
+	}
+	s.file = file
+	s.path = file.Name()
+	s.spilled = true
+
+	for i, chunk := range s.chunks {
+		if err := s.writeChunk(chunk); err != nil {
+			return err
+		}
+		s.chunks[i] = nil
+	}
+	s.chunks = nil
+	if err := s.flushCurrentBufToDisk(); err != nil {
+		return err
+	}
+	s.memBytes = 0
+	if cap(s.buf) > eventLogV8SpoolChunkBytes {
+		s.buf = make([]byte, 0, eventLogV8SpoolChunkBytes)
+	}
+	return nil
+}
+
 func (s *eventLogV8RowSpool) appendRecord(rec []byte) error {
 	if s.sealed {
 		return errors.New("snapshots: event-log V8 stream spool is already sealed")
 	}
-	if len(rec) > eventLogV8SpoolChunkBytes && s.spilled {
-		// Flush buffered bytes first so an oversized single record writes in its own framed chunk.
-		if err := s.flushChunks(); err != nil {
+	if !s.spilled && s.memBytes+len(rec) > s.memLimit {
+		if err := s.spillInMemoryChunks(); err != nil {
 			return err
 		}
-		if err := s.writeChunk(rec); err != nil {
-			return err
+	}
+	if s.spilled {
+		if len(rec) > eventLogV8SpoolChunkBytes {
+			// Flush buffered whole records first so an oversized single record
+			// writes in its own CRC-framed chunk.
+			if err := s.flushCurrentBufToDisk(); err != nil {
+				return err
+			}
+			if err := s.writeChunk(rec); err != nil {
+				return err
+			}
+			s.rows++
+			return nil
 		}
+		if len(s.buf) > 0 && len(s.buf)+len(rec) > eventLogV8SpoolChunkBytes {
+			if err := s.flushCurrentBufToDisk(); err != nil {
+				return err
+			}
+		}
+		s.buf = append(s.buf, rec...)
 		s.rows++
 		return nil
 	}
-	if !s.spilled {
-		if len(s.buf)+len(rec) > s.memLimit {
-			file, err := os.CreateTemp(s.dir, ".event-log-v8-spool-*.tmp")
-			if err != nil {
-				return err
-			}
-			s.file = file
-			s.path = file.Name()
-			s.spilled = true
-			if err := s.flushChunks(); err != nil {
-				return err
-			}
-			if cap(s.buf) > eventLogV8SpoolChunkBytes {
-				s.buf = make([]byte, 0, eventLogV8SpoolChunkBytes)
-			}
-			if len(rec) > eventLogV8SpoolChunkBytes {
-				if err := s.writeChunk(rec); err != nil {
-					return err
-				}
-				s.rows++
-				return nil
-			}
-		} else if len(s.buf)+len(rec) > cap(s.buf) {
-			nextCap := cap(s.buf) * 2
-			if nextCap < 64<<10 {
-				nextCap = 64 << 10
-			}
-			if nextCap > s.memLimit {
-				nextCap = s.memLimit
-			}
-			if nextCap < len(s.buf)+len(rec) {
-				nextCap = len(s.buf) + len(rec)
-			}
-			grown := make([]byte, len(s.buf), nextCap)
-			copy(grown, s.buf)
-			s.buf = grown
+
+	// Still within memLimit: keep exact complete-record chunks <= eventLogV8SpoolChunkBytes
+	// (with oversized single records in their own dedicated chunk) so an eventual
+	// spill never splits a variable-length record across chunk boundaries.
+	if len(rec) > eventLogV8SpoolChunkBytes {
+		if len(s.buf) > 0 {
+			s.chunks = append(s.chunks, s.buf)
+			s.buf = nil
 		}
-	} else if len(s.buf)+len(rec) > eventLogV8SpoolChunkBytes {
-		if err := s.flushChunks(); err != nil {
-			return err
+		s.chunks = append(s.chunks, bytes.Clone(rec))
+		s.memBytes += len(rec)
+		s.rows++
+		return nil
+	}
+	if len(s.buf) > 0 && len(s.buf)+len(rec) > eventLogV8SpoolChunkBytes {
+		s.chunks = append(s.chunks, s.buf)
+		s.buf = nil
+	}
+	if len(s.buf)+len(rec) > cap(s.buf) {
+		chunkCapLimit := min(s.memLimit, eventLogV8SpoolChunkBytes)
+		nextCap := cap(s.buf) * 2
+		if nextCap < min(chunkCapLimit, 64<<10) {
+			nextCap = min(chunkCapLimit, 64<<10)
 		}
+		if nextCap > chunkCapLimit {
+			nextCap = chunkCapLimit
+		}
+		if nextCap < len(s.buf)+len(rec) {
+			nextCap = len(s.buf) + len(rec)
+		}
+		grown := make([]byte, len(s.buf), nextCap)
+		copy(grown, s.buf)
+		s.buf = grown
 	}
 	s.buf = append(s.buf, rec...)
+	s.memBytes += len(rec)
 	s.rows++
 	return nil
 }
@@ -139,26 +190,15 @@ func (s *eventLogV8RowSpool) writeChunk(chunk []byte) error {
 	return err
 }
 
-func (s *eventLogV8RowSpool) flushChunks() error {
-	for off := 0; off < len(s.buf); {
-		end := min(len(s.buf), off+eventLogV8SpoolChunkBytes)
-		if err := s.writeChunk(s.buf[off:end]); err != nil {
-			return err
-		}
-		off = end
-	}
-	s.buf = s.buf[:0]
-	return nil
-}
-
 func (s *eventLogV8RowSpool) seal() error {
 	if s.sealed {
 		return nil
 	}
 	if s.spilled {
-		if err := s.flushChunks(); err != nil {
+		if err := s.flushCurrentBufToDisk(); err != nil {
 			return err
 		}
+		s.buf = nil
 		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
@@ -270,8 +310,15 @@ func (s *eventLogV8RowSpool) iterate(ctx context.Context, fn func(provisionalEve
 		return nil
 	}
 	if !s.spilled {
-		if err := consumeSlice(s.buf); err != nil {
-			return err
+		for _, chunk := range s.chunks {
+			if err := consumeSlice(chunk); err != nil {
+				return err
+			}
+		}
+		if len(s.buf) > 0 {
+			if err := consumeSlice(s.buf); err != nil {
+				return err
+			}
 		}
 	} else {
 		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
@@ -330,7 +377,9 @@ func (s *eventLogV8RowSpool) close() {
 		_ = os.Remove(s.path)
 		s.path = ""
 	}
+	s.chunks = nil
 	s.buf = nil
+	s.memBytes = 0
 }
 
 // EventLogV8StreamWriter builds a byte-for-byte identical EventLog V8
@@ -586,71 +635,56 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 		return SegmentRef{}, SegmentRef{}, err
 	}
 
-	// 3. Build lexicographically sorted dictionaries & O(1) provisional->sorted remap tables.
-	addressKeys := make([]string, len(w.provAddrs))
-	for i, addr := range w.provAddrs {
-		addressKeys[i] = string(addr[:])
-	}
-	sort.Strings(addressKeys)
-	sortedAddrByKey := make(map[common.Address]uint64, len(addressKeys))
-	for i, key := range addressKeys {
-		var addr common.Address
-		copy(addr[:], key)
-		sortedAddrByKey[addr] = uint64(i)
-	}
-	remapAddr := make([]uint64, len(w.provAddrs))
-	sortedAddrCounts := make([]uint64, len(addressKeys))
-	for provID, addr := range w.provAddrs {
-		sortedID := sortedAddrByKey[addr]
-		remapAddr[provID] = sortedID
-		sortedAddrCounts[sortedID] = w.provAddrCounts[provID]
-	}
-
-	topicKeys := make([]string, len(w.provTopicPosKeys))
-	for i, tKey := range w.provTopicPosKeys {
-		topicKeys[i] = string(tKey[:])
-	}
-	sort.Strings(topicKeys)
-	sortedTopicPosByKey := make(map[eventLogTopicLookupKeyBytes]uint64, len(topicKeys))
-	seenTopicHashes := make(map[common.Hash]struct{}, len(topicKeys))
-	topicValueKeys := make([]string, 0, len(topicKeys))
-	for i, key := range topicKeys {
-		var tKey eventLogTopicLookupKeyBytes
-		copy(tKey[:], key)
-		sortedTopicPosByKey[tKey] = uint64(i)
-		var topicHash common.Hash
-		copy(topicHash[:], tKey[8:])
-		if _, ok := seenTopicHashes[topicHash]; !ok {
-			seenTopicHashes[topicHash] = struct{}{}
-			topicValueKeys = append(topicValueKeys, key[8:])
-		}
-	}
-	sort.Strings(topicValueKeys)
-	topicIDByHash := make(map[common.Hash]uint64, len(topicValueKeys))
-	for i, hashKey := range topicValueKeys {
-		var topicHash common.Hash
-		copy(topicHash[:], hashKey)
-		topicIDByHash[topicHash] = uint64(i)
-	}
-	remapTopicPos := make([]uint64, len(w.provTopicPosKeys))
-	remapTopicVal := make([]uint64, len(w.provTopicPosKeys))
-	sortedTopicPosCounts := make([]uint64, len(topicKeys))
-	for provID, tKey := range w.provTopicPosKeys {
-		sortedPosID := sortedTopicPosByKey[tKey]
-		remapTopicPos[provID] = sortedPosID
-		sortedTopicPosCounts[sortedPosID] = w.provTopicPosCounts[provID]
-		var topicHash common.Hash
-		copy(topicHash[:], tKey[8:])
-		remapTopicVal[provID] = topicIDByHash[topicHash]
-	}
-
-	// Free provisional lookup maps before allocating row postings.
+	// 3. Build lexicographically sorted dictionaries & remap tables with zero
+	// redundant hash maps (indirect uint32 sort + sorted binary search on unique
+	// 32-byte topic hashes).
 	w.provAddrByAddr = nil
 	w.provTopicPosByKey = nil
+
+	addrOrder := make([]uint32, len(w.provAddrs))
+	for i := range addrOrder {
+		addrOrder[i] = uint32(i)
+	}
+	slices.SortFunc(addrOrder, func(a, b uint32) int {
+		return bytes.Compare(w.provAddrs[a][:], w.provAddrs[b][:])
+	})
+	addressKeys := make([]string, len(addrOrder))
+	remapAddr := make([]uint64, len(addrOrder))
+	sortedAddrCounts := make([]uint64, len(addrOrder))
+	for sortedID, provID := range addrOrder {
+		addressKeys[sortedID] = string(w.provAddrs[provID][:])
+		remapAddr[provID] = uint64(sortedID)
+		sortedAddrCounts[sortedID] = w.provAddrCounts[provID]
+	}
+	addrOrder = nil
 	w.provAddrs = nil
 	w.provAddrCounts = nil
+
+	topicOrder := make([]uint32, len(w.provTopicPosKeys))
+	for i := range topicOrder {
+		topicOrder[i] = uint32(i)
+	}
+	slices.SortFunc(topicOrder, func(a, b uint32) int {
+		return bytes.Compare(w.provTopicPosKeys[a][:], w.provTopicPosKeys[b][:])
+	})
+	topicKeys := make([]string, len(topicOrder))
+	remapTopicPos := make([]uint64, len(topicOrder))
+	sortedTopicPosCounts := make([]uint64, len(topicOrder))
+	for sortedPosID, provID := range topicOrder {
+		topicKeys[sortedPosID] = string(w.provTopicPosKeys[provID][:])
+		remapTopicPos[provID] = uint64(sortedPosID)
+		sortedTopicPosCounts[sortedPosID] = w.provTopicPosCounts[provID]
+	}
+	topicOrder = nil
 	w.provTopicPosKeys = nil
 	w.provTopicPosCounts = nil
+
+	topicValueKeys := make([]string, len(topicKeys))
+	for i, key := range topicKeys {
+		topicValueKeys[i] = key[8:]
+	}
+	sort.Strings(topicValueKeys)
+	topicValueKeys = slices.Compact(topicValueKeys)
 
 	// 4. Stream provisional spool once sequentially to build row frames & postings.
 	rowData, rowName, err := createStateDomainChangeBinaryTempFileInDir(w.leafDir, "event-log-v8-row")
@@ -739,9 +773,12 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 		}
 		topicStart := len(topicArena)
 		for _, provTopicPosID := range prow.provTopicIDs {
-			topicID := remapTopicVal[provTopicPosID]
 			topicPosID := remapTopicPos[provTopicPosID]
-			topicArena = append(topicArena, topicID)
+			topicValIdx, found := slices.BinarySearch(topicValueKeys, topicKeys[topicPosID][8:])
+			if !found {
+				return errors.New("snapshots: V8 stream missing topic value key")
+			}
+			topicArena = append(topicArena, uint64(topicValIdx))
 			topicRows := topicPostingsSlice[topicPosID]
 			if topicRows == nil {
 				count := sortedTopicPosCounts[topicPosID]
@@ -777,8 +814,12 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 		return SegmentRef{}, SegmentRef{}, err
 	}
 
-	// Release spool scratch immediately before building lookup sections.
+	// Release spool scratch and remap slices immediately before building lookup sections.
 	w.spool.close()
+	remapAddr = nil
+	sortedAddrCounts = nil
+	remapTopicPos = nil
+	sortedTopicPosCounts = nil
 
 	addressPostings := make(map[string][]uint64, len(addressKeys))
 	for i, key := range addressKeys {
@@ -786,22 +827,27 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 			addressPostings[key] = rows
 		}
 	}
+	addressPostingsSlice = nil
+	addressLookup, err := buildEventLogLookupV5(w.leafDir, "event-log-v8-address", eventLogAddressLookupKeySize, addressPostings)
+	if err != nil {
+		return SegmentRef{}, SegmentRef{}, err
+	}
+	addressPostings = nil
+	defer addressLookup.close()
+
 	topicPostings := make(map[string][]uint64, len(topicKeys))
 	for i, key := range topicKeys {
 		if rows := topicPostingsSlice[i]; len(rows) > 0 {
 			topicPostings[key] = rows
 		}
 	}
-
-	addressLookup, err := buildEventLogLookupV5(w.leafDir, "event-log-v8-address", eventLogAddressLookupKeySize, addressPostings)
-	if err != nil {
-		return SegmentRef{}, SegmentRef{}, err
-	}
-	defer addressLookup.close()
+	topicPostingsSlice = nil
 	topicLookup, err := buildEventLogLookupV5UnifiedTopics(w.leafDir, "event-log-v8-topic", topicValueKeys, topicPostings)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
+	topicPostings = nil
+	topicValueKeys = nil
 	defer topicLookup.close()
 
 	blockDictLength := uint64(8 + len(w.blocks)*(8+common.HashLength))

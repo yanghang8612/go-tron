@@ -24,8 +24,14 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 	coretypes "github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+// ensureManifestDirSyncedFn is a package-level seam defaulting to
+// snapshots.EnsureManifestDirSynced for deterministic dirsync fault-injection
+// tests.
+var ensureManifestDirSyncedFn = snapshots.EnsureManifestDirSynced
 
 const (
 	defaultEpochFinalizerWorkers = 4
@@ -74,6 +80,8 @@ type ChainEpochSource interface {
 // directly.
 type EpochFreezerStore interface {
 	BeginDirectV2Epoch(ctx context.Context, opts rawdbfreezer.V2EpochWriterOptions) (*rawdbfreezer.V2EpochWriter, error)
+	HasUnresolvedV2Publication() bool
+	ReconcileUnresolvedV2Publication(ctx context.Context) (bool, error)
 	V2Coverage() uint64
 	V2Tail() uint64
 	Tail() (uint64, error)
@@ -178,9 +186,28 @@ func (p *ManifestEventLogPublisher) Close() error {
 	return p.mgr.Close()
 }
 
+// EnsureManifestDirSynced guarantees that any prior or concurrent in-process
+// manifest.json rename in p.cfg.Dir has durably synced its parent directory
+// before callers trust EventLog coverage to skip publication, externalize
+// receipt logs, commit V2, or prune hot receipts.
+func (p *ManifestEventLogPublisher) EnsureManifestDirSynced() error {
+	if p == nil {
+		return errors.New("freezer: nil manifest event-log publisher")
+	}
+	fn := ensureManifestDirSyncedFn
+	if fn == nil {
+		fn = snapshots.EnsureManifestDirSynced
+	}
+	if err := fn(p.cfg.Dir); err != nil {
+		return fmt.Errorf("freezer: ensure event-log manifest directory %q synced: %w", p.cfg.Dir, err)
+	}
+	return nil
+}
+
 // ReceiptLogRangeCovered reports whether [fromBlock, toBlock] is durably
 // covered and verified in manifest.json (including companion EventLog Index V3
-// verification and canonical SourceBlockHash authentication when configured).
+// verification, canonical SourceBlockHash authentication when configured, and
+// post-rename parent-directory fsync durability).
 func (p *ManifestEventLogPublisher) ReceiptLogRangeCovered(fromBlock, toBlock uint64) (bool, error) {
 	if p == nil || p.mgr == nil {
 		return false, errors.New("freezer: nil manifest event-log publisher")
@@ -190,6 +217,13 @@ func (p *ManifestEventLogPublisher) ReceiptLogRangeCovered(fromBlock, toBlock ui
 	}
 	covered, err := p.mgr.EventLogRangeCoveredForReceiptExternalization(fromBlock, toBlock)
 	if err != nil || !covered {
+		return false, err
+	}
+	// Verify any prior or concurrent manifest.json rename in p.cfg.Dir has
+	// durably completed its parent-directory fsync AFTER observing coverage on
+	// disk (closing both prior-failed-dirsync and concurrent-rename windows)
+	// before callers may skip publication, externalize receipts, or prune hot rows.
+	if err := p.EnsureManifestDirSynced(); err != nil {
 		return false, err
 	}
 	// When an external Manager was supplied alongside CanonicalHash, enforce
@@ -530,9 +564,10 @@ type ChainEpochFinalizeOptions struct {
 	OnCoverageAdvanced func(newCoverage uint64)
 
 	// Optional deterministic fault-injection hooks for crash-recovery testing.
-	AfterEventLogPublish func(manifest *snapshots.Manifest) error
-	AfterV2Commit        func(res rawdbfreezer.V2MigrationResult) error
-	AfterOnEpochFrozen   func(epochEnd uint64) error
+	AfterEventLogPublish          func(manifest *snapshots.Manifest) error
+	BeforeTransactionIndexPublish func() error
+	AfterV2Commit                 func(res rawdbfreezer.V2MigrationResult) error
+	AfterOnEpochFrozen            func(epochEnd uint64) error
 }
 
 // ChainEpochFinalizeResult summarizes a single FinalizeChainEpoch execution.
@@ -623,7 +658,12 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 	eventLogTo := hi
 	hasEventLogSpan := eventLogFrom <= eventLogTo
 
-	// Crash-idempotent pre-check on Ancient V2 and tx-index V4 coverage.
+	// Crash-idempotent pre-check on unresolved V2 publication, Ancient V2, and tx-index V4 coverage.
+	if opts.Freezer.HasUnresolvedV2Publication() {
+		if _, err := opts.Freezer.ReconcileUnresolvedV2Publication(ctx); err != nil {
+			return result, fmt.Errorf("freezer: reconcile unresolved V2 publication before epoch [%d,%d): %w", start, end, err)
+		}
+	}
 	v2Cov := opts.Freezer.V2Coverage()
 	txCov := opts.Freezer.TransactionIndexCoverage()
 
@@ -638,6 +678,9 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 			}
 			if !covered {
 				return result, fmt.Errorf("freezer: refusing lagging hot prune for [%d,%d] without durable event-log coverage", eventLogFrom, eventLogTo)
+			}
+			if err := ensureEventLogPublisherDirSynced(opts.EventLogPublisher); err != nil {
+				return result, fmt.Errorf("freezer: ensure event-log manifest dir synced [%d,%d] before lagging hot prune: %w", eventLogFrom, eventLogTo, err)
 			}
 			result.EventLogSkippedCovered = true
 		}
@@ -692,6 +735,9 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 			return result, fmt.Errorf("freezer: check event-log coverage [%d,%d]: %w", eventLogFrom, eventLogTo, err)
 		}
 		if covered {
+			if err := ensureEventLogPublisherDirSynced(opts.EventLogPublisher); err != nil {
+				return result, fmt.Errorf("freezer: ensure event-log manifest dir synced [%d,%d]: %w", eventLogFrom, eventLogTo, err)
+			}
 			result.EventLogSkippedCovered = true
 		} else if opts.BuildEventLogs {
 			buildEventLogNow = true
@@ -734,10 +780,15 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		return result, fmt.Errorf("freezer: train V2 bodies dictionary [%d,%d): %w", start, end, err)
 	}
 
+	// Partition the granted CPU worker budget cleanly across decode, V2 bodies,
+	// V2 tx_infos, and optional EventLog compression so peak concurrent CPU
+	// workers never exceed opts.Workers (e.g. 4-CPU lease stays <= 4, not 16).
+	workerPlan := partitionEpochWorkers(opts.Workers, buildEventLogNow)
+
 	// Open optional EventLog V8+V3 stream writer and off-lock V2EpochWriter.
 	var evStream EventLogStream
 	if buildEventLogNow {
-		evStream, err = opts.EventLogPublisher.NewEventLogStream(ctx, eventLogFrom, eventLogTo, terminalHash, opts.Workers)
+		evStream, err = opts.EventLogPublisher.NewEventLogStream(ctx, eventLogFrom, eventLogTo, terminalHash, workerPlan.eventLogs)
 		if err != nil {
 			return result, fmt.Errorf("freezer: open event-log V8 stream [%d,%d]: %w", eventLogFrom, eventLogTo, err)
 		}
@@ -745,14 +796,16 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 	}
 
 	v2Writer, err := opts.Freezer.BeginDirectV2Epoch(ctx, rawdbfreezer.V2EpochWriterOptions{
-		StartBlock:                 start,
-		Count:                      count,
-		FrameBlocks:                opts.FrameBlocks,
-		BodiesDict:                 bodiesDict,
-		CompressionWorkers:         opts.Workers,
-		TransactionIndexPrefixBits: opts.TransactionIndexPrefixBits,
-		TxInfoIDsCompacted:         true,
-		AllowRestoreBridge:         opts.AllowRestoreBridge,
+		StartBlock:                    start,
+		Count:                         count,
+		FrameBlocks:                   opts.FrameBlocks,
+		BodiesDict:                    bodiesDict,
+		CompressionWorkers:            workerPlan.bodies,
+		TxInfoCompressionWorkers:      workerPlan.txInfos,
+		TransactionIndexPrefixBits:    opts.TransactionIndexPrefixBits,
+		TxInfoIDsCompacted:            true,
+		AllowRestoreBridge:            opts.AllowRestoreBridge,
+		BeforeTransactionIndexPublish: opts.BeforeTransactionIndexPublish,
 	})
 	if err != nil {
 		return result, fmt.Errorf("freezer: begin direct V2 epoch [%d,%d): %w", start, end, err)
@@ -765,6 +818,7 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 	allCanonicalHashes := true
 	var fallbackHashes []tcommon.Hash
 	var fallbackSRMask []bool
+	var fallbackExtraSRHashes []tcommon.Hash
 	if deleteLo <= hi {
 		fallbackHashes = make([]tcommon.Hash, hi-deleteLo+1)
 		fallbackSRMask = make([]bool, hi-deleteLo+1)
@@ -774,13 +828,13 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		start:        start,
 		end:          end,
 		frameBlocks:  opts.FrameBlocks,
-		workers:      opts.Workers,
+		workers:      workerPlan.decode,
 		eventLogFrom: eventLogFrom,
 		buildEvents:  buildEventLogNow,
 		externalize:  opts.ExternalizeV2ReceiptLogs,
 		evStream:     evStream,
 		v2Writer:     v2Writer,
-		onBlock: func(num uint64, blockHash tcommon.Hash, hasStateRoot bool) error {
+		onBlock: func(num uint64, blockHash, extraSRHash tcommon.Hash, hasStateRoot bool) error {
 			if num == hi && blockHash != terminalHash {
 				return fmt.Errorf("freezer: scanned terminal block %d hash %s does not match snapshot header %s",
 					hi, blockHash.Hex(), terminalHash.Hex())
@@ -792,6 +846,12 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 				idx := num - deleteLo
 				fallbackHashes[idx] = blockHash
 				fallbackSRMask[idx] = hasStateRoot
+				if extraSRHash != (tcommon.Hash{}) {
+					if binary.BigEndian.Uint64(extraSRHash[:8]) != num {
+						allCanonicalHashes = false
+					}
+					fallbackExtraSRHashes = append(fallbackExtraSRHashes, extraSRHash)
+				}
 			}
 			return nil
 		},
@@ -832,6 +892,11 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 
 	// Phase 3 (Durability Step 2): Finalize, verify off-lock, and atomically
 	// publish + install Ancient V2 + ALWAYS-fused tx-index V4.
+	if result.EventLogSkippedCovered && opts.EventLogPublisher != nil && hasEventLogSpan {
+		if err := ensureEventLogPublisherDirSynced(opts.EventLogPublisher); err != nil {
+			return result, fmt.Errorf("freezer: ensure event-log manifest dir synced [%d,%d] before V2 commit: %w", eventLogFrom, eventLogTo, err)
+		}
+	}
 	v2Res, err := v2Writer.CommitAndInstall(ctx)
 	if err != nil {
 		return result, fmt.Errorf("freezer: commit and install V2 epoch [%d,%d): %w", start, end, err)
@@ -858,7 +923,7 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 
 	// Phase 4b (Durability Step 4): Reclaim hot Pebble rows via 4x O(1)
 	// DeleteRange (preserving genesis #0 via deleteLo = max(start, 1)).
-	usedO1, pruned, err := pruneFrozenEpochHotRows(opts.Source.DB(), deleteLo, hi, terminalHash, allCanonicalHashes, fallbackHashes, fallbackSRMask, opts.AllowRestoreBridge)
+	usedO1, pruned, err := pruneFrozenEpochHotRows(opts.Source.DB(), deleteLo, hi, terminalHash, allCanonicalHashes, fallbackHashes, fallbackSRMask, fallbackExtraSRHashes, opts.AllowRestoreBridge)
 	if err != nil {
 		return result, err
 	}
@@ -973,6 +1038,92 @@ func (v *epochSnapshotView) readBlockRaw(number uint64) ([]byte, error) {
 	return raw, nil
 }
 
+func ensureEventLogPublisherDirSynced(pub EventLogPublisher) error {
+	if pub == nil {
+		return nil
+	}
+	if syncer, ok := pub.(interface{ EnsureManifestDirSynced() error }); ok {
+		return syncer.EnsureManifestDirSynced()
+	}
+	return nil
+}
+
+type epochWorkerPlan struct {
+	decode    int
+	bodies    int
+	txInfos   int
+	eventLogs int
+}
+
+func (p epochWorkerPlan) peakConcurrent(buildEventLogs bool) int {
+	total := max(1, p.decode)
+	if p.bodies > 1 {
+		total += p.bodies
+	}
+	if p.txInfos > 1 {
+		total += p.txInfos
+	}
+	if buildEventLogs && p.eventLogs > 1 {
+		total += p.eventLogs
+	}
+	return total
+}
+
+// partitionEpochWorkers splits a scheduler CPU grant across decode and
+// background Zstd compression pools (bodies, txInfos, optional EventLog) so
+// peak concurrent CPU workers never exceed budget. Stages assigned 1 worker
+// execute inline on the scanner goroutine with zero extra worker goroutines.
+func partitionEpochWorkers(budget int, buildEventLogs bool) epochWorkerPlan {
+	if budget <= 1 {
+		return epochWorkerPlan{decode: 1, bodies: 1, txInfos: 1, eventLogs: 1}
+	}
+	if budget == 2 {
+		return epochWorkerPlan{decode: 2, bodies: 1, txInfos: 1, eventLogs: 1}
+	}
+	plan := epochWorkerPlan{decode: 1, bodies: 2, txInfos: 1, eventLogs: 1}
+	rem := budget - 3
+
+	if rem > 0 {
+		plan.decode++
+		rem--
+	}
+	if buildEventLogs && rem >= 2 {
+		plan.eventLogs = 2
+		rem -= 2
+	}
+	if rem >= 2 {
+		plan.txInfos = 2
+		rem -= 2
+	}
+	for rem > 0 {
+		progressed := false
+		if plan.bodies < 8 && rem > 0 {
+			plan.bodies++
+			rem--
+			progressed = true
+		}
+		if plan.decode < 8 && rem > 0 {
+			plan.decode++
+			rem--
+			progressed = true
+		}
+		if buildEventLogs && plan.eventLogs < 4 && rem > 0 {
+			plan.eventLogs++
+			rem--
+			progressed = true
+		}
+		if plan.txInfos < 4 && rem > 0 {
+			plan.txInfos++
+			rem--
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	return plan
+}
+
 func (v *epochSnapshotView) readStateRootRaw(blockHash tcommon.Hash) ([]byte, error) {
 	if v.pointCur != nil {
 		var keyBuf [40]byte
@@ -1001,6 +1152,42 @@ func (v *epochSnapshotView) readStateRootRaw(blockHash tcommon.Hash) ([]byte, er
 	return raw, nil
 }
 
+// resolveStateRootRaw looks up bsr-<canonHash> and, when the block header's raw
+// protobuf order yields a distinct rawBlockHash = block.Hash(), also checks
+// bsr-<rawBlockHash> so reordered-header normalization never drops stored
+// out-of-band state roots while refusing destructive prune if both keys exist
+// with conflicting values.
+func (v *epochSnapshotView) resolveStateRootRaw(num uint64, canonHash, rawBlockHash tcommon.Hash) (root []byte, hasRawKey bool, err error) {
+	canonRoot, err := v.readStateRootRaw(canonHash)
+	if err != nil {
+		return nil, false, fmt.Errorf("freezer: read state root for block %d hash %s: %w", num, canonHash.Hex(), err)
+	}
+	if err := validateFreezerStateRootRaw(num, canonRoot); err != nil {
+		return nil, false, err
+	}
+	if rawBlockHash == (tcommon.Hash{}) || rawBlockHash == canonHash {
+		return canonRoot, false, nil
+	}
+	rawRoot, err := v.readStateRootRaw(rawBlockHash)
+	if err != nil {
+		return nil, false, fmt.Errorf("freezer: read fallback state root for block %d raw hash %s: %w", num, rawBlockHash.Hex(), err)
+	}
+	if err := validateFreezerStateRootRaw(num, rawRoot); err != nil {
+		return nil, false, err
+	}
+	if len(canonRoot) > 0 && len(rawRoot) > 0 && !bytes.Equal(canonRoot, rawRoot) {
+		return nil, false, fmt.Errorf("freezer: refusing prune for block %d due to conflicting hot state roots: canonical %s (%x) != raw %s (%x)",
+			num, canonHash.Hex(), canonRoot, rawBlockHash.Hex(), rawRoot)
+	}
+	if len(canonRoot) > 0 {
+		return canonRoot, len(rawRoot) > 0, nil
+	}
+	if len(rawRoot) > 0 {
+		return rawRoot, true, nil
+	}
+	return nil, false, nil
+}
+
 type epochScanParams struct {
 	start        uint64
 	end          uint64
@@ -1011,7 +1198,7 @@ type epochScanParams struct {
 	externalize  bool
 	evStream     EventLogStream
 	v2Writer     *rawdbfreezer.V2EpochWriter
-	onBlock      func(num uint64, blockHash tcommon.Hash, hasStateRoot bool) error
+	onBlock      func(num uint64, blockHash, extraSRHash tcommon.Hash, hasStateRoot bool) error
 }
 
 type epochRawBlockItem struct {
@@ -1024,6 +1211,7 @@ type epochPreparedBlockItem struct {
 	num            uint64
 	bodyRaw        []byte
 	blockHash      tcommon.Hash
+	rawBlockHash   tcommon.Hash
 	txHashes32     [][32]byte
 	txInfoPrepared []byte
 	eventInfos     []*corepb.TransactionInfo
@@ -1180,15 +1368,16 @@ func scanAndFanoutEpoch(ctx context.Context, view *epochSnapshotView, p epochSca
 				return err
 			}
 			item := &prepChunk[i]
-			stateRootRaw, err := view.readStateRootRaw(item.blockHash)
+			stateRootRaw, hasRawSRKey, err := view.resolveStateRootRaw(item.num, item.blockHash, item.rawBlockHash)
 			if err != nil {
-				return fmt.Errorf("freezer: read state root for block %d hash %s: %w", item.num, item.blockHash.Hex(), err)
-			}
-			if err := validateFreezerStateRootRaw(item.num, stateRootRaw); err != nil {
 				return err
 			}
+			var extraSRHash tcommon.Hash
+			if hasRawSRKey {
+				extraSRHash = item.rawBlockHash
+			}
 			if p.onBlock != nil {
-				if err := p.onBlock(item.num, item.blockHash, len(stateRootRaw) == tcommon.HashLength); err != nil {
+				if err := p.onBlock(item.num, item.blockHash, extraSRHash, len(stateRootRaw) == tcommon.HashLength); err != nil {
 					return err
 				}
 			}
@@ -1226,20 +1415,102 @@ func extractBlockHeaderHashStrict(ctx context.Context, num uint64, rawBody []byt
 	return blk.Hash(), nil
 }
 
-func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, txScratch []tcommon.Hash) (tcommon.Hash, []tcommon.Hash, error) {
+func isKnownBlockHeaderRawField(field protowire.Number, wireType protowire.Type) bool {
+	switch field {
+	case 1, 7, 8, 10: // timestamp, number, witness_id, version
+		return wireType == protowire.VarintType
+	case 2, 3, 9, 11: // txTrieRoot, parentHash, witness_address, accountStateRoot
+		return wireType == protowire.BytesType
+	default:
+		return false
+	}
+}
+
+// blockHeaderMayHaveDistinctRawHash reports whether rawBody's BlockHeaderRaw
+// contains any unknown protobuf field (or malformed/non-standard header wire
+// structure) that could cause coretypes.CanonicalJavaBlockHash(block) to differ
+// from block.Hash(). Standard canonical blocks return false with zero
+// allocations.
+func blockHeaderMayHaveDistinctRawHash(rawBody []byte) bool {
+	rest := rawBody
+	for len(rest) > 0 {
+		field, wireType, n := protowire.ConsumeTag(rest)
+		if n < 0 {
+			return true
+		}
+		rest = rest[n:]
+		if field == 2 && wireType == protowire.BytesType {
+			hdrBytes, m := protowire.ConsumeBytes(rest)
+			if m < 0 {
+				return true
+			}
+			rest = rest[m:]
+			hRest := hdrBytes
+			for len(hRest) > 0 {
+				hf, hwt, hn := protowire.ConsumeTag(hRest)
+				if hn < 0 {
+					return true
+				}
+				hRest = hRest[hn:]
+				if hf == 1 && hwt == protowire.BytesType {
+					rawHdr, hm := protowire.ConsumeBytes(hRest)
+					if hm < 0 {
+						return true
+					}
+					hRest = hRest[hm:]
+					rRest := rawHdr
+					for len(rRest) > 0 {
+						rf, rwt, rn := protowire.ConsumeTag(rRest)
+						if rn < 0 || !isKnownBlockHeaderRawField(rf, rwt) {
+							return true
+						}
+						rRest = rRest[rn:]
+						rm := protowire.ConsumeFieldValue(rf, rwt, rRest)
+						if rm < 0 {
+							return true
+						}
+						rRest = rRest[rm:]
+					}
+					continue
+				}
+				hm := protowire.ConsumeFieldValue(hf, hwt, hRest)
+				if hm < 0 {
+					return true
+				}
+				hRest = hRest[hm:]
+			}
+			continue
+		}
+		m := protowire.ConsumeFieldValue(field, wireType, rest)
+		if m < 0 {
+			return true
+		}
+		rest = rest[m:]
+	}
+	return false
+}
+
+func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, txScratch []tcommon.Hash) (canonHash tcommon.Hash, rawHash tcommon.Hash, txHashes []tcommon.Hash, err error) {
 	gotNum, blockHash, txHashes, err := coretypes.ExtractBlockWireIdentity(ctx, rawBody, txScratch[:0])
 	if err == nil {
 		if gotNum != num {
-			return tcommon.Hash{}, txHashes, fmt.Errorf("freezer: block row %d contains block number %d", num, gotNum)
+			return tcommon.Hash{}, tcommon.Hash{}, txHashes, fmt.Errorf("freezer: block row %d contains block number %d", num, gotNum)
 		}
-		return blockHash, txHashes, nil
+		if blockHeaderMayHaveDistinctRawHash(rawBody) {
+			if hdr, hdrErr := coretypes.UnmarshalBlockHeader(rawBody); hdrErr == nil && hdr.Number() == num {
+				if h := hdr.Hash(); h != (tcommon.Hash{}) && h != blockHash {
+					rawHash = h
+				}
+			}
+		}
+		return blockHash, rawHash, txHashes, nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return tcommon.Hash{}, txScratch[:0], err
+		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], err
 	}
 	blk, decErr := decodeDirectV2BlockBorrowed(num, rawBody)
 	if decErr != nil {
-		return tcommon.Hash{}, txScratch[:0], decErr
+		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], decErr
 	}
 	txs := blk.Transactions()
 	txScratch = txScratch[:0]
@@ -1248,7 +1519,11 @@ func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, 
 			txScratch = append(txScratch, coretypes.CanonicalJavaTransactionHash(tx))
 		}
 	}
-	return blk.Hash(), txScratch, nil
+	canon := coretypes.CanonicalJavaBlockHash(blk)
+	if raw := blk.Hash(); raw != (tcommon.Hash{}) && raw != canon {
+		rawHash = raw
+	}
+	return canon, rawHash, txScratch, nil
 }
 
 func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, externalize bool, txScratch []tcommon.Hash) (epochPreparedBlockItem, []tcommon.Hash) {
@@ -1256,7 +1531,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		num:     raw.num,
 		bodyRaw: raw.bodyRaw,
 	}
-	blockHash, txHashes, err := extractEpochBlockIdentity(ctx, raw.num, raw.bodyRaw, txScratch)
+	blockHash, rawBlockHash, txHashes, err := extractEpochBlockIdentity(ctx, raw.num, raw.bodyRaw, txScratch)
 	if err != nil {
 		out.err = err
 		return out, txHashes
@@ -1270,6 +1545,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		return out, txHashes
 	}
 	out.blockHash = blockHash
+	out.rawBlockHash = rawBlockHash
 	if len(txHashes) > 0 {
 		out.txHashes32 = make([][32]byte, len(txHashes))
 		for i, h := range txHashes {
@@ -1340,6 +1616,7 @@ func pruneFrozenEpochHotRows(
 	allCanonicalHashes bool,
 	fallbackHashes []tcommon.Hash,
 	fallbackSRMask []bool,
+	fallbackExtraSRHashes []tcommon.Hash,
 	deleteRestoreBridge bool,
 ) (usedO1 bool, pruned bool, err error) {
 	stageTarget := hi
@@ -1364,6 +1641,7 @@ func pruneFrozenEpochHotRows(
 					deleteSRHashes = append(deleteSRHashes, h)
 				}
 			}
+			deleteSRHashes = append(deleteSRHashes, fallbackExtraSRHashes...)
 			if err := rawdb.DeleteFrozenBlockRangeWithSelectiveStateRoots(db, deleteLo, hi, fallbackHashes, deleteSRHashes); err != nil {
 				return false, false, fmt.Errorf("freezer: delete frozen block range [%d,%d]: %w", deleteLo, hi, err)
 			}
@@ -1499,7 +1777,7 @@ func finishLaggingEpochHotPrune(ctx context.Context, source ChainEpochSource, fz
 			}
 		}
 	}
-	usedO1, pruned, err = pruneFrozenEpochHotRows(db, deleteLo, hi, terminalHash, allCanonical, fallbackHashes, fallbackSRMask, deleteRestoreBridge)
+	usedO1, pruned, err = pruneFrozenEpochHotRows(db, deleteLo, hi, terminalHash, allCanonical, fallbackHashes, fallbackSRMask, nil, deleteRestoreBridge)
 	return pruned, usedO1, allCanonical, err
 }
 

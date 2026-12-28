@@ -11,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1504,5 +1505,129 @@ func BenchmarkWriteCompactTransactionInfosByBlock(b *testing.B) {
 		if err := WriteCompactTransactionInfosByBlock(w, 83_600_000, infos); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestReadTransaction_AncientV4CanonicalHashAndWireAliasRejection(t *testing.T) {
+	// Build a block with a normal tx at slot 0 and a non-canonical unknown-field
+	// tx at slot 1 whose CanonicalJavaTransactionHash(tx) != tx.Hash().
+	var unk []byte
+	unk = protowire.AppendTag(unk, 99, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 7)
+	unk = protowire.AppendTag(unk, 50, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 3)
+
+	normalTxPB := &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			Timestamp:  10_000,
+			Expiration: 20_000,
+			Data:       []byte("normal-tx"),
+		},
+	}
+	aliasRaw := &corepb.TransactionRaw{
+		RefBlockBytes: []byte{0x01, 0x02},
+		RefBlockHash:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		Timestamp:     10_001,
+		Expiration:    20_001,
+	}
+	aliasRaw.ProtoReflect().SetUnknown(unk)
+	aliasTxPB := &corepb.Transaction{RawData: aliasRaw}
+
+	aliasTx := types.NewTransactionFromPB(aliasTxPB)
+	wireHash := aliasTx.Hash()
+	canonHash := types.CanonicalJavaTransactionHash(aliasTx)
+	if wireHash == canonHash {
+		t.Fatalf("fixture requires distinct wire and canonical hashes, both %x", wireHash)
+	}
+
+	const blockNum uint64 = 77
+	const aliasIdx = 1
+	blockPB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: int64(blockNum), Timestamp: 77_000},
+		},
+		Transactions: []*corepb.Transaction{normalTxPB, aliasTxPB},
+	}
+	block := types.NewBlockFromPB(blockPB)
+	blockRaw, err := block.Marshal()
+	if err != nil {
+		t.Fatalf("marshal block: %v", err)
+	}
+	// Ancient V2 stores compacted TransactionInfos with Id omitted.
+	infosRaw, err := marshalTransactionInfosByBlock(blockNum, []*corepb.TransactionInfo{
+		{Fee: 100},
+		{Fee: 200},
+	}, 77_000)
+	if err != nil {
+		t.Fatalf("marshal infos: %v", err)
+	}
+
+	exactLoc, err := EncodeTransactionLocation(blockNum, aliasIdx)
+	if err != nil {
+		t.Fatalf("EncodeTransactionLocation: %v", err)
+	}
+	mismatchedOrdLoc, err := EncodeTransactionLocation(blockNum, 0)
+	if err != nil {
+		t.Fatalf("EncodeTransactionLocation mismatched: %v", err)
+	}
+
+	newDB := func(canonCands, wireCands []uint64) *ChainDB {
+		anc := &countingTxIndexAncientReader{
+			fakeAncient: newFakeAncient(),
+			coverage:    blockNum + 1,
+			candidates: map[[32]byte][]uint64{
+				canonHash: canonCands,
+				wireHash:  wireCands,
+			},
+		}
+		anc.put(ancientBlocks, blockNum, blockRaw)
+		anc.put(ancientTxInfos, blockNum, infosRaw)
+		return NewChainDB(NewMemoryDatabase(), anc)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		cands []uint64
+	}{
+		{name: "exact_ordinal", cands: []uint64{exactLoc}},
+		{name: "mismatched_ordinal_fallback", cands: []uint64{mismatchedOrdLoc}},
+		{name: "legacy_block_only", cands: []uint64{blockNum}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newDB(tc.cands, []uint64{exactLoc})
+
+			// 1. Canonical Java hash MUST resolve cleanly across all post-freeze read paths.
+			tx, gotBlk, idx, ok, err := ReadTransactionByHashStrict(db, canonHash[:])
+			if err != nil || !ok || tx == nil || gotBlk == nil || gotBlk.Number() != blockNum || idx != aliasIdx {
+				t.Fatalf("ReadTransactionByHashStrict(canon) = (ok=%v, idx=%d, err=%v)", ok, idx, err)
+			}
+			info, ok, err := ReadTransactionInfoStrict(db, canonHash[:])
+			if err != nil || !ok || info == nil || info.Fee != 200 || !bytes.Equal(info.Id, canonHash[:]) {
+				t.Fatalf("ReadTransactionInfoStrict(canon) = (%+v, ok=%v, err=%v)", info, ok, err)
+			}
+			info2, tx2, gotBlk2, idx2, allInfos, ok, err := ReadTransactionReceiptDataStrict(db, canonHash[:])
+			if err != nil || !ok || info2 == nil || tx2 == nil || gotBlk2 == nil || idx2 != aliasIdx || len(allInfos) != 2 || info2.Fee != 200 {
+				t.Fatalf("ReadTransactionReceiptDataStrict(canon) = (ok=%v, idx=%d, err=%v)", ok, idx2, err)
+			}
+			gotNum, ok, err := ReadTransactionIndexSinceStrict(db, canonHash[:], blockNum)
+			if err != nil || !ok || gotNum != blockNum {
+				t.Fatalf("ReadTransactionIndexSinceStrict(canon) = (%d, ok=%v, err=%v)", gotNum, ok, err)
+			}
+			lookup, ok, err := db.TransactionIndexByHash(canonHash)
+			if err != nil || !ok || lookup.BlockNum != blockNum || lookup.TxIndex != aliasIdx {
+				t.Fatalf("TransactionIndexByHash(canon) = (%+v, ok=%v, err=%v)", lookup, ok, err)
+			}
+
+			// 2. Non-canonical wire alias MUST still be rejected even if a candidate slot collides.
+			if tx, _, _, ok, err := ReadTransactionByHashStrict(db, wireHash[:]); err != nil || ok || tx != nil {
+				t.Fatalf("ReadTransactionByHashStrict(wireAlias) = (tx=%v, ok=%v, err=%v), want nil/false/nil", tx != nil, ok, err)
+			}
+			if info, ok, err := ReadTransactionInfoStrict(db, wireHash[:]); err != nil || ok || info != nil {
+				t.Fatalf("ReadTransactionInfoStrict(wireAlias) = (info=%v, ok=%v, err=%v), want nil/false/nil", info != nil, ok, err)
+			}
+			if num, ok, err := ReadTransactionIndexSinceStrict(db, wireHash[:], 0); err != nil || ok || num != 0 {
+				t.Fatalf("ReadTransactionIndexSinceStrict(wireAlias) = (%d, ok=%v, err=%v), want 0/false/nil", num, ok, err)
+			}
+		})
 	}
 }

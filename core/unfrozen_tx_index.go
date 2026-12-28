@@ -708,8 +708,9 @@ func (idx *UnfrozenTxIndex) LookupCandidates(txHash tcommon.Hash, minBlock, maxB
 		if seg.offsets == nil || seg.maxValidBlock < minBlock || seg.minValidBlock > maxBlock {
 			continue
 		}
-		lo := seg.offsets[prefix]
-		hi := seg.offsets[prefix+1]
+		p := int(prefix)
+		lo := seg.offsets[p]
+		hi := seg.offsets[p+1]
 		if lo == hi {
 			continue
 		}

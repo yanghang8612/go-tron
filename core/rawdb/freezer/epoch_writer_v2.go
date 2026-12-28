@@ -31,12 +31,38 @@ type V2EpochWriterOptions struct {
 	FrameBlocks                   uint32 // typically 64
 	BodiesDict                    []byte // optional trained 64 KiB Zstd dict (nil -> codec 0)
 	CompressionWorkers            int
+	TxInfoCompressionWorkers      int // optional override; 0 partitions CompressionWorkers cleanly across bodies + tx_infos
 	TransactionIndexPrefixBits    uint32
 	TransactionIndexETLTempDir    string
 	TransactionIndexETLBuffer     int
 	TxInfoIDsCompacted            bool
 	AllowRestoreBridge            bool
 	BeforeTransactionIndexPublish func() error
+}
+
+func resolveV2EpochCompressionWorkers(bodiesBudget, txInfoExplicit int) (bodiesW, txInfoW int) {
+	if txInfoExplicit > 0 {
+		bodiesW = bodiesBudget
+		if bodiesW <= 0 {
+			bodiesW = v2CompressionWorkers()
+		}
+		return bodiesW, txInfoExplicit
+	}
+	total := bodiesBudget
+	if total <= 0 {
+		total = v2CompressionWorkers()
+	}
+	if total <= 3 {
+		// Keep txInfos inline (0 extra goroutines) when total <= 3 so bodies
+		// Zstd-Better uses the full parallel budget without doubling workers.
+		return total, 1
+	}
+	txInfoW = max(1, total/3)
+	if txInfoW == 1 {
+		return total, 1
+	}
+	bodiesW = max(2, total-txInfoW)
+	return bodiesW, txInfoW
 }
 
 // TrainV2BodiesDictionary trains a per-segment Zstd dictionary (codec 2) from
@@ -578,10 +604,11 @@ func (f *Freezer) BeginDirectV2Epoch(ctx context.Context, opts V2EpochWriterOpti
 	}
 
 	segName := v2SegmentName(opts.StartBlock, opts.Count)
+	bodiesWorkers, txInfoWorkers := resolveV2EpochCompressionWorkers(opts.CompressionWorkers, opts.TxInfoCompressionWorkers)
 	bodiesW, err := newV2StreamingTableWriter(
 		filepath.Join(base, v2EpochTableBodies, segName),
 		v2EpochTableBodies, opts.StartBlock, opts.Count, opts.FrameBlocks,
-		zstd.SpeedBetterCompression, opts.BodiesDict, opts.CompressionWorkers,
+		zstd.SpeedBetterCompression, opts.BodiesDict, bodiesWorkers,
 	)
 	if err != nil {
 		return nil, err
@@ -589,7 +616,7 @@ func (f *Freezer) BeginDirectV2Epoch(ctx context.Context, opts V2EpochWriterOpti
 	txInfosW, err := newV2StreamingTableWriter(
 		filepath.Join(base, v2EpochTableTxInfos, segName),
 		v2EpochTableTxInfos, opts.StartBlock, opts.Count, opts.FrameBlocks,
-		zstd.SpeedDefault, nil, opts.CompressionWorkers,
+		zstd.SpeedDefault, nil, txInfoWorkers,
 	)
 	if err != nil {
 		bodiesW.abort()
@@ -956,7 +983,10 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 		}
 		w.f.recordDurableTxIndexCoverage(end)
 
-		if err := verifyV2PublishedManifestAndPayloads(w.base, manifest, installedTailBefore, start, true); err != nil {
+		// Step 1 already ran full off-lock Zstd decompression + frame CRC +
+		// boundary verification on all 3 immutable segment files, so keep the
+		// critical section under tailMutation/v2Migrate/writeLock metadata-only.
+		if err := verifyV2PublishedManifestAndPayloads(w.base, manifest, installedTailBefore, start, false); err != nil {
 			return fmt.Errorf("verify published ancient V2 after epoch %d: %w", start, err)
 		}
 
@@ -1142,4 +1172,99 @@ func verifyV2SegmentWithBoundarySpotChecks(ctx context.Context, path, kind strin
 		}
 	}
 	return nil
+}
+
+// ReconcileUnresolvedV2Publication recovers an in-process durable V2 manifest
+// or tail publication that failed before live freezer store installation (for
+// example, when V2 manifest publication succeeded and fused tx-index publish
+// failed, leaving v2PublishPending == true while live V2Coverage == live
+// TransactionIndexCoverage). Returns (true, nil) if live freezer state was
+// reconciled forward, (false, nil) if no unresolved publication remained, or a
+// non-nil error if the on-disk state is unrecoverable.
+func (f *Freezer) ReconcileUnresolvedV2Publication(ctx context.Context) (bool, error) {
+	if f == nil {
+		return false, errClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if !f.hasUnresolvedV2Publication() {
+		return false, nil
+	}
+
+	f.v2BuildMu.Lock()
+	defer f.v2BuildMu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if !f.hasUnresolvedV2Publication() {
+		return false, nil
+	}
+
+	if pendActive, pendFrom, pendTo := f.getPendingTailAdvance(); pendActive {
+		if err := f.AdvanceExpiredV2Range(pendFrom, pendTo); err != nil {
+			return false, fmt.Errorf("ancient V2: reconcile pending tail advance [%d,%d): %w", pendFrom, pendTo, err)
+		}
+		return true, nil
+	}
+
+	f.tailMutation.Lock()
+	defer f.tailMutation.Unlock()
+	f.v2Migrate.Lock()
+	defer f.v2Migrate.Unlock()
+	f.writeLock.Lock()
+	defer f.writeLock.Unlock()
+
+	if err := f.withRecoveryCheckReadLock(true, nil); err != nil {
+		return false, err
+	}
+	if f.readonly {
+		return false, errReadOnly
+	}
+	if !f.hasUnresolvedV2Publication() {
+		return false, nil
+	}
+
+	start := f.V2Coverage()
+	installedTail := f.V2Tail()
+	diskTail, durableCoverage, err := durableV2StateOnDisk(f.datadir)
+	if err != nil {
+		return false, fmt.Errorf("ancient V2: inspect unresolved publication on disk: %w", err)
+	}
+	if recorded := f.v2DurableCoverage.Load(); recorded > durableCoverage {
+		durableCoverage = recorded
+	}
+
+	if durableCoverage <= start {
+		if diskTail > installedTail {
+			if diskTail > start {
+				return false, fmt.Errorf("ancient V2: %w tail %d exceeds installed coverage %d", ErrUnresolvedV2Publication, diskTail, start)
+			}
+			_, newTail, _, expErr := f.expireV2TailLocked(diskTail)
+			if expErr != nil {
+				return false, fmt.Errorf("ancient V2: reconcile pending tail expiry to %d: %w", diskTail, expErr)
+			}
+			return newTail > installedTail, nil
+		}
+		f.clearPendingV2Publication()
+		return false, nil
+	}
+
+	end, recovered, err := f.recoverPublishedDirectV2(V2MigrationOptions{
+		SegmentBlocks: durableCoverage - start,
+		SourceHead:    durableCoverage,
+		Tables:        f.sortedTableNames(),
+	}, start)
+	if err != nil {
+		return false, fmt.Errorf("ancient V2: reconcile unresolved publication [%d,%d): %w", start, durableCoverage, err)
+	}
+	if recovered {
+		f.mutationGeneration.Add(1)
+	}
+	return recovered && end > start, nil
 }

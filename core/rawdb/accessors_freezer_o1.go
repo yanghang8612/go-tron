@@ -133,6 +133,8 @@ func DeleteFrozenBlockRangeO1(db ethdb.KeyValueStore, lo, hi uint64, stageTarget
 	var loBuf [8]byte
 	binary.BigEndian.PutUint64(loBuf[:], lo)
 	for _, r := range ranges {
+		// ethdb.Iteratee.NewIterator(prefix, start) concatenates prefix+start,
+		// so pass the prefix-stripped BE64(lo) start key (r.start[len(r.prefix):]).
 		it := db.NewIterator(r.prefix, loBuf[:])
 		for it.Next() {
 			k := it.Key()

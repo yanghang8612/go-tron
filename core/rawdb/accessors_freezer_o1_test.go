@@ -313,3 +313,56 @@ func TestDeleteFrozenBlockRangeO1_MemoryDBFallbackAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteFrozenBlockRangeO1_PebbleIteratorFallback(t *testing.T) {
+	pdb, err := pebbledb.New(t.TempDir(), 16, 64, "o1pebblefallback", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("pebbledb.New: %v", err)
+	}
+	defer pdb.Close()
+
+	ids := make(map[uint64]common.Hash)
+	for h := uint64(0); h <= 10; h++ {
+		ids[h] = makeCanonicalBlockID(h, 1)
+		seedHotBlockPrefixes(t, pdb, h, ids[h])
+	}
+	orphan5 := makeCanonicalBlockID(5, 2)
+	if err := pdb.Put(blockHashKey(orphan5.Bytes()), encodeTestBlockNum(5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pdb.Put(blockStateRootKey(orphan5.Bytes()), make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := []byte("unrelated-sentinel-key")
+	if err := pdb.Put(sentinel, []byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force iterator fallback on real Pebble (verifying NewIterator(r.prefix, loBuf[:])
+	// seeks accurately to r.prefix || BE64(lo) without double-prefixing).
+	noRange := &o1ErrTooManyKeysStore{KeyValueStore: pdb}
+	if err := DeleteFrozenBlockRangeO1(noRange, 1, 5, 5, ids[5]); err != nil {
+		t.Fatalf("DeleteFrozenBlockRangeO1 pebble fallback: %v", err)
+	}
+	for h := uint64(0); h <= 10; h++ {
+		want := h == 0 || h > 5
+		for _, k := range [][]byte{blockKey(h), txInfoBlockKey(h), blockHashKey(ids[h].Bytes()), blockStateRootKey(ids[h].Bytes())} {
+			has, err := pdb.Has(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if has != want {
+				t.Fatalf("pebble fallback block=%d key=%x has=%v, want %v", h, k, has, want)
+			}
+		}
+	}
+	if has, _ := pdb.Has(blockHashKey(orphan5.Bytes())); has {
+		t.Fatal("orphan block #5 bh- survived pebble iterator fallback")
+	}
+	if has, _ := pdb.Has(blockStateRootKey(orphan5.Bytes())); has {
+		t.Fatal("orphan block #5 bsr- survived pebble iterator fallback")
+	}
+	if has, err := pdb.Has(sentinel); err != nil || !has {
+		t.Fatalf("unrelated sentinel damaged: has=%v err=%v", has, err)
+	}
+}

@@ -1079,3 +1079,262 @@ func TestEpochRunner_VerifiedFinishClampsFinalizeAndRetainedExpiryNoSpuriousOnEp
 			callsBefore, callsAfter, env.source.frozenCalls())
 	}
 }
+
+func TestEpochRunner_RecoversInProcessAfterFusedTxIndexPublishFailure(t *testing.T) {
+	// P1-04 regression: when V2 manifest becomes durable and fused tx-index publish
+	// fails, v2PublishPending == true while live txCov == live V2Coverage == 0.
+	// The SAME Freezer + EpochRunner MUST reconcile on the next pass, recover the
+	// missing tx-index, finish hot prune, and freeze the next epoch cleanly.
+	env := newEpochTestEnv(t, func() bool { return false })
+	const (
+		segBlocks   uint64 = 64
+		frameBlocks uint32 = 16
+	)
+	env.seedBlocks(0, segBlocks*2+4)
+	env.setStageFinish(segBlocks*2 + 4)
+	env.source.solidified.Store(int64(segBlocks*2 + 4))
+
+	injectErr := errors.New("injected fused tx-index publish failure")
+	_, err := FinalizeChainEpoch(context.Background(), ChainEpochFinalizeOptions{
+		StartBlock:                    0,
+		Count:                         segBlocks,
+		FrameBlocks:                   frameBlocks,
+		Workers:                       2,
+		TransactionIndexPrefixBits:    8,
+		Source:                        env.source,
+		Freezer:                       env.fz,
+		BeforeTransactionIndexPublish: func() error { return injectErr },
+	})
+	if !errors.Is(err, injectErr) {
+		t.Fatalf("FinalizeChainEpoch injected failure err = %v, want %v", err, injectErr)
+	}
+	if !env.fz.HasUnresolvedV2Publication() || env.fz.V2Coverage() != 0 || env.fz.TransactionIndexCoverage() != 0 {
+		t.Fatalf("post-failure precondition mismatch: unresolved=%v v2Cov=%d txCov=%d",
+			env.fz.HasUnresolvedV2Publication(), env.fz.V2Coverage(), env.fz.TransactionIndexCoverage())
+	}
+
+	runner := NewEpochRunner(env.source, env.fz, EpochRunnerConfig{
+		Enabled:                    true,
+		Interval:                   time.Hour,
+		MarginBlocks:               0,
+		SegmentBlocks:              segBlocks,
+		FrameBlocks:                frameBlocks,
+		TransactionIndexPrefixBits: 8,
+		MetricsNamespace:           "test/epoch_runner/p104_recover/",
+	})
+
+	// Pass 1: reconciles unresolved V2 [0,64) AND rebuilds/publishes missing [0,64) tx-index!
+	res1, did1, err := runner.FinalizeNextEpochOnce(context.Background())
+	if err != nil || !did1 || !res1.TxIndexRecovered {
+		t.Fatalf("Pass 1 recovery = (%+v, did=%v, err=%v), want TxIndexRecovered=true", res1, did1, err)
+	}
+	if env.fz.HasUnresolvedV2Publication() || env.fz.V2Coverage() != segBlocks || env.fz.TransactionIndexCoverage() != segBlocks {
+		t.Fatalf("post-Pass1 state: unresolved=%v v2Cov=%d txCov=%d, want false/%d/%d",
+			env.fz.HasUnresolvedV2Publication(), env.fz.V2Coverage(), env.fz.TransactionIndexCoverage(), segBlocks, segBlocks)
+	}
+
+	// Pass 2: finishes lagging O(1) hot prune for [1, 63].
+	res2, did2, err := runner.FinalizeNextEpochOnce(context.Background())
+	if err != nil || !did2 || !res2.HotPruned {
+		t.Fatalf("Pass 2 lagging hot prune = (%+v, did=%v, err=%v)", res2, did2, err)
+	}
+
+	// Pass 3: freezes the NEXT epoch [64, 128) cleanly on the same Freezer/EpochRunner!
+	res3, did3, err := runner.FinalizeNextEpochOnce(context.Background())
+	if err != nil || !did3 || !res3.V2Committed || res3.EndBlock != segBlocks*2 {
+		t.Fatalf("Pass 3 next epoch = (%+v, did=%v, err=%v)", res3, did3, err)
+	}
+	if env.fz.V2Coverage() != segBlocks*2 || env.fz.TransactionIndexCoverage() != segBlocks*2 {
+		t.Fatalf("final cov/txCov = %d/%d, want %d/%d",
+			env.fz.V2Coverage(), env.fz.TransactionIndexCoverage(), segBlocks*2, segBlocks*2)
+	}
+	for _, n := range []uint64{1, segBlocks - 1, segBlocks, segBlocks*2 - 1} {
+		for txIdx, h := range env.blocks[n].txHashes {
+			cands, err := env.fz.TransactionIndexCandidates([32]byte(h))
+			if err != nil || len(cands) == 0 {
+				t.Fatalf("tx lookup failed blk=%d tx=%d: cands=%v err=%v", n, txIdx, cands, err)
+			}
+		}
+	}
+}
+
+func TestEpochRunner_MinimalModeDirectExpiryBoundaryNoDeadlock(t *testing.T) {
+	// P2-01 regression: in minimal mode (BlockExpiryWindow > 0), direct expiry of
+	// [start, end) requires exclusive boundary block `end <= freezeTo`.
+	// ChainEpochBacklog() MUST share the exact same eligibility check so
+	// BackpressureController never latches on an epoch FinalizeNextEpochOnce cannot run.
+	env := newEpochTestEnv(t, func() bool { return false })
+	const (
+		segBlocks    uint64 = 64
+		frameBlocks  uint32 = 16
+		marginBlocks uint64 = 128
+		expiryWindow uint64 = 64
+	)
+	env.seedBlocks(0, segBlocks*4+8)
+
+	var runner *EpochRunner
+	bp, err := maintenance.NewBackpressureController(maintenance.BackpressureConfig{
+		Enabled:              true,
+		ChainEpochHighEpochs: 1,
+		ChainEpochLowEpochs:  0,
+		ChainEpochHighBytes:  1 << 30,
+		ChainEpochLowBytes:   512 << 20,
+		Probes: maintenance.BackpressureProbes{
+			ChainEpochBacklog: func() (uint64, uint64) {
+				if runner == nil {
+					return 0, 0
+				}
+				return runner.ChainEpochBacklog()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	// Case 1: solid = 191, margin = 128 => freezeTo = 63; solid - expiryWindow = 127 >= 64.
+	// Epoch [0, 64) is a direct-expiry epoch whose exclusive boundary block 64 > freezeTo (63).
+	// BOTH ChainEpochBacklog() and FinalizeNextEpochOnce() MUST agree: 0 ready, didWork=false!
+	env.source.solidified.Store(191)
+	env.setStageFinish(191)
+	runner = NewEpochRunner(env.source, env.fz, EpochRunnerConfig{
+		Enabled:           true,
+		Interval:          time.Hour,
+		MarginBlocks:      marginBlocks,
+		SegmentBlocks:     segBlocks,
+		FrameBlocks:       frameBlocks,
+		BlockExpiryWindow: expiryWindow,
+		Backpressure:      bp,
+		MetricsNamespace:  "test/epoch_runner/p201_minimal/",
+	})
+	if ready, _ := runner.ChainEpochBacklog(); ready != 0 {
+		t.Fatalf("solid=191 (freezeTo=63, direct boundary 64 > 63): readyEpochs = %d, want 0", ready)
+	}
+	if snap := bp.Evaluate(); snap.Holding {
+		t.Fatalf("backpressure must not latch when 0 epochs eligible, got %+v", snap)
+	}
+	if _, didWork, err := runner.FinalizeNextEpochOnce(context.Background()); err != nil || didWork {
+		t.Fatalf("FinalizeNextEpochOnce(solid=191) = (didWork=%v, err=%v), want (false, nil)", didWork, err)
+	}
+
+	// Case 2: solid = 255, margin = 128 => freezeTo = 127; solid - expiryWindow = 191 >= 128.
+	// Epoch [0, 64) has boundary 64 <= 127 (eligible!), while [64, 128) has boundary 128 > 127 (NOT eligible!).
+	env.source.solidified.Store(255)
+	env.setStageFinish(255)
+	runner.NotifySolidified(255)
+	runner.NotifyStageFinish(255)
+	if ready, _ := runner.ChainEpochBacklog(); ready != 1 {
+		t.Fatalf("solid=255 (freezeTo=127): readyEpochs = %d, want 1 (only [0,64))", ready)
+	}
+	if snap := bp.Evaluate(); !snap.Holding {
+		t.Fatalf("expected backpressure to hold at readyEpochs=1")
+	}
+	if _, didWork, err := runner.FinalizeNextEpochOnce(context.Background()); err != nil || !didWork {
+		t.Fatalf("FinalizeNextEpochOnce(solid=255) = (didWork=%v, err=%v), want (true, nil)", didWork, err)
+	}
+	if env.fz.V2Coverage() != segBlocks {
+		t.Fatalf("V2Coverage after direct expiry [0,64) = %d, want %d", env.fz.V2Coverage(), segBlocks)
+	}
+	if ready, _ := runner.ChainEpochBacklog(); ready != 0 {
+		t.Fatalf("after expiring [0,64) at solid=255: readyEpochs = %d, want 0", ready)
+	}
+	if bp.HoldingFast() {
+		t.Fatal("backpressure deadlocked after draining all eligible minimal-mode epochs")
+	}
+
+	// Case 3: Advance solid by 1 to 256 (freezeTo = 128): boundary 128 <= 128 unlocks [64, 128)!
+	env.source.solidified.Store(256)
+	env.setStageFinish(256)
+	runner.NotifySolidified(256)
+	runner.NotifyStageFinish(256)
+	if ready, _ := runner.ChainEpochBacklog(); ready != 1 {
+		t.Fatalf("solid=256 (freezeTo=128): readyEpochs = %d, want 1", ready)
+	}
+	if _, didWork, err := runner.FinalizeNextEpochOnce(context.Background()); err != nil || !didWork || env.fz.V2Coverage() != segBlocks*2 {
+		t.Fatalf("FinalizeNextEpochOnce(solid=256): didWork=%v v2Cov=%d err=%v", didWork, env.fz.V2Coverage(), err)
+	}
+}
+
+type countingSolidifiedEpochSource struct {
+	*pebbleEpochChainSource
+	solidCalls atomic.Int64
+}
+
+func (s *countingSolidifiedEpochSource) LatestSolidifiedBlockNum() int64 {
+	s.solidCalls.Add(1)
+	return s.pebbleEpochChainSource.LatestSolidifiedBlockNum()
+}
+
+func TestChainEpochBacklog_LockFreeDoesNotCallLatestSolidifiedBlockNum(t *testing.T) {
+	// MiniMax P2-7 regression: ChainEpochBacklog() MUST stay 100% lock-free O(1)
+	// using solidifiedAtomic cached via RefreshWatermarks / NotifySolidified
+	// without calling source.LatestSolidifiedBlockNum() (which copies DynProps).
+	env := newEpochTestEnv(t, func() bool { return false })
+	const segBlocks uint64 = 64
+	env.seedBlocks(0, segBlocks*3-1)
+	env.setStageFinish(segBlocks*3 - 1)
+	env.source.solidified.Store(int64(segBlocks - 1))
+
+	spy := &countingSolidifiedEpochSource{pebbleEpochChainSource: env.source}
+	runner := NewEpochRunner(spy, env.fz, EpochRunnerConfig{
+		Enabled:       true,
+		MarginBlocks:  0,
+		SegmentBlocks: segBlocks,
+		FrameBlocks:   16,
+	})
+
+	// Reset counter after constructor RefreshWatermarks; subsequent ChainEpochBacklog
+	// and NotifySolidified calls must NEVER invoke LatestSolidifiedBlockNum().
+	spy.solidCalls.Store(0)
+	if ready, _ := runner.ChainEpochBacklog(); ready != 1 {
+		t.Fatalf("initial readyEpochs = %d, want 1", ready)
+	}
+	runner.NotifySolidified(segBlocks*3 - 1)
+	for i := 0; i < 100; i++ {
+		if ready, _ := runner.ChainEpochBacklog(); ready != 3 {
+			t.Fatalf("post-NotifySolidified readyEpochs = %d, want 3", ready)
+		}
+	}
+	if calls := spy.solidCalls.Load(); calls != 0 {
+		t.Fatalf("ChainEpochBacklog called LatestSolidifiedBlockNum %d times, want 0", calls)
+	}
+}
+
+func TestAdvanceEpochExpiryStage_AheadExpiredStageTrustedAndSynced(t *testing.T) {
+	// MiniMax P2-11 regression: when persisted StageChainBlockExpiry is ahead of a
+	// lowered target (e.g. operator increased BlockExpiryWindow) and lookupHash
+	// reports !found because that height was already expired, trust the persisted
+	// stage and sync instead of returning a permanent error.
+	env := newEpochTestEnv(t, func() bool { return false })
+	env.seedBlocks(0, 10)
+
+	aheadHash := tcommon.Hash{0x11, 0x22, 0x33}
+	if err := rawdb.WriteStageProgressWithHash(env.pdb, rawdb.StageChainBlockExpiry, 500, aheadHash); err != nil {
+		t.Fatalf("WriteStageProgressWithHash: %v", err)
+	}
+
+	// Block 500 is absent (!found, nil error) -> MUST succeed and preserve stage 500!
+	if err := advanceEpochExpiryStage(env.pdb, 5, env.blocks[5].hash, env.source.ReadBlockHashByNumberStrict); err != nil {
+		t.Fatalf("advanceEpochExpiryStage ahead+!found err = %v, want nil", err)
+	}
+	row, ok, err := rawdb.ReadStageProgressRow(env.pdb, rawdb.StageChainBlockExpiry)
+	if err != nil || !ok || row.BlockNum != 500 || !row.HasBlockHash || row.BlockHash != aheadHash {
+		t.Fatalf("persisted ahead stage modified: (%+v, ok=%v, err=%v)", row, ok, err)
+	}
+
+	// Real lookup error MUST still fail closed.
+	ioErr := errors.New("injected lookup I/O error")
+	if err := advanceEpochExpiryStage(env.pdb, 5, env.blocks[5].hash, func(uint64) (tcommon.Hash, bool, error) {
+		return tcommon.Hash{}, false, ioErr
+	}); !errors.Is(err, ioErr) {
+		t.Fatalf("advanceEpochExpiryStage lookup error = %v, want %v", err, ioErr)
+	}
+
+	// Zero block hash on ahead stage MUST still fail closed.
+	if err := rawdb.WriteStageProgressWithHash(env.pdb, rawdb.StageChainBlockExpiry, 500, tcommon.Hash{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := advanceEpochExpiryStage(env.pdb, 5, env.blocks[5].hash, env.source.ReadBlockHashByNumberStrict); err == nil {
+		t.Fatal("expected error for ahead stage with zero hash")
+	}
+}

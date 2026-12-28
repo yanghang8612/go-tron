@@ -9,6 +9,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/rawdb/pebbledb"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func makeBloomTestTx(nonce int64) *types.Transaction {
@@ -313,5 +314,62 @@ func TestRecentTxBloomConcurrentSigPrewarmAndFalseNegativeSafety(t *testing.T) {
 		if slots[i].state.Load() != txDupPrecheckMiss {
 			t.Fatalf("fresh tx slot[%d] state = %d, want miss", i, slots[i].state.Load())
 		}
+	}
+}
+
+func TestRecentTxBloom_CanonicalAndWireAliasInsertion(t *testing.T) {
+	// Construct a non-canonical transaction with out-of-order unknown protobuf
+	// fields so tx.Hash() (wire order) != types.CanonicalJavaTransactionHash(tx).
+	var unk []byte
+	unk = protowire.AppendTag(unk, 99, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 7)
+	unk = protowire.AppendTag(unk, 50, protowire.VarintType)
+	unk = protowire.AppendVarint(unk, 3)
+
+	raw := &corepb.TransactionRaw{
+		RefBlockBytes: []byte{0x01, 0x02},
+		RefBlockHash:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		Timestamp:     1_700_000_000_000,
+	}
+	raw.ProtoReflect().SetUnknown(unk)
+	aliasTx := types.NewTransactionFromPB(&corepb.Transaction{RawData: raw})
+
+	wireHash := aliasTx.Hash()
+	canonHash := types.CanonicalJavaTransactionHash(aliasTx)
+	if wireHash == canonHash {
+		t.Fatalf("fixture requires distinct wire and canonical hashes, both %x", wireHash)
+	}
+
+	var bloom recentTxBloom
+	const startHead uint64 = 10_000
+	bloom.ResetAfter(startHead)
+	const insertBlock uint64 = startHead + 50
+	for h := startHead + 1; h <= startHead+100; h++ {
+		if h == insertBlock {
+			bloom.AddBlock(h, []*types.Transaction{aliasTx})
+		} else {
+			bloom.AddBlock(h, nil)
+		}
+	}
+
+	// Both wireHash and canonHash MUST report mayContain=true with zero false negatives.
+	for label, h := range map[string]struct{ hash [32]byte }{
+		"wire":  {wireHash},
+		"canon": {canonHash},
+	} {
+		covered, mayContain := bloom.MayContainInRange(h.hash, startHead+1, startHead+100)
+		if !covered || !mayContain {
+			t.Fatalf("MayContainInRange(%s) = (covered=%v, mayContain=%v), want (true, true)", label, covered, mayContain)
+		}
+		coveredW, mayContainW := bloom.MayContainInWindow(h.hash, startHead+1)
+		if !coveredW || !mayContainW {
+			t.Fatalf("MayContainInWindow(%s) = (covered=%v, mayContain=%v), want (true, true)", label, coveredW, mayContainW)
+		}
+	}
+
+	// Unseen fresh tx must still report covered=true, mayContain=false.
+	fresh := makeBloomTestTx(987654321)
+	if covered, mayContain := bloom.MayContainInRange(fresh.Hash(), startHead+1, startHead+100); !covered || mayContain {
+		t.Fatalf("fresh tx MayContainInRange = (covered=%v, mayContain=%v), want (true, false)", covered, mayContain)
 	}
 }
