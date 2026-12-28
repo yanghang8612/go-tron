@@ -95,11 +95,19 @@ type ManifestMutation struct {
 type ManifestPublisherConfig struct {
 	Dir              string
 	SyncActive       func() bool
-	CoalesceWindow   time.Duration // 0 -> DefaultManifestCoalesceWindow; <0 disables coalescing
-	MaxBatchSize     int           // <=0 -> DefaultManifestMaxBatchSize
-	Chain            *ChainIdentity
-	SyncDir          func(string) error // optional test seam; defaults to syncSnapshotDir
-	MetricsNamespace string             // defaults to "state/snapshot/manifest/"
+	// BackpressureActive, when non-nil and returning true, bypasses the
+	// CoalesceWindow so Tier-0 lanes flush immediately and release foreground
+	// backpressure without sleeping 250ms.
+	BackpressureActive func() bool
+	// CompetingPublishersActive, when non-nil and returning false while a single
+	// mutation is queued, bypasses the CoalesceWindow so a lone active lane does
+	// not wait 250ms for siblings that are idle.
+	CompetingPublishersActive func() bool
+	CoalesceWindow            time.Duration // 0 -> DefaultManifestCoalesceWindow; <0 disables coalescing
+	MaxBatchSize              int           // <=0 -> DefaultManifestMaxBatchSize
+	Chain                     *ChainIdentity
+	SyncDir                   func(string) error // optional test seam; defaults to syncSnapshotDir
+	MetricsNamespace          string             // defaults to "state/snapshot/manifest/"
 }
 
 type manifestPublisherMetrics struct {
@@ -341,6 +349,46 @@ func (p *ManifestPublisher) Publish(ctx context.Context, mut ManifestMutation) (
 	}
 }
 
+// EnsureDirSynced serializes against ManifestPublisher commits under
+// manifestPublicationMu and guarantees that any prior post-rename directory
+// sync failure in Dir has now succeeded durably before a caller trusts on-disk
+// manifest coverage to advance stages or reclaim journal extents.
+func (p *ManifestPublisher) EnsureDirSynced(ctx context.Context) error {
+	_, err := p.ensureDirSyncedWithForce(ctx, false)
+	return err
+}
+
+func (p *ManifestPublisher) ensureDirSyncedWithForce(ctx context.Context, force bool) (bool, error) {
+	if p == nil || p.cfg.Dir == "" {
+		return false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	targetDir := canonicalSnapshotPath(p.cfg.Dir)
+	pendingManifestSyncMu.Lock()
+	latest := pendingManifestSyncLatest[targetDir]
+	synced := pendingManifestSyncedSeq[targetDir]
+	pendingManifestSyncMu.Unlock()
+
+	if latest <= synced && !force {
+		return false, nil
+	}
+	if err := runManifestPostRenameDirSync(targetDir, p.syncDir); err != nil {
+		return false, &manifestPostRenameSyncError{err: err}
+	}
+	if latest > synced {
+		completeManifestDirPendingSync(targetDir, latest)
+	}
+	return true, nil
+}
+
 // Flush immediately commits all mutations queued prior to the Flush call and
 // blocks until they finish (or ctx cancels).
 func (p *ManifestPublisher) Flush(ctx context.Context) error {
@@ -440,6 +488,12 @@ func (p *ManifestPublisher) dequeueBatch(timer **time.Timer) ([]*manifestPublish
 	// Decide whether to hold briefly for coalescing concurrent ready mutations.
 	shouldWait := func() bool {
 		if p.closing || len(p.flushes) > 0 || p.cfg.CoalesceWindow <= 0 || !p.isSyncActive() {
+			return false
+		}
+		if p.cfg.BackpressureActive != nil && p.cfg.BackpressureActive() {
+			return false
+		}
+		if p.cfg.CompetingPublishersActive != nil && len(p.queue) <= 1 && !p.cfg.CompetingPublishersActive() {
 			return false
 		}
 		if len(p.queue) >= p.cfg.MaxBatchSize {

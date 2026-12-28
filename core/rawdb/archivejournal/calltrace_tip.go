@@ -260,6 +260,7 @@ func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock uint6
 		_ = fs.removeFile(path)
 		return nil, err
 	}
+	_ = f.MarkSealed()
 	_ = fs.syncDir(dir)
 
 	chunk := &callTraceTipChunk{
@@ -347,6 +348,7 @@ func openTipChunkFile(fs journalFS, path string) (*callTraceTipChunk, error) {
 			aggRole: rawdb.CallTraceRole(packed & 0xff),
 		}
 	}
+	_ = f.MarkSealed()
 	chunk := &callTraceTipChunk{
 		fs:        fs,
 		path:      path,

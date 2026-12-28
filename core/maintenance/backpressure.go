@@ -210,14 +210,26 @@ type BackpressureController struct {
 	// Lock-free hot-path indicator read by SyncService and ResourceScheduler.
 	holding atomic.Bool
 
-	mu              sync.Mutex
-	reasons         BackpressureReason
-	holdTransitions uint64
-	holdAccum       time.Duration
-	holdSince       time.Time
-	lastSnap        BackpressureSnapshot
-	wakeCh          chan struct{}
-	onRelease       []func()
+	// Non-blocking try-lock so slow external probes (ChainDataPressure /
+	// DiskAvailBytes) run strictly outside c.mu without blocking NotifyProgress,
+	// WaitUntilReady, or Snapshot, and concurrent callers never pile up behind a
+	// stalled FS/Pebble probe.
+	slowProbeInFlight atomic.Bool
+
+	mu                   sync.Mutex
+	reasons              BackpressureReason
+	holdTransitions      uint64
+	holdAccum            time.Duration
+	holdSince            time.Time
+	lastSnap             BackpressureSnapshot
+	hasLastChainPressure bool
+	lastChainPressure    StoragePressure
+	hasLastDisk          bool
+	lastDiskAvail        uint64
+	lastDiskTotal        uint64
+	lastDiskOK           bool
+	wakeCh               chan struct{}
+	onRelease            []func()
 }
 
 func resolveThresholdPair(name string, high, low, defHigh, defLow uint64) (uint64, uint64, error) {
@@ -357,11 +369,12 @@ func (c *BackpressureController) OnRelease(fn func()) {
 	c.mu.Unlock()
 }
 
-// Evaluate reads all configured O(1) probes, updates per-dimension hysteresis
-// latches, updates metrics, wakes blocked WaitUntilReady callers and invokes
-// OnRelease callbacks if Holding transitions true -> false.
+// Evaluate reads all configured probes (sampling blocking FS/Pebble probes
+// outside c.mu), updates per-dimension hysteresis latches, updates metrics,
+// wakes blocked WaitUntilReady callers and invokes OnRelease callbacks if
+// Holding transitions true -> false.
 func (c *BackpressureController) Evaluate() BackpressureSnapshot {
-	snap, _ := c.evaluate(false)
+	snap, _ := c.evaluate(false, true)
 	return snap
 }
 
@@ -373,10 +386,33 @@ func (c *BackpressureController) NotifyProgress() {
 	if c == nil {
 		return
 	}
-	c.evaluate(false)
+	c.mu.Lock()
+	needSlow := c.reasons&(BackpressureDiskSpace|BackpressureChainDataPebble) != 0
+	c.mu.Unlock()
+	c.evaluate(false, needSlow)
 }
 
-func (c *BackpressureController) evaluate(needWaitCh bool) (BackpressureSnapshot, chan struct{}) {
+func (c *BackpressureController) sampleSlowProbesNonBlocking() (
+	pressure StoragePressure, gotPressure bool,
+	diskAvail, diskTotal uint64, diskOK, gotDisk bool,
+) {
+	if (c.cfg.Probes.ChainDataPressure == nil && c.cfg.Probes.DiskAvailBytes == nil) ||
+		!c.slowProbeInFlight.CompareAndSwap(false, true) {
+		return StoragePressure{}, false, 0, 0, false, false
+	}
+	defer c.slowProbeInFlight.Store(false)
+	if c.cfg.Probes.ChainDataPressure != nil {
+		pressure = c.cfg.Probes.ChainDataPressure()
+		gotPressure = true
+	}
+	if c.cfg.Probes.DiskAvailBytes != nil {
+		diskAvail, diskTotal, diskOK = c.cfg.Probes.DiskAvailBytes()
+		gotDisk = true
+	}
+	return pressure, gotPressure, diskAvail, diskTotal, diskOK, gotDisk
+}
+
+func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool) (BackpressureSnapshot, chan struct{}) {
 	if c == nil {
 		return BackpressureSnapshot{}, nil
 	}
@@ -384,20 +420,37 @@ func (c *BackpressureController) evaluate(needWaitCh bool) (BackpressureSnapshot
 		return BackpressureSnapshot{Enabled: false, EvaluatedAt: c.cfg.Now()}, nil
 	}
 
+	// Sample potentially blocking FS/Pebble probes strictly OUTSIDE c.mu so
+	// NotifyProgress, WaitUntilReady, and Snapshot are never stalled by slow
+	// statfs / Pebble Metrics() calls.
+	var (
+		sampledPressure  StoragePressure
+		gotPressure      bool
+		sampledDiskAvail uint64
+		sampledDiskTotal uint64
+		sampledDiskOK    bool
+		gotDisk          bool
+	)
+	if allowSlowProbes {
+		sampledPressure, gotPressure, sampledDiskAvail, sampledDiskTotal, sampledDiskOK, gotDisk = c.sampleSlowProbesNonBlocking()
+	}
+
 	c.mu.Lock()
 	now := c.cfg.Now()
 
-	// Sample O(1) lock-free probes under c.mu so concurrent Evaluate and
-	// NotifyProgress calls are strictly linearizable: an older probe snapshot
-	// can never overwrite a newer post-drain release and re-latch Holding.
+	// Sample O(1) lock-free atomic probes under c.mu so concurrent Evaluate and
+	// NotifyProgress calls remain strictly linearizable: an older probe
+	// snapshot can never overwrite a newer post-drain release and re-latch Holding.
 	// OnRelease callbacks are still invoked strictly outside c.mu below.
 	var (
 		stateBytes, stateSteps  uint64
 		ctBytes, ctEpochs       uint64
 		chainEpochs, chainBytes uint64
 		chainPressure           StoragePressure
+		hasChainPressure        bool
 		diskAvail, diskTotal    uint64
 		diskOK                  bool
+		hasDiskSample           bool
 	)
 	if c.cfg.Probes.StateJournalBacklog != nil {
 		stateBytes, stateSteps = c.cfg.Probes.StateJournalBacklog()
@@ -408,11 +461,25 @@ func (c *BackpressureController) evaluate(needWaitCh bool) (BackpressureSnapshot
 	if c.cfg.Probes.ChainEpochBacklog != nil {
 		chainEpochs, chainBytes = c.cfg.Probes.ChainEpochBacklog()
 	}
-	if c.cfg.Probes.ChainDataPressure != nil {
-		chainPressure = c.cfg.Probes.ChainDataPressure()
+	if gotPressure {
+		c.lastChainPressure = sampledPressure
+		c.hasLastChainPressure = true
 	}
-	if c.cfg.Probes.DiskAvailBytes != nil {
-		diskAvail, diskTotal, diskOK = c.cfg.Probes.DiskAvailBytes()
+	if c.hasLastChainPressure {
+		chainPressure = c.lastChainPressure
+		hasChainPressure = true
+	}
+	if gotDisk {
+		c.lastDiskAvail = sampledDiskAvail
+		c.lastDiskTotal = sampledDiskTotal
+		c.lastDiskOK = sampledDiskOK
+		c.hasLastDisk = true
+	}
+	if c.hasLastDisk {
+		diskAvail = c.lastDiskAvail
+		diskTotal = c.lastDiskTotal
+		diskOK = c.lastDiskOK
+		hasDiskSample = true
 	}
 
 	prevReasons := c.reasons
@@ -451,7 +518,7 @@ func (c *BackpressureController) evaluate(needWaitCh bool) (BackpressureSnapshot
 	}
 
 	// 4. chaindata/ Pebble hard engine stall (strictly chaindata only).
-	if c.cfg.Probes.ChainDataPressure != nil && isFreshPressureSample(chainPressure, now) {
+	if c.cfg.Probes.ChainDataPressure != nil && hasChainPressure && isFreshPressureSample(chainPressure, now) {
 		was := prevReasons&BackpressureChainDataPebble != 0
 		hitHigh := chainPressure.HardLimitReached(now)
 		belowLow := isChainDataPressureLow(chainPressure)
@@ -461,15 +528,21 @@ func (c *BackpressureController) evaluate(needWaitCh bool) (BackpressureSnapshot
 	}
 
 	// 5. Output volume free-space floor.
-	if diskOK {
-		minHigh, minLow := c.effectiveDiskThresholds(diskTotal)
-		if minHigh > 0 {
-			was := prevReasons&BackpressureDiskSpace != 0
-			hitHigh := diskAvail < minHigh
-			aboveLow := diskAvail >= minLow
-			if hitHigh || (was && !aboveLow) {
-				nextReasons |= BackpressureDiskSpace
+	// Fail closed on transient !diskOK when already latched so a temporary
+	// statfs/vfs.GetDiskUsage failure cannot release disk-space backpressure.
+	if c.cfg.Probes.DiskAvailBytes != nil && hasDiskSample {
+		if diskOK {
+			minHigh, minLow := c.effectiveDiskThresholds(diskTotal)
+			if minHigh > 0 {
+				was := prevReasons&BackpressureDiskSpace != 0
+				hitHigh := diskAvail < minHigh
+				aboveLow := diskAvail >= minLow
+				if hitHigh || (was && !aboveLow) {
+					nextReasons |= BackpressureDiskSpace
+				}
 			}
+		} else if prevReasons&BackpressureDiskSpace != 0 {
+			nextReasons |= BackpressureDiskSpace
 		}
 	}
 
@@ -556,7 +629,7 @@ func (c *BackpressureController) WaitUntilReady(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		snap, ch := c.evaluate(true)
+		snap, ch := c.evaluate(true, true)
 		if !snap.Holding {
 			return nil
 		}
@@ -595,17 +668,26 @@ func (c *BackpressureController) effectiveDiskThresholds(total uint64) (high, lo
 	if c.cfg.MinFreeHighBytes > 0 {
 		return c.cfg.MinFreeHighBytes, c.cfg.MinFreeLowBytes
 	}
-	if total == 0 {
+	if total < 3 {
 		return 0, 0
 	}
 	high = max(defaultMinFreeFloorHighBytes, total/50)
 	low = max(defaultMinFreeFloorLowBytes, total/25)
-	if high >= total {
+	// Keep 0 < high < low < total even on small volumes (<= 4 GiB) where the
+	// fixed 2 GiB / 4 GiB floors would otherwise clamp low == total and make
+	// disk-space backpressure unrecoverable once latched.
+	if low >= total {
 		high = max(uint64(1), total/50)
 		low = max(high+1, total/25)
+		if low >= total {
+			low = total - 1
+			if high >= low {
+				high = low - 1
+			}
+		}
 	}
-	if low > total {
-		low = total
+	if high == 0 {
+		return 0, 0
 	}
 	return high, low
 }

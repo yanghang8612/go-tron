@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -27,7 +28,40 @@ type executionCheckpoint struct {
 	Range      *rawdb.StateTxRange
 }
 
+// ExecutionCheckpointTxRangeResolver resolves a block's StateTxRange when
+// chaindata/ Pebble does not store hot state-tx-range-v1-* rows (greenfield
+// ArchiveJournal + cold V7 mode).
+type ExecutionCheckpointTxRangeResolver func(blockNum uint64) (*rawdb.StateTxRange, bool, error)
+
+type executionCheckpointTxRangeResolverKey struct{}
+
+// WithExecutionCheckpointTxRangeResolver attaches an optional fallback
+// StateTxRange resolver to ctx for BuildLatestContext / execution checkpoint
+// construction (e.g., pinned ArchiveJournal StateView + cold V7 fallback).
+func WithExecutionCheckpointTxRangeResolver(ctx context.Context, fn ExecutionCheckpointTxRangeResolver) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, executionCheckpointTxRangeResolverKey{}, fn)
+}
+
+func executionCheckpointTxRangeResolverFromContext(ctx context.Context) ExecutionCheckpointTxRangeResolver {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(executionCheckpointTxRangeResolverKey{}).(ExecutionCheckpointTxRangeResolver)
+	return fn
+}
+
 func encodeExecutionCheckpoint(reader ethdb.KeyValueReader, head rawdb.StateCommitmentHead) ([]byte, error) {
+	return encodeExecutionCheckpointWithResolver(reader, head, nil)
+}
+
+func encodeExecutionCheckpointWithResolver(
+	reader ethdb.KeyValueReader,
+	head rawdb.StateCommitmentHead,
+	txRangeResolver ExecutionCheckpointTxRangeResolver,
+) ([]byte, error) {
 	properties, err := rawdb.ReadStateExecutionProperties(reader)
 	if err != nil {
 		return nil, err
@@ -50,7 +84,13 @@ func encodeExecutionCheckpoint(reader ethdb.KeyValueReader, head rawdb.StateComm
 	if err != nil {
 		return nil, err
 	}
-	if head.TxNum > 0 && (!rangePresent || row.BlockNum != head.BlockNum || row.BeginTxNum > row.EndTxNum || row.BlockHash != head.BlockHash || row.EndTxNum != head.TxNum) {
+	if !rangePresent && head.TxNum > 0 && txRangeResolver != nil {
+		row, rangePresent, err = txRangeResolver(head.BlockNum)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if head.TxNum > 0 && (!rangePresent || row == nil || row.BlockNum != head.BlockNum || row.BeginTxNum > row.EndTxNum || row.BlockHash != head.BlockHash || row.EndTxNum != head.TxNum) {
 		return nil, errors.New("snapshots: execution allocator range / HEAD cut mismatch")
 	}
 	if head.TxNum == 0 && rangePresent {
@@ -112,6 +152,24 @@ type pendingValueReader struct{ value []byte }
 func (p pendingValueReader) Has([]byte) (bool, error)   { return true, nil }
 func (p pendingValueReader) Get([]byte) ([]byte, error) { return p.value, nil }
 
+func readColdV7StateTxRange(dir string, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if dir == "" {
+		return nil, false, nil
+	}
+	if _, err := loadProductionManifestReadOnly(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer mgr.Close()
+	return mgr.StateTxRangeForBlock(blockNum)
+}
+
 func buildExecutionCheckpointSegments(ctx context.Context, db AggregatorDB, dir string, _ kvdomains.KVDomain, from, to uint64, path string) ([]SegmentRef, error) {
 	head, ok, err := rawdb.ReadStateCommitmentHead(db)
 	if err != nil {
@@ -120,7 +178,20 @@ func buildExecutionCheckpointSegments(ctx context.Context, db AggregatorDB, dir 
 	if !ok || head.TxNum != to {
 		return nil, errors.New("snapshots: execution checkpoint requires same-cut HEAD")
 	}
-	value, err := encodeExecutionCheckpoint(db, head)
+	ctxResolver := executionCheckpointTxRangeResolverFromContext(ctx)
+	var fallback ExecutionCheckpointTxRangeResolver
+	if ctxResolver != nil || dir != "" {
+		fallback = func(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+			if ctxResolver != nil {
+				row, found, rerr := ctxResolver(blockNum)
+				if rerr != nil || found {
+					return row, found, rerr
+				}
+			}
+			return readColdV7StateTxRange(dir, blockNum)
+		}
+	}
+	value, err := encodeExecutionCheckpointWithResolver(db, head, fallback)
 	if err != nil {
 		return nil, err
 	}

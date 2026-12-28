@@ -24,7 +24,11 @@ type HistoryExpiryResult struct {
 	NewVisibleTxEnd        uint64
 	ExpiredThroughBlock    uint64
 	HasExpiredThroughBlock bool
-	Manifest               *Manifest
+	// SkippedStale is true when Phase 1 found qualifying expired segments but
+	// Phase 2 observed a concurrent manifest rewrite before publication, so
+	// callers should retry promptly rather than advancing their expiry timer.
+	SkippedStale bool
+	Manifest     *Manifest
 }
 
 // readHistorySegmentBlockBounds reads the first and last StateTxRange entries
@@ -129,9 +133,12 @@ func ApplyRollingHistoryExpiry(
 	})
 
 	// Expire only a contiguous prefix from the oldest active history segment so
-	// [VisibleTxStart, VisibleTxEnd] stays gap-free and monotonic.
+	// [VisibleTxStart, VisibleTxEnd] stays gap-free and monotonic. Segments with
+	// an empty StateTxRange table (count == 0 -> !bounds.hasBlocks) contain
+	// nothing to retain and are expired without blocking subsequent segments.
 	expiredCount := 0
 	var maxExpiredBlock uint64
+	hasExpiredBlock := false
 	for _, href := range historyRefs {
 		var (
 			bounds stateTxRangeSegmentBounds
@@ -143,17 +150,26 @@ func ApplyRollingHistoryExpiry(
 			var err error
 			bounds, err = readHistorySegmentBlockBounds(context.Background(), dir, href)
 			if err != nil {
+				if expiredCount > 0 {
+					break
+				}
 				return nil, err
 			}
 			found = true
 		}
-		if !found || !bounds.hasBlocks || bounds.lastBlock >= expireBeforeBlock {
+		if !found {
 			break
 		}
-		expiredCount++
-		if bounds.lastBlock > maxExpiredBlock {
-			maxExpiredBlock = bounds.lastBlock
+		if bounds.hasBlocks {
+			if bounds.lastBlock >= expireBeforeBlock {
+				break
+			}
+			if !hasExpiredBlock || bounds.lastBlock > maxExpiredBlock {
+				maxExpiredBlock = bounds.lastBlock
+				hasExpiredBlock = true
+			}
 		}
+		expiredCount++
 	}
 	if expiredCount == 0 {
 		return res, nil
@@ -185,10 +201,8 @@ func ApplyRollingHistoryExpiry(
 
 	// Build exact identity sets for expired history segments and their companions.
 	retireSet := make(map[segmentRefKey]struct{}, expiredCount*2)
-	expiredHistByPath := make(map[string]SegmentRef, expiredCount)
 	for _, href := range expiredHistory {
 		retireSet[makeSegmentRefKey(href)] = struct{}{}
-		expiredHistByPath[href.Path] = href
 		if accRef, ok := cfg.HistoryAccessorRef(next, href); ok {
 			retireSet[makeSegmentRefKey(accRef)] = struct{}{}
 		}
@@ -255,7 +269,7 @@ func ApplyRollingHistoryExpiry(
 	res.NewVisibleTxStart = newVisibleStart
 	res.NewVisibleTxEnd = newVisibleEnd
 	res.ExpiredThroughBlock = maxExpiredBlock
-	res.HasExpiredThroughBlock = true
+	res.HasExpiredThroughBlock = hasExpiredBlock
 	return res, nil
 }
 
@@ -322,10 +336,18 @@ func ExpireHistoryBeforeBlock(
 	for _, href := range historyRefs {
 		bounds, berr := readHistorySegmentBlockBounds(ctx, dir, href)
 		if berr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Stop prefix on boundary probe error without discarding already-proven
+			// expired prefix segments (e.g. concurrent compaction replaced the next segment).
+			if qualifying > 0 {
+				break
+			}
 			return nil, fmt.Errorf("snapshots: probe history bounds for expiry %q: %w", href.Path, berr)
 		}
 		boundsByPath[href.Path] = bounds
-		if !bounds.hasBlocks || bounds.lastBlock >= expireBeforeBlock {
+		if bounds.hasBlocks && bounds.lastBlock >= expireBeforeBlock {
 			break
 		}
 		qualifying++
@@ -363,6 +385,7 @@ func ExpireHistoryBeforeBlock(
 			PreviousVisibleTxStart: current.VisibleTxStart,
 			NewVisibleTxStart:      current.VisibleTxStart,
 			NewVisibleTxEnd:        current.VisibleTxEnd,
+			SkippedStale:           true,
 		}, nil
 	}
 	if err != nil {

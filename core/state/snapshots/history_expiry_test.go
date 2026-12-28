@@ -247,3 +247,60 @@ func TestHistoryExpiry_RollingPrefixRoutingAndPhysicalUnlink(t *testing.T) {
 			pubAfter.VisibleTxStart, pubAfter.VisibleTxEnd, wantNextStart, seg4Refs[0].ToTxNum)
 	}
 }
+
+func TestHistoryExpiry_EmptyTxRangeAndProbeBoundaryError(t *testing.T) {
+	// 1. ApplyRollingHistoryExpiry treats empty tx-range segments (count==0 -> !hasBlocks)
+	// as nothing-to-retain and continues expiring subsequent qualifying prefix segments.
+	dir := t.TempDir()
+	pub := NewManifestPublisher(ManifestPublisherConfig{Dir: dir, CoalesceWindow: -1})
+	if err := pub.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+
+	seg0, tx1 := buildTestV7SegmentRange(t, dir, 1, 5, 1)
+	seg1, tx2 := buildTestV7SegmentRange(t, dir, 6, 10, tx1)
+	seg2, _ := buildTestV7SegmentRange(t, dir, 11, 15, tx2)
+	all := append(append(append([]SegmentRef(nil), seg0...), seg1...), seg2...)
+	m, err := pub.Publish(context.Background(), ManifestMutation{
+		Lane:         maintenance.LaneStateHistory,
+		Kind:         MutationAddHistory,
+		Priority:     PublishImmediate,
+		NewSegments:  all,
+		VisibleTxEnd: seg2[0].ToTxNum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate seg0 having empty StateTxRange (hasBlocks=false), seg1 [6..10], seg2 [11..15].
+	bounds := map[string]stateTxRangeSegmentBounds{
+		seg0[0].Path: {hasBlocks: false},
+		seg1[0].Path: {firstBlock: 6, lastBlock: 10, hasBlocks: true},
+		seg2[0].Path: {firstBlock: 11, lastBlock: 15, hasBlocks: true},
+	}
+	candidate := cloneManifest(m)
+	res, err := ApplyRollingHistoryExpiry("", candidate, 11, bounds)
+	if err != nil {
+		t.Fatalf("ApplyRollingHistoryExpiry with empty tx-range seg0: %v", err)
+	}
+	if res.ExpiredHistorySegments != 2 || !res.HasExpiredThroughBlock || res.ExpiredThroughBlock != 10 {
+		t.Fatalf("expected seg0 (empty) + seg1 [6..10] expired, got %+v", res)
+	}
+	if res.NewVisibleTxStart != seg2[0].FromTxNum {
+		t.Fatalf("NewVisibleTxStart = %d, want %d", res.NewVisibleTxStart, seg2[0].FromTxNum)
+	}
+
+	// 2. Boundary probe error on seg1 AFTER seg0 was already proven expired MUST stop
+	// prefix and still expire seg0 cleanly instead of aborting!
+	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(seg1[0].Path))); err != nil {
+		t.Fatal(err)
+	}
+	expPartial, err := ExpireHistoryBeforeBlock(context.Background(), dir, pub, 15, PublishImmediate)
+	if err != nil {
+		t.Fatalf("ExpireHistoryBeforeBlock should commit already-proven seg0 despite seg1 probe error: %v", err)
+	}
+	if expPartial.ExpiredHistorySegments != 1 || expPartial.ExpiredThroughBlock != 5 {
+		t.Fatalf("expected 1 expired segment through block 5, got %+v", expPartial)
+	}
+}

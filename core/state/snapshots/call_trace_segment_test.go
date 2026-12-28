@@ -626,3 +626,58 @@ func TestCallTraceMergeMultiFramePackedAndBlockTxParity(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeCallTraceSegmentsWithWorkers_BigChunkStreamingAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	var hotAddr common.AccountID
+	hotAddr[19] = 0x99
+
+	// Build 2 contiguous .cti segments where hotAddr has 5,000 postings in EACH
+	// segment (> callTraceBigChunkRows=4096) so merge streams across multiple BigChunks!
+	buildBigSeg := func(fromBlk, toBlk, startTx uint64) SegmentRef {
+		n := toBlk - fromBlk + 1
+		recs := make([]*rawdb.CallTraceBlockRecord, n)
+		begins := make([]uint64, n)
+		tx := startTx
+		for i := uint64(0); i < n; i++ {
+			begins[i] = tx
+			entries := make([]rawdb.CallTraceBlockEntry, 250) // 20 * 250 = 5,000 postings
+			for ti := uint32(0); ti < 250; ti++ {
+				entries[ti] = rawdb.CallTraceBlockEntry{Addr: hotAddr, TxIndex: ti, Role: rawdb.CallTraceRoleFrom}
+			}
+			recs[i] = &rawdb.CallTraceBlockRecord{BlockNum: fromBlk + i, TxCount: 250, Entries: entries}
+			tx += 250
+		}
+		ref, err := BuildCallTraceSegmentFromRecords(dir, fromBlk, toBlk, common.Hash{byte(toBlk)}, recs, begins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+
+	s1 := buildBigSeg(1, 20, 1)
+	s2 := buildBigSeg(21, 40, 5001)
+
+	merged1, err := MergeCallTraceSegmentsWithWorkers(context.Background(), dir, []SegmentRef{s1, s2}, 1)
+	if err != nil {
+		t.Fatalf("merge 1 worker: %v", err)
+	}
+	merged4, err := MergeCallTraceSegmentsWithWorkers(context.Background(), dir, []SegmentRef{s1, s2}, 4)
+	if err != nil {
+		t.Fatalf("merge 4 workers: %v", err)
+	}
+	if merged1.Checksum != merged4.Checksum || merged1.Size != merged4.Size || merged1.Rows != 10_000 {
+		t.Fatalf("1 vs 4 worker big-chunk merge mismatch: (%s,%d,%d) vs (%s,%d,%d)",
+			merged1.Checksum, merged1.Size, merged1.Rows, merged4.Checksum, merged4.Size, merged4.Rows)
+	}
+	if err := CheckCallTraceSegment(dir, merged4); err != nil {
+		t.Fatalf("CheckCallTraceSegment(merged4): %v", err)
+	}
+
+	// Pre-canceled context returns context.Canceled cleanly without leaking goroutines.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := MergeCallTraceSegmentsWithWorkers(cctx, dir, []SegmentRef{s1, s2}, 4); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}

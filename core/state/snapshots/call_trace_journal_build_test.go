@@ -258,3 +258,102 @@ func TestBuildCallTraceSegmentFromJournal_EmptyEpochAndValidation(t *testing.T) 
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestBuildCallTraceSegmentFromJournalEpoch_WorkersAndSpilledBigChunkParity(t *testing.T) {
+	const epochBlocks = uint64(64)
+	j, err := archivejournal.Open(archivejournal.Config{
+		Dir:                  filepath.Join(t.TempDir(), "journal"),
+		CallTracesEnabled:    true,
+		CallTraceEpochBlocks: epochBlocks,
+		SyncActive:           func() bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	// Create a hot address with > 2*callTraceBigChunkRows (9,000 postings)
+	// plus normal inline and packed addresses to exercise all 3 .cti encodings
+	// across both in-memory and streaming ETL spill paths with 1 vs 4 CPU workers.
+	hotAddr := testCTAddr(0x01)
+	packedAddr := testCTAddr(0x02)
+	inlineAddr := testCTAddr(0x03)
+
+	const txsPerBlock = 150 // 64 * 150 = 9,600 postings for hotAddr (> 2 * 4096 BigChunks!)
+	frames := make([]archivejournal.FlushedBlockFrames, 0, epochBlocks)
+	txCursor := uint64(1)
+	for blk := uint64(0); blk < epochBlocks; blk++ {
+		entries := make([]rawdb.CallTraceBlockEntry, 0, txsPerBlock+2)
+		for ti := uint32(0); ti < txsPerBlock; ti++ {
+			role := rawdb.CallTraceRoleTo
+			if ti%2 == 0 {
+				role = rawdb.CallTraceRoleFrom
+			}
+			entries = append(entries, rawdb.CallTraceBlockEntry{Addr: hotAddr, TxIndex: ti, Role: role})
+		}
+		if blk < 10 {
+			entries = append(entries, rawdb.CallTraceBlockEntry{Addr: packedAddr, TxIndex: 0, Role: rawdb.CallTraceRoleInternal})
+		}
+		if blk == 0 {
+			entries = append(entries, rawdb.CallTraceBlockEntry{Addr: inlineAddr, TxIndex: 0, Role: rawdb.CallTraceRoleCreate})
+		}
+		rec := &rawdb.CallTraceBlockRecord{
+			BlockNum: blk,
+			TxCount:  txsPerBlock,
+			Entries:  entries,
+		}
+		f, err := archivejournal.EncodeCallTraceBlockFrame(rec, common.Hash{byte(blk + 1)}, txCursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, archivejournal.FlushedBlockFrames{BlockNum: blk, CallTraceFrame: f})
+		txCursor += txsPerBlock
+	}
+	if err := j.AppendBlockFrames(frames); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.PublishAppended(); err != nil {
+		t.Fatal(err)
+	}
+
+	epoch, handles, ok := j.NextSealedCallTraceEpoch()
+	if !ok {
+		t.Fatal("expected sealed calltrace epoch")
+	}
+	defer func() {
+		for _, h := range handles {
+			h.Release()
+		}
+	}()
+
+	dirInMem1 := t.TempDir()
+	refInMem1, err := buildCallTraceSegmentFromJournalEpochWithLimit(context.Background(), epoch, handles, dirInMem1, 1, defaultCallTraceJournalInMemLimitBytes)
+	if err != nil {
+		t.Fatalf("in-mem 1 worker: %v", err)
+	}
+	dirInMem4 := t.TempDir()
+	refInMem4, err := buildCallTraceSegmentFromJournalEpochWithLimit(context.Background(), epoch, handles, dirInMem4, 4, defaultCallTraceJournalInMemLimitBytes)
+	if err != nil {
+		t.Fatalf("in-mem 4 workers: %v", err)
+	}
+	dirSpill4 := t.TempDir()
+	refSpill4, err := buildCallTraceSegmentFromJournalEpochWithLimit(context.Background(), epoch, handles, dirSpill4, 4, 1)
+	if err != nil {
+		t.Fatalf("spilled ETL 4 workers: %v", err)
+	}
+
+	if refInMem1.Checksum != refInMem4.Checksum || refInMem1.Size != refInMem4.Size {
+		t.Fatalf("1 vs 4 worker parity mismatch: (%s,%d) vs (%s,%d)",
+			refInMem1.Checksum, refInMem1.Size, refInMem4.Checksum, refInMem4.Size)
+	}
+	if refInMem1.Checksum != refSpill4.Checksum || refInMem1.Size != refSpill4.Size {
+		t.Fatalf("in-mem vs spilled-ETL 4-worker parity mismatch: (%s,%d) vs (%s,%d)",
+			refInMem1.Checksum, refInMem1.Size, refSpill4.Checksum, refSpill4.Size)
+	}
+	if err := CheckCallTraceSegment(dirSpill4, refSpill4); err != nil {
+		t.Fatalf("CheckCallTraceSegment(spill4): %v", err)
+	}
+}

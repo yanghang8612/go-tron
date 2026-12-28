@@ -398,3 +398,203 @@ func TestBackpressure_ConcurrentRaceStress(t *testing.T) {
 		t.Fatal("expected at least one hold->release transition during stress test")
 	}
 }
+
+func TestBackpressure_SmallVolumeDiskThresholdsTable(t *testing.T) {
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MetricsNamespace: "test/backpressure/disk_table/",
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	const GiB = uint64(1 << 30)
+	totals := []uint64{1 * GiB, 2 * GiB, 3 * GiB, 4 * GiB, 8 * GiB, 100 * GiB, 500 * GiB}
+	for _, total := range totals {
+		high, low := ctrl.effectiveDiskThresholds(total)
+		if high == 0 || low <= high || low >= total {
+			t.Fatalf("total=%d GiB: invalid disk thresholds high=%d low=%d (must satisfy 0 < high < low < total)",
+				total/GiB, high, low)
+		}
+
+		// Verify real latch + unlatch works below total capacity on every volume size.
+		var avail atomic.Uint64
+		avail.Store(high - 1)
+		c, err := NewBackpressureController(BackpressureConfig{
+			Enabled:          true,
+			MetricsNamespace: "test/backpressure/disk_table_latch/",
+			Probes: BackpressureProbes{
+				DiskAvailBytes: func() (uint64, uint64, bool) {
+					return avail.Load(), total, true
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("total=%d GiB: %v", total/GiB, err)
+		}
+		if c.AdmissionReady() {
+			t.Fatalf("total=%d GiB: avail=%d (< high=%d) must latch disk backpressure", total/GiB, high-1, high)
+		}
+		avail.Store(low - 1)
+		if c.AdmissionReady() {
+			t.Fatalf("total=%d GiB: avail=%d (< low=%d) must remain latched", total/GiB, low-1, low)
+		}
+		avail.Store(low)
+		if !c.AdmissionReady() {
+			t.Fatalf("total=%d GiB: avail=%d (== low < total) must release disk backpressure", total/GiB, low)
+		}
+	}
+}
+
+func TestBackpressure_SlowProbesNeverBlockNotifyProgressOrSnapshot(t *testing.T) {
+	var stateSteps atomic.Uint64
+	stateSteps.Store(16) // latch StateJournal
+
+	diskEntered := make(chan struct{})
+	diskRelease := make(chan struct{})
+	pressureEntered := make(chan struct{})
+	pressureRelease := make(chan struct{})
+	var blockSlow atomic.Bool
+	blockSlow.Store(true)
+
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		PollInterval:     10 * time.Second,
+		MetricsNamespace: "test/backpressure/slow_probes/",
+		Probes: BackpressureProbes{
+			StateJournalBacklog: func() (uint64, uint64) {
+				return 0, stateSteps.Load()
+			},
+			ChainDataPressure: func() StoragePressure {
+				if blockSlow.Load() {
+					select {
+					case <-pressureEntered:
+					default:
+						close(pressureEntered)
+					}
+					<-pressureRelease
+				}
+				return StoragePressure{Available: true, SampledAt: time.Now()}
+			},
+			DiskAvailBytes: func() (uint64, uint64, bool) {
+				if blockSlow.Load() {
+					select {
+					case <-diskEntered:
+					default:
+						close(diskEntered)
+					}
+					<-diskRelease
+				}
+				return 50 << 30, 100 << 30, true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+
+	// Latch initially with fast probes.
+	blockSlow.Store(false)
+	if ctrl.AdmissionReady() {
+		t.Fatal("expected initial StateJournal latch")
+	}
+
+	// Start an Evaluate() call that blocks inside the slow probes.
+	blockSlow.Store(true)
+	evalDone := make(chan struct{})
+	go func() {
+		defer close(evalDone)
+		ctrl.Evaluate()
+	}()
+	select {
+	case <-pressureEntered:
+	case <-time.After(time.Second):
+		t.Fatal("Evaluate did not enter ChainDataPressure")
+	}
+
+	// While Evaluate() is stuck inside ChainDataPressure, Snapshot() and
+	// NotifyProgress() MUST complete immediately and wake WaitUntilReady!
+	snapDone := make(chan struct{})
+	go func() {
+		_ = ctrl.Snapshot()
+		close(snapDone)
+	}()
+	select {
+	case <-snapDone:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Snapshot blocked on slow probe")
+	}
+
+	woke := make(chan error, 1)
+	go func() {
+		woke <- ctrl.WaitUntilReady(context.Background())
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	stateSteps.Store(0)
+	notifyStart := time.Now()
+	ctrl.NotifyProgress()
+	if elapsed := time.Since(notifyStart); elapsed > 100*time.Millisecond {
+		t.Fatalf("NotifyProgress blocked on slow probe for %v", elapsed)
+	}
+	select {
+	case werr := <-woke:
+		if werr != nil {
+			t.Fatalf("WaitUntilReady returned error: %v", werr)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("WaitUntilReady did not wake while slow probe was blocked")
+	}
+
+	// Unblock slow probes cleanly.
+	close(pressureRelease)
+	select {
+	case <-diskEntered:
+	case <-time.After(time.Second):
+		t.Fatal("Evaluate did not enter DiskAvailBytes")
+	}
+	close(diskRelease)
+	select {
+	case <-evalDone:
+	case <-time.After(time.Second):
+		t.Fatal("Evaluate did not finish after releasing slow probes")
+	}
+}
+
+func TestBackpressure_DiskProbeFailurePreservesLatchFailClosed(t *testing.T) {
+	var (
+		avail  atomic.Uint64
+		diskOK atomic.Bool
+	)
+	avail.Store(1 << 30) // < 2 GiB on 100 GiB disk
+	diskOK.Store(true)
+
+	ctrl, err := NewBackpressureController(BackpressureConfig{
+		Enabled:          true,
+		MetricsNamespace: "test/backpressure/disk_fail_closed/",
+		Probes: BackpressureProbes{
+			DiskAvailBytes: func() (uint64, uint64, bool) {
+				return avail.Load(), 100 << 30, diskOK.Load()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBackpressureController: %v", err)
+	}
+	if ctrl.AdmissionReady() {
+		t.Fatal("expected initial disk-space latch")
+	}
+
+	// Simulate transient vfs.GetDiskUsage failure (ok=false): MUST remain latched fail-closed!
+	diskOK.Store(false)
+	if ctrl.AdmissionReady() || ctrl.Snapshot().Reasons&BackpressureDiskSpace == 0 {
+		t.Fatalf("transient !diskOK must preserve BackpressureDiskSpace fail-closed, got %+v", ctrl.Snapshot())
+	}
+
+	// Recover probe with plenty of free space -> releases latch.
+	avail.Store(10 << 30)
+	diskOK.Store(true)
+	if !ctrl.AdmissionReady() || ctrl.HoldingFast() {
+		t.Fatalf("expected disk-space latch to release once diskOK=true with 10 GiB free, got %+v", ctrl.Snapshot())
+	}
+}

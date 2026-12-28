@@ -952,3 +952,93 @@ func TestManifestPublisher_EmptyChecksumStillVerifiesFileAndSyncsNestedDir(t *te
 			nestedSyncs.Load(), rootSyncs.Load())
 	}
 }
+
+func TestManifestPublisher_EnsureDirSyncedRetryAndCoalesceBypass(t *testing.T) {
+	// 1. EnsureDirSynced retries a failed post-rename dirsync cleanly.
+	dir := t.TempDir()
+	canonDir := evalDir(t, dir)
+	var failRootSync atomic.Bool
+	failRootSync.Store(true)
+	var rootSyncCalls atomic.Int64
+	errSync := errors.New("injected manifest dirsync failure")
+
+	pub := NewManifestPublisher(ManifestPublisherConfig{
+		Dir:              dir,
+		CoalesceWindow:   -1,
+		MetricsNamespace: "test/manifest_publisher/ensure_dir_synced/",
+		SyncDir: func(d string) error {
+			if filepath.Clean(d) == canonDir {
+				rootSyncCalls.Add(1)
+				if failRootSync.Load() {
+					return errSync
+				}
+			}
+			return nil
+		},
+	})
+	defer pub.Close()
+
+	ctRef := makeTestCallTraceRef(t, dir, 0, 65535)
+	if _, err := pub.Publish(context.Background(), ManifestMutation{
+		Lane:        maintenance.LaneCallTraces,
+		Kind:        MutationAddCallTrace,
+		Priority:    PublishImmediate,
+		NewSegments: []SegmentRef{ctRef},
+	}); !errors.Is(err, errSync) {
+		t.Fatalf("expected injected errSync on Publish, got %v", err)
+	}
+	// On-disk rename already happened, but EnsureDirSynced MUST still fail while fault is active.
+	if err := pub.EnsureDirSynced(context.Background()); !errors.Is(err, errSync) {
+		t.Fatalf("expected EnsureDirSynced to fail while dirsync fault persists, got %v", err)
+	}
+	// Clear fault -> EnsureDirSynced succeeds and clears pending sync state.
+	failRootSync.Store(false)
+	if err := pub.EnsureDirSynced(context.Background()); err != nil {
+		t.Fatalf("EnsureDirSynced after fault clear: %v", err)
+	}
+	callsAfterSuccess := rootSyncCalls.Load()
+	// Subsequent EnsureDirSynced is an O(1) no-op with zero extra dirsync syscalls.
+	if err := pub.EnsureDirSynced(context.Background()); err != nil {
+		t.Fatalf("idempotent EnsureDirSynced: %v", err)
+	}
+	if rootSyncCalls.Load() != callsAfterSuccess {
+		t.Fatalf("expected zero extra dirsync calls once synced: %d -> %d", callsAfterSuccess, rootSyncCalls.Load())
+	}
+
+	// 2. BackpressureActive and sole-lane CompetingPublishersActive=false bypass 5s CoalesceWindow.
+	for _, tc := range []struct {
+		name      string
+		bp        bool
+		competing bool
+	}{
+		{"BackpressureHolding", true, true},
+		{"SoleActivePublisher", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			p := NewManifestPublisher(ManifestPublisherConfig{
+				Dir:                       d,
+				SyncActive:                func() bool { return true },
+				BackpressureActive:        func() bool { return tc.bp },
+				CompetingPublishersActive: func() bool { return tc.competing },
+				CoalesceWindow:            5 * time.Second,
+				MetricsNamespace:          "test/manifest_publisher/bypass_" + tc.name + "/",
+			})
+			defer p.Close()
+
+			ref := makeTestCallTraceRef(t, d, 0, 65535)
+			start := time.Now()
+			if _, err := p.Publish(context.Background(), ManifestMutation{
+				Lane:        maintenance.LaneCallTraces,
+				Kind:        MutationAddCallTrace,
+				Priority:    PublishCoalesce,
+				NewSegments: []SegmentRef{ref},
+			}); err != nil {
+				t.Fatalf("Publish failed: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("%s waited %v (should bypass 5s coalesce window)", tc.name, elapsed)
+			}
+		})
+	}
+}

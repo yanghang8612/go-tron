@@ -656,3 +656,139 @@ func TestColdMaintenanceWorker_RetiredTrimLockedRevalidationSkipsRecreatedOrPinn
 		t.Fatalf("expected empty manifest.Retired after unpin trim, got %+v", mAfter.Retired)
 	}
 }
+
+func TestColdMaintenanceWorker_DefaultScopedCachedVerifierSkipsUnrelatedActiveV7(t *testing.T) {
+	dir := t.TempDir()
+	sched := maintenance.NewResourceScheduler(maintenance.SchedulerConfig{})
+	defer sched.Close()
+	pub := NewManifestPublisher(ManifestPublisherConfig{Dir: dir, CoalesceWindow: -1})
+	if err := pub.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+
+	// Seed an unrelated active V7+V13 segment AND two contiguous .cti segments.
+	v7Refs, _ := buildTestV7SegmentRange(t, dir, 1, 5, 1)
+	if _, err := pub.Publish(context.Background(), ManifestMutation{
+		Lane:         maintenance.LaneStateHistory,
+		Kind:         MutationAddHistory,
+		Priority:     PublishImmediate,
+		NewSegments:  v7Refs,
+		VisibleTxEnd: v7Refs[0].ToTxNum,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := testCTAddr(0x77)
+	makeCTI := func(fromBlk, toBlk, startTx uint64) SegmentRef {
+		n := toBlk - fromBlk + 1
+		recs := make([]*rawdb.CallTraceBlockRecord, n)
+		begins := make([]uint64, n)
+		tx := startTx
+		for i := uint64(0); i < n; i++ {
+			begins[i] = tx
+			recs[i] = &rawdb.CallTraceBlockRecord{
+				BlockNum: fromBlk + i,
+				TxCount:  1,
+				Entries:  []rawdb.CallTraceBlockEntry{{Addr: addr, TxIndex: 0, Role: rawdb.CallTraceRoleFrom}},
+			}
+			tx += 2
+		}
+		ref, err := BuildCallTraceSegmentFromRecords(dir, fromBlk, toBlk, common.Hash{byte(toBlk)}, recs, begins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	cti1 := makeCTI(1, 5, 1)
+	cti2 := makeCTI(6, 10, 11)
+	if _, err := pub.Publish(context.Background(), ManifestMutation{
+		Lane:        maintenance.LaneCallTraces,
+		Kind:        MutationAddCallTrace,
+		Priority:    PublishImmediate,
+		NewSegments: []SegmentRef{cti1, cti2},
+		Apply: func(next *Manifest) error {
+			return applyCallTraceManifestUpdate(next, []SegmentRef{cti1, cti2}, nil)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Merge cti1 + cti2 -> retires cti1 & cti2, leaving the unrelated V7+V13 active.
+	mergedCTI, err := MergeCallTraceSegmentsWithWorkers(context.Background(), dir, []SegmentRef{cti1, cti2}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Publish(context.Background(), ManifestMutation{
+		Lane:            maintenance.LaneColdCompaction,
+		Kind:            MutationCompactCallTrace,
+		Priority:        PublishImmediate,
+		NewSegments:     []SegmentRef{mergedCTI},
+		RequireExisting: true,
+		Apply: func(next *Manifest) error {
+			return applyCallTraceManifestUpdate(next, []SegmentRef{mergedCTI}, nil)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt a payload byte inside the UNRELATED active V7 .seg file while keeping
+	// its size intact. Under the old uncached global VerifyLoadedManifestFiles
+	// default, retiring .cti files would re-hash the entire V7 archive and fail;
+	// under our default NewScopedCachedActiveManifestVerifier, retiring .cti
+	// verifies ONLY the overlapping active .cti replacement!
+	v7Abs := filepath.Join(dir, filepath.FromSlash(v7Refs[0].Path))
+	v7Bytes, err := os.ReadFile(v7Abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v7Bytes[len(v7Bytes)-1] ^= 0xff
+	if err := os.WriteFile(v7Abs, v7Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	worker, err := NewColdMaintenanceWorker(ColdMaintenanceWorkerConfig{
+		Dir:       dir,
+		Scheduler: sched,
+		Publisher: pub,
+		// VerifyActive deliberately omitted -> must use NewScopedCachedActiveManifestVerifier!
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := LoadProductionManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First verify fail-closed: corrupting the overlapping active .cti replacement
+	// MUST reject retired-file deletion and preserve retired cti1/cti2 on disk!
+	mergedAbs := filepath.Join(dir, filepath.FromSlash(mergedCTI.Path))
+	origMerged, err := os.ReadFile(mergedAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badMerged := append([]byte(nil), origMerged...)
+	badMerged[len(badMerged)-1] ^= 0xff
+	if err := os.WriteFile(mergedAbs, badMerged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := worker.tryPruneRetired(context.Background(), m, false); err == nil {
+		t.Fatal("expected scoped verifier to fail closed when overlapping active .cti replacement is corrupt")
+	}
+	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(cti1.Path))); err != nil {
+		t.Fatalf("retired cti1 must remain intact on verification failure: %v", err)
+	}
+	// Restore valid mergedCTI while keeping the unrelated V7 file corrupted.
+	if err := os.WriteFile(mergedAbs, origMerged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, trimmed, _, err := worker.tryPruneRetired(context.Background(), m, false)
+	if err != nil {
+		t.Fatalf("scoped verifier should retire .cti without re-hashing unrelated V7 archive: %v", err)
+	}
+	if deleted != 2 || trimmed != 2 {
+		t.Fatalf("expected 2 retired .cti deleted & trimmed, got deleted=%d trimmed=%d", deleted, trimmed)
+	}
+}

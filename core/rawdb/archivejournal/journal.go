@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -68,6 +69,7 @@ type Config struct {
 	LiveTipStateLimits      StateSealLimits
 	LiveTipActiveIndexMax   int64
 	MaxSealedIndexBytes     int64
+	MaxOpenSealedFDs        int
 	CallTraceEpochBlocks    uint64
 	CallTraceTipChunkBlocks uint64
 	CallTraceTipIndexMax    int64
@@ -87,6 +89,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxSealedIndexBytes == 0 {
 		c.MaxSealedIndexBytes = DefaultMaxSealedIndexBytes
+	}
+	if c.MaxOpenSealedFDs <= 0 {
+		c.MaxOpenSealedFDs = DefaultMaxOpenSealedFDs
 	}
 	if c.CallTraceEpochBlocks == 0 {
 		c.CallTraceEpochBlocks = rawdb.CallTracePostingEpochBlocks
@@ -129,6 +134,9 @@ type ExtentHandle struct {
 	blockDir []BlockMeta
 	release  func() error
 	released atomic.Bool
+	pinMu    sync.Mutex
+	pinnedFD bool
+	pinnedRF *os.File
 }
 
 func (h *ExtentHandle) Meta() ExtentMeta {
@@ -139,11 +147,27 @@ func (h *ExtentHandle) Meta() ExtentMeta {
 }
 
 // File returns the read-only *os.File backing a disk extent (nil for OpenMemory).
+// Calling File lazily reopens and pins a sealed extent's read FD against LRU
+// eviction until Release() is called.
 func (h *ExtentHandle) File() *os.File {
 	if h == nil || h.file == nil {
 		return nil
 	}
-	return h.file.OSFile()
+	h.pinMu.Lock()
+	defer h.pinMu.Unlock()
+	if h.released.Load() {
+		return nil
+	}
+	if h.pinnedFD {
+		return h.pinnedRF
+	}
+	rf, err := h.file.PinReadFD()
+	if err != nil || rf == nil {
+		return h.file.OSFile()
+	}
+	h.pinnedFD = true
+	h.pinnedRF = rf
+	return rf
 }
 
 // ReaderAt returns an io.ReaderAt covering the entire extent (disk or memory).
@@ -175,6 +199,13 @@ func (h *ExtentHandle) Release() {
 	if h == nil || !h.released.CompareAndSwap(false, true) {
 		return
 	}
+	h.pinMu.Lock()
+	if h.pinnedFD && h.file != nil {
+		h.file.UnpinReadFD()
+		h.pinnedFD = false
+		h.pinnedRF = nil
+	}
+	h.pinMu.Unlock()
 	if h.release != nil {
 		_ = h.release()
 	}
@@ -205,7 +236,17 @@ func Open(cfg Config) (*Journal, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("archivejournal: Dir is required")
 	}
-	return openWithFS(cfg, diskFS{})
+	cfg = cfg.withDefaults()
+	return openWithFS(cfg, newDiskFS(cfg.MaxOpenSealedFDs))
+}
+
+// OpenSealedFDCount returns the number of currently open read-only FDs held by
+// the sealed extent LRU cache (0 for OpenMemory).
+func (j *Journal) OpenSealedFDCount() int {
+	if j == nil || j.fs == nil {
+		return 0
+	}
+	return j.fs.openSealedFDCount()
 }
 
 // OpenMemory creates a hermetic in-memory Archive Journal running the exact
@@ -311,10 +352,12 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 	var (
 		parsedState []parsedStateFrame
 		parsedCT    []parsedCallTraceFrame
+		stateReplay bool
+		ctReplay    bool
 		err         error
 	)
 	if j.state != nil && len(stateFrames) > 0 {
-		parsedState, err = j.state.validateFramesLocked(stateFrames)
+		parsedState, stateReplay, err = j.state.validateFramesOrIdempotentReplayLocked(stateFrames)
 		if err != nil {
 			return err
 		}
@@ -325,7 +368,7 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 		}
 	}
 	if j.callTrace != nil && len(ctFrames) > 0 {
-		parsedCT, err = j.callTrace.validateFramesLocked(ctFrames)
+		parsedCT, ctReplay, err = j.callTrace.validateFramesOrIdempotentReplayLocked(ctFrames)
 		if err != nil {
 			return err
 		}
@@ -335,18 +378,72 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 			}
 		}
 	}
+	// Reject partial cross-stream replay mismatch (one stream replaying tail
+	// while the sibling stream is advancing or vice versa).
+	if len(stateFrames) > 0 && len(ctFrames) > 0 && stateReplay != ctReplay {
+		return fmt.Errorf("%w: asymmetric tail replay across state (%v) and calltrace (%v) streams", ErrNonMonotonicBlock, stateReplay, ctReplay)
+	}
+	if (len(stateFrames) == 0 || stateReplay) && (len(ctFrames) == 0 || ctReplay) {
+		return nil
+	}
 
+	var (
+		stateCP     stateWriteCheckpoint
+		hasStateCP  bool
+		ctCP        callTraceWriteCheckpoint
+		hasCTCP     bool
+	)
 	if j.state != nil && len(parsedState) > 0 {
+		stateCP = j.state.snapshotWriteCheckpointLocked()
+		hasStateCP = true
+	}
+	if j.callTrace != nil && len(parsedCT) > 0 {
+		ctCP = j.callTrace.snapshotWriteCheckpointLocked()
+		hasCTCP = true
+	}
+
+	if hasStateCP {
 		if err := j.state.writeValidatedFramesLocked(parsedState); err != nil {
+			_ = j.state.rollbackToCheckpointLocked(stateCP)
 			return err
 		}
 	}
-	if j.callTrace != nil && len(parsedCT) > 0 {
+	if hasCTCP {
 		if err := j.callTrace.writeValidatedFramesLocked(parsedCT); err != nil {
+			_ = j.callTrace.rollbackToCheckpointLocked(ctCP)
+			if hasStateCP {
+				_ = j.state.rollbackToCheckpointLocked(stateCP)
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+// RollbackUnpublished atomically rewinds all unpublished writes across both
+// streams back to the last PublishAppended boundary (truncating modified active
+// extents and unlinking any newly created unpublished extents). Intended for
+// blockbuffer.FlushUpTo to call if chaindata batch.Write() fails after Sync().
+func (j *Journal) RollbackUnpublished() error {
+	if j == nil {
+		return nil
+	}
+	if j.state != nil {
+		j.state.writeMu.Lock()
+		defer j.state.writeMu.Unlock()
+	}
+	if j.callTrace != nil {
+		j.callTrace.writeMu.Lock()
+		defer j.callTrace.writeMu.Unlock()
+	}
+	var err error
+	if j.state != nil {
+		err = errors.Join(err, j.state.rollbackUnpublishedLocked())
+	}
+	if j.callTrace != nil {
+		err = errors.Join(err, j.callTrace.rollbackUnpublishedLocked())
+	}
+	return err
 }
 
 // Sync durably fdatasyncs all dirty extents and fsyncs journal directories on

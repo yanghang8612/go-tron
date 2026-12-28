@@ -234,6 +234,14 @@ func newSchedulerMetrics(namespace string) schedulerMetrics {
 	return m
 }
 
+type tier0Waiter struct {
+	req       ResourceRequest
+	waitStart time.Time
+	wakeCh    chan struct{}
+	lease     *ResourceLease
+	closed    bool
+}
+
 // ResourceScheduler coordinates disjoint background maintenance lanes within a
 // shared bounded RAM and CPU worker budget. Tier-0 lanes run concurrently at
 // 100% duty with zero cooldowns; Tier-1 lanes are strictly opportunistic and
@@ -246,17 +254,19 @@ type ResourceScheduler struct {
 	tier0Waiters atomic.Int64
 	tier1Yields  atomic.Uint64
 
-	mu         sync.Mutex
-	closed     bool
-	waitCh     chan struct{}
-	usedMem    uint64
-	usedCPU    int
-	laneActive [laneCount]bool
-	laneMem    [laneCount]uint64
-	laneCPU    [laneCount]int
-	laneAcq    [laneCount]uint64
-	laneWaitNs [laneCount]int64
-	laneHoldNs [laneCount]int64
+	mu           sync.Mutex
+	closed       bool
+	waitCh       chan struct{}
+	tier1Waiters int
+	tier0Queue   []*tier0Waiter
+	usedMem      uint64
+	usedCPU      int
+	laneActive   [laneCount]bool
+	laneMem      [laneCount]uint64
+	laneCPU      [laneCount]int
+	laneAcq      [laneCount]uint64
+	laneWaitNs   [laneCount]int64
+	laneHoldNs   [laneCount]int64
 }
 
 func resolveAutoMaxMemoryBytes() uint64 {
@@ -317,6 +327,7 @@ func (s *ResourceScheduler) UpdateSyncActive(active bool) {
 	}
 	s.syncActive.Store(active)
 	s.mu.Lock()
+	s.dispatchTier0WaitersLocked()
 	s.broadcastLocked()
 	s.publishMetricsLocked()
 	s.mu.Unlock()
@@ -340,6 +351,7 @@ func (s *ResourceScheduler) NotifyBudgetChanged() {
 		return
 	}
 	s.mu.Lock()
+	s.dispatchTier0WaitersLocked()
 	s.broadcastLocked()
 	s.mu.Unlock()
 }
@@ -353,6 +365,15 @@ func (s *ResourceScheduler) Close() error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
+		for _, w := range s.tier0Queue {
+			w.closed = true
+			close(w.wakeCh)
+		}
+		if len(s.tier0Queue) > 0 {
+			s.tier0Queue = nil
+			s.tier0Waiters.Store(0)
+			s.metrics.tier0Waiters.Update(0)
+		}
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -360,8 +381,61 @@ func (s *ResourceScheduler) Close() error {
 }
 
 func (s *ResourceScheduler) broadcastLocked() {
+	if s.tier1Waiters == 0 {
+		return
+	}
 	close(s.waitCh)
 	s.waitCh = make(chan struct{})
+}
+
+func (s *ResourceScheduler) hasBudgetContendedTier0WaiterLocked() bool {
+	for _, w := range s.tier0Queue {
+		if !s.laneActive[w.req.Lane] {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchTier0WaitersLocked hands off freed budget to queued Tier-0 waiters
+// in strict FIFO order so a fast Tier-0 lane cannot starve sibling Tier-0 lanes.
+func (s *ResourceScheduler) dispatchTier0WaitersLocked() {
+	if len(s.tier0Queue) == 0 || s.closed {
+		return
+	}
+	now := time.Now()
+	kept := s.tier0Queue[:0]
+	blockedBudget := false
+	removed := 0
+	for _, w := range s.tier0Queue {
+		if s.laneActive[w.req.Lane] {
+			// Waiting on its own lane's concurrency=1 slot rather than shared budget.
+			kept = append(kept, w)
+			continue
+		}
+		if blockedBudget {
+			kept = append(kept, w)
+			continue
+		}
+		if lease, ok := s.tryGrantDirectLocked(w.req, now.Sub(w.waitStart)); ok {
+			w.lease = lease
+			close(w.wakeCh)
+			removed++
+			continue
+		}
+		// Preserve strict FIFO ordering across budget-contended Tier-0 waiters
+		// so smaller/faster sibling requests cannot starve the oldest waiter.
+		blockedBudget = true
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(s.tier0Queue); i++ {
+		s.tier0Queue[i] = nil
+	}
+	s.tier0Queue = kept
+	if removed > 0 {
+		cur := s.tier0Waiters.Add(-int64(removed))
+		s.metrics.tier0Waiters.Update(cur)
+	}
 }
 
 func (s *ResourceScheduler) effectiveMaxCPU() int {
@@ -456,27 +530,132 @@ func (s *ResourceScheduler) Acquire(ctx context.Context, req ResourceRequest) (*
 		return lease, nil
 	}
 
-	isTier0 := norm.Lane.Tier() == 0
-	if isTier0 {
+	if norm.Lane.Tier() == 0 {
+		w := &tier0Waiter{
+			req:       norm,
+			waitStart: waitStart,
+			wakeCh:    make(chan struct{}),
+		}
+		s.tier0Queue = append(s.tier0Queue, w)
 		curWaiters := s.tier0Waiters.Add(1)
 		s.metrics.tier0Waiters.Update(curWaiters)
+
+		needsExternalPoll := s.cfg.SyncActive != nil
+		var pollTimer *time.Timer
 		defer func() {
-			s.mu.Lock()
-			cur := s.tier0Waiters.Add(-1)
-			s.metrics.tier0Waiters.Update(cur)
-			if cur == 0 {
-				s.broadcastLocked()
+			if pollTimer != nil {
+				pollTimer.Stop()
 			}
-			s.mu.Unlock()
 		}()
+
+		for {
+			s.mu.Unlock()
+			if needsExternalPoll {
+				if pollTimer == nil {
+					pollTimer = time.NewTimer(s.cfg.PollInterval)
+				} else {
+					pollTimer.Reset(s.cfg.PollInterval)
+				}
+				select {
+				case <-w.wakeCh:
+					if !pollTimer.Stop() {
+						select {
+						case <-pollTimer.C:
+						default:
+						}
+					}
+					s.mu.Lock()
+					if w.lease != nil {
+						lease := w.lease
+						s.mu.Unlock()
+						return lease, nil
+					}
+					if w.closed || s.closed {
+						s.mu.Unlock()
+						return nil, ErrSchedulerClosed
+					}
+				case <-ctx.Done():
+					s.mu.Lock()
+					if w.lease != nil {
+						lease := w.lease
+						s.mu.Unlock()
+						lease.Release()
+						return nil, ctx.Err()
+					}
+					s.removeTier0WaiterLocked(w)
+					s.dispatchTier0WaitersLocked()
+					if len(s.tier0Queue) == 0 {
+						s.broadcastLocked()
+					}
+					s.mu.Unlock()
+					return nil, ctx.Err()
+				case <-pollTimer.C:
+					s.mu.Lock()
+					if w.lease != nil {
+						lease := w.lease
+						s.mu.Unlock()
+						return lease, nil
+					}
+					if w.closed || s.closed {
+						s.mu.Unlock()
+						return nil, ErrSchedulerClosed
+					}
+					s.dispatchTier0WaitersLocked()
+					if w.lease != nil {
+						if len(s.tier0Queue) == 0 {
+							s.broadcastLocked()
+						}
+						lease := w.lease
+						s.mu.Unlock()
+						return lease, nil
+					}
+				}
+			} else {
+				select {
+				case <-w.wakeCh:
+					s.mu.Lock()
+					if w.lease != nil {
+						lease := w.lease
+						s.mu.Unlock()
+						return lease, nil
+					}
+					if w.closed || s.closed {
+						s.mu.Unlock()
+						return nil, ErrSchedulerClosed
+					}
+				case <-ctx.Done():
+					s.mu.Lock()
+					if w.lease != nil {
+						lease := w.lease
+						s.mu.Unlock()
+						lease.Release()
+						return nil, ctx.Err()
+					}
+					s.removeTier0WaiterLocked(w)
+					s.dispatchTier0WaitersLocked()
+					if len(s.tier0Queue) == 0 {
+						s.broadcastLocked()
+					}
+					s.mu.Unlock()
+					return nil, ctx.Err()
+				}
+			}
+		}
 	}
+
+	// Tier-1 opportunistic waiter path.
+	s.tier1Waiters++
+	defer func() {
+		s.mu.Lock()
+		s.tier1Waiters--
+		s.mu.Unlock()
+	}()
 
 	// External lock-free predicates (TipFence, external SyncActive,
 	// HasTier0Backlog, BackpressureActive) can flip without calling
 	// UpdateSyncActive/NotifyBudgetChanged. Arm a bounded fallback timer
 	// whenever one of those predicates can affect this request's admission.
-	needsExternalPoll := (norm.Lane.Tier() > 0 && (s.cfg.TipFence != nil || s.cfg.HasTier0Backlog != nil || s.cfg.BackpressureActive != nil || s.cfg.SyncActive != nil)) ||
-		(norm.Lane.Tier() == 0 && s.cfg.SyncActive != nil)
+	needsExternalPoll := s.cfg.TipFence != nil || s.cfg.HasTier0Backlog != nil || s.cfg.BackpressureActive != nil || s.cfg.SyncActive != nil
 
 	var pollTimer *time.Timer
 	defer func() {
@@ -531,7 +710,27 @@ func (s *ResourceScheduler) Acquire(ctx context.Context, req ResourceRequest) (*
 	}
 }
 
+func (s *ResourceScheduler) removeTier0WaiterLocked(target *tier0Waiter) {
+	for i, w := range s.tier0Queue {
+		if w == target {
+			copy(s.tier0Queue[i:], s.tier0Queue[i+1:])
+			s.tier0Queue[len(s.tier0Queue)-1] = nil
+			s.tier0Queue = s.tier0Queue[:len(s.tier0Queue)-1]
+			cur := s.tier0Waiters.Add(-1)
+			s.metrics.tier0Waiters.Update(cur)
+			return
+		}
+	}
+}
+
 func (s *ResourceScheduler) tryGrantLocked(req ResourceRequest, waited time.Duration) (*ResourceLease, bool) {
+	if req.Lane.Tier() == 0 && s.hasBudgetContendedTier0WaiterLocked() {
+		return nil, false
+	}
+	return s.tryGrantDirectLocked(req, waited)
+}
+
+func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited time.Duration) (*ResourceLease, bool) {
 	if s.laneActive[req.Lane] {
 		return nil, false
 	}
@@ -608,6 +807,7 @@ func (s *ResourceScheduler) releaseLease(l *ResourceLease) {
 		} else {
 			s.usedCPU = 0
 		}
+		s.dispatchTier0WaitersLocked()
 		s.broadcastLocked()
 		s.publishMetricsLocked()
 	}

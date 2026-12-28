@@ -27,6 +27,7 @@ const (
 
 	callTracePostingMemBytes      = 16
 	callTraceMapEntryOverheadByte = 64
+	callTraceMaxRetainedFrameBuf  = 4 << 20
 )
 
 // BuildCallTraceSegmentFromJournalEpoch builds an immutable cold .cti segment
@@ -50,7 +51,7 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 	epoch uint64,
 	handles []*archivejournal.ExtentHandle,
 	dir string,
-	_ int,
+	cpuWorkers int,
 	inMemLimitBytes int,
 ) (SegmentRef, error) {
 	if ctx == nil {
@@ -58,6 +59,12 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 	}
 	if err := ctx.Err(); err != nil {
 		return SegmentRef{}, err
+	}
+	if cpuWorkers <= 0 {
+		cpuWorkers = 1
+	}
+	if cpuWorkers > maxIdleHistoryCompressionWorkers {
+		cpuWorkers = maxIdleHistoryCompressionWorkers
 	}
 	if dir == "" {
 		return SegmentRef{}, errors.New("snapshots: empty snapshot directory for calltrace journal build")
@@ -158,7 +165,14 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 		if err := ensureCollector(); err != nil {
 			return err
 		}
+		var spilledAddrs uint64
 		for addr, list := range byAddr {
+			if spilledAddrs&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			spilledAddrs++
 			a := addr
 			for _, p := range list {
 				rel := p.relTxNum
@@ -306,6 +320,9 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 			off += uint64(frameLen)
 			expectedBlock++
 			blkIdx++
+			if cap(frameBuf) > callTraceMaxRetainedFrameBuf {
+				frameBuf = nil
+			}
 		}
 	}
 	if blkIdx != blockCount {
@@ -321,7 +338,8 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 			return bytes.Compare(keys[i][:], keys[j][:]) < 0
 		})
 		idx := 0
-		return buildCallTraceSegmentStream(
+		return buildCallTraceSegmentStreamWithWorkers(
+			ctx,
 			dir,
 			fromBlock,
 			toBlock,
@@ -332,6 +350,7 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 			1,
 			blockTable,
 			nil,
+			cpuWorkers,
 			func() (common.AccountID, []callTracePosting, bool, error) {
 				if idx&255 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -348,8 +367,10 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 		)
 	}
 
-	// Spilled ETL path: stream sorted (addr, relTxNum, role) into callTraceSegmentBuilder.
-	builder, err := newCallTraceSegmentBuilder(dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, 1, blockTable)
+	// Spilled ETL path: stream sorted (addr, relTxNum, role) into
+	// callTraceSegmentBuilder in bounded callTraceBigChunkRows chunks (64 KiB)
+	// honoring cpuWorkers and ctx cancellation even on multi-million-posting addresses.
+	builder, err := newCallTraceSegmentBuilderWithWorkers(ctx, dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, 1, blockTable, cpuWorkers)
 	if err != nil {
 		return SegmentRef{}, err
 	}
@@ -358,10 +379,16 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 	var (
 		hasCur      bool
 		curAddr     common.AccountID
-		curPostings []callTracePosting
-		emittedKeys uint64
+		curPostings = make([]callTracePosting, 0, callTraceBigChunkRows+1)
+		emittedRows uint64
 	)
 	if _, err := collector.Iterate(func(k, _ []byte) error {
+		if emittedRows&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		emittedRows++
 		if len(k) != callTraceSegETLKeyBytes {
 			return fmt.Errorf("snapshots: corrupt calltrace ETL record length %d", len(k))
 		}
@@ -371,30 +398,50 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 		role := rawdb.CallTraceRole(k[common.AccountIDLength+8])
 
 		if hasCur && addr != curAddr {
-			if emittedKeys&255 == 0 {
-				if err := ctx.Err(); err != nil {
+			if len(curPostings) > 0 {
+				if err := builder.appendKeyPostings(ctx, curPostings); err != nil {
 					return err
 				}
+				curPostings = curPostings[:0]
 			}
-			emittedKeys++
-			if err := builder.writeKey(curAddr, curPostings); err != nil {
+			if err := builder.endKey(ctx); err != nil {
 				return err
 			}
-			curPostings = curPostings[:0]
+			hasCur = false
 		}
-		curAddr = addr
-		hasCur = true
+		if !hasCur {
+			if err := builder.beginKey(addr); err != nil {
+				return err
+			}
+			curAddr = addr
+			hasCur = true
+		}
 		if n := len(curPostings); n > 0 && curPostings[n-1].relTxNum == rel {
 			curPostings[n-1].role |= role
-		} else {
-			curPostings = append(curPostings, callTracePosting{relTxNum: rel, role: role})
+			return nil
+		}
+		curPostings = append(curPostings, callTracePosting{relTxNum: rel, role: role})
+		// Once we hold callTraceBigChunkRows+1 strictly ascending postings, the
+		// leading callTraceBigChunkRows cannot receive any further same-tx role
+		// merges and can be flushed immediately while keeping the tail posting.
+		if len(curPostings) > callTraceBigChunkRows {
+			if err := builder.appendKeyPostings(ctx, curPostings[:callTraceBigChunkRows]); err != nil {
+				return err
+			}
+			curPostings[0] = curPostings[callTraceBigChunkRows]
+			curPostings = curPostings[:1]
 		}
 		return nil
 	}); err != nil {
 		return SegmentRef{}, err
 	}
 	if hasCur {
-		if err := builder.writeKey(curAddr, curPostings); err != nil {
+		if len(curPostings) > 0 {
+			if err := builder.appendKeyPostings(ctx, curPostings); err != nil {
+				return SegmentRef{}, err
+			}
+		}
+		if err := builder.endKey(ctx); err != nil {
 			return SegmentRef{}, err
 		}
 	}

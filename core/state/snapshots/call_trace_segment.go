@@ -759,7 +759,209 @@ func BuildCallTraceSegmentFromRawDB(
 	return builder.finish()
 }
 
+type callTraceBigChunkJob struct {
+	raw        []byte
+	firstRelTx uint64
+	lastRelTx  uint64
+	count      uint32
+	cumCount   uint32
+	aggRole    rawdb.CallTraceRole
+	resCh      chan callTraceBigChunkResult
+}
+
+type callTraceBigChunkResult struct {
+	stored     []byte
+	storedLen  uint32
+	rawLen     uint32
+	firstRelTx uint64
+	lastRelTx  uint64
+	count      uint32
+	cumCount   uint32
+	aggRole    rawdb.CallTraceRole
+	crc32c     uint32
+	err        error
+}
+
+type callTraceBigChunkPipeline struct {
+	b         *callTraceSegmentBuilder
+	ctx       context.Context
+	cancel    context.CancelFunc
+	jobs      chan callTraceBigChunkJob
+	order     chan chan callTraceBigChunkResult
+	workerWG  sync.WaitGroup
+	sinkWG    sync.WaitGroup
+	closeOnce sync.Once
+	errMu     sync.Mutex
+	firstErr  error
+}
+
+func newCallTraceBigChunkPipeline(b *callTraceSegmentBuilder, ctx context.Context, workers int) *callTraceBigChunkPipeline {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > maxIdleHistoryCompressionWorkers {
+		workers = maxIdleHistoryCompressionWorkers
+	}
+	pipeCtx, cancel := context.WithCancel(ctx)
+	queueDepth := workers * 2
+	p := &callTraceBigChunkPipeline{
+		b:      b,
+		ctx:    pipeCtx,
+		cancel: cancel,
+		jobs:   make(chan callTraceBigChunkJob, queueDepth),
+		order:  make(chan chan callTraceBigChunkResult, queueDepth),
+	}
+	p.workerWG.Add(workers)
+	for range workers {
+		go p.runWorker()
+	}
+	p.sinkWG.Add(1)
+	go p.runSink()
+	return p
+}
+
+func (p *callTraceBigChunkPipeline) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	p.errMu.Lock()
+	if p.firstErr == nil {
+		p.firstErr = err
+	}
+	p.errMu.Unlock()
+	p.cancel()
+}
+
+func (p *callTraceBigChunkPipeline) getErr() error {
+	p.errMu.Lock()
+	err := p.firstErr
+	p.errMu.Unlock()
+	return err
+}
+
+func (p *callTraceBigChunkPipeline) runWorker() {
+	defer p.workerWG.Done()
+	for job := range p.jobs {
+		if err := p.ctx.Err(); err != nil {
+			job.resCh <- callTraceBigChunkResult{err: err}
+			continue
+		}
+		stored, storedLen, err := compressCallTracePayload(job.raw)
+		if err != nil {
+			job.resCh <- callTraceBigChunkResult{err: err}
+			continue
+		}
+		job.resCh <- callTraceBigChunkResult{
+			stored:     stored,
+			storedLen:  storedLen,
+			rawLen:     uint32(len(job.raw)),
+			firstRelTx: job.firstRelTx,
+			lastRelTx:  job.lastRelTx,
+			count:      job.count,
+			cumCount:   job.cumCount,
+			aggRole:    job.aggRole,
+			crc32c:     crc32.Checksum(job.raw, castagnoliTable),
+		}
+	}
+}
+
+func (p *callTraceBigChunkPipeline) runSink() {
+	defer p.sinkWG.Done()
+	for resCh := range p.order {
+		res := <-resCh
+		if res.err != nil {
+			p.recordErr(res.err)
+			continue
+		}
+		if p.getErr() != nil {
+			continue
+		}
+		if _, err := p.b.bigFile.Write(res.stored); err != nil {
+			p.recordErr(err)
+			continue
+		}
+		p.b.bigChunks = append(p.b.bigChunks, callTraceBigChunk{
+			firstRelTx: res.firstRelTx,
+			lastRelTx:  res.lastRelTx,
+			dataOff:    p.b.bigDataOff,
+			dataLen:    res.storedLen,
+			rawLen:     res.rawLen,
+			count:      res.count,
+			cumCount:   res.cumCount,
+			aggRole:    res.aggRole,
+			crc32c:     res.crc32c,
+		})
+		p.b.bigDataOff += uint64(res.storedLen &^ callTraceStoredRawBit)
+	}
+}
+
+func (p *callTraceBigChunkPipeline) submit(ctx context.Context, raw []byte, firstRelTx, lastRelTx uint64, count, cumCount uint32, aggRole rawdb.CallTraceRole) error {
+	if err := p.getErr(); err != nil {
+		return err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			p.recordErr(err)
+			return err
+		}
+	}
+	resCh := make(chan callTraceBigChunkResult, 1)
+	job := callTraceBigChunkJob{
+		raw:        raw,
+		firstRelTx: firstRelTx,
+		lastRelTx:  lastRelTx,
+		count:      count,
+		cumCount:   cumCount,
+		aggRole:    aggRole,
+		resCh:      resCh,
+	}
+	select {
+	case p.order <- resCh:
+	case <-p.ctx.Done():
+		if err := p.getErr(); err != nil {
+			return err
+		}
+		return p.ctx.Err()
+	}
+	select {
+	case p.jobs <- job:
+		return nil
+	case <-p.ctx.Done():
+		resCh <- callTraceBigChunkResult{err: p.ctx.Err()}
+		if err := p.getErr(); err != nil {
+			return err
+		}
+		return p.ctx.Err()
+	}
+}
+
+func (p *callTraceBigChunkPipeline) finish() error {
+	p.closeOnce.Do(func() {
+		close(p.jobs)
+		p.workerWG.Wait()
+		close(p.order)
+		p.sinkWG.Wait()
+		p.cancel()
+	})
+	return p.getErr()
+}
+
+func (p *callTraceBigChunkPipeline) abort() {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		close(p.jobs)
+		p.workerWG.Wait()
+		close(p.order)
+		p.sinkWG.Wait()
+	})
+}
+
 type callTraceSegmentBuilder struct {
+	ctx               context.Context
+	cpuWorkers        int
 	dir               string
 	tracesDir         string
 	fromBlock         uint64
@@ -779,15 +981,30 @@ type callTraceSegmentBuilder struct {
 	bigFile     *os.File
 	bigName     string
 	pw          *callTracePackedWriter
+	bigPipe     *callTraceBigChunkPipeline
 
 	keyDirs      []callTraceKeyDir
 	keyDataOff   uint64
 	bigChunks    []callTraceBigChunk
 	bigDataOff   uint64
+	bigChunkNext uint64 // tracks logical next bigChunk index even while bigPipe runs asynchronously
 	keyCount     uint64
 	postingCount uint64
 	prevKey      common.AccountID
 	hasPrevKey   bool
+
+	// Streaming per-key state (bounds RAM to <= callTraceBigChunkRows postings).
+	curKeyActive     bool
+	curKeyAddr       common.AccountID
+	curKeyBigMode    bool
+	curKeyFirstChunk uint64
+	curKeyChunkCount uint64
+	curKeyCumCount   uint32
+	curKeyTotalCount uint64
+	curKeyAggRole    rawdb.CallTraceRole
+	curKeyBuf        []callTracePosting
+	curKeyLastRelTx  uint64
+	curKeyHasLast    bool
 
 	blockBuf   []byte
 	blockFirst common.AccountID
@@ -803,11 +1020,34 @@ func newCallTraceSegmentBuilder(
 	aggregationSteps uint64,
 	blockTable []callTraceBlockTxEntry,
 ) (*callTraceSegmentBuilder, error) {
+	return newCallTraceSegmentBuilderWithWorkers(context.Background(), dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, aggregationSteps, blockTable, 1)
+}
+
+func newCallTraceSegmentBuilderWithWorkers(
+	ctx context.Context,
+	dir string,
+	fromBlock, toBlock, fromTxNum, toTxNum, precompileMask uint64,
+	sourceBlockHash common.Hash,
+	aggregationSteps uint64,
+	blockTable []callTraceBlockTxEntry,
+	cpuWorkers int,
+) (*callTraceSegmentBuilder, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cpuWorkers <= 0 {
+		cpuWorkers = 1
+	}
+	if cpuWorkers > maxIdleHistoryCompressionWorkers {
+		cpuWorkers = maxIdleHistoryCompressionWorkers
+	}
 	tracesDir := filepath.Join(dir, "traces")
 	if err := os.MkdirAll(tracesDir, 0o755); err != nil {
 		return nil, err
 	}
 	b := &callTraceSegmentBuilder{
+		ctx:              ctx,
+		cpuWorkers:       cpuWorkers,
 		dir:              dir,
 		tracesDir:        tracesDir,
 		fromBlock:        fromBlock,
@@ -842,6 +1082,10 @@ func newCallTraceSegmentBuilder(
 func (b *callTraceSegmentBuilder) close() {
 	if b == nil {
 		return
+	}
+	if b.bigPipe != nil {
+		b.bigPipe.abort()
+		b.bigPipe = nil
 	}
 	if b.keyDataFile != nil {
 		_ = b.keyDataFile.Close()
@@ -896,31 +1140,165 @@ func (b *callTraceSegmentBuilder) flushKeyBlock() error {
 	return nil
 }
 
-func (b *callTraceSegmentBuilder) writeKey(addr common.AccountID, postings []callTracePosting) error {
-	if len(postings) == 0 {
-		return nil
+func (b *callTraceSegmentBuilder) emitBigChunk(ctx context.Context, slice []callTracePosting) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	raw, agg, err := encodePostingRun(slice)
+	if err != nil {
+		return err
+	}
+	firstRel := slice[0].relTxNum
+	lastRel := slice[len(slice)-1].relTxNum
+	cnt := uint32(len(slice))
+	cum := b.curKeyCumCount
+	b.curKeyCumCount += cnt
+	b.curKeyAggRole |= agg
+	b.curKeyChunkCount++
+	b.bigChunkNext++
+
+	if b.cpuWorkers > 1 {
+		if b.bigPipe == nil {
+			b.bigPipe = newCallTraceBigChunkPipeline(b, b.ctx, b.cpuWorkers)
+		}
+		return b.bigPipe.submit(ctx, raw, firstRel, lastRel, cnt, cum, agg)
+	}
+
+	stored, storedLen, err := compressCallTracePayload(raw)
+	if err != nil {
+		return err
+	}
+	if _, err := b.bigFile.Write(stored); err != nil {
+		return err
+	}
+	b.bigChunks = append(b.bigChunks, callTraceBigChunk{
+		firstRelTx: firstRel,
+		lastRelTx:  lastRel,
+		dataOff:    b.bigDataOff,
+		dataLen:    storedLen,
+		rawLen:     uint32(len(raw)),
+		count:      cnt,
+		cumCount:   cum,
+		aggRole:    agg,
+		crc32c:     crc32.Checksum(raw, castagnoliTable),
+	})
+	b.bigDataOff += uint64(storedLen &^ callTraceStoredRawBit)
+	return nil
+}
+
+func (b *callTraceSegmentBuilder) beginKey(addr common.AccountID) error {
+	if b.curKeyActive {
+		return errors.New("snapshots: call-trace builder nested beginKey")
 	}
 	if b.hasPrevKey && bytes.Compare(b.prevKey[:], addr[:]) >= 0 {
 		return errors.New("snapshots: call-trace keys not strictly sorted")
 	}
+	b.curKeyActive = true
+	b.curKeyAddr = addr
+	b.curKeyBigMode = false
+	b.curKeyFirstChunk = 0
+	b.curKeyChunkCount = 0
+	b.curKeyCumCount = 0
+	b.curKeyTotalCount = 0
+	b.curKeyAggRole = 0
+	b.curKeyBuf = b.curKeyBuf[:0]
+	b.curKeyLastRelTx = 0
+	b.curKeyHasLast = false
+	return nil
+}
+
+// appendKeyPostings streams ascending postings for the currently active key
+// while keeping in-memory buffering strictly bounded to callTraceBigChunkRows
+// (4096 postings = 64 KiB) even for hot contracts with millions of postings.
+func (b *callTraceSegmentBuilder) appendKeyPostings(ctx context.Context, postings []callTracePosting) error {
+	if !b.curKeyActive {
+		return errors.New("snapshots: call-trace appendKeyPostings without beginKey")
+	}
+	if len(postings) == 0 {
+		return nil
+	}
+	for len(postings) > 0 {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		// Enforce strictly ascending relTxNum across streaming chunks.
+		if b.curKeyHasLast && postings[0].relTxNum <= b.curKeyLastRelTx {
+			return errors.New("snapshots: call-trace postings not strictly ascending")
+		}
+		if len(b.curKeyBuf) == callTraceBigChunkRows {
+			if !b.curKeyBigMode {
+				b.curKeyBigMode = true
+				b.curKeyFirstChunk = b.bigChunkNext
+			}
+			if err := b.emitBigChunk(ctx, b.curKeyBuf); err != nil {
+				return err
+			}
+			b.curKeyBuf = b.curKeyBuf[:0]
+		}
+		space := callTraceBigChunkRows - len(b.curKeyBuf)
+		if len(b.curKeyBuf) == 0 && len(postings) > callTraceBigChunkRows {
+			// Fast path: emit full 4096-row chunk directly without extra copy.
+			if !b.curKeyBigMode {
+				b.curKeyBigMode = true
+				b.curKeyFirstChunk = b.bigChunkNext
+			}
+			chunk := postings[:callTraceBigChunkRows]
+			if err := b.emitBigChunk(ctx, chunk); err != nil {
+				return err
+			}
+			b.curKeyTotalCount += uint64(len(chunk))
+			b.curKeyLastRelTx = chunk[len(chunk)-1].relTxNum
+			b.curKeyHasLast = true
+			postings = postings[callTraceBigChunkRows:]
+			continue
+		}
+		take := min(space, len(postings))
+		if cap(b.curKeyBuf) < len(b.curKeyBuf)+take {
+			newCap := min(callTraceBigChunkRows, max(cap(b.curKeyBuf)*2, len(b.curKeyBuf)+take))
+			grown := make([]callTracePosting, len(b.curKeyBuf), newCap)
+			copy(grown, b.curKeyBuf)
+			b.curKeyBuf = grown
+		}
+		b.curKeyBuf = append(b.curKeyBuf, postings[:take]...)
+		b.curKeyTotalCount += uint64(take)
+		b.curKeyLastRelTx = postings[take-1].relTxNum
+		b.curKeyHasLast = true
+		postings = postings[take:]
+	}
+	return nil
+}
+
+func (b *callTraceSegmentBuilder) endKey(ctx context.Context) error {
+	if !b.curKeyActive {
+		return nil
+	}
+	b.curKeyActive = false
+	if b.curKeyTotalCount == 0 {
+		return nil
+	}
+	addr := b.curKeyAddr
 	b.prevKey = addr
 	b.hasPrevKey = true
 	b.keyCount++
-	b.postingCount += uint64(len(postings))
+	b.postingCount += b.curKeyTotalCount
 
 	var entry callTraceKeyEntry
 	entry.addr = addr
-	entry.count = uint64(len(postings))
+	entry.count = b.curKeyTotalCount
 
 	switch {
-	case len(postings) == 1:
+	case !b.curKeyBigMode && len(b.curKeyBuf) == 1:
 		entry.tag = callTraceTagInline
-		entry.inlineRelTx = postings[0].relTxNum
-		entry.inlineRole = postings[0].role
-		entry.aggRole = postings[0].role
+		entry.inlineRelTx = b.curKeyBuf[0].relTxNum
+		entry.inlineRole = b.curKeyBuf[0].role
+		entry.aggRole = b.curKeyBuf[0].role
 
-	case len(postings) <= callTraceBigChunkRows:
-		raw, agg, err := encodePostingRun(postings)
+	case !b.curKeyBigMode:
+		raw, agg, err := encodePostingRun(b.curKeyBuf)
 		if err != nil {
 			return err
 		}
@@ -933,40 +1311,17 @@ func (b *callTraceSegmentBuilder) writeKey(addr common.AccountID, postings []cal
 		}
 
 	default:
-		entry.tag = callTraceTagBig
-		entry.firstChunkIdx = uint64(len(b.bigChunks))
-		var cum uint32
-		for start := 0; start < len(postings); start += callTraceBigChunkRows {
-			end := min(start+callTraceBigChunkRows, len(postings))
-			slice := postings[start:end]
-			raw, agg, err := encodePostingRun(slice)
-			if err != nil {
+		if len(b.curKeyBuf) > 0 {
+			if err := b.emitBigChunk(ctx, b.curKeyBuf); err != nil {
 				return err
 			}
-			stored, storedLen, err := compressCallTracePayload(raw)
-			if err != nil {
-				return err
-			}
-			if _, err := b.bigFile.Write(stored); err != nil {
-				return err
-			}
-			b.bigChunks = append(b.bigChunks, callTraceBigChunk{
-				firstRelTx: slice[0].relTxNum,
-				lastRelTx:  slice[len(slice)-1].relTxNum,
-				dataOff:    b.bigDataOff,
-				dataLen:    storedLen,
-				rawLen:     uint32(len(raw)),
-				count:      uint32(len(slice)),
-				cumCount:   cum,
-				aggRole:    agg,
-				crc32c:     crc32.Checksum(raw, castagnoliTable),
-			})
-			b.bigDataOff += uint64(storedLen &^ callTraceStoredRawBit)
-			cum += uint32(len(slice))
-			entry.aggRole |= agg
-			entry.chunkCount++
 		}
+		entry.tag = callTraceTagBig
+		entry.firstChunkIdx = b.curKeyFirstChunk
+		entry.chunkCount = b.curKeyChunkCount
+		entry.aggRole = b.curKeyAggRole
 	}
+	b.curKeyBuf = b.curKeyBuf[:0]
 
 	// Front-code key into current key block.
 	var prefixLen int
@@ -1006,7 +1361,27 @@ func (b *callTraceSegmentBuilder) writeKey(addr common.AccountID, postings []cal
 	return nil
 }
 
+func (b *callTraceSegmentBuilder) writeKey(addr common.AccountID, postings []callTracePosting) error {
+	if len(postings) == 0 {
+		return nil
+	}
+	if err := b.beginKey(addr); err != nil {
+		return err
+	}
+	if err := b.appendKeyPostings(b.ctx, postings); err != nil {
+		return err
+	}
+	return b.endKey(b.ctx)
+}
+
 func (b *callTraceSegmentBuilder) finish() (SegmentRef, error) {
+	if b.bigPipe != nil {
+		pipeErr := b.bigPipe.finish()
+		b.bigPipe = nil
+		if pipeErr != nil {
+			return SegmentRef{}, pipeErr
+		}
+	}
 	if err := b.flushKeyBlock(); err != nil {
 		return SegmentRef{}, err
 	}
@@ -1206,7 +1581,21 @@ func buildCallTraceSegmentStream(
 	preEncodedBlockTx []byte,
 	nextKey func() (common.AccountID, []callTracePosting, bool, error),
 ) (SegmentRef, error) {
-	builder, err := newCallTraceSegmentBuilder(dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, aggregationSteps, blockTable)
+	return buildCallTraceSegmentStreamWithWorkers(context.Background(), dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, aggregationSteps, blockTable, preEncodedBlockTx, 1, nextKey)
+}
+
+func buildCallTraceSegmentStreamWithWorkers(
+	ctx context.Context,
+	dir string,
+	fromBlock, toBlock, fromTxNum, toTxNum, precompileMask uint64,
+	sourceBlockHash common.Hash,
+	aggregationSteps uint64,
+	blockTable []callTraceBlockTxEntry,
+	preEncodedBlockTx []byte,
+	cpuWorkers int,
+	nextKey func() (common.AccountID, []callTracePosting, bool, error),
+) (SegmentRef, error) {
+	builder, err := newCallTraceSegmentBuilderWithWorkers(ctx, dir, fromBlock, toBlock, fromTxNum, toTxNum, precompileMask, sourceBlockHash, aggregationSteps, blockTable, cpuWorkers)
 	if err != nil {
 		return SegmentRef{}, err
 	}
@@ -2262,30 +2651,58 @@ func (c *ctiKeyCursor) readBigChunkInto(chunkIdx uint64, dst []callTracePosting)
 	return appendDecodedPostingRun(dst, raw, int(bc.count), c.txBaseDiff)
 }
 
-func (c *ctiKeyCursor) readPostings(e callTraceKeyEntry, dst []callTracePosting) ([]callTracePosting, error) {
+func (c *ctiKeyCursor) streamPostings(ctx context.Context, e callTraceKeyEntry, chunkBuf *[]callTracePosting, emit func([]callTracePosting) error) error {
 	shift := c.txBaseDiff
 	switch e.tag {
 	case callTraceTagInline:
 		if math.MaxUint64-e.inlineRelTx < shift {
-			return nil, errors.New("snapshots: call-trace shifted relTxNum overflow")
+			return errors.New("snapshots: call-trace shifted relTxNum overflow")
 		}
-		return append(dst, callTracePosting{relTxNum: e.inlineRelTx + shift, role: e.inlineRole}), nil
+		var single [1]callTracePosting
+		single[0] = callTracePosting{relTxNum: e.inlineRelTx + shift, role: e.inlineRole}
+		return emit(single[:])
 	case callTraceTagPacked:
-		return c.readPackedPostingsInto(e, dst)
-	case callTraceTagBig:
-		if e.firstChunkIdx > uint64(len(c.seg.bigChunks)) || e.chunkCount > uint64(len(c.seg.bigChunks))-e.firstChunkIdx {
-			return nil, errors.New("snapshots: call-trace big chunk index out of range")
-		}
-		for ci := uint64(0); ci < e.chunkCount; ci++ {
-			var err error
-			dst, err = c.readBigChunkInto(e.firstChunkIdx+ci, dst)
-			if err != nil {
-				return nil, err
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
-		return dst, nil
+		buf, err := c.readPackedPostingsInto(e, (*chunkBuf)[:0])
+		if err != nil {
+			return err
+		}
+		if cap(buf) <= callTraceBigChunkRows {
+			*chunkBuf = buf[:0]
+		} else {
+			*chunkBuf = nil
+		}
+		return emit(buf)
+	case callTraceTagBig:
+		if e.firstChunkIdx > uint64(len(c.seg.bigChunks)) || e.chunkCount > uint64(len(c.seg.bigChunks))-e.firstChunkIdx {
+			return errors.New("snapshots: call-trace big chunk index out of range")
+		}
+		for ci := uint64(0); ci < e.chunkCount; ci++ {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			buf, err := c.readBigChunkInto(e.firstChunkIdx+ci, (*chunkBuf)[:0])
+			if err != nil {
+				return err
+			}
+			if err := emit(buf); err != nil {
+				return err
+			}
+			if cap(buf) <= callTraceBigChunkRows {
+				*chunkBuf = buf[:0]
+			} else {
+				*chunkBuf = nil
+			}
+		}
+		return nil
 	default:
-		return nil, fmt.Errorf("snapshots: unknown tag %d in merge", e.tag)
+		return fmt.Errorf("snapshots: unknown tag %d in merge", e.tag)
 	}
 }
 
@@ -2313,6 +2730,20 @@ func (h *ctiCursorHeap) Pop() any {
 // MergeCallTraceSegments performs a bounded-memory streaming k-way merge of
 // contiguous sorted .cti source segments into a single compacted .cti segment.
 func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRef) (SegmentRef, error) {
+	return MergeCallTraceSegmentsWithWorkers(ctx, dir, sources, 1)
+}
+
+// MergeCallTraceSegmentsWithWorkers performs a bounded-memory streaming k-way
+// merge of contiguous sorted .cti source segments using up to cpuWorkers for
+// BigChunk Zstd compression, keeping per-address posting buffers bounded to
+// callTraceBigChunkRows (4096 postings = 64 KiB) even for hot contracts.
+func MergeCallTraceSegmentsWithWorkers(ctx context.Context, dir string, sources []SegmentRef, cpuWorkers int) (SegmentRef, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SegmentRef{}, err
+	}
 	if len(sources) < 2 {
 		return SegmentRef{}, errors.New("snapshots: MergeCallTraceSegments requires at least 2 sources")
 	}
@@ -2334,6 +2765,9 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 		sourceHash     common.Hash
 	)
 	for i, ref := range sources {
+		if err := ctx.Err(); err != nil {
+			return SegmentRef{}, err
+		}
 		if i > 0 && ref.FromTxNum != sources[i-1].ToTxNum+1 {
 			return SegmentRef{}, fmt.Errorf("snapshots: non-contiguous call-trace merge [%d..%d] -> [%d..%d]",
 				sources[i-1].FromTxNum, sources[i-1].ToTxNum, ref.FromTxNum, ref.ToTxNum)
@@ -2392,36 +2826,41 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 	}
 	heap.Init(&h)
 
+	builder, err := newCallTraceSegmentBuilderWithWorkers(ctx, dir, mergedFromBlk, mergedToBlk, mergedFromTx, mergedToTx, precompileMask, sourceHash, totalSteps, nil, cpuWorkers)
+	if err != nil {
+		return SegmentRef{}, err
+	}
+	builder.preEncodedBlockTx = encodedBlockTx
+	defer builder.close()
+
 	var (
-		scratch    []callTracePosting
+		chunkBuf   []callTracePosting
 		mergedKeys uint64
 	)
-	return buildCallTraceSegmentStream(dir, mergedFromBlk, mergedToBlk, mergedFromTx, mergedToTx, precompileMask, sourceHash, totalSteps, nil, encodedBlockTx, func() (common.AccountID, []callTracePosting, bool, error) {
-		if ctx != nil {
-			if mergedKeys&255 == 0 {
-				if err := yieldForForegroundContext(ctx); err != nil {
-					return common.AccountID{}, nil, false, err
-				}
-			} else if err := ctx.Err(); err != nil {
-				return common.AccountID{}, nil, false, err
+	for len(h) > 0 {
+		if mergedKeys&255 == 0 {
+			if err := yieldForForegroundContext(ctx); err != nil {
+				return SegmentRef{}, err
 			}
+		} else if err := ctx.Err(); err != nil {
+			return SegmentRef{}, err
 		}
 		mergedKeys++
-		if len(h) == 0 {
-			return common.AccountID{}, nil, false, nil
-		}
+
 		first := heap.Pop(&h).(*ctiKeyCursor)
 		e0, _ := first.current()
 		target := e0.addr
 
-		scratch = scratch[:0]
-		var err error
-		scratch, err = first.readPostings(e0, scratch)
-		if err != nil {
-			return common.AccountID{}, nil, false, err
+		if err := builder.beginKey(target); err != nil {
+			return SegmentRef{}, err
+		}
+		if err := first.streamPostings(ctx, e0, &chunkBuf, func(chunk []callTracePosting) error {
+			return builder.appendKeyPostings(ctx, chunk)
+		}); err != nil {
+			return SegmentRef{}, err
 		}
 		if err := first.advance(); err != nil {
-			return common.AccountID{}, nil, false, err
+			return SegmentRef{}, err
 		}
 		if _, ok := first.current(); ok {
 			heap.Push(&h, first)
@@ -2434,17 +2873,21 @@ func MergeCallTraceSegments(ctx context.Context, dir string, sources []SegmentRe
 				break
 			}
 			heap.Pop(&h)
-			scratch, err = top.readPostings(et, scratch)
-			if err != nil {
-				return common.AccountID{}, nil, false, err
+			if err := top.streamPostings(ctx, et, &chunkBuf, func(chunk []callTracePosting) error {
+				return builder.appendKeyPostings(ctx, chunk)
+			}); err != nil {
+				return SegmentRef{}, err
 			}
 			if err := top.advance(); err != nil {
-				return common.AccountID{}, nil, false, err
+				return SegmentRef{}, err
 			}
 			if _, ok := top.current(); ok {
 				heap.Push(&h, top)
 			}
 		}
-		return target, scratch, true, nil
-	})
+		if err := builder.endKey(ctx); err != nil {
+			return SegmentRef{}, err
+		}
+	}
+	return builder.finish()
 }

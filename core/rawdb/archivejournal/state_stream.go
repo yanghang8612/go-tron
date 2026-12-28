@@ -61,8 +61,9 @@ type stateExtent struct {
 	publishedPrevBytes uint64
 	publishedSealed    bool
 	publishedFileBytes int64
-	blockDir           []BlockMeta // append-only under mu.Lock(); readers slice [:publishedBlocks]
+	blockDir           []BlockMeta // append-only under mu.Lock(); readers slice [:publishedBlocks:publishedBlocks]
 	detached           bool
+	countedInBacklog   bool
 
 	// Active & lazy sealed offset indexes (atomic for race-free concurrent RPC reads):
 	activeIdxPtr   atomic.Pointer[activeStateIndex]
@@ -70,6 +71,9 @@ type stateExtent struct {
 	sealedIdxPtr   atomic.Pointer[sealedStateIndex]
 	sealedIdxTooLg atomic.Bool
 	maxSealedIdxB  int64
+
+	// Bounded LRU of CRC32C-verified block frames for indexed RPC reads.
+	frameCache validatedStateFrameCache
 
 	refCount        atomic.Int64
 	unlinkOnRelease atomic.Bool
@@ -96,6 +100,7 @@ func (e *stateExtent) release() error {
 	}
 	e.activeIdxPtr.Store(nil)
 	e.sealedIdxPtr.Store(nil)
+	e.frameCache.clear()
 	return errors.Join(closeErr, rmErr)
 }
 
@@ -152,19 +157,24 @@ type stateStream struct {
 	maxSealedIdxB int64
 	syncActiveFn  func() bool
 
-	writeMu       sync.Mutex
-	closed        bool
-	nextSeq       uint64
-	active        *stateExtent
-	dirtyExtents  []*stateExtent
-	pendingSync   bool
-	dirSyncNeeded bool
-	hasWritten    bool
-	lastBlock     uint64
-	lastEndTx     uint64
+	writeMu             sync.Mutex
+	closed              bool
+	nextSeq             uint64
+	active              *stateExtent
+	dirtyExtents        []*stateExtent
+	pendingSync         bool
+	dirSyncNeeded       bool
+	hasWritten          bool
+	lastBlock           uint64
+	lastEndTx           uint64
+	publishedHasWritten bool
+	publishedLastBlock  uint64
+	publishedLastEndTx  uint64
 
-	mu      sync.RWMutex
-	extents []*stateExtent // ascending by Seq, all non-detached
+	mu             sync.RWMutex
+	extents        []*stateExtent // ascending by Seq, all non-detached
+	sealedBytesVal uint64
+	sealedStepsVal uint64
 
 	// Lock-free O(1) backlog atomics (ONLY published sealed extents).
 	sealedBytes atomic.Uint64
@@ -206,16 +216,40 @@ func (s *stateStream) Backlog() (drainableBytes, readySteps uint64) {
 	return s.sealedBytes.Load(), s.sealedSteps.Load()
 }
 
-func (s *stateStream) recomputeBacklogLocked() {
-	var bytesSum, steps uint64
-	for _, e := range s.extents {
-		if e.publishedSealed && !e.detached {
-			bytesSum += uint64(e.publishedFileBytes)
-			steps++
-		}
+func (s *stateStream) resetBacklogLocked() {
+	s.sealedBytesVal = 0
+	s.sealedStepsVal = 0
+	s.sealedBytes.Store(0)
+	s.sealedSteps.Store(0)
+}
+
+func (s *stateStream) addExtentToBacklogLocked(e *stateExtent) {
+	if e == nil || !e.publishedSealed || e.detached || e.countedInBacklog {
+		return
 	}
-	s.sealedBytes.Store(bytesSum)
-	s.sealedSteps.Store(steps)
+	e.countedInBacklog = true
+	s.sealedBytesVal += uint64(e.publishedFileBytes)
+	s.sealedStepsVal++
+	s.sealedBytes.Store(s.sealedBytesVal)
+	s.sealedSteps.Store(s.sealedStepsVal)
+}
+
+func (s *stateStream) removeExtentFromBacklogLocked(e *stateExtent) {
+	if e == nil || !e.countedInBacklog {
+		return
+	}
+	e.countedInBacklog = false
+	b := uint64(e.publishedFileBytes)
+	if s.sealedBytesVal >= b {
+		s.sealedBytesVal -= b
+	} else {
+		s.sealedBytesVal = 0
+	}
+	if s.sealedStepsVal > 0 {
+		s.sealedStepsVal--
+	}
+	s.sealedBytes.Store(s.sealedBytesVal)
+	s.sealedSteps.Store(s.sealedStepsVal)
 }
 
 func (s *stateStream) createExtentLocked(fromBlock, fromTxNum uint64) (*stateExtent, error) {
@@ -280,7 +314,7 @@ func (s *stateStream) markDirtyLocked(ext *stateExtent) {
 
 func computeFramePrevBytes(frame []byte) (uint64, error) {
 	var sum uint64
-	_, err := IterateStateFrameRows(0, frame, false, func(_ StateFrameHeader, row DecodedStateRow) (bool, error) {
+	_, err := IterateStateFrameRows(0, frame, true, func(_ StateFrameHeader, row DecodedStateRow) (bool, error) {
 		sum += uint64(row.PrevLen)
 		return true, nil
 	})
@@ -293,40 +327,297 @@ type parsedStateFrame struct {
 	raw       []byte
 }
 
-func (s *stateStream) validateFramesLocked(frames [][]byte) ([]parsedStateFrame, error) {
+type stateWriteCheckpoint struct {
+	active                   *stateExtent
+	activeWrittenEndOff      uint64
+	activeWrittenDataEnd     uint64
+	activeWrittenToBlock     uint64
+	activeWrittenToTxNum     uint64
+	activeWrittenRecords     uint64
+	activeWrittenPrevBytes   uint64
+	activeWrittenBlockDirLen int
+	activePendingFramesLen   int
+	activeWrittenSealed      bool
+	activeDirty              bool
+	dirtyExtentsLen          int
+	nextSeq                  uint64
+	pendingSync              bool
+	dirSyncNeeded            bool
+	hasWritten               bool
+	lastBlock                uint64
+	lastEndTx                uint64
+}
+
+func (s *stateStream) snapshotWriteCheckpointLocked() stateWriteCheckpoint {
+	cp := stateWriteCheckpoint{
+		active:          s.active,
+		dirtyExtentsLen: len(s.dirtyExtents),
+		nextSeq:         s.nextSeq,
+		pendingSync:     s.pendingSync,
+		dirSyncNeeded:   s.dirSyncNeeded,
+		hasWritten:      s.hasWritten,
+		lastBlock:       s.lastBlock,
+		lastEndTx:       s.lastEndTx,
+	}
+	if s.active != nil {
+		cp.activeWrittenEndOff = s.active.writtenEndOff
+		cp.activeWrittenDataEnd = s.active.writtenDataEnd
+		cp.activeWrittenToBlock = s.active.writtenToBlock
+		cp.activeWrittenToTxNum = s.active.writtenToTxNum
+		cp.activeWrittenRecords = s.active.writtenRecords
+		cp.activeWrittenPrevBytes = s.active.writtenPrevBytes
+		cp.activeWrittenBlockDirLen = len(s.active.writtenBlockDir)
+		cp.activePendingFramesLen = len(s.active.pendingFrames)
+		cp.activeWrittenSealed = s.active.writtenSealed
+		cp.activeDirty = s.active.dirty
+	}
+	return cp
+}
+
+func (s *stateStream) rollbackToCheckpointLocked(cp stateWriteCheckpoint) error {
+	var created []*stateExtent
+	s.mu.Lock()
+	kept := s.extents[:0]
+	for _, ext := range s.extents {
+		if ext.seq >= cp.nextSeq {
+			ext.detached = true
+			ext.unlinkOnRelease.Store(true)
+			created = append(created, ext)
+			continue
+		}
+		kept = append(kept, ext)
+	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
+	s.extents = kept
+	s.mu.Unlock()
+
+	var err error
+	for _, ext := range created {
+		err = errors.Join(err, ext.release())
+	}
+
+	if cp.active != nil {
+		err = errors.Join(err, cp.active.file.Truncate(int64(cp.activeWrittenEndOff)))
+		err = errors.Join(err, cp.active.file.MarkUnsealed())
+		cp.active.writtenEndOff = cp.activeWrittenEndOff
+		cp.active.writtenDataEnd = cp.activeWrittenDataEnd
+		cp.active.writtenToBlock = cp.activeWrittenToBlock
+		cp.active.writtenToTxNum = cp.activeWrittenToTxNum
+		cp.active.writtenRecords = cp.activeWrittenRecords
+		cp.active.writtenPrevBytes = cp.activeWrittenPrevBytes
+		if cp.activeWrittenBlockDirLen <= len(cp.active.writtenBlockDir) {
+			cp.active.writtenBlockDir = cp.active.writtenBlockDir[:cp.activeWrittenBlockDirLen]
+		}
+		if cp.activePendingFramesLen <= len(cp.active.pendingFrames) {
+			cp.active.pendingFrames = cp.active.pendingFrames[:cp.activePendingFramesLen]
+		}
+		cp.active.writtenSealed = cp.activeWrittenSealed
+		cp.active.dirty = cp.activeDirty
+	}
+
+	for i := cp.dirtyExtentsLen; i < len(s.dirtyExtents); i++ {
+		s.dirtyExtents[i] = nil
+	}
+	s.dirtyExtents = s.dirtyExtents[:cp.dirtyExtentsLen]
+	s.active = cp.active
+	s.pendingSync = cp.pendingSync
+	s.dirSyncNeeded = cp.dirSyncNeeded
+	s.hasWritten = cp.hasWritten
+	s.lastBlock = cp.lastBlock
+	s.lastEndTx = cp.lastEndTx
+	if len(created) > 0 {
+		err = errors.Join(err, s.fs.syncDir(s.dir))
+	}
+	return err
+}
+
+func (s *stateStream) rollbackUnpublishedLocked() error {
 	if s.closed {
-		return nil, ErrJournalClosed
+		return ErrJournalClosed
+	}
+	if len(s.dirtyExtents) == 0 && !s.pendingSync {
+		return nil
+	}
+
+	var (
+		toRemove []*stateExtent
+		toRewind []*stateExtent
+	)
+	s.mu.Lock()
+	dirtySet := make(map[*stateExtent]struct{}, len(s.dirtyExtents))
+	for _, ext := range s.dirtyExtents {
+		dirtySet[ext] = struct{}{}
+	}
+	kept := s.extents[:0]
+	for _, ext := range s.extents {
+		if _, isDirty := dirtySet[ext]; isDirty && ext.publishedBlocks == 0 {
+			ext.detached = true
+			ext.unlinkOnRelease.Store(true)
+			toRemove = append(toRemove, ext)
+			continue
+		}
+		if _, isDirty := dirtySet[ext]; isDirty {
+			toRewind = append(toRewind, ext)
+		}
+		kept = append(kept, ext)
+	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
+	s.extents = kept
+	s.mu.Unlock()
+
+	var err error
+	for _, ext := range toRemove {
+		err = errors.Join(err, ext.release())
+	}
+	for _, ext := range toRewind {
+		s.mu.RLock()
+		pubEndOff := ext.publishedEndOff
+		pubDataEnd := ext.publishedDataEnd
+		pubToBlock := ext.publishedToBlock
+		pubToTxNum := ext.publishedToTxNum
+		pubRecords := ext.publishedRecords
+		pubPrevBytes := ext.publishedPrevBytes
+		pubSealed := ext.publishedSealed
+		pubBlocks := ext.publishedBlocks
+		pubDir := append([]BlockMeta(nil), ext.blockDir[:pubBlocks]...)
+		s.mu.RUnlock()
+
+		if truncErr := ext.file.Truncate(int64(pubEndOff)); truncErr != nil {
+			err = errors.Join(err, truncErr)
+		}
+		if syncErr := ext.file.Sync(); syncErr != nil {
+			err = errors.Join(err, syncErr)
+		}
+		if unsealErr := ext.file.MarkUnsealed(); unsealErr != nil {
+			err = errors.Join(err, unsealErr)
+		}
+		ext.writtenEndOff = pubEndOff
+		ext.writtenDataEnd = pubDataEnd
+		ext.writtenToBlock = pubToBlock
+		ext.writtenToTxNum = pubToTxNum
+		ext.writtenRecords = pubRecords
+		ext.writtenPrevBytes = pubPrevBytes
+		ext.writtenSealed = pubSealed
+		ext.writtenBlockDir = pubDir
+		ext.pendingFrames = nil
+		ext.dirty = false
+	}
+
+	s.mu.RLock()
+	if len(s.extents) == 0 {
+		s.active = nil
+		s.hasWritten = s.publishedHasWritten
+		s.lastBlock = s.publishedLastBlock
+		s.lastEndTx = s.publishedLastEndTx
+	} else {
+		lastExt := s.extents[len(s.extents)-1]
+		s.hasWritten = true
+		s.lastBlock = lastExt.publishedToBlock
+		s.lastEndTx = lastExt.publishedToTxNum
+		if !lastExt.publishedSealed {
+			s.active = lastExt
+		} else {
+			s.active = nil
+		}
+	}
+	s.mu.RUnlock()
+
+	for i := range s.dirtyExtents {
+		s.dirtyExtents[i] = nil
+	}
+	s.dirtyExtents = s.dirtyExtents[:0]
+	s.pendingSync = false
+	s.dirSyncNeeded = false
+	if len(toRemove) > 0 {
+		err = errors.Join(err, s.fs.syncDir(s.dir))
+	}
+	return err
+}
+
+func (s *stateStream) matchesUnpublishedTailLocked(parsed []parsedStateFrame) bool {
+	if len(parsed) == 0 || len(s.dirtyExtents) == 0 {
+		return false
+	}
+	type pendingRef struct {
+		ext  *stateExtent
+		meta BlockMeta
+	}
+	var pending []pendingRef
+	for _, ext := range s.dirtyExtents {
+		for _, pf := range ext.pendingFrames {
+			pending = append(pending, pendingRef{ext: ext, meta: pf.meta})
+		}
+	}
+	if len(parsed) > len(pending) {
+		return false
+	}
+	tail := pending[len(pending)-len(parsed):]
+	var diskBuf []byte
+	for i, pf := range parsed {
+		bm := tail[i].meta
+		if bm.BlockNum != pf.hdr.BlockNum || bm.BlockHash != pf.hdr.BlockHash ||
+			bm.BeginTxNum != pf.hdr.BeginTxNum || bm.EndTxNum != pf.hdr.EndTxNum ||
+			int(bm.FrameLen) != len(pf.raw) {
+			return false
+		}
+		if cap(diskBuf) < len(pf.raw) {
+			diskBuf = make([]byte, len(pf.raw))
+		} else {
+			diskBuf = diskBuf[:len(pf.raw)]
+		}
+		if _, err := tail[i].ext.file.ReadAt(diskBuf, int64(bm.FrameOff)); err != nil {
+			return false
+		}
+		if !bytes.Equal(diskBuf, pf.raw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *stateStream) validateFramesOrIdempotentReplayLocked(frames [][]byte) ([]parsedStateFrame, bool, error) {
+	if s.closed {
+		return nil, false, ErrJournalClosed
 	}
 	parsed := make([]parsedStateFrame, len(frames))
-	prevBlk := s.lastBlock
-	prevEndTx := s.lastEndTx
-	hasPrev := s.hasWritten
 	for i, raw := range frames {
 		hdr, err := DecodeStateFrameHeader(raw)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if len(raw) != StateFrameHeaderSize+int(hdr.PayloadLen) {
-			return nil, fmt.Errorf("%w: state frame size %d != %d", ErrCorruptFrame, len(raw), StateFrameHeaderSize+int(hdr.PayloadLen))
+			return nil, false, fmt.Errorf("%w: state frame size %d != %d", ErrCorruptFrame, len(raw), StateFrameHeaderSize+int(hdr.PayloadLen))
 		}
-		if hasPrev {
-			if hdr.BlockNum != prevBlk+1 {
-				return nil, fmt.Errorf("%w: state block %d after %d", ErrNonMonotonicBlock, hdr.BlockNum, prevBlk)
+		if i > 0 {
+			if hdr.BlockNum != parsed[i-1].hdr.BlockNum+1 {
+				return nil, false, fmt.Errorf("%w: state block %d after %d", ErrNonMonotonicBlock, hdr.BlockNum, parsed[i-1].hdr.BlockNum)
 			}
-			if hdr.BeginTxNum <= prevEndTx {
-				return nil, fmt.Errorf("%w: state beginTx %d <= prevEndTx %d at block %d", ErrNonMonotonicBlock, hdr.BeginTxNum, prevEndTx, hdr.BlockNum)
+			if hdr.BeginTxNum <= parsed[i-1].hdr.EndTxNum {
+				return nil, false, fmt.Errorf("%w: state beginTx %d <= prevEndTx %d at block %d", ErrNonMonotonicBlock, hdr.BeginTxNum, parsed[i-1].hdr.EndTxNum, hdr.BlockNum)
 			}
 		}
 		pb, err := computeFramePrevBytes(raw)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		parsed[i] = parsedStateFrame{hdr: hdr, prevBytes: pb, raw: raw}
-		prevBlk = hdr.BlockNum
-		prevEndTx = hdr.EndTxNum
-		hasPrev = true
 	}
-	return parsed, nil
+	if s.hasWritten {
+		if parsed[0].hdr.BlockNum <= s.lastBlock && s.matchesUnpublishedTailLocked(parsed) {
+			return parsed, true, nil
+		}
+		if parsed[0].hdr.BlockNum != s.lastBlock+1 {
+			return nil, false, fmt.Errorf("%w: state block %d after %d", ErrNonMonotonicBlock, parsed[0].hdr.BlockNum, s.lastBlock)
+		}
+		if parsed[0].hdr.BeginTxNum <= s.lastEndTx {
+			return nil, false, fmt.Errorf("%w: state beginTx %d <= prevEndTx %d at block %d", ErrNonMonotonicBlock, parsed[0].hdr.BeginTxNum, s.lastEndTx, parsed[0].hdr.BlockNum)
+		}
+	}
+	return parsed, false, nil
 }
 
 func (s *stateStream) writeValidatedFramesLocked(parsed []parsedStateFrame) error {
@@ -419,11 +710,16 @@ func (s *stateStream) AppendFrames(frames [][]byte) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	parsed, err := s.validateFramesLocked(frames)
-	if err != nil {
+	parsed, replay, err := s.validateFramesOrIdempotentReplayLocked(frames)
+	if err != nil || replay {
 		return err
 	}
-	return s.writeValidatedFramesLocked(parsed)
+	cp := s.snapshotWriteCheckpointLocked()
+	if err := s.writeValidatedFramesLocked(parsed); err != nil {
+		_ = s.rollbackToCheckpointLocked(cp)
+		return err
+	}
+	return nil
 }
 
 func (s *stateStream) wouldExceedSealLimits(ext *stateExtent, nextHdr StateFrameHeader, nextPrevBytes, nextFrameLen uint64, lim StateSealLimits) bool {
@@ -521,6 +817,9 @@ func (s *stateStream) Sync() error {
 			if err := ext.file.CloseWrite(); err != nil {
 				return err
 			}
+			if err := ext.file.MarkSealed(); err != nil {
+				return err
+			}
 		}
 	}
 	if s.dirSyncNeeded {
@@ -597,10 +896,19 @@ func (s *stateStream) PublishAppended() error {
 		ext.publishedPrevBytes = ext.writtenPrevBytes
 		ext.publishedSealed = ext.writtenSealed
 		ext.publishedFileBytes = int64(ext.writtenEndOff)
+		if ext.writtenSealed {
+			ext.writtenBlockDir = nil
+		}
 		ext.dirty = false
+		s.addExtentToBacklogLocked(ext)
+	}
+	for i := range s.dirtyExtents {
+		s.dirtyExtents[i] = nil
 	}
 	s.dirtyExtents = s.dirtyExtents[:0]
-	s.recomputeBacklogLocked()
+	s.publishedHasWritten = s.hasWritten
+	s.publishedLastBlock = s.lastBlock
+	s.publishedLastEndTx = s.lastEndTx
 	s.mu.Unlock()
 	return nil
 }
@@ -629,6 +937,9 @@ func (s *stateStream) SealActiveIfNonEmpty() (*ExtentHandle, bool, error) {
 	if err := ext.file.CloseWrite(); err != nil {
 		return nil, false, err
 	}
+	if err := ext.file.MarkSealed(); err != nil {
+		return nil, false, err
+	}
 	if s.dirSyncNeeded {
 		if err := s.fs.syncDir(s.dir); err != nil {
 			return nil, false, err
@@ -649,9 +960,13 @@ func (s *stateStream) SealActiveIfNonEmpty() (*ExtentHandle, bool, error) {
 	ext.publishedDataEnd = ext.writtenDataEnd
 	ext.publishedSealed = true
 	ext.publishedFileBytes = int64(ext.writtenEndOff)
+	ext.writtenBlockDir = nil
 	ext.dirty = false
+	for i := range s.dirtyExtents {
+		s.dirtyExtents[i] = nil
+	}
 	s.dirtyExtents = s.dirtyExtents[:0]
-	s.recomputeBacklogLocked()
+	s.addExtentToBacklogLocked(ext)
 	ext.retain()
 	handle := newStateExtentHandleLocked(ext)
 	s.mu.Unlock()
@@ -659,8 +974,7 @@ func (s *stateStream) SealActiveIfNonEmpty() (*ExtentHandle, bool, error) {
 }
 
 func newStateExtentHandleLocked(ext *stateExtent) *ExtentHandle {
-	blocks := make([]BlockMeta, ext.publishedBlocks)
-	copy(blocks, ext.blockDir[:ext.publishedBlocks])
+	blocks := ext.blockDir[:ext.publishedBlocks:ext.publishedBlocks]
 	return &ExtentHandle{
 		meta:     ext.publishedMetaLocked(),
 		file:     ext.file,
@@ -709,6 +1023,7 @@ func (s *stateStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed uint6
 		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(ext)
 			detached = append(detached, ext)
 			removed++
 			bytesFreed += uint64(ext.publishedFileBytes)
@@ -716,8 +1031,10 @@ func (s *stateStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed uint6
 			kept = append(kept, ext)
 		}
 	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
 	s.extents = kept
-	s.recomputeBacklogLocked()
 	s.mu.Unlock()
 
 	for _, ext := range detached {
@@ -740,9 +1057,9 @@ func (s *stateStream) Close() error {
 	s.dirtyExtents = nil
 	for _, ext := range all {
 		ext.detached = true
+		ext.countedInBacklog = false
 	}
-	s.sealedBytes.Store(0)
-	s.sealedSteps.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 
 	var err error
@@ -966,12 +1283,7 @@ func (v *StateView) FirstChangesByKeys(
 	if toBlock > v.maxBlock {
 		toBlock = v.maxBlock
 	}
-	type pendingKey struct {
-		keyStr     string
-		logicalKey []byte
-		hash       uint64
-	}
-	remaining := make([]pendingKey, 0, len(keys))
+	remaining := make([]pendingStateKey, 0, len(keys))
 	seen := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		ks := string(k)
@@ -980,27 +1292,18 @@ func (v *StateView) FirstChangesByKeys(
 		}
 		seen[ks] = struct{}{}
 		lk := EncodeLogicalKey(rawdb.StateFlatDomainKVLatest, owner, generation, domain, k)
-		remaining = append(remaining, pendingKey{keyStr: ks, logicalKey: lk, hash: HashLogicalKey(lk)})
+		remaining = append(remaining, pendingStateKey{keyStr: ks, logicalKey: lk, hash: HashLogicalKey(lk)})
 	}
 	minBlock := fromBlock + 1
 	for i := range v.extents {
 		if len(remaining) == 0 {
 			break
 		}
-		pe := &v.extents[i]
-		nextRem := remaining[:0]
-		for _, pk := range remaining {
-			ch, err := queryExtentFirstByKey(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, pk.logicalKey, pk.hash)
-			if err != nil {
-				return nil, err
-			}
-			if ch != nil {
-				out[pk.keyStr] = ch
-			} else {
-				nextRem = append(nextRem, pk)
-			}
+		var err error
+		remaining, err = queryExtentFirstByKeys(ctx, &v.extents[i], minBlock, toBlock, targetTxNum, headTxNum, remaining, out)
+		if err != nil {
+			return nil, err
 		}
-		remaining = nextRem
 	}
 	return out, nil
 }
@@ -1031,7 +1334,7 @@ func (v *StateView) FirstChangesByPrefix(
 	ownerID := owner.AccountID()
 	for i := range v.extents {
 		pe := &v.extents[i]
-		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte) (bool, error) {
+		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte, vctx verifiedLocContext) (bool, error) {
 			if !bytes.HasPrefix(logicalKey, wantPrefix) {
 				return true, nil
 			}
@@ -1046,7 +1349,7 @@ func (v *StateView) FirstChangesByPrefix(
 			if skipKey != nil && skipKey(rowKey) {
 				return true, nil
 			}
-			ch, err := readChangeFromVerifiedLoc(pe.extent.file, pe.blocks, loc, flat, rowOwner, rowGen, rowDom, rowKey)
+			ch, err := readChangeFromVerifiedLoc(vctx, loc, flat, rowOwner, rowGen, rowDom, rowKey)
 			if err != nil {
 				return false, err
 			}
@@ -1088,7 +1391,7 @@ func (v *StateView) FirstChangesByDomains(
 	ownerID := owner.AccountID()
 	for i := range v.extents {
 		pe := &v.extents[i]
-		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte) (bool, error) {
+		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte, vctx verifiedLocContext) (bool, error) {
 			if len(logicalKey) < 1+common.AccountIDLength+10 || rawdb.StateFlatDomain(logicalKey[0]) != rawdb.StateFlatDomainKVLatest {
 				return true, nil
 			}
@@ -1112,7 +1415,7 @@ func (v *StateView) FirstChangesByDomains(
 			if skipKey != nil && skipKey(rowDom, rowKey) {
 				return true, nil
 			}
-			ch, err := readChangeFromVerifiedLoc(pe.extent.file, pe.blocks, loc, flat, rowOwner, rowGen, rowDom, rowKey)
+			ch, err := readChangeFromVerifiedLoc(vctx, loc, flat, rowOwner, rowGen, rowDom, rowKey)
 			if err != nil {
 				return false, err
 			}
@@ -1204,7 +1507,7 @@ func (v *StateView) IterateChangesByPrefix(
 	for i := range v.extents {
 		pe := &v.extents[i]
 		stopped := false
-		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte) (bool, error) {
+		err := queryExtentOwnerRows(ctx, pe, minBlock, toBlock, targetTxNum, headTxNum, ownerID, func(loc stateRowLoc, logicalKey []byte, vctx verifiedLocContext) (bool, error) {
 			if !bytes.HasPrefix(logicalKey, wantPrefix) {
 				return true, nil
 			}
@@ -1212,7 +1515,7 @@ func (v *StateView) IterateChangesByPrefix(
 			if err != nil {
 				return false, err
 			}
-			ch, err := readChangeFromVerifiedLoc(pe.extent.file, pe.blocks, loc, flat, rowOwner, rowGen, rowDom, rowKey)
+			ch, err := readChangeFromVerifiedLoc(vctx, loc, flat, rowOwner, rowGen, rowDom, rowKey)
 			if err != nil {
 				return false, err
 			}

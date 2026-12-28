@@ -3,6 +3,7 @@ package archivejournal
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -27,12 +28,92 @@ const (
 	// 4M-record bulk-sync extent never balloons RPC heap; extents exceeding this
 	// budget fall back cleanly to block-bounded sequential frame scan.
 	DefaultMaxSealedIndexBytes = 128 << 20
+
+	// maxCachedStateFrameBytes bounds the maximum individual frame size stored
+	// in an extent's validated-frame LRU cache. Frames larger than this (e.g.,
+	// multi-MB drax-0 blocks) are verified & extracted via bounded 64 KiB
+	// streaming chunks without retaining multi-MB buffers in cache.
+	maxCachedStateFrameBytes      = 1 << 20
+	maxValidatedFrameCacheBytes   = 2 << 20
+	maxValidatedFrameCacheEntries = 32
+	maxInlineScanFrameBytes       = 4 << 20
 )
 
+type validatedFrameEntry struct {
+	frameOff uint64
+	frame    []byte
+}
+
+// validatedStateFrameCache caches CRC32C-verified immutable state block frame
+// bytes per extent so indexed RPC reads serve LogicalKey and Prev strictly from
+// authenticated frame buffers without repeated full-frame re-reads.
+type validatedStateFrameCache struct {
+	mu       sync.Mutex
+	curBytes int
+	lru      *list.List
+	byOff    map[uint64]*list.Element
+}
+
+func (c *validatedStateFrameCache) get(frameOff uint64) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byOff == nil {
+		return nil, false
+	}
+	elem, ok := c.byOff[frameOff]
+	if !ok {
+		return nil, false
+	}
+	c.lru.MoveToFront(elem)
+	return elem.Value.(*validatedFrameEntry).frame, true
+}
+
+func (c *validatedStateFrameCache) put(frameOff uint64, frame []byte) {
+	if c == nil || len(frame) == 0 || len(frame) > maxCachedStateFrameBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byOff == nil {
+		c.lru = list.New()
+		c.byOff = make(map[uint64]*list.Element, 8)
+	}
+	if elem, exists := c.byOff[frameOff]; exists {
+		c.lru.MoveToFront(elem)
+		return
+	}
+	entry := &validatedFrameEntry{frameOff: frameOff, frame: frame}
+	elem := c.lru.PushFront(entry)
+	c.byOff[frameOff] = elem
+	c.curBytes += len(frame)
+	for (c.curBytes > maxValidatedFrameCacheBytes || c.lru.Len() > maxValidatedFrameCacheEntries) && c.lru.Len() > 1 {
+		tail := c.lru.Back()
+		if tail == nil {
+			break
+		}
+		ev := tail.Value.(*validatedFrameEntry)
+		c.lru.Remove(tail)
+		delete(c.byOff, ev.frameOff)
+		c.curBytes -= len(ev.frame)
+	}
+}
+
+func (c *validatedStateFrameCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lru = nil
+	c.byOff = nil
+	c.curBytes = 0
+	c.mu.Unlock()
+}
+
 // stateRowLoc is a 56-byte pointer-free locator for one StateDomainChange row
-// inside a journal extent file. Keeping keyOff and prevOff separate lets exact
-// key verification pread only ~50B logicalKey bytes without touching multi-MB
-// Prev payloads (such as 4.36 MiB drax-0 values) on hash collisions.
+// inside a journal extent file.
 type stateRowLoc struct {
 	keyHash  uint64
 	blockNum uint64
@@ -90,10 +171,11 @@ func (idx *activeStateIndex) isOverflowed() bool {
 	return ov
 }
 
-// IndexFrame parses a published GTSF block frame and records every row's file
-// offset in the active index. If the byte budget would be exceeded, the index
-// marks itself overflowed and releases its maps so RAM remains strictly bounded.
-// Returns true if the index overflowed (hinting the stream to micro-seal).
+// IndexFrame parses a published GTSF block frame (verifying HeaderCRC32C and
+// PayloadCRC32C) and records every row's file offset in the active index. If
+// the byte budget would be exceeded, the index marks itself overflowed and
+// releases its maps so RAM remains strictly bounded. Returns true if the index
+// overflowed (hinting the stream to micro-seal).
 func (idx *activeStateIndex) IndexFrame(frameOff uint64, frame []byte) (overflowed bool, err error) {
 	if idx == nil {
 		return false, nil
@@ -115,7 +197,7 @@ func (idx *activeStateIndex) IndexFrame(frameOff uint64, frame []byte) (overflow
 		idx.markOverflowedLocked()
 		return true, nil
 	}
-	_, err = IterateStateFrameRows(frameOff, frame, false, func(h StateFrameHeader, row DecodedStateRow) (bool, error) {
+	_, err = IterateStateFrameRows(frameOff, frame, true, func(h StateFrameHeader, row DecodedStateRow) (bool, error) {
 		owner, ok := LogicalKeyOwner(row.LogicalKey)
 		if !ok {
 			return false, errors.New("archivejournal: invalid logical key in active index")
@@ -319,7 +401,8 @@ func buildSealedStateIndexFromRows(rows []stateRowLoc, byOwnerMap map[common.Acc
 }
 
 // buildSealedStateIndexFromExtent scans a sealed extent's blocks sequentially
-// to build its immutable sorted offset index lazily on first RPC read.
+// (verifying HeaderCRC32C and PayloadCRC32C for every block) to build its
+// immutable sorted offset index lazily on first RPC read.
 func buildSealedStateIndexFromExtent(file extentFile, blocks []BlockMeta, recordCount uint64, maxBytes int64) (*sealedStateIndex, bool, error) {
 	if maxBytes > 0 && int64(recordCount)*activeRowChargeBytes > maxBytes {
 		return nil, false, nil
@@ -331,37 +414,70 @@ func buildSealedStateIndexFromExtent(file extentFile, blocks []BlockMeta, record
 		if bm.RowCount == 0 {
 			continue
 		}
-		if cap(frameBuf) < int(bm.FrameLen) {
-			frameBuf = make([]byte, int(bm.FrameLen))
-		} else {
-			frameBuf = frameBuf[:int(bm.FrameLen)]
+		if int(bm.FrameLen) <= maxInlineScanFrameBytes {
+			if cap(frameBuf) < int(bm.FrameLen) {
+				frameBuf = make([]byte, int(bm.FrameLen))
+			} else {
+				frameBuf = frameBuf[:int(bm.FrameLen)]
+			}
+			if _, err := file.ReadAt(frameBuf, int64(bm.FrameOff)); err != nil {
+				return nil, false, err
+			}
+			if _, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(h StateFrameHeader, row DecodedStateRow) (bool, error) {
+				owner, ok := LogicalKeyOwner(row.LogicalKey)
+				if !ok {
+					return false, errors.New("archivejournal: invalid logical key in sealed extent")
+				}
+				var flags uint16
+				if row.PrevExists {
+					flags |= rowFlagPrevExists
+				}
+				rowIdx := uint32(len(rows))
+				rows = append(rows, stateRowLoc{
+					keyHash:  HashLogicalKey(row.LogicalKey),
+					blockNum: h.BlockNum,
+					txNum:    row.TxNum,
+					seq:      row.Seq,
+					keyOff:   row.KeyFileOffset,
+					prevOff:  row.PrevFileOffset,
+					prevLen:  row.PrevLen,
+					keyLen:   uint16(len(row.LogicalKey)),
+					flags:    flags,
+				})
+				byOwner[owner] = append(byOwner[owner], rowIdx)
+				return true, nil
+			}); err != nil {
+				return nil, false, err
+			}
+			continue
 		}
-		if _, err := file.ReadAt(frameBuf, int64(bm.FrameOff)); err != nil {
-			return nil, false, err
-		}
-		if _, err := IterateStateFrameRows(bm.FrameOff, frameBuf, false, func(h StateFrameHeader, row DecodedStateRow) (bool, error) {
-			owner, ok := LogicalKeyOwner(row.LogicalKey)
+		// Large (>4 MiB) frame: stream via ScanStateExtentFrames to verify
+		// PayloadCRC32C with bounded 64 KiB scratch instead of allocating a
+		// multi-MB frameBuf.
+		sr := io.NewSectionReader(file, int64(bm.FrameOff), int64(bm.FrameLen))
+		if err := ScanStateExtentFrames(sr, bm.FrameOff, bm.FrameOff+uint64(bm.FrameLen), nil, func(h StateFrameHeader, txNum, seq uint64, logicalKey []byte, prevExists bool, prevFileOff uint64, prevLen uint32, _ io.Reader) error {
+			owner, ok := LogicalKeyOwner(logicalKey)
 			if !ok {
-				return false, errors.New("archivejournal: invalid logical key in sealed extent")
+				return errors.New("archivejournal: invalid logical key in sealed extent")
 			}
 			var flags uint16
-			if row.PrevExists {
+			if prevExists {
 				flags |= rowFlagPrevExists
 			}
 			rowIdx := uint32(len(rows))
 			rows = append(rows, stateRowLoc{
-				keyHash:  HashLogicalKey(row.LogicalKey),
+				keyHash:  HashLogicalKey(logicalKey),
 				blockNum: h.BlockNum,
-				txNum:    row.TxNum,
-				seq:      row.Seq,
-				keyOff:   row.KeyFileOffset,
-				prevOff:  row.PrevFileOffset,
-				prevLen:  row.PrevLen,
-				keyLen:   uint16(len(row.LogicalKey)),
+				txNum:    txNum,
+				seq:      seq,
+				keyOff:   prevFileOff - uint64(len(logicalKey)),
+				prevOff:  prevFileOff,
+				prevLen:  prevLen,
+				keyLen:   uint16(len(logicalKey)),
 				flags:    flags,
 			})
 			byOwner[owner] = append(byOwner[owner], rowIdx)
-			return true, nil
+			return nil
 		}); err != nil {
 			return nil, false, err
 		}
@@ -401,46 +517,88 @@ func (s *sealedStateIndex) ownerSlice(owner common.AccountID) []uint32 {
 	return s.byOwner[sp.start:sp.end]
 }
 
-// readRowFromLoc verifies logicalKey (when wantKey != nil) via small pread of
-// keyOff..keyLen, then preads prevOff..prevLen and constructs *rawdb.StateDomainChange.
+// getVerifiedFrame returns a CRC32C-verified full frame buffer from the extent's
+// bounded LRU cache when bm.FrameLen <= maxCachedStateFrameBytes. Returns
+// (nil, false, nil) when the frame exceeds maxCachedStateFrameBytes and must be
+// stream-verified via VerifyStateFrameAndExtract.
+func (e *stateExtent) getVerifiedFrame(bm BlockMeta) ([]byte, bool, error) {
+	if bm.FrameLen > maxCachedStateFrameBytes {
+		return nil, false, nil
+	}
+	if frame, ok := e.frameCache.get(bm.FrameOff); ok {
+		return frame, true, nil
+	}
+	frame, _, err := VerifyAndReadStateFrame(e.file, bm)
+	if err != nil {
+		return nil, false, err
+	}
+	e.frameCache.put(bm.FrameOff, frame)
+	return frame, true, nil
+}
+
+// readRowFromLoc verifies frame payload CRC32C (either via the bounded
+// validated-frame LRU cache for normal frames or single-pass 64 KiB streaming
+// verification for multi-MB frames), validates wantKey when non-nil, and
+// constructs *rawdb.StateDomainChange.
 func readRowFromLoc(
-	r io.ReaderAt,
+	ext *stateExtent,
 	blocks []BlockMeta,
 	loc stateRowLoc,
 	wantKey []byte,
-	keyBuf *[]byte,
 ) (*rawdb.StateDomainChange, bool, error) {
 	if wantKey != nil && int(loc.keyLen) != len(wantKey) {
 		return nil, false, nil
 	}
-	if cap(*keyBuf) < int(loc.keyLen) {
-		*keyBuf = make([]byte, int(loc.keyLen))
+	bm, ok := findBlockMeta(blocks, loc.blockNum)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: block %d missing from extent block dir", ErrCorruptFrame, loc.blockNum)
 	}
-	kb := (*keyBuf)[:int(loc.keyLen)]
-	if _, err := r.ReadAt(kb, int64(loc.keyOff)); err != nil {
+
+	var (
+		kb   []byte
+		prev []byte
+	)
+	if frame, cached, err := ext.getVerifiedFrame(bm); err != nil {
 		return nil, false, err
+	} else if cached {
+		if loc.keyOff < bm.FrameOff+StateFrameHeaderSize || loc.keyOff+uint64(loc.keyLen) > bm.FrameOff+uint64(len(frame)) {
+			return nil, false, fmt.Errorf("%w: key offset out of bounds in block %d", ErrCorruptFrame, loc.blockNum)
+		}
+		kStart := loc.keyOff - bm.FrameOff
+		kb = frame[kStart : kStart+uint64(loc.keyLen)]
+		if wantKey != nil && !bytes.Equal(kb, wantKey) {
+			return nil, false, nil
+		}
+		if loc.prevExists() && loc.prevLen > 0 {
+			if loc.prevOff < bm.FrameOff+StateFrameHeaderSize || loc.prevOff+uint64(loc.prevLen) > bm.FrameOff+uint64(len(frame)) {
+				return nil, false, fmt.Errorf("%w: prev offset out of bounds in block %d", ErrCorruptFrame, loc.blockNum)
+			}
+			pStart := loc.prevOff - bm.FrameOff
+			prev = append([]byte(nil), frame[pStart:pStart+uint64(loc.prevLen)]...)
+		}
+	} else {
+		_, extractedKey, extractedPrev, err := VerifyStateFrameAndExtract(
+			ext.file, bm,
+			loc.keyOff, loc.keyLen,
+			loc.prevExists() && loc.prevLen > 0, loc.prevOff, loc.prevLen,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+		kb = extractedKey
+		if wantKey != nil && !bytes.Equal(kb, wantKey) {
+			return nil, false, nil
+		}
+		prev = extractedPrev
 	}
-	if wantKey != nil && !bytes.Equal(kb, wantKey) {
-		return nil, false, nil
-	}
+
 	flat, owner, gen, dom, key, err := DecodeLogicalKey(kb)
 	if err != nil {
 		return nil, false, err
 	}
-	var prev []byte
-	if loc.prevExists() && loc.prevLen > 0 {
-		prev = make([]byte, int(loc.prevLen))
-		if _, err := r.ReadAt(prev, int64(loc.prevOff)); err != nil {
-			return nil, false, err
-		}
-	}
-	var blkHash common.Hash
-	if bm, ok := findBlockMeta(blocks, loc.blockNum); ok {
-		blkHash = bm.BlockHash
-	}
 	out := &rawdb.StateDomainChange{
 		BlockNum:   loc.blockNum,
-		BlockHash:  blkHash,
+		BlockHash:  bm.BlockHash,
 		TxNum:      loc.txNum,
 		Seq:        loc.seq,
 		FlatDomain: flat,
@@ -494,9 +652,300 @@ func queryExtentFirstByKey(
 	return found, err
 }
 
+type pendingStateKey struct {
+	keyStr     string
+	logicalKey []byte
+	hash       uint64
+}
+
+// queryExtentFirstByKeys resolves earliest mutations across one pinned extent
+// for all keys in remaining, populating out and returning the unresolved tail.
+// Indexed extents use O(log N) per key with CRC-verified reads; unindexed
+// extents scan each qualifying block frame AT MOST ONCE for all remaining keys.
+func queryExtentFirstByKeys(
+	ctx context.Context,
+	ext *pinnedStateExtent,
+	minBlock, maxBlock, targetTx, headTx uint64,
+	remaining []pendingStateKey,
+	out map[string]*rawdb.StateDomainChange,
+) ([]pendingStateKey, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return remaining, err
+		}
+	}
+	if len(remaining) == 0 || len(ext.blocks) == 0 || minBlock > maxBlock {
+		return remaining, nil
+	}
+	firstBlk := ext.blocks[0]
+	lastBlk := ext.blocks[len(ext.blocks)-1]
+	if lastBlk.BlockNum < minBlock || firstBlk.BlockNum > maxBlock || lastBlk.EndTxNum <= targetTx || firstBlk.BeginTxNum > headTx {
+		return remaining, nil
+	}
+
+	// Fast O(log N) indexed path when sealed or usable active index is available.
+	if sIdx := ext.extent.sealedIdxPtr.Load(); sIdx != nil {
+		return querySealedIndexFirstByKeys(ctx, ext, sIdx, minBlock, maxBlock, targetTx, headTx, remaining, out)
+	}
+	if ext.sealed {
+		if sIdx, ok, err := ext.extent.ensureSealedIndex(ext.fullBlocks, ext.recordCount); err != nil {
+			return remaining, err
+		} else if ok && sIdx != nil {
+			return querySealedIndexFirstByKeys(ctx, ext, sIdx, minBlock, maxBlock, targetTx, headTx, remaining, out)
+		}
+	} else if aIdx := ext.extent.activeIdxPtr.Load(); aIdx != nil && !aIdx.isOverflowed() {
+		nextRem := remaining[:0]
+		allUsable := true
+		for i, pk := range remaining {
+			if ctx != nil && i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return remaining, err
+				}
+			}
+			locs, usable := aIdx.collectKeyCandidates(pk.hash, len(pk.logicalKey), minBlock, maxBlock, targetTx, headTx)
+			if !usable {
+				// Index overflowed concurrently: fall through to single-pass scan
+				// for pk and all remaining keys not yet checked.
+				nextRem = append(nextRem, remaining[i:]...)
+				allUsable = false
+				break
+			}
+			var found *rawdb.StateDomainChange
+			for _, loc := range locs {
+				ch, matched, err := readRowFromLoc(ext.extent, ext.blocks, loc, pk.logicalKey)
+				if err != nil {
+					return remaining, err
+				}
+				if matched {
+					found = ch
+					break
+				}
+			}
+			if found != nil {
+				out[pk.keyStr] = found
+			} else {
+				nextRem = append(nextRem, pk)
+			}
+		}
+		if allUsable {
+			return nextRem, nil
+		}
+		remaining = nextRem
+	}
+
+	// Unindexed fallback: scan each qualifying block ONCE for ALL remaining keys!
+	return scanBlocksByKeys(ctx, ext.extent.file, ext.blocks, minBlock, maxBlock, targetTx, headTx, remaining, out)
+}
+
+func querySealedIndexFirstByKeys(
+	ctx context.Context,
+	ext *pinnedStateExtent,
+	sIdx *sealedStateIndex,
+	minBlock, maxBlock, targetTx, headTx uint64,
+	remaining []pendingStateKey,
+	out map[string]*rawdb.StateDomainChange,
+) ([]pendingStateKey, error) {
+	nextRem := remaining[:0]
+	for idx, pk := range remaining {
+		if ctx != nil && idx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return remaining, err
+			}
+		}
+		lo, hi := sIdx.keyRange(pk.hash, targetTx)
+		var found *rawdb.StateDomainChange
+		for i := lo; i < hi; i++ {
+			loc := sIdx.byKey[i]
+			if loc.txNum > headTx {
+				break
+			}
+			if loc.blockNum < minBlock || loc.blockNum > maxBlock {
+				continue
+			}
+			ch, matched, err := readRowFromLoc(ext.extent, ext.blocks, loc, pk.logicalKey)
+			if err != nil {
+				return remaining, err
+			}
+			if matched {
+				found = ch
+				break
+			}
+		}
+		if found != nil {
+			out[pk.keyStr] = found
+		} else {
+			nextRem = append(nextRem, pk)
+		}
+	}
+	return nextRem, nil
+}
+
+func scanBlocksByKeys(
+	ctx context.Context,
+	r io.ReaderAt,
+	blocks []BlockMeta,
+	minBlock, maxBlock, targetTx, headTx uint64,
+	remaining []pendingStateKey,
+	out map[string]*rawdb.StateDomainChange,
+) ([]pendingStateKey, error) {
+	if len(remaining) == 0 {
+		return nil, nil
+	}
+	byHash := make(map[uint64][]int, len(remaining))
+	resolved := make([]bool, len(remaining))
+	unresolved := len(remaining)
+	for i, pk := range remaining {
+		byHash[pk.hash] = append(byHash[pk.hash], i)
+	}
+
+	startIdx := sort.Search(len(blocks), func(i int) bool {
+		return blocks[i].BlockNum >= minBlock && blocks[i].EndTxNum > targetTx
+	})
+	var frameBuf []byte
+	for i := startIdx; i < len(blocks) && unresolved > 0; i++ {
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return remaining, err
+			}
+		}
+		bm := blocks[i]
+		if bm.BlockNum > maxBlock || bm.BeginTxNum > headTx {
+			break
+		}
+		if bm.RowCount == 0 {
+			continue
+		}
+		if int(bm.FrameLen) <= maxInlineScanFrameBytes {
+			if cap(frameBuf) < int(bm.FrameLen) {
+				frameBuf = make([]byte, int(bm.FrameLen))
+			} else {
+				frameBuf = frameBuf[:int(bm.FrameLen)]
+			}
+			if _, err := r.ReadAt(frameBuf, int64(bm.FrameOff)); err != nil {
+				return remaining, err
+			}
+			_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+				if row.TxNum <= targetTx {
+					return true, nil
+				}
+				if row.TxNum > headTx {
+					return false, nil
+				}
+				kh := HashLogicalKey(row.LogicalKey)
+				cands := byHash[kh]
+				if len(cands) == 0 {
+					return true, nil
+				}
+				for ci, idx := range cands {
+					if resolved[idx] || !bytes.Equal(row.LogicalKey, remaining[idx].logicalKey) {
+						continue
+					}
+					ch, err := row.ToStateDomainChange(hdr)
+					if err != nil {
+						return false, err
+					}
+					out[remaining[idx].keyStr] = ch
+					resolved[idx] = true
+					unresolved--
+					// Remove resolved candidate from bucket.
+					cands[ci] = cands[len(cands)-1]
+					cands = cands[:len(cands)-1]
+					if len(cands) == 0 {
+						delete(byHash, kh)
+					} else {
+						byHash[kh] = cands
+					}
+					break
+				}
+				return unresolved > 0, nil
+			})
+			if err != nil {
+				return remaining, err
+			}
+			continue
+		}
+
+		// Large (>4 MiB) frame: stream with full PayloadCRC32C verification.
+		type deferredMatch struct {
+			idx int
+			ch  *rawdb.StateDomainChange
+		}
+		var blockMatches []deferredMatch
+		sr := io.NewSectionReader(r, int64(bm.FrameOff), int64(bm.FrameLen))
+		err := ScanStateExtentFrames(sr, bm.FrameOff, bm.FrameOff+uint64(bm.FrameLen), nil, func(hdr StateFrameHeader, txNum, seq uint64, logicalKey []byte, prevExists bool, _ uint64, prevLen uint32, prevReader io.Reader) error {
+			if txNum <= targetTx || txNum > headTx || unresolved == 0 {
+				return nil
+			}
+			kh := HashLogicalKey(logicalKey)
+			cands := byHash[kh]
+			if len(cands) == 0 {
+				return nil
+			}
+			for ci, idx := range cands {
+				if resolved[idx] || !bytes.Equal(logicalKey, remaining[idx].logicalKey) {
+					continue
+				}
+				flat, owner, gen, dom, key, derr := DecodeLogicalKey(logicalKey)
+				if derr != nil {
+					return derr
+				}
+				var prev []byte
+				if prevExists && prevLen > 0 {
+					prev = make([]byte, int(prevLen))
+					if _, rerr := io.ReadFull(prevReader, prev); rerr != nil {
+						return rerr
+					}
+				}
+				ch := &rawdb.StateDomainChange{
+					BlockNum:   hdr.BlockNum,
+					BlockHash:  hdr.BlockHash,
+					TxNum:      txNum,
+					Seq:        seq,
+					FlatDomain: flat,
+					Owner:      owner,
+					Generation: gen,
+					Domain:     dom,
+					PrevExists: prevExists,
+					Prev:       prev,
+				}
+				if len(key) > 0 {
+					ch.Key = append([]byte(nil), key...)
+				}
+				blockMatches = append(blockMatches, deferredMatch{idx: idx, ch: ch})
+				resolved[idx] = true
+				unresolved--
+				cands[ci] = cands[len(cands)-1]
+				cands = cands[:len(cands)-1]
+				if len(cands) == 0 {
+					delete(byHash, kh)
+				} else {
+					byHash[kh] = cands
+				}
+				break
+			}
+			return nil
+		})
+		if err != nil {
+			return remaining, err
+		}
+		for _, m := range blockMatches {
+			out[remaining[m.idx].keyStr] = m.ch
+		}
+	}
+
+	nextRem := remaining[:0]
+	for i, pk := range remaining {
+		if !resolved[i] {
+			nextRem = append(nextRem, pk)
+		}
+	}
+	return nextRem, nil
+}
+
 // queryExtentKeyRows streams all mutations matching wantKey in [minBlock, maxBlock]
 // and (targetTx, headTx] in chronological order using O(log N) keyHash indexing
-// when available, falling back to block-bounded frame scanning otherwise.
+// when available (with full frame PayloadCRC32C verification), falling back to
+// block-bounded CRC-verified frame scanning otherwise.
 func queryExtentKeyRows(
 	ctx context.Context,
 	ext *pinnedStateExtent,
@@ -519,7 +968,6 @@ func queryExtentKeyRows(
 		return nil
 	}
 
-	var keyBuf []byte
 	visitSealed := func(sIdx *sealedStateIndex) error {
 		lo, hi := sIdx.keyRange(keyHash, targetTx)
 		for i := lo; i < hi; i++ {
@@ -535,7 +983,7 @@ func queryExtentKeyRows(
 			if loc.blockNum < minBlock || loc.blockNum > maxBlock {
 				continue
 			}
-			ch, matched, err := readRowFromLoc(ext.extent.file, ext.blocks, loc, wantKey, &keyBuf)
+			ch, matched, err := readRowFromLoc(ext.extent, ext.blocks, loc, wantKey)
 			if err != nil {
 				return err
 			}
@@ -568,7 +1016,7 @@ func queryExtentKeyRows(
 						return err
 					}
 				}
-				ch, matched, err := readRowFromLoc(ext.extent.file, ext.blocks, loc, wantKey, &keyBuf)
+				ch, matched, err := readRowFromLoc(ext.extent, ext.blocks, loc, wantKey)
 				if err != nil {
 					return err
 				}
@@ -584,8 +1032,7 @@ func queryExtentKeyRows(
 		}
 	}
 
-	// Fallback: block-bounded sequential frame scan (used during bulk sync when
-	// activeIdx is off, or when a huge sealed extent exceeds sealed-index cap).
+	// Fallback: block-bounded sequential CRC-verified frame scan.
 	return scanBlocksByKey(ctx, ext.extent.file, ext.blocks, minBlock, maxBlock, targetTx, headTx, wantKey, fn)
 }
 
@@ -623,7 +1070,7 @@ func scanBlocksByKey(
 			return err
 		}
 		stopped := false
-		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, false, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
 			if row.TxNum <= targetTx {
 				return true, nil
 			}
@@ -657,14 +1104,24 @@ func scanBlocksByKey(
 	return nil
 }
 
+// verifiedLocContext carries optional already-CRC-verified frame bytes so
+// readChangeFromVerifiedLoc can slice Prev directly with zero extra disk I/O
+// (or stream-verify large >1 MiB frames on demand).
+type verifiedLocContext struct {
+	ext   *stateExtent
+	bm    BlockMeta
+	frame []byte // non-nil when bm's complete frame is already CRC-verified in RAM
+}
+
 // queryExtentOwnerRows scans one extent for an owner's mutations in
-// [minBlock, maxBlock] and (targetTx, headTx] in ascending chronological order.
+// [minBlock, maxBlock] and (targetTx, headTx] in ascending chronological order,
+// verifying PayloadCRC32C on every accessed block frame.
 func queryExtentOwnerRows(
 	ctx context.Context,
 	ext *pinnedStateExtent,
 	minBlock, maxBlock, targetTx, headTx uint64,
 	owner common.AccountID,
-	visit func(loc stateRowLoc, logicalKey []byte) (bool, error),
+	visit func(loc stateRowLoc, logicalKey []byte, vctx verifiedLocContext) (bool, error),
 ) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -680,7 +1137,28 @@ func queryExtentOwnerRows(
 		return nil
 	}
 
-	var keyBuf []byte
+	visitIndexedLoc := func(loc stateRowLoc) (bool, error) {
+		bm, ok := findBlockMeta(ext.blocks, loc.blockNum)
+		if !ok {
+			return false, fmt.Errorf("%w: block %d missing from extent block dir", ErrCorruptFrame, loc.blockNum)
+		}
+		if frame, cached, err := ext.extent.getVerifiedFrame(bm); err != nil {
+			return false, err
+		} else if cached {
+			if loc.keyOff < bm.FrameOff+StateFrameHeaderSize || loc.keyOff+uint64(loc.keyLen) > bm.FrameOff+uint64(len(frame)) {
+				return false, fmt.Errorf("%w: key offset out of bounds in block %d", ErrCorruptFrame, loc.blockNum)
+			}
+			kStart := loc.keyOff - bm.FrameOff
+			kb := frame[kStart : kStart+uint64(loc.keyLen)]
+			return visit(loc, kb, verifiedLocContext{ext: ext.extent, bm: bm, frame: frame})
+		}
+		_, kb, _, err := VerifyStateFrameAndExtract(ext.extent.file, bm, loc.keyOff, loc.keyLen, false, 0, 0)
+		if err != nil {
+			return false, err
+		}
+		return visit(loc, kb, verifiedLocContext{ext: ext.extent, bm: bm})
+	}
+
 	visitLocs := func(locs []stateRowLoc) error {
 		for i, loc := range locs {
 			if ctx != nil && i&255 == 0 {
@@ -697,14 +1175,7 @@ func queryExtentOwnerRows(
 			if loc.blockNum < minBlock || loc.blockNum > maxBlock {
 				continue
 			}
-			if cap(keyBuf) < int(loc.keyLen) {
-				keyBuf = make([]byte, int(loc.keyLen))
-			}
-			kb := keyBuf[:int(loc.keyLen)]
-			if _, err := ext.extent.file.ReadAt(kb, int64(loc.keyOff)); err != nil {
-				return err
-			}
-			cont, err := visit(loc, kb)
+			cont, err := visitIndexedLoc(loc)
 			if err != nil || !cont {
 				return err
 			}
@@ -733,14 +1204,7 @@ func queryExtentOwnerRows(
 			if loc.blockNum < minBlock || loc.blockNum > maxBlock {
 				continue
 			}
-			if cap(keyBuf) < int(loc.keyLen) {
-				keyBuf = make([]byte, int(loc.keyLen))
-			}
-			kb := keyBuf[:int(loc.keyLen)]
-			if _, err := ext.extent.file.ReadAt(kb, int64(loc.keyOff)); err != nil {
-				return err
-			}
-			cont, err := visit(loc, kb)
+			cont, err := visitIndexedLoc(loc)
 			if err != nil || !cont {
 				return err
 			}
@@ -764,7 +1228,7 @@ func queryExtentOwnerRows(
 		}
 	}
 
-	// Fallback: block-bounded sequential frame scan.
+	// Fallback: block-bounded sequential CRC-verified frame scan.
 	startIdx := sort.Search(len(ext.blocks), func(i int) bool {
 		return ext.blocks[i].BlockNum >= minBlock && ext.blocks[i].EndTxNum > targetTx
 	})
@@ -791,7 +1255,7 @@ func queryExtentOwnerRows(
 			return err
 		}
 		stopped := false
-		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, false, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
 			if row.TxNum <= targetTx {
 				return true, nil
 			}
@@ -817,7 +1281,7 @@ func queryExtentOwnerRows(
 				keyLen:   uint16(len(row.LogicalKey)),
 				flags:    flags,
 			}
-			cont, err := visit(loc, row.LogicalKey)
+			cont, err := visit(loc, row.LogicalKey, verifiedLocContext{ext: ext.extent, bm: bm, frame: frameBuf})
 			if err != nil {
 				return false, err
 			}
@@ -837,11 +1301,10 @@ func queryExtentOwnerRows(
 	return nil
 }
 
-// readChangeFromVerifiedLoc reads only Prev for a loc whose logicalKey has
-// already been parsed/validated by the caller.
+// readChangeFromVerifiedLoc reads Prev strictly from a CRC32C-verified frame
+// buffer (or via single-pass streaming frame verification for multi-MB frames).
 func readChangeFromVerifiedLoc(
-	r io.ReaderAt,
-	blocks []BlockMeta,
+	vctx verifiedLocContext,
 	loc stateRowLoc,
 	flat rawdb.StateFlatDomain,
 	owner common.Address,
@@ -851,18 +1314,27 @@ func readChangeFromVerifiedLoc(
 ) (*rawdb.StateDomainChange, error) {
 	var prev []byte
 	if loc.prevExists() && loc.prevLen > 0 {
-		prev = make([]byte, int(loc.prevLen))
-		if _, err := r.ReadAt(prev, int64(loc.prevOff)); err != nil {
-			return nil, fmt.Errorf("archivejournal: pread prev at block %d off %d len %d: %w", loc.blockNum, loc.prevOff, loc.prevLen, err)
+		if vctx.frame != nil {
+			if loc.prevOff < vctx.bm.FrameOff+StateFrameHeaderSize || loc.prevOff+uint64(loc.prevLen) > vctx.bm.FrameOff+uint64(len(vctx.frame)) {
+				return nil, fmt.Errorf("%w: prev offset out of bounds in block %d", ErrCorruptFrame, loc.blockNum)
+			}
+			pStart := loc.prevOff - vctx.bm.FrameOff
+			prev = append([]byte(nil), vctx.frame[pStart:pStart+uint64(loc.prevLen)]...)
+		} else {
+			_, _, extractedPrev, err := VerifyStateFrameAndExtract(
+				vctx.ext.file, vctx.bm,
+				0, 0,
+				true, loc.prevOff, loc.prevLen,
+			)
+			if err != nil {
+				return nil, err
+			}
+			prev = extractedPrev
 		}
-	}
-	var blkHash common.Hash
-	if bm, ok := findBlockMeta(blocks, loc.blockNum); ok {
-		blkHash = bm.BlockHash
 	}
 	out := &rawdb.StateDomainChange{
 		BlockNum:   loc.blockNum,
-		BlockHash:  blkHash,
+		BlockHash:  vctx.bm.BlockHash,
 		TxNum:      loc.txNum,
 		Seq:        loc.seq,
 		FlatDomain: flat,

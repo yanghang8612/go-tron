@@ -702,3 +702,133 @@ func TestResourceScheduler_ConcurrentRaceStress(t *testing.T) {
 			st.MemoryUsedBytes, st.CPUUsed, st.Tier0Waiters)
 	}
 }
+
+func TestResourceScheduler_Tier0FIFOWakeupPreventsStarvation(t *testing.T) {
+	// Tight budget: only ONE 1 GiB Tier-0 lane fits at a time.
+	s := NewResourceScheduler(SchedulerConfig{
+		MaxMemoryBytes:    1 << 30,
+		SyncMaxCPUWorkers: 4,
+		IdleMaxCPUWorkers: 4,
+		MetricsNamespace:  "test/scheduler/tier0_fifo/",
+	})
+	defer s.Close()
+	s.UpdateSyncActive(true)
+
+	holder, ok := s.TryAcquire(ResourceRequest{
+		Lane:        LaneStateHistory,
+		MemoryBytes: 1 << 30,
+		CPUWorkers:  2,
+	})
+	if !ok {
+		t.Fatal("expected initial LaneStateHistory acquisition")
+	}
+
+	// Enqueue CallTraces first, then ChainEpoch second.
+	var (
+		orderMu sync.Mutex
+		order   []LaneID
+	)
+	ctCh := make(chan *ResourceLease, 1)
+	go func() {
+		l, err := s.Acquire(context.Background(), ResourceRequest{
+			Lane:        LaneCallTraces,
+			MemoryBytes: 1 << 30,
+			CPUWorkers:  2,
+		})
+		if err != nil {
+			t.Errorf("CallTraces Acquire: %v", err)
+			return
+		}
+		orderMu.Lock()
+		order = append(order, LaneCallTraces)
+		orderMu.Unlock()
+		ctCh <- l
+	}()
+	deadline := time.Now().Add(time.Second)
+	for s.Stats().Tier0Waiters < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("CallTraces did not queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	epochCh := make(chan *ResourceLease, 1)
+	go func() {
+		l, err := s.Acquire(context.Background(), ResourceRequest{
+			Lane:        LaneChainEpoch,
+			MemoryBytes: 1 << 30,
+			CPUWorkers:  2,
+		})
+		if err != nil {
+			t.Errorf("ChainEpoch Acquire: %v", err)
+			return
+		}
+		orderMu.Lock()
+		order = append(order, LaneChainEpoch)
+		orderMu.Unlock()
+		epochCh <- l
+	}()
+	deadline = time.Now().Add(time.Second)
+	for s.Stats().Tier0Waiters < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("ChainEpoch did not queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release holder and immediately attempt fast re-acquire on LaneStateHistory:
+	// FIFO handoff MUST grant LaneCallTraces first, never allowing holder to steal back!
+	holder.Release()
+	if _, stolen := s.TryAcquire(ResourceRequest{
+		Lane:        LaneStateHistory,
+		MemoryBytes: 1 << 30,
+		CPUWorkers:  2,
+	}); stolen {
+		t.Fatal("fast lane stole budget ahead of FIFO-queued Tier-0 waiters")
+	}
+
+	ctLease := <-ctCh
+	// While CallTraces holds budget, releasing it must hand off to ChainEpoch next.
+	ctLease.Release()
+	epochLease := <-epochCh
+	epochLease.Release()
+
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if len(order) != 2 || order[0] != LaneCallTraces || order[1] != LaneChainEpoch {
+		t.Fatalf("expected FIFO wakeup order [call_traces, chain_epoch], got %v", order)
+	}
+}
+
+func TestResourceScheduler_BroadcastSkipsChannelChurnWhenNoWaiters(t *testing.T) {
+	s := NewResourceScheduler(SchedulerConfig{
+		MaxMemoryBytes:   DefaultSchedulerMaxMemoryBytes,
+		MetricsNamespace: "test/scheduler/no_waiter_churn/",
+	})
+	defer s.Close()
+
+	s.mu.Lock()
+	initialCh := s.waitCh
+	s.mu.Unlock()
+
+	for i := 0; i < 100; i++ {
+		l, ok := s.TryAcquire(ResourceRequest{
+			Lane:        LaneStateHistory,
+			MemoryBytes: 512 << 20,
+			CPUWorkers:  2,
+		})
+		if !ok {
+			t.Fatalf("iter %d acquire failed", i)
+		}
+		l.Release()
+	}
+	s.UpdateSyncActive(true)
+	s.NotifyBudgetChanged()
+
+	s.mu.Lock()
+	afterCh := s.waitCh
+	s.mu.Unlock()
+	if initialCh != afterCh {
+		t.Fatal("waitCh was replaced despite zero Tier-1 waiters")
+	}
+}

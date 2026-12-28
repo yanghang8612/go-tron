@@ -45,6 +45,8 @@ type ColdMaintenanceWorkerConfig struct {
 	TipFence   *maintenance.BlockInsertPriorityFence
 
 	// Optional active-manifest verifier passed to PruneRetiredSegmentFilesContextWithVerifier.
+	// When nil, NewColdMaintenanceWorker defaults to NewScopedCachedActiveManifestVerifier
+	// so retiring .cti or small V7 segments never re-verifies unrelated active archives.
 	VerifyActive ActiveManifestVerifier
 
 	// RetainObsoleteSegments disables retired physical file deletion when true.
@@ -213,6 +215,9 @@ func NewColdMaintenanceWorker(cfg ColdMaintenanceWorkerConfig) (*ColdMaintenance
 		return nil, errors.New("snapshots: ColdMaintenanceWorker requires non-nil ManifestPublisher")
 	}
 	cfg = cfg.withDefaults()
+	if cfg.VerifyActive == nil {
+		cfg.VerifyActive = NewScopedCachedActiveManifestVerifier()
+	}
 	return &ColdMaintenanceWorker{
 		cfg:    cfg,
 		wakeCh: make(chan struct{}, 1),
@@ -714,7 +719,7 @@ func (w *ColdMaintenanceWorker) tryCompactCallTraces(ctx context.Context, manife
 
 	localPending := newPendingOutputScope(w.cfg.Dir)
 	endBuild := beginPendingSnapshotBuild(w.cfg.Dir)
-	mergedRef, mergeErr := MergeCallTraceSegments(workCtx, w.cfg.Dir, []SegmentRef{a, b})
+	mergedRef, mergeErr := MergeCallTraceSegmentsWithWorkers(workCtx, w.cfg.Dir, []SegmentRef{a, b}, lease.CPUWorkers())
 	if mergeErr == nil {
 		localPending.RecordCreatedWithIdentity(mergedRef.Path, mergedRef.Size, mergedRef.Checksum)
 		localPending.PinRefs(mergedRef)
@@ -1237,4 +1242,379 @@ func (w *ColdMaintenanceWorker) tryPruneRetired(ctx context.Context, manifest *M
 	w.stats.RetiredMetadataTrimmed += uint64(actualRemoved)
 	w.mu.Unlock()
 	return deleted, actualRemoved, false, nil
+}
+
+// --- Cached Scoped Active-Manifest Verifier for Retired-File Pruning (P1-09) ---
+
+type scopedVerifiedIdentity struct {
+	size     uint64
+	checksum string
+	fp       verifiedSnapshotFileFingerprint
+}
+
+// NewScopedCachedActiveManifestVerifier constructs an ActiveManifestVerifier
+// that scopes retired-file preflight strictly to the overlapping active
+// replacements of present retired files and caches verified immutable segment
+// identities by (path, size, checksum, lstat fingerprint). Any out-of-band file
+// modification invalidates the cached fingerprint and triggers full re-verification.
+func NewScopedCachedActiveManifestVerifier() ActiveManifestVerifier {
+	var (
+		mu              sync.Mutex
+		verified        = make(map[string]scopedVerifiedIdentity)
+		evCachesByDir   = make(map[string]*ChainFreezerVerificationCache)
+	)
+
+	statIdentity := func(dir string, ref SegmentRef) (scopedVerifiedIdentity, error) {
+		abs := filepath.Join(dir, filepath.FromSlash(ref.Path))
+		st, err := os.Lstat(abs)
+		if err != nil {
+			return scopedVerifiedIdentity{}, err
+		}
+		if st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return scopedVerifiedIdentity{}, fmt.Errorf("snapshots: active segment %q is not a regular file", ref.Path)
+		}
+		if ref.Size > 0 && uint64(st.Size()) != ref.Size {
+			return scopedVerifiedIdentity{}, fmt.Errorf("snapshots: active segment %q size %d != manifest %d", ref.Path, st.Size(), ref.Size)
+		}
+		return scopedVerifiedIdentity{
+			size:     uint64(st.Size()),
+			checksum: ref.Checksum,
+			fp:       snapshotFileFingerprint(st),
+		}, nil
+	}
+
+	cacheKey := func(dir, relPath string) string {
+		return dir + "\x00" + relPath
+	}
+
+	isCached := func(dir string, ref SegmentRef) (scopedVerifiedIdentity, bool, error) {
+		id, err := statIdentity(dir, ref)
+		if err != nil {
+			return scopedVerifiedIdentity{}, false, err
+		}
+		mu.Lock()
+		prev, ok := verified[cacheKey(dir, ref.Path)]
+		mu.Unlock()
+		return id, ok && prev == id, nil
+	}
+
+	recordCached := func(dir string, ref SegmentRef, id scopedVerifiedIdentity) {
+		mu.Lock()
+		verified[cacheKey(dir, ref.Path)] = id
+		mu.Unlock()
+	}
+
+	getEventLogCache := func(dir string) *ChainFreezerVerificationCache {
+		mu.Lock()
+		defer mu.Unlock()
+		c := evCachesByDir[dir]
+		if c == nil && dir != "" {
+			c = NewChainFreezerVerificationCache(dir)
+			evCachesByDir[dir] = c
+		}
+		return c
+	}
+
+	pruneStaleCache := func(dir string, manifest *Manifest) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(verified) <= len(manifest.Segments)+128 {
+			return
+		}
+		prefix := dir + "\x00"
+		active := make(map[string]struct{}, len(manifest.Segments))
+		for _, ref := range manifest.Segments {
+			active[prefix+ref.Path] = struct{}{}
+		}
+		for k := range verified {
+			if len(k) > len(prefix) && k[:len(prefix)] == prefix {
+				if _, ok := active[k]; !ok {
+					delete(verified, k)
+				}
+			}
+		}
+	}
+
+	return func(ctx context.Context, dir string, manifest *Manifest) error {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if manifest == nil {
+			return errors.New("snapshots: nil manifest for scoped active verifier")
+		}
+		if err := manifest.Validate(); err != nil {
+			return err
+		}
+		if err := manifest.ValidateProduction(); err != nil {
+			return err
+		}
+
+		candidates := presentRetiredSegmentRefsForDir(dir, manifest)
+		if len(candidates) == 0 {
+			return nil
+		}
+
+		var (
+			retiredStateHistory []SegmentRef
+			retiredEventLogs    []SegmentRef
+			retiredRouting      []SegmentRef
+			retiredCallTraces   []SegmentRef
+			hasOther            bool
+		)
+		for _, ref := range candidates {
+			switch ref.normalizedDataset() {
+			case SegmentDatasetStateDomainChange:
+				switch ref.Kind {
+				case SegmentHistory, SegmentAccessor, SegmentInverted:
+					retiredStateHistory = append(retiredStateHistory, ref)
+				case SegmentSmallSystemHistoryRouting, SegmentSystemHistoryRouting,
+					SegmentAccountHistoryRouting, SegmentStorageHistoryRouting,
+					SegmentAuxiliaryKVHistoryRouting, SegmentMetadataHistoryRouting:
+					retiredRouting = append(retiredRouting, ref)
+				default:
+					hasOther = true
+				}
+			case SegmentDatasetEventLog:
+				switch ref.Kind {
+				case SegmentEventLog, SegmentEventLogIndex:
+					retiredEventLogs = append(retiredEventLogs, ref)
+				default:
+					hasOther = true
+				}
+			case SegmentDatasetCallTraces:
+				switch ref.Kind {
+				case SegmentCallTraceIndex, SegmentCallTraceRouting:
+					retiredCallTraces = append(retiredCallTraces, ref)
+				default:
+					hasOther = true
+				}
+			default:
+				hasOther = true
+			}
+		}
+
+		if hasOther {
+			_, err := VerifyLoadedManifestFiles(dir, manifest, VerifyManifestOptions{Context: ctx})
+			return err
+		}
+
+		// 1. Scoped cached StateHistory V7+V13 verification.
+		if len(retiredStateHistory) > 0 {
+			histCfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
+			if !ok {
+				return errors.New("snapshots: missing state-domain-change domain config")
+			}
+			activeHistories := make([]SegmentRef, 0, len(manifest.Segments)/2)
+			for _, ref := range manifest.Segments {
+				if ref.normalizedDataset() == SegmentDatasetStateDomainChange && ref.Kind == SegmentHistory {
+					activeHistories = append(activeHistories, ref)
+				}
+			}
+			sortSegments(activeHistories)
+
+			var replaced, expired []SegmentRef
+			for _, ref := range retiredStateHistory {
+				if ref.ToTxNum < manifest.VisibleTxStart {
+					expired = append(expired, ref)
+				} else {
+					replaced = append(replaced, ref)
+				}
+			}
+			var targets []SegmentRef
+			if len(replaced) > 0 {
+				if TxRangesCoverAll(replaced, activeHistories) {
+					targets = FilterOverlappingRefs(activeHistories, replaced)
+				} else {
+					targets = activeHistories
+				}
+			} else if len(expired) > 0 && len(activeHistories) > 0 {
+				// Rolling expiry retired segments strictly below VisibleTxStart:
+				// verify the surviving oldest boundary segment without re-hashing
+				// unrelated active history segments.
+				targets = activeHistories[:1]
+			}
+			for _, href := range targets {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				accRef, hasAcc := histCfg.HistoryAccessorRef(manifest, href)
+				if !hasAcc {
+					return fmt.Errorf("snapshots: active state history %q missing required accessor", href.Path)
+				}
+				idxRef, hasIdx := histCfg.HistoryIndexRef(manifest, href)
+				if !hasIdx && !accRef.SelfIndexed {
+					return fmt.Errorf("snapshots: active state history %q missing required index", href.Path)
+				}
+				hID, hCached, err := isCached(dir, href)
+				if err != nil {
+					return err
+				}
+				aID, aCached, err := isCached(dir, accRef)
+				if err != nil {
+					return err
+				}
+				var iID scopedVerifiedIdentity
+				iCached := true
+				if hasIdx {
+					iID, iCached, err = isCached(dir, idxRef)
+					if err != nil {
+						return err
+					}
+				}
+				if hCached && aCached && iCached {
+					continue
+				}
+				if err := verifyStateDomainChangeBinaryCompanionsAgainstSegmentContext(ctx, dir, href, idxRef, accRef); err != nil {
+					return err
+				}
+				recordCached(dir, href, hID)
+				recordCached(dir, accRef, aID)
+				if hasIdx {
+					recordCached(dir, idxRef, iID)
+				}
+			}
+		}
+
+		// 2. Scoped cached CallTraces (.cti / .ctr) verification.
+		if len(retiredCallTraces) > 0 {
+			var retiredCTI, retiredCTR []SegmentRef
+			for _, ref := range retiredCallTraces {
+				if ref.Kind == SegmentCallTraceIndex {
+					retiredCTI = append(retiredCTI, ref)
+				} else if ref.Kind == SegmentCallTraceRouting {
+					retiredCTR = append(retiredCTR, ref)
+				}
+			}
+			if len(retiredCTI) > 0 {
+				activeCTI := manifest.CallTraceIndexSegments()
+				targets := activeCTI
+				if TxRangesCoverAll(retiredCTI, activeCTI) {
+					targets = FilterOverlappingRefs(activeCTI, retiredCTI)
+				}
+				for _, ref := range targets {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					id, cached, err := isCached(dir, ref)
+					if err != nil {
+						return err
+					}
+					if cached {
+						continue
+					}
+					if err := CheckCallTraceSegment(dir, ref); err != nil {
+						return err
+					}
+					recordCached(dir, ref, id)
+				}
+			}
+			if len(retiredCTR) > 0 {
+				activeCTR := manifest.CallTraceRoutingSegments()
+				targets := FilterOverlappingRefs(activeCTR, retiredCTR)
+				for _, ref := range targets {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					id, cached, err := isCached(dir, ref)
+					if err != nil {
+						return err
+					}
+					if cached {
+						continue
+					}
+					if err := CheckCallTraceRouting(dir, ref); err != nil {
+						return err
+					}
+					recordCached(dir, ref, id)
+				}
+			}
+		}
+
+		// 3. Scoped History Routing verification.
+		if len(retiredRouting) > 0 {
+			var uncachedRetiredRouting []SegmentRef
+			activeByKind := make(map[SegmentKind][]SegmentRef)
+			for _, ref := range manifest.Segments {
+				if isHistoryRoutingSegmentKind(ref.Kind) && ref.normalizedDataset() == SegmentDatasetStateDomainChange {
+					activeByKind[ref.Kind] = append(activeByKind[ref.Kind], ref)
+				}
+			}
+			for _, rref := range retiredRouting {
+				overlaps := FilterOverlappingRefs(activeByKind[rref.Kind], []SegmentRef{rref})
+				allCached := len(overlaps) > 0
+				for _, aref := range overlaps {
+					_, cached, err := isCached(dir, aref)
+					if err != nil {
+						return err
+					}
+					if !cached {
+						allCached = false
+						break
+					}
+				}
+				if !allCached {
+					uncachedRetiredRouting = append(uncachedRetiredRouting, rref)
+				}
+			}
+			if len(uncachedRetiredRouting) > 0 {
+				if err := VerifyActiveHistoryRoutingForRetiredContext(ctx, dir, manifest, uncachedRetiredRouting); err != nil {
+					return err
+				}
+				for _, rref := range uncachedRetiredRouting {
+					for _, aref := range FilterOverlappingRefs(activeByKind[rref.Kind], []SegmentRef{rref}) {
+						if id, err := statIdentity(dir, aref); err == nil {
+							recordCached(dir, aref, id)
+						}
+					}
+				}
+			}
+		}
+
+		// 4. Scoped cached EventLog verification.
+		if len(retiredEventLogs) > 0 {
+			if err := VerifyActiveEventLogsForRetiredContext(ctx, dir, manifest, retiredEventLogs, getEventLogCache(dir)); err != nil {
+				return err
+			}
+		}
+
+		pruneStaleCache(dir, manifest)
+		return nil
+	}
+}
+
+func presentRetiredSegmentRefsForDir(dir string, manifest *Manifest) []SegmentRef {
+	if manifest == nil || len(manifest.Retired) == 0 {
+		return nil
+	}
+	activePaths := make(map[string]struct{}, len(manifest.Segments))
+	for _, ref := range manifest.Segments {
+		activePaths[ref.Path] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(manifest.Retired))
+	var (
+		present   []SegmentRef
+		nonActive []SegmentRef
+	)
+	for _, ref := range manifest.Retired {
+		if _, ok := activePaths[ref.Path]; ok {
+			continue
+		}
+		if _, ok := seen[ref.Path]; ok {
+			continue
+		}
+		seen[ref.Path] = struct{}{}
+		nonActive = append(nonActive, ref)
+		if dir != "" {
+			if st, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(ref.Path))); err == nil && !st.IsDir() {
+				present = append(present, ref)
+			}
+		}
+	}
+	if len(present) > 0 {
+		return present
+	}
+	return nonActive
 }

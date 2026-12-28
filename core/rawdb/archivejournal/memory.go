@@ -1,6 +1,7 @@
 package archivejournal
 
 import (
+	"container/list"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,13 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+)
+
+const (
+	// DefaultMaxOpenSealedFDs bounds concurrently open read-only FDs across
+	// sealed .sjrn/.cjrn/.ctip files so offline full replay over 100k+ extents
+	// never approaches LimitNOFILE.
+	DefaultMaxOpenSealedFDs = 64
 )
 
 // extentFile abstracts an extent's underlying byte storage so both on-disk OS
@@ -22,6 +30,10 @@ type extentFile interface {
 	Close() error
 	StatSize() (int64, error)
 	OSFile() *os.File // non-nil for disk extents; nil for memory extents
+	MarkSealed() error
+	MarkUnsealed() error
+	PinReadFD() (*os.File, error)
+	UnpinReadFD()
 }
 
 // journalFS abstracts extent creation, discovery, opening, and unlinking across
@@ -34,21 +46,88 @@ type journalFS interface {
 	openFile(path string, writable bool) (extentFile, error)
 	removeFile(path string) error
 	syncDir(dir string) error
+	openSealedFDCount() int
+}
+
+// sealedFDCache maintains a bounded LRU of open read-only *os.File descriptors
+// across immutable sealed extents. Active (unsealed) extents and explicitly
+// pinned handles (ExtentHandle.File()) are never evicted while in use; idle
+// sealed extents are evicted cleanly when openCount > maxOpen and lazily
+// reopened on ReadAt / StatSize / PinReadFD.
+type sealedFDCache struct {
+	mu        sync.Mutex
+	maxOpen   int
+	openCount int
+	lru       *list.List // front = MRU, back = LRU (contains only idle sealed *diskExtentFile with rf != nil)
+}
+
+func newSealedFDCache(maxOpen int) *sealedFDCache {
+	if maxOpen <= 0 {
+		maxOpen = DefaultMaxOpenSealedFDs
+	}
+	return &sealedFDCache{
+		maxOpen: maxOpen,
+		lru:     list.New(),
+	}
+}
+
+func (c *sealedFDCache) count() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := c.openCount
+	c.mu.Unlock()
+	return n
+}
+
+// evictLocked pops idle LRU entries while openCount > target and returns their
+// *os.File handles to be closed outside c.mu.
+func (c *sealedFDCache) evictLocked(target int) []*os.File {
+	var toClose []*os.File
+	for c.openCount > target && c.lru.Len() > 0 {
+		elem := c.lru.Back()
+		if elem == nil {
+			break
+		}
+		f := elem.Value.(*diskExtentFile)
+		c.lru.Remove(elem)
+		f.lruElem = nil
+		if f.rf != nil {
+			toClose = append(toClose, f.rf)
+			f.rf = nil
+			c.openCount--
+		}
+	}
+	return toClose
 }
 
 // diskFS implements journalFS over the local OS filesystem.
-// Each writable extent keeps a dedicated read-only FD alongside its write FD so
-// concurrent pread readers never share mutable file-offset state or block
-// against writer FD closure on seal.
-type diskFS struct{}
+// Active writable extents keep a dedicated read-only FD alongside their write
+// FD; sealed extents participate in fdCache so open read FDs stay strictly
+// bounded regardless of total extent count.
+type diskFS struct {
+	fdCache *sealedFDCache
+}
 
-func (diskFS) isMemory() bool { return false }
+func newDiskFS(maxOpenSealedFDs int) *diskFS {
+	return &diskFS{fdCache: newSealedFDCache(maxOpenSealedFDs)}
+}
 
-func (diskFS) ensureDir(dir string) error {
+func (d *diskFS) isMemory() bool { return false }
+
+func (d *diskFS) openSealedFDCount() int {
+	if d == nil {
+		return 0
+	}
+	return d.fdCache.count()
+}
+
+func (d *diskFS) ensureDir(dir string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-func (diskFS) listFiles(dir string) ([]string, error) {
+func (d *diskFS) listFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -66,7 +145,7 @@ func (diskFS) listFiles(dir string) ([]string, error) {
 	return out, nil
 }
 
-func (diskFS) createFile(path string) (extentFile, error) {
+func (d *diskFS) createFile(path string) (extentFile, error) {
 	wf, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return nil, err
@@ -77,10 +156,10 @@ func (diskFS) createFile(path string) (extentFile, error) {
 		_ = os.Remove(path)
 		return nil, err
 	}
-	return &diskExtentFile{path: path, rf: rf, wf: wf}, nil
+	return &diskExtentFile{path: path, cache: d.fdCache, rf: rf, wf: wf}, nil
 }
 
-func (diskFS) openFile(path string, writable bool) (extentFile, error) {
+func (d *diskFS) openFile(path string, writable bool) (extentFile, error) {
 	rf, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -93,10 +172,10 @@ func (diskFS) openFile(path string, writable bool) (extentFile, error) {
 			return nil, err
 		}
 	}
-	return &diskExtentFile{path: path, rf: rf, wf: wf}, nil
+	return &diskExtentFile{path: path, cache: d.fdCache, rf: rf, wf: wf}, nil
 }
 
-func (diskFS) removeFile(path string) error {
+func (d *diskFS) removeFile(path string) error {
 	err := os.Remove(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -104,27 +183,156 @@ func (diskFS) removeFile(path string) error {
 	return err
 }
 
-func (diskFS) syncDir(dir string) error {
+func (d *diskFS) syncDir(dir string) error {
 	return syncDirPath(dir)
 }
 
 type diskExtentFile struct {
-	path string
-	rf   *os.File // immutable read-only FD for concurrent pread
-	mu   sync.Mutex
-	wf   *os.File // writer FD, closed once extent is sealed
+	path  string
+	cache *sealedFDCache
+
+	// Read-FD lifecycle fields guarded strictly by cache.mu:
+	rf          *os.File
+	sealed      bool
+	closed      bool
+	activeReads int
+	pinnedFD    int
+	lruElem     *list.Element
+
+	// Write-FD lifecycle guarded strictly by wmu (never acquired while holding cache.mu):
+	wmu sync.Mutex
+	wf  *os.File // writer FD, closed once extent is sealed
+}
+
+func (f *diskExtentFile) acquireReadFD(pin bool) (*os.File, error) {
+	if f == nil || f.cache == nil {
+		return nil, os.ErrClosed
+	}
+	c := f.cache
+	c.mu.Lock()
+	if f.closed {
+		c.mu.Unlock()
+		return nil, os.ErrClosed
+	}
+	if f.rf != nil {
+		if pin {
+			f.pinnedFD++
+		} else {
+			f.activeReads++
+		}
+		if f.lruElem != nil {
+			c.lru.Remove(f.lruElem)
+			f.lruElem = nil
+		}
+		rf := f.rf
+		c.mu.Unlock()
+		return rf, nil
+	}
+	// Make room in the sealed FD cache before opening a new FD.
+	var toClose []*os.File
+	if f.sealed && c.openCount >= c.maxOpen {
+		toClose = c.evictLocked(c.maxOpen - 1)
+	}
+	path := f.path
+	c.mu.Unlock()
+
+	for _, old := range toClose {
+		_ = old.Close()
+	}
+
+	opened, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if f.closed {
+		c.mu.Unlock()
+		_ = opened.Close()
+		return nil, os.ErrClosed
+	}
+	if f.rf != nil {
+		if pin {
+			f.pinnedFD++
+		} else {
+			f.activeReads++
+		}
+		if f.lruElem != nil {
+			c.lru.Remove(f.lruElem)
+			f.lruElem = nil
+		}
+		rf := f.rf
+		c.mu.Unlock()
+		_ = opened.Close()
+		return rf, nil
+	}
+	f.rf = opened
+	if f.sealed {
+		c.openCount++
+	}
+	if pin {
+		f.pinnedFD++
+	} else {
+		f.activeReads++
+	}
+	c.mu.Unlock()
+	return opened, nil
+}
+
+func (f *diskExtentFile) releaseReadFD(pin bool) {
+	if f == nil || f.cache == nil {
+		return
+	}
+	c := f.cache
+	c.mu.Lock()
+	if pin {
+		if f.pinnedFD > 0 {
+			f.pinnedFD--
+		}
+	} else {
+		if f.activeReads > 0 {
+			f.activeReads--
+		}
+	}
+	var toClose []*os.File
+	if f.closed {
+		if f.activeReads == 0 && f.pinnedFD == 0 && f.rf != nil {
+			if f.lruElem != nil {
+				c.lru.Remove(f.lruElem)
+				f.lruElem = nil
+			}
+			toClose = append(toClose, f.rf)
+			f.rf = nil
+			if f.sealed {
+				c.openCount--
+			}
+		}
+	} else if f.sealed && f.activeReads == 0 && f.pinnedFD == 0 && f.rf != nil {
+		if f.lruElem == nil {
+			f.lruElem = c.lru.PushFront(f)
+		} else {
+			c.lru.MoveToFront(f.lruElem)
+		}
+		toClose = c.evictLocked(c.maxOpen)
+	}
+	c.mu.Unlock()
+	for _, old := range toClose {
+		_ = old.Close()
+	}
 }
 
 func (f *diskExtentFile) ReadAt(p []byte, off int64) (int, error) {
-	if f == nil || f.rf == nil {
-		return 0, os.ErrClosed
+	rf, err := f.acquireReadFD(false)
+	if err != nil {
+		return 0, err
 	}
-	return f.rf.ReadAt(p, off)
+	defer f.releaseReadFD(false)
+	return rf.ReadAt(p, off)
 }
 
 func (f *diskExtentFile) WriteAt(p []byte, off int64) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
 	if f.wf == nil {
 		return 0, errors.New("archivejournal: extent is read-only")
 	}
@@ -132,8 +340,8 @@ func (f *diskExtentFile) WriteAt(p []byte, off int64) (int, error) {
 }
 
 func (f *diskExtentFile) Truncate(size int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
 	if f.wf == nil {
 		wf, err := os.OpenFile(f.path, os.O_RDWR, 0o644)
 		if err != nil {
@@ -145,8 +353,8 @@ func (f *diskExtentFile) Truncate(size int64) error {
 }
 
 func (f *diskExtentFile) Sync() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
 	if f.wf == nil {
 		return nil
 	}
@@ -154,8 +362,8 @@ func (f *diskExtentFile) Sync() error {
 }
 
 func (f *diskExtentFile) CloseWrite() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
 	if f.wf == nil {
 		return nil
 	}
@@ -164,21 +372,93 @@ func (f *diskExtentFile) CloseWrite() error {
 	return err
 }
 
+func (f *diskExtentFile) MarkSealed() error {
+	if f == nil || f.cache == nil {
+		return nil
+	}
+	c := f.cache
+	c.mu.Lock()
+	var toClose []*os.File
+	if !f.sealed && !f.closed {
+		f.sealed = true
+		if f.rf != nil {
+			c.openCount++
+			if f.activeReads == 0 && f.pinnedFD == 0 {
+				f.lruElem = c.lru.PushFront(f)
+				toClose = c.evictLocked(c.maxOpen)
+			}
+		}
+	}
+	c.mu.Unlock()
+	var err error
+	for _, old := range toClose {
+		err = errors.Join(err, old.Close())
+	}
+	return err
+}
+
+func (f *diskExtentFile) MarkUnsealed() error {
+	if f == nil || f.cache == nil {
+		return nil
+	}
+	c := f.cache
+	c.mu.Lock()
+	if f.sealed {
+		f.sealed = false
+		if f.lruElem != nil {
+			c.lru.Remove(f.lruElem)
+			f.lruElem = nil
+		}
+		if f.rf != nil {
+			c.openCount--
+		}
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func (f *diskExtentFile) PinReadFD() (*os.File, error) {
+	return f.acquireReadFD(true)
+}
+
+func (f *diskExtentFile) UnpinReadFD() {
+	f.releaseReadFD(true)
+}
+
 func (f *diskExtentFile) Close() error {
 	wErr := f.CloseWrite()
 	var rErr error
-	if f.rf != nil {
-		rErr = f.rf.Close()
-		f.rf = nil
+	if f != nil && f.cache != nil {
+		c := f.cache
+		c.mu.Lock()
+		f.closed = true
+		var toClose *os.File
+		if f.activeReads == 0 && f.pinnedFD == 0 && f.rf != nil {
+			if f.lruElem != nil {
+				c.lru.Remove(f.lruElem)
+				f.lruElem = nil
+			}
+			toClose = f.rf
+			f.rf = nil
+			if f.sealed {
+				c.openCount--
+			}
+		}
+		c.mu.Unlock()
+		if toClose != nil {
+			rErr = toClose.Close()
+		}
 	}
 	return errors.Join(wErr, rErr)
 }
 
 func (f *diskExtentFile) StatSize() (int64, error) {
-	if f == nil || f.rf == nil {
-		return 0, os.ErrClosed
+	rf, err := f.acquireReadFD(false)
+	if err != nil {
+		return 0, err
 	}
-	info, err := f.rf.Stat()
+	defer f.releaseReadFD(false)
+	info, err := rf.Stat()
 	if err != nil {
 		return 0, err
 	}
@@ -186,10 +466,13 @@ func (f *diskExtentFile) StatSize() (int64, error) {
 }
 
 func (f *diskExtentFile) OSFile() *os.File {
-	if f == nil {
+	if f == nil || f.cache == nil {
 		return nil
 	}
-	return f.rf
+	f.cache.mu.Lock()
+	rf := f.rf
+	f.cache.mu.Unlock()
+	return rf
 }
 
 // memFS is a thread-safe in-memory journalFS for hermetic unit tests.
@@ -211,6 +494,7 @@ func newMemFS() *memFS {
 func (m *memFS) isMemory() bool         { return true }
 func (m *memFS) ensureDir(string) error { return nil }
 func (m *memFS) syncDir(string) error   { return nil }
+func (m *memFS) openSealedFDCount() int { return 0 }
 
 func (m *memFS) listFiles(dir string) ([]string, error) {
 	m.mu.RLock()
@@ -355,4 +639,8 @@ func (f *memExtentFile) StatSize() (int64, error) {
 	return int64(len(f.data.buf)), nil
 }
 
-func (f *memExtentFile) OSFile() *os.File { return nil }
+func (f *memExtentFile) OSFile() *os.File             { return nil }
+func (f *memExtentFile) MarkSealed() error            { return nil }
+func (f *memExtentFile) MarkUnsealed() error          { return nil }
+func (f *memExtentFile) PinReadFD() (*os.File, error) { return nil, nil }
+func (f *memExtentFile) UnpinReadFD()                 {}

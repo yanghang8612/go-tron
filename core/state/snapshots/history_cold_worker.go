@@ -50,6 +50,12 @@ type HistoryColdWorkerConfig struct {
 	HistoryWindowBlocks    uint64
 	CurrentSolidifiedBlock func() uint64
 
+	// SyncChainData optionally flushes/fsyncs chaindata/ Pebble WAL strictly
+	// BEFORE publishing a sealed extent to ManifestPublisher (or reclaiming on
+	// fast-drop / crash-resume), guaranteeing DurableChaindataHEAD >=
+	// DurableColdCoverage under power loss even when chaindata uses pebble.NoSync.
+	SyncChainData func() error
+
 	// OnStageSnapshotBuild optionally persists monotonic StageSnapshotBuild
 	// progress strictly AFTER ManifestPublisher.Publish succeeds and BEFORE
 	// Journal.ReclaimStateUpTo unlinks the extent.
@@ -217,6 +223,52 @@ func (w *HistoryColdWorker) isSyncActive() bool {
 	return w.cfg.SyncActive != nil && w.cfg.SyncActive()
 }
 
+func hasCompetingSchedulerLane(sched *maintenance.ResourceScheduler, self maintenance.LaneID) bool {
+	if sched == nil {
+		return true
+	}
+	st := sched.Stats()
+	if st.Tier0Waiters > 0 {
+		return true
+	}
+	for id, lane := range st.Lanes {
+		if maintenance.LaneID(id) != self && lane.Active {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *HistoryColdWorker) publishPriority() PublishPriority {
+	if !w.isSyncActive() {
+		return PublishImmediate
+	}
+	if w.cfg.Backpressure != nil && w.cfg.Backpressure.HoldingFast() {
+		return PublishImmediate
+	}
+	if !hasCompetingSchedulerLane(w.cfg.Scheduler, maintenance.LaneStateHistory) {
+		return PublishImmediate
+	}
+	return PublishCoalesce
+}
+
+func (w *HistoryColdWorker) ensureManifestDirSynced(ctx context.Context, force bool) (bool, error) {
+	if w.cfg.Publisher != nil {
+		return w.cfg.Publisher.ensureDirSyncedWithForce(ctx, force)
+	}
+	if err := EnsureManifestDirSynced(w.cfg.Dir); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (w *HistoryColdWorker) syncChainData() error {
+	if w.cfg.SyncChainData == nil {
+		return nil
+	}
+	return w.cfg.SyncChainData()
+}
+
 func (w *HistoryColdWorker) recordError(err error) {
 	w.mu.Lock()
 	if err == nil {
@@ -331,6 +383,9 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 	if w.cfg.HistoryWindowBlocks > 0 && w.cfg.CurrentSolidifiedBlock != nil {
 		solid := w.cfg.CurrentSolidifiedBlock()
 		if solid > w.cfg.HistoryWindowBlocks && meta.ToBlock < solid-w.cfg.HistoryWindowBlocks {
+			if err := w.syncChainData(); err != nil {
+				return fmt.Errorf("snapshots: fast-drop sync chaindata block %d: %w", meta.ToBlock, err)
+			}
 			if err := w.advanceManifestForFastDrop(ctx, meta.ToTxNum); err != nil {
 				return fmt.Errorf("snapshots: fast-drop manifest advance through tx %d: %w", meta.ToTxNum, err)
 			}
@@ -361,12 +416,30 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 		}
 	}
 
+	// Ensure any prior post-rename manifest.json dirsync has succeeded durably
+	// BEFORE trusting on-disk manifest coverage to skip publish, advance stage,
+	// or reclaim journal extents (P0-03).
+	didDirSync, err := w.ensureManifestDirSynced(ctx, false)
+	if err != nil {
+		return fmt.Errorf("snapshots: ensure manifest dir synced before state history check blk %d..%d: %w",
+			meta.FromBlock, meta.ToBlock, err)
+	}
+
 	// Crash-idempotent check: if manifest.json already durably covers this extent
 	// (e.g., crashed after ManifestPublisher.Publish returned and before
 	// ReclaimStateUpTo ran), skip rebuilding and finish stage + reclaim cleanly.
 	if covered, err := manifestCoversStateHistoryRange(w.cfg.Dir, meta.FromTxNum, meta.ToTxNum); err != nil {
 		return err
 	} else if covered {
+		if !didDirSync {
+			if _, err := w.ensureManifestDirSynced(ctx, true); err != nil {
+				return fmt.Errorf("snapshots: sync manifest dir before crash-resume reclaim blk %d..%d: %w",
+					meta.FromBlock, meta.ToBlock, err)
+			}
+		}
+		if err := w.syncChainData(); err != nil {
+			return fmt.Errorf("snapshots: crash-resume sync chaindata block %d: %w", meta.ToBlock, err)
+		}
 		releaseHandle()
 		if w.cfg.OnStageSnapshotBuild != nil {
 			if err := w.cfg.OnStageSnapshotBuild(meta.ToBlock, lastBlockHash, meta.ToTxNum); err != nil {
@@ -413,14 +486,21 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 		return err
 	}
 
-	// Release extent handle BEFORE ReclaimStateUpTo so refcount drops to 0
-	// immediately after durable manifest publication.
+	// Release extent handle AND scheduler CPU/RAM lease BEFORE SyncChainData and
+	// ManifestPublisher.Publish so sibling lanes never block while we fsync/publish.
 	releaseHandle()
+	lease.Release()
 
-	priority := PublishImmediate
-	if w.isSyncActive() {
-		priority = PublishCoalesce
+	// Guarantee DurableChaindataHEAD >= DurableColdCoverage before publishing
+	// cold coverage to manifest.json (P1-03).
+	if err := w.syncChainData(); err != nil {
+		created := pendingOutputScopeFromContext(buildCtx).ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, w.cfg.Dir, nil, created...)
+		return fmt.Errorf("snapshots: sync chaindata before publish V7 state history [%d,%d] (blk %d..%d): %w",
+			meta.FromTxNum, meta.ToTxNum, meta.FromBlock, meta.ToBlock, err)
 	}
+
+	priority := w.publishPriority()
 
 	_, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
 		Lane:         maintenance.LaneStateHistory,
@@ -471,6 +551,10 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 }
 
 func (w *HistoryColdWorker) advanceManifestForFastDrop(ctx context.Context, throughTxNum uint64) error {
+	didDirSync, err := w.ensureManifestDirSynced(ctx, false)
+	if err != nil {
+		return err
+	}
 	current, err := loadProductionManifestReadOnly(w.cfg.Dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -488,13 +572,15 @@ func (w *HistoryColdWorker) advanceManifestForFastDrop(ctx context.Context, thro
 		}
 	}
 	if !needsUpdate {
+		if !didDirSync {
+			if _, err := w.ensureManifestDirSynced(ctx, true); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
-	priority := PublishImmediate
-	if w.isSyncActive() {
-		priority = PublishCoalesce
-	}
+	priority := w.publishPriority()
 	var applied *HistoryExpiryResult
 	_, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
 		Lane:            maintenance.LaneStateHistory,
@@ -601,16 +687,15 @@ func (w *HistoryColdWorker) maybeRunRollingExpiry(ctx context.Context, force boo
 		return nil
 	}
 
-	priority := PublishImmediate
-	if w.isSyncActive() {
-		priority = PublishCoalesce
-	}
+	priority := w.publishPriority()
 	res, err := ExpireHistoryBeforeBlock(ctx, w.cfg.Dir, w.cfg.Publisher, solid-w.cfg.HistoryWindowBlocks, priority)
 	if err != nil {
 		return err
 	}
 	w.mu.Lock()
-	w.lastExpiryAt = now
+	if res == nil || !res.SkippedStale {
+		w.lastExpiryAt = now
+	}
 	if res != nil && res.ExpiredHistorySegments > 0 {
 		w.stats.ExpiredSegments += uint64(res.ExpiredHistorySegments)
 	}
@@ -691,6 +776,12 @@ type CallTraceColdWorkerConfig struct {
 	Publisher    *ManifestPublisher
 	Backpressure *maintenance.BackpressureController
 	SyncActive   func() bool
+
+	// SyncChainData optionally flushes/fsyncs chaindata/ Pebble WAL strictly
+	// BEFORE publishing a sealed CallTrace epoch to ManifestPublisher (or
+	// reclaiming on crash-resume), guaranteeing DurableChaindataHEAD >=
+	// DurableColdCoverage under power loss even with pebble.NoSync.
+	SyncChainData func() error
 
 	// OnStageCallTraceBuild optionally persists monotonic StageSnapshotCallTraceBuild
 	// strictly AFTER durable manifest publication and BEFORE Journal.ReclaimCallTraceUpTo.
@@ -829,6 +920,36 @@ func (w *CallTraceColdWorker) isSyncActive() bool {
 	return w.cfg.SyncActive != nil && w.cfg.SyncActive()
 }
 
+func (w *CallTraceColdWorker) publishPriority() PublishPriority {
+	if !w.isSyncActive() {
+		return PublishImmediate
+	}
+	if w.cfg.Backpressure != nil && w.cfg.Backpressure.HoldingFast() {
+		return PublishImmediate
+	}
+	if !hasCompetingSchedulerLane(w.cfg.Scheduler, maintenance.LaneCallTraces) {
+		return PublishImmediate
+	}
+	return PublishCoalesce
+}
+
+func (w *CallTraceColdWorker) ensureManifestDirSynced(ctx context.Context, force bool) (bool, error) {
+	if w.cfg.Publisher != nil {
+		return w.cfg.Publisher.ensureDirSyncedWithForce(ctx, force)
+	}
+	if err := EnsureManifestDirSynced(w.cfg.Dir); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (w *CallTraceColdWorker) syncChainData() error {
+	if w.cfg.SyncChainData == nil {
+		return nil
+	}
+	return w.cfg.SyncChainData()
+}
+
 func (w *CallTraceColdWorker) recordError(err error) {
 	w.mu.Lock()
 	if err == nil {
@@ -909,11 +1030,29 @@ func (w *CallTraceColdWorker) processSealedEpoch(ctx context.Context, epoch uint
 		toBlockHash = bdir[len(bdir)-1].BlockHash
 	}
 
+	// Ensure any prior post-rename manifest.json dirsync has succeeded durably
+	// BEFORE trusting on-disk manifest coverage to skip publish, advance stage,
+	// or reclaim journal extents (P0-03).
+	didDirSync, err := w.ensureManifestDirSynced(ctx, false)
+	if err != nil {
+		return fmt.Errorf("snapshots: ensure manifest dir synced before calltrace check epoch %d [%d,%d]: %w",
+			epoch, fromBlock, toBlock, err)
+	}
+
 	// Crash-idempotent check: if manifest already covers [fromBlock, toBlock],
 	// skip rebuilding and finish stage update + reclamation cleanly.
 	if covered, err := manifestCoversCallTraceRange(w.cfg.Dir, fromBlock, toBlock); err != nil {
 		return err
 	} else if covered {
+		if !didDirSync {
+			if _, err := w.ensureManifestDirSynced(ctx, true); err != nil {
+				return fmt.Errorf("snapshots: sync manifest dir before calltrace crash-resume reclaim epoch %d [%d,%d]: %w",
+					epoch, fromBlock, toBlock, err)
+			}
+		}
+		if err := w.syncChainData(); err != nil {
+			return fmt.Errorf("snapshots: crash-resume calltrace sync chaindata block %d: %w", toBlock, err)
+		}
 		releaseAll()
 		if w.cfg.OnStageCallTraceBuild != nil {
 			if err := w.cfg.OnStageCallTraceBuild(toBlock, toBlockHash); err != nil {
@@ -968,13 +1107,19 @@ func (w *CallTraceColdWorker) processSealedEpoch(ctx context.Context, epoch uint
 		return fmt.Errorf("snapshots: built calltrace segment self-check failed: %w", err)
 	}
 
-	// Release all handles BEFORE ReclaimCallTraceUpTo so unlink executes synchronously.
+	// Release all handles AND scheduler CPU/RAM lease BEFORE SyncChainData and
+	// ManifestPublisher.Publish so sibling lanes never block while we fsync/publish.
 	releaseAll()
+	lease.Release()
 
-	priority := PublishImmediate
-	if w.isSyncActive() {
-		priority = PublishCoalesce
+	// Guarantee DurableChaindataHEAD >= DurableColdCoverage before publishing
+	// cold coverage to manifest.json (P1-03).
+	if err := w.syncChainData(); err != nil {
+		cleanupBuilt()
+		return fmt.Errorf("snapshots: sync chaindata before publish calltrace epoch %d [%d,%d]: %w", epoch, fromBlock, toBlock, err)
 	}
+
+	priority := w.publishPriority()
 	_, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
 		Lane:        maintenance.LaneCallTraces,
 		Kind:        MutationAddCallTrace,

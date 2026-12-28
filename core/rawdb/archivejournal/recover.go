@@ -42,6 +42,14 @@ func validateSealedBlockDir(hdr ExtentHeader, footer ExtentFooter, blocks []Bloc
 		if isState && i > 0 && bm.BeginTxNum <= blocks[i-1].EndTxNum {
 			return fmt.Errorf("%w: non-monotonic state tx range at block %d (%d <= %d)", ErrCorruptBlockDir, bm.BlockNum, bm.BeginTxNum, blocks[i-1].EndTxNum)
 		}
+		if !isState && i > 0 {
+			if blocks[i-1].RowCount > 0 && bm.BeginTxNum <= blocks[i-1].EndTxNum {
+				return fmt.Errorf("%w: non-monotonic calltrace tx range at block %d (%d <= %d)", ErrCorruptBlockDir, bm.BlockNum, bm.BeginTxNum, blocks[i-1].EndTxNum)
+			}
+			if blocks[i-1].RowCount == 0 && bm.BeginTxNum < blocks[i-1].EndTxNum {
+				return fmt.Errorf("%w: regressed calltrace tx range at block %d (%d < %d)", ErrCorruptBlockDir, bm.BlockNum, bm.BeginTxNum, blocks[i-1].EndTxNum)
+			}
+		}
 		if bm.EndTxNum > maxEndTx {
 			maxEndTx = bm.EndTxNum
 		}
@@ -74,7 +82,6 @@ type discoveredExtent struct {
 	path string
 	size int64
 	hdr  ExtentHeader
-	file extentFile
 }
 
 // recoverStateStream validates existing .sjrn files, unlinks extents <= coldCovered
@@ -99,11 +106,14 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 	s.hasWritten = false
 	s.lastBlock = 0
 	s.lastEndTx = 0
+	s.publishedHasWritten = false
+	s.publishedLastBlock = 0
+	s.publishedLastEndTx = 0
 	for _, e := range prev {
 		e.detached = true
+		e.countedInBacklog = false
 	}
-	s.sealedBytes.Store(0)
-	s.sealedSteps.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 	for _, e := range prev {
 		_ = e.release()
@@ -120,14 +130,6 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 		maxSeq       uint64
 		partialFiles []string
 	)
-	defer func() {
-		for i := range found {
-			if found[i].file != nil {
-				_ = found[i].file.Close()
-				found[i].file = nil
-			}
-		}
-	}()
 
 	for _, name := range names {
 		if !isStateExtentFileName(name) {
@@ -159,9 +161,9 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 			_ = f.Close()
 			return fmt.Errorf("%w: read %s header: %w", ErrCorruptHeader, name, err)
 		}
+		_ = f.Close()
 		hdr, err := DecodeExtentHeader(hdrRaw[:])
 		if err != nil || hdr.Kind != StreamState {
-			_ = f.Close()
 			if err == nil {
 				err = fmt.Errorf("%w: unexpected stream kind %s in %s", ErrCorruptHeader, hdr.Kind, name)
 			}
@@ -170,7 +172,7 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 		if hdr.Seq > maxSeq {
 			maxSeq = hdr.Seq
 		}
-		found = append(found, discoveredExtent{name: name, path: path, size: sz, hdr: hdr, file: f})
+		found = append(found, discoveredExtent{name: name, path: path, size: sz, hdr: hdr})
 	}
 
 	slices.SortFunc(found, func(a, b discoveredExtent) int {
@@ -189,8 +191,6 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 		// Entire extent strictly above durableHeadNum: orphan from crash after
 		// journal.Sync() before chaindata commit -> O(1) unlink.
 		if d.hdr.FromBlock > durableHeadNum {
-			_ = d.file.Close()
-			d.file = nil
 			if err := s.fs.removeFile(d.path); err != nil {
 				releaseRetained()
 				return err
@@ -199,20 +199,28 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 			continue
 		}
 
+		rf, err := s.fs.openFile(d.path, false)
+		if err != nil {
+			releaseRetained()
+			return err
+		}
+
 		// Try O(1) sealed footer validation first when file is large enough.
 		sealedOK := false
 		var footer ExtentFooter
 		if d.size >= ExtentHeaderSize+ExtentFooterSize {
 			var ftrRaw [ExtentFooterSize]byte
-			if _, err := d.file.ReadAt(ftrRaw[:], d.size-ExtentFooterSize); err == nil {
+			if _, err := rf.ReadAt(ftrRaw[:], d.size-ExtentFooterSize); err == nil {
 				if bytes.Equal(ftrRaw[0:8], SealedFooterMagic[:]) {
 					parsedFtr, ftrErr := DecodeExtentFooter(ftrRaw[:])
 					if ftrErr != nil {
+						_ = rf.Close()
 						releaseRetained()
 						return fmt.Errorf("%s: %w", d.name, ftrErr)
 					}
 					if parsedFtr.BlockCount == 0 || parsedFtr.BlockDirOff < ExtentHeaderSize ||
 						parsedFtr.BlockDirOff+uint64(parsedFtr.BlockCount)*BlockDirEntrySize+ExtentFooterSize != uint64(d.size) {
+						_ = rf.Close()
 						releaseRetained()
 						return fmt.Errorf("%s: %w: invalid blockDir bounds", d.name, ErrCorruptFooter)
 					}
@@ -226,8 +234,7 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 			// Sealed extent completely <= durableHeadNum.
 			if coldCovered > 0 && footer.ToBlock <= coldCovered {
 				// Already published to manifest.json -> O(1) unlink!
-				_ = d.file.Close()
-				d.file = nil
+				_ = rf.Close()
 				if err := s.fs.removeFile(d.path); err != nil {
 					releaseRetained()
 					return err
@@ -237,23 +244,31 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 			}
 			dirLen := uint64(footer.BlockCount) * BlockDirEntrySize
 			dirRaw := make([]byte, dirLen)
-			if _, err := d.file.ReadAt(dirRaw, int64(footer.BlockDirOff)); err != nil {
+			if _, err := rf.ReadAt(dirRaw, int64(footer.BlockDirOff)); err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%w: read block dir in %s: %w", ErrCorruptBlockDir, d.name, err)
 			}
 			blocks, err := DecodeBlockDir(dirRaw, footer.BlockCount, footer.BlockDirCRC32C)
 			if err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%s: %w", d.name, err)
 			}
 			if err := validateSealedBlockDir(d.hdr, footer, blocks, StateFrameHeaderSize, true); err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%s: %w", d.name, err)
+			}
+			if err := rf.MarkSealed(); err != nil {
+				_ = rf.Close()
+				releaseRetained()
+				return err
 			}
 			ext := &stateExtent{
 				fs:                 s.fs,
 				path:               d.path,
-				file:               d.file,
+				file:               rf,
 				seq:                d.hdr.Seq,
 				fromBlock:          d.hdr.FromBlock,
 				fromTxNum:          d.hdr.FromTxNum,
@@ -264,7 +279,7 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 				writtenRecords:     footer.RecordCount,
 				writtenPrevBytes:   footer.LogicalPrevBytes,
 				writtenSealed:      true,
-				writtenBlockDir:    blocks,
+				writtenBlockDir:    nil,
 				publishedBlocks:    len(blocks),
 				publishedEndOff:    uint64(d.size),
 				publishedDataEnd:   footer.BlockDirOff,
@@ -274,14 +289,14 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 				publishedPrevBytes: footer.LogicalPrevBytes,
 				publishedSealed:    true,
 				publishedFileBytes: d.size,
-				blockDir:           append([]BlockMeta(nil), blocks...),
+				blockDir:           blocks,
 				maxSealedIdxB:      s.maxSealedIdxB,
 			}
-			d.file = nil // ownership transferred to ext
 			ext.refCount.Store(1)
 			retained = append(retained, ext)
 			continue
 		}
+		_ = rf.Close()
 
 		// Active/unsealed tail extent OR sealed extent straddling durableHeadNum.
 		// Must be the last extent with FromBlock <= durableHeadNum!
@@ -293,8 +308,6 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 		}
 
 		// Re-open writable so we can ftruncate torn/over-head trailing bytes and resume appending.
-		_ = d.file.Close()
-		d.file = nil
 		wf, err := s.fs.openFile(d.path, true)
 		if err != nil {
 			releaseRetained()
@@ -415,17 +428,23 @@ func (s *stateStream) Recover(durableHeadNum, coldCovered uint64) error {
 
 	s.mu.Lock()
 	s.extents = retained
+	s.resetBacklogLocked()
+	for _, ext := range retained {
+		s.addExtentToBacklogLocked(ext)
+	}
 	if len(retained) > 0 {
 		lastExt := retained[len(retained)-1]
 		s.hasWritten = true
 		s.lastBlock = lastExt.publishedToBlock
 		s.lastEndTx = lastExt.publishedToTxNum
+		s.publishedHasWritten = true
+		s.publishedLastBlock = s.lastBlock
+		s.publishedLastEndTx = s.lastEndTx
 		if !lastExt.publishedSealed {
 			s.active = lastExt
 		}
 	}
 	s.nextSeq = maxSeq + 1
-	s.recomputeBacklogLocked()
 	s.mu.Unlock()
 	return nil
 }
@@ -578,6 +597,7 @@ func (s *stateStream) TruncateTo(height uint64) error {
 		if ext.fromBlock > height {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(ext)
 			toRemove = append(toRemove, ext)
 			continue
 		}
@@ -610,9 +630,10 @@ func (s *stateStream) TruncateTo(height uint64) error {
 			s.mu.Lock()
 			target.detached = true
 			target.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(target)
+			s.extents[len(s.extents)-1] = nil
 			s.extents = s.extents[:len(s.extents)-1]
 			s.active = nil
-			s.recomputeBacklogLocked()
 			s.mu.Unlock()
 			if relErr := target.release(); relErr != nil {
 				return relErr
@@ -627,6 +648,10 @@ func (s *stateStream) TruncateTo(height uint64) error {
 			if syncErr := target.file.Sync(); syncErr != nil {
 				return syncErr
 			}
+			if unsealErr := target.file.MarkUnsealed(); unsealErr != nil {
+				return unsealErr
+			}
+			target.frameCache.clear()
 			// Recompute exact recordCount & logicalPrevBytes for kept blocks.
 			trimmedBlocks := append([]BlockMeta(nil), target.blockDir[:cutIdx]...)
 			var recCount, prevBytes uint64
@@ -650,6 +675,7 @@ func (s *stateStream) TruncateTo(height uint64) error {
 				}
 			}
 			s.mu.Lock()
+			s.removeExtentFromBacklogLocked(target)
 			target.writtenBlockDir = trimmedBlocks
 			target.blockDir = append([]BlockMeta(nil), trimmedBlocks...)
 			target.publishedBlocks = len(trimmedBlocks)
@@ -672,7 +698,6 @@ func (s *stateStream) TruncateTo(height uint64) error {
 			target.sealedIdxTooLg.Store(false)
 			target.activeIdxPtr.Store(aIdx)
 			s.active = target
-			s.recomputeBacklogLocked()
 			s.mu.Unlock()
 		}
 	}
@@ -694,7 +719,9 @@ func (s *stateStream) TruncateTo(height uint64) error {
 			s.active = nil
 		}
 	}
-	s.recomputeBacklogLocked()
+	s.publishedHasWritten = s.hasWritten
+	s.publishedLastBlock = s.lastBlock
+	s.publishedLastEndTx = s.lastEndTx
 	s.mu.Unlock()
 	if unlinked {
 		if dirErr := s.fs.syncDir(s.dir); dirErr != nil {
@@ -720,12 +747,15 @@ func (s *stateStream) Reset() error {
 	s.hasWritten = false
 	s.lastBlock = 0
 	s.lastEndTx = 0
+	s.publishedHasWritten = false
+	s.publishedLastBlock = 0
+	s.publishedLastEndTx = 0
 	for _, ext := range all {
 		ext.detached = true
+		ext.countedInBacklog = false
 		ext.unlinkOnRelease.Store(true)
 	}
-	s.sealedBytes.Store(0)
-	s.sealedSteps.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 
 	var err error
@@ -762,11 +792,17 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 	s.dirSyncNeeded = false
 	s.hasWritten = false
 	s.lastBlock = 0
+	s.lastEndTx = 0
+	s.lastTxCount = 0
+	s.publishedHasWritten = false
+	s.publishedLastBlock = 0
+	s.publishedLastEndTx = 0
+	s.publishedLastTxCount = 0
 	for _, e := range prev {
 		e.detached = true
+		e.countedInBacklog = false
 	}
-	s.readyBytes.Store(0)
-	s.readyEpochs.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 	for _, e := range prev {
 		_ = e.release()
@@ -783,14 +819,6 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 		maxSeq       uint64
 		partialFiles []string
 	)
-	defer func() {
-		for i := range found {
-			if found[i].file != nil {
-				_ = found[i].file.Close()
-				found[i].file = nil
-			}
-		}
-	}()
 
 	for _, name := range names {
 		if !isCallTraceExtentFileName(name) {
@@ -819,9 +847,9 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 			_ = f.Close()
 			return fmt.Errorf("%w: read %s header: %w", ErrCorruptHeader, name, err)
 		}
+		_ = f.Close()
 		hdr, err := DecodeExtentHeader(hdrRaw[:])
 		if err != nil || hdr.Kind != StreamCallTrace {
-			_ = f.Close()
 			if err == nil {
 				err = fmt.Errorf("%w: unexpected stream kind %s in %s", ErrCorruptHeader, hdr.Kind, name)
 			}
@@ -830,7 +858,7 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 		if hdr.Seq > maxSeq {
 			maxSeq = hdr.Seq
 		}
-		found = append(found, discoveredExtent{name: name, path: path, size: sz, hdr: hdr, file: f})
+		found = append(found, discoveredExtent{name: name, path: path, size: sz, hdr: hdr})
 	}
 
 	slices.SortFunc(found, func(a, b discoveredExtent) int {
@@ -847,8 +875,6 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 	for idx := range found {
 		d := &found[idx]
 		if d.hdr.FromBlock > durableHeadNum {
-			_ = d.file.Close()
-			d.file = nil
 			if err := s.fs.removeFile(d.path); err != nil {
 				releaseRetained()
 				return err
@@ -857,19 +883,27 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 			continue
 		}
 
+		rf, err := s.fs.openFile(d.path, false)
+		if err != nil {
+			releaseRetained()
+			return err
+		}
+
 		sealedOK := false
 		var footer ExtentFooter
 		if d.size >= ExtentHeaderSize+ExtentFooterSize {
 			var ftrRaw [ExtentFooterSize]byte
-			if _, err := d.file.ReadAt(ftrRaw[:], d.size-ExtentFooterSize); err == nil {
+			if _, err := rf.ReadAt(ftrRaw[:], d.size-ExtentFooterSize); err == nil {
 				if bytes.Equal(ftrRaw[0:8], SealedFooterMagic[:]) {
 					parsedFtr, ftrErr := DecodeExtentFooter(ftrRaw[:])
 					if ftrErr != nil {
+						_ = rf.Close()
 						releaseRetained()
 						return fmt.Errorf("%s: %w", d.name, ftrErr)
 					}
 					if parsedFtr.BlockCount == 0 || parsedFtr.BlockDirOff < ExtentHeaderSize ||
 						parsedFtr.BlockDirOff+uint64(parsedFtr.BlockCount)*BlockDirEntrySize+ExtentFooterSize != uint64(d.size) {
+						_ = rf.Close()
 						releaseRetained()
 						return fmt.Errorf("%s: %w: invalid blockDir bounds", d.name, ErrCorruptFooter)
 					}
@@ -881,8 +915,7 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 
 		if sealedOK && footer.ToBlock <= durableHeadNum {
 			if coldCovered > 0 && footer.ToBlock <= coldCovered {
-				_ = d.file.Close()
-				d.file = nil
+				_ = rf.Close()
 				if err := s.fs.removeFile(d.path); err != nil {
 					releaseRetained()
 					return err
@@ -892,24 +925,32 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 			}
 			dirLen := uint64(footer.BlockCount) * BlockDirEntrySize
 			dirRaw := make([]byte, dirLen)
-			if _, err := d.file.ReadAt(dirRaw, int64(footer.BlockDirOff)); err != nil {
+			if _, err := rf.ReadAt(dirRaw, int64(footer.BlockDirOff)); err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%w: read calltrace block dir in %s: %w", ErrCorruptBlockDir, d.name, err)
 			}
 			blocks, err := DecodeBlockDir(dirRaw, footer.BlockCount, footer.BlockDirCRC32C)
 			if err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%s: %w", d.name, err)
 			}
 			if err := validateSealedBlockDir(d.hdr, footer, blocks, CallTraceFrameHeaderSize, false); err != nil {
+				_ = rf.Close()
 				releaseRetained()
 				return fmt.Errorf("%s: %w", d.name, err)
+			}
+			if err := rf.MarkSealed(); err != nil {
+				_ = rf.Close()
+				releaseRetained()
+				return err
 			}
 			epochComplete := (footer.Flags & FooterFlagEpochComplete) != 0
 			ext := &callTraceExtent{
 				fs:                     s.fs,
 				path:                   d.path,
-				file:                   d.file,
+				file:                   rf,
 				seq:                    d.hdr.Seq,
 				epochID:                d.hdr.EpochID,
 				fromBlock:              d.hdr.FromBlock,
@@ -921,7 +962,7 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 				writtenRecords:         footer.RecordCount,
 				writtenSealed:          true,
 				writtenEpochComplete:   epochComplete,
-				writtenBlockDir:        blocks,
+				writtenBlockDir:        nil,
 				publishedBlocks:        len(blocks),
 				publishedEndOff:        uint64(d.size),
 				publishedDataEnd:       footer.BlockDirOff,
@@ -931,13 +972,13 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 				publishedSealed:        true,
 				publishedEpochComplete: epochComplete,
 				publishedFileBytes:     d.size,
-				blockDir:               append([]BlockMeta(nil), blocks...),
+				blockDir:               blocks,
 			}
-			d.file = nil // ownership transferred to ext
 			ext.refCount.Store(1)
 			retained = append(retained, ext)
 			continue
 		}
+		_ = rf.Close()
 
 		for j := idx + 1; j < len(found); j++ {
 			if found[j].hdr.FromBlock <= durableHeadNum {
@@ -946,8 +987,6 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 			}
 		}
 
-		_ = d.file.Close()
-		d.file = nil
 		wf, err := s.fs.openFile(d.path, true)
 		if err != nil {
 			releaseRetained()
@@ -1021,9 +1060,17 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 			return fmt.Errorf("%w: calltrace journal starts at block %d, want <= %d", ErrCoverageGap, retained[0].fromBlock, wantStart)
 		}
 		for i := 1; i < len(retained); i++ {
-			if retained[i].fromBlock != retained[i-1].publishedToBlock+1 {
+			prevExt, curExt := retained[i-1], retained[i]
+			if curExt.fromBlock != prevExt.publishedToBlock+1 {
 				releaseRetained()
-				return fmt.Errorf("%w: calltrace extent seq %d starts at %d after seq %d ending at %d", ErrCoverageGap, retained[i].seq, retained[i].fromBlock, retained[i-1].seq, retained[i-1].publishedToBlock)
+				return fmt.Errorf("%w: calltrace extent seq %d starts at %d after seq %d ending at %d", ErrCoverageGap, curExt.seq, curExt.fromBlock, prevExt.seq, prevExt.publishedToBlock)
+			}
+			if prevExt.publishedBlocks > 0 {
+				prevLast := prevExt.blockDir[prevExt.publishedBlocks-1]
+				if err := checkCallTraceTxMonotonic(prevLast.EndTxNum, prevLast.RowCount, curExt.fromTxNum, curExt.fromBlock); err != nil {
+					releaseRetained()
+					return err
+				}
 			}
 		}
 		if retained[len(retained)-1].publishedToBlock != durableHeadNum {
@@ -1063,16 +1110,31 @@ func (s *callTraceStream) Recover(durableHeadNum, coldCovered uint64) error {
 
 	s.mu.Lock()
 	s.extents = retained
+	s.resetBacklogLocked()
+	for _, ext := range retained {
+		s.addExtentToBacklogLocked(ext)
+	}
 	if len(retained) > 0 {
 		lastExt := retained[len(retained)-1]
 		s.hasWritten = true
 		s.lastBlock = lastExt.publishedToBlock
+		if lastExt.publishedBlocks > 0 {
+			lastBM := lastExt.blockDir[lastExt.publishedBlocks-1]
+			s.lastEndTx = lastBM.EndTxNum
+			s.lastTxCount = lastBM.RowCount
+		} else {
+			s.lastEndTx = lastExt.publishedToTxNum
+			s.lastTxCount = 0
+		}
+		s.publishedHasWritten = true
+		s.publishedLastBlock = s.lastBlock
+		s.publishedLastEndTx = s.lastEndTx
+		s.publishedLastTxCount = s.lastTxCount
 		if !lastExt.publishedSealed {
 			s.active = lastExt
 		}
 	}
 	s.nextSeq = maxSeq + 1
-	s.recomputeBacklogLocked()
 	s.mu.Unlock()
 	return nil
 }
@@ -1084,6 +1146,9 @@ func scanAndTruncateCallTraceExtent(f extentFile, hdr ExtentHeader, fileSize, du
 		validEndOff = uint64(ExtentHeaderSize)
 		expected    = hdr.FromBlock
 		maxTx       = hdr.FromTxNum
+		prevEndTx   uint64
+		prevTxCount uint32
+		hasPrev     bool
 		hdrBuf      [CallTraceFrameHeaderSize]byte
 		frameBuf    []byte
 	)
@@ -1107,6 +1172,14 @@ func scanAndTruncateCallTraceExtent(f extentFile, hdr ExtentHeader, fileSize, du
 		}
 		if fh.BlockNum != expected {
 			return nil, 0, 0, fmt.Errorf("%w: unexpected calltrace block %d (want %d) at off %d", ErrCorruptFrame, fh.BlockNum, expected, off)
+		}
+		if hasPrev {
+			if prevTxCount > 0 && fh.BeginTxNum <= prevEndTx {
+				return nil, 0, 0, fmt.Errorf("%w: non-monotonic calltrace tx range at block %d (%d <= %d)", ErrCorruptFrame, fh.BlockNum, fh.BeginTxNum, prevEndTx)
+			}
+			if prevTxCount == 0 && fh.BeginTxNum < prevEndTx {
+				return nil, 0, 0, fmt.Errorf("%w: regressed calltrace tx range at block %d (%d < %d)", ErrCorruptFrame, fh.BlockNum, fh.BeginTxNum, prevEndTx)
+			}
 		}
 		if cap(frameBuf) < int(frameLen) {
 			frameBuf = make([]byte, int(frameLen))
@@ -1138,6 +1211,9 @@ func scanAndTruncateCallTraceExtent(f extentFile, hdr ExtentHeader, fileSize, du
 		off += frameLen
 		validEndOff = off
 		expected = fh.BlockNum + 1
+		prevEndTx = endTx
+		prevTxCount = fh.TxCount
+		hasPrev = true
 	}
 
 	if len(blocks) == 0 {
@@ -1178,7 +1254,7 @@ func (s *callTraceStream) rebuildTipIndexTail(extents []*callTraceExtent, fromBl
 			if _, err := ext.file.ReadAt(frameBuf, int64(bm.FrameOff)); err != nil {
 				return err
 			}
-			hdr, rec, err := DecodeCallTraceBlockFrame(frameBuf, false)
+			hdr, rec, err := DecodeCallTraceBlockFrame(frameBuf, true)
 			if err != nil {
 				return err
 			}
@@ -1213,6 +1289,7 @@ func (s *callTraceStream) TruncateTo(height uint64) error {
 		if ext.fromBlock > height {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(ext)
 			toRemove = append(toRemove, ext)
 			continue
 		}
@@ -1244,9 +1321,10 @@ func (s *callTraceStream) TruncateTo(height uint64) error {
 			s.mu.Lock()
 			target.detached = true
 			target.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(target)
+			s.extents[len(s.extents)-1] = nil
 			s.extents = s.extents[:len(s.extents)-1]
 			s.active = nil
-			s.recomputeBacklogLocked()
 			s.mu.Unlock()
 			if relErr := target.release(); relErr != nil {
 				return relErr
@@ -1261,8 +1339,12 @@ func (s *callTraceStream) TruncateTo(height uint64) error {
 			if syncErr := target.file.Sync(); syncErr != nil {
 				return syncErr
 			}
+			if unsealErr := target.file.MarkUnsealed(); unsealErr != nil {
+				return unsealErr
+			}
 			trimmedBlocks := append([]BlockMeta(nil), target.blockDir[:cutIdx]...)
 			s.mu.Lock()
+			s.removeExtentFromBacklogLocked(target)
 			target.writtenBlockDir = trimmedBlocks
 			target.blockDir = append([]BlockMeta(nil), trimmedBlocks...)
 			target.publishedBlocks = len(trimmedBlocks)
@@ -1282,7 +1364,6 @@ func (s *callTraceStream) TruncateTo(height uint64) error {
 			target.publishedEpochComplete = false
 			target.publishedFileBytes = int64(newEndOff)
 			s.active = target
-			s.recomputeBacklogLocked()
 			s.mu.Unlock()
 		}
 	}
@@ -1306,18 +1387,31 @@ func (s *callTraceStream) TruncateTo(height uint64) error {
 	if len(s.extents) == 0 {
 		s.hasWritten = false
 		s.lastBlock = 0
+		s.lastEndTx = 0
+		s.lastTxCount = 0
 		s.active = nil
 	} else {
 		lastExt := s.extents[len(s.extents)-1]
 		s.hasWritten = true
 		s.lastBlock = lastExt.publishedToBlock
+		if lastExt.publishedBlocks > 0 {
+			lastBM := lastExt.blockDir[lastExt.publishedBlocks-1]
+			s.lastEndTx = lastBM.EndTxNum
+			s.lastTxCount = lastBM.RowCount
+		} else {
+			s.lastEndTx = lastExt.publishedToTxNum
+			s.lastTxCount = 0
+		}
 		if !lastExt.publishedSealed {
 			s.active = lastExt
 		} else {
 			s.active = nil
 		}
 	}
-	s.recomputeBacklogLocked()
+	s.publishedHasWritten = s.hasWritten
+	s.publishedLastBlock = s.lastBlock
+	s.publishedLastEndTx = s.lastEndTx
+	s.publishedLastTxCount = s.lastTxCount
 	s.mu.Unlock()
 	if unlinked {
 		if dirErr := s.fs.syncDir(s.dir); dirErr != nil {
@@ -1342,12 +1436,18 @@ func (s *callTraceStream) Reset() error {
 	s.dirSyncNeeded = false
 	s.hasWritten = false
 	s.lastBlock = 0
+	s.lastEndTx = 0
+	s.lastTxCount = 0
+	s.publishedHasWritten = false
+	s.publishedLastBlock = 0
+	s.publishedLastEndTx = 0
+	s.publishedLastTxCount = 0
 	for _, ext := range all {
 		ext.detached = true
+		ext.countedInBacklog = false
 		ext.unlinkOnRelease.Store(true)
 	}
-	s.readyBytes.Store(0)
-	s.readyEpochs.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 
 	var err error

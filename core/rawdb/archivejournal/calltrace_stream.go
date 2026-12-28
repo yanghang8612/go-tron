@@ -57,6 +57,7 @@ type callTraceExtent struct {
 	publishedFileBytes     int64
 	blockDir               []BlockMeta
 	detached               bool
+	countedInBacklog       bool
 
 	refCount        atomic.Int64
 	unlinkOnRelease atomic.Bool
@@ -102,6 +103,12 @@ func (e *callTraceExtent) publishedMetaLocked() ExtentMeta {
 	}
 }
 
+type callTraceEpochStat struct {
+	sealedBytes uint64
+	sealedCount int
+	complete    bool
+}
+
 type callTraceStream struct {
 	fs             journalFS
 	dir            string
@@ -110,18 +117,27 @@ type callTraceStream struct {
 	syncActiveFn   func() bool
 	tipIdx         *callTraceTipIndex
 
-	writeMu       sync.Mutex
-	closed        bool
-	nextSeq       uint64
-	active        *callTraceExtent
-	dirtyExtents  []*callTraceExtent
-	pendingSync   bool
-	dirSyncNeeded bool
-	hasWritten    bool
-	lastBlock     uint64
+	writeMu              sync.Mutex
+	closed               bool
+	nextSeq              uint64
+	active               *callTraceExtent
+	dirtyExtents         []*callTraceExtent
+	pendingSync          bool
+	dirSyncNeeded        bool
+	hasWritten           bool
+	lastBlock            uint64
+	lastEndTx            uint64
+	lastTxCount          uint32
+	publishedHasWritten  bool
+	publishedLastBlock   uint64
+	publishedLastEndTx   uint64
+	publishedLastTxCount uint32
 
-	mu      sync.RWMutex
-	extents []*callTraceExtent // ascending by Seq, non-detached
+	mu             sync.RWMutex
+	extents        []*callTraceExtent // ascending by Seq, non-detached
+	epochStats     map[uint64]*callTraceEpochStat
+	readyBytesVal  uint64
+	readyEpochsVal uint64
 
 	// Lock-free O(1) backlog atomics (ONLY complete sealed 65,536-block epochs).
 	readyBytes  atomic.Uint64
@@ -149,6 +165,7 @@ func newCallTraceStream(fs journalFS, dir string, cfg Config) (*callTraceStream,
 		syncActiveFn:   cfg.SyncActive,
 		tipIdx:         tipIdx,
 		nextSeq:        1,
+		epochStats:     make(map[uint64]*callTraceEpochStat),
 	}, nil
 }
 
@@ -160,36 +177,91 @@ func (s *callTraceStream) Backlog() (drainableBytes, readyEpochs uint64) {
 	return s.readyBytes.Load(), s.readyEpochs.Load()
 }
 
-// recomputeBacklogLocked counts ONLY complete sealed 65,536-block epochs so
-// backpressure can never deadlock waiting on a partial active epoch.
-func (s *callTraceStream) recomputeBacklogLocked() {
-	var (
-		totalBytes uint64
-		epochs     uint64
-		curEpoch   uint64
-		curBytes   uint64
-		hasEpoch   bool
-	)
-	for _, e := range s.extents {
-		if e.detached || !e.publishedSealed {
-			continue
-		}
-		if !hasEpoch || e.epochID != curEpoch {
-			curEpoch = e.epochID
-			curBytes = uint64(e.publishedFileBytes)
-			hasEpoch = true
+func (s *callTraceStream) resetBacklogLocked() {
+	s.epochStats = make(map[uint64]*callTraceEpochStat)
+	s.readyBytesVal = 0
+	s.readyEpochsVal = 0
+	s.readyBytes.Store(0)
+	s.readyEpochs.Store(0)
+}
+
+// addExtentToBacklogLocked maintains O(1) incremental byte & complete-epoch
+// counts for complete sealed 65,536-block epochs only so backpressure can
+// never deadlock waiting on a partial active epoch.
+func (s *callTraceStream) addExtentToBacklogLocked(e *callTraceExtent) {
+	if e == nil || !e.publishedSealed || e.detached || e.countedInBacklog {
+		return
+	}
+	e.countedInBacklog = true
+	if s.epochStats == nil {
+		s.epochStats = make(map[uint64]*callTraceEpochStat)
+	}
+	st := s.epochStats[e.epochID]
+	if st == nil {
+		st = &callTraceEpochStat{}
+		s.epochStats[e.epochID] = st
+	}
+	wasComplete := st.complete
+	b := uint64(e.publishedFileBytes)
+	st.sealedBytes += b
+	st.sealedCount++
+	if e.publishedEpochComplete {
+		st.complete = true
+	}
+	if !wasComplete && st.complete {
+		s.readyBytesVal += st.sealedBytes
+		s.readyEpochsVal++
+	} else if wasComplete {
+		s.readyBytesVal += b
+	}
+	s.readyBytes.Store(s.readyBytesVal)
+	s.readyEpochs.Store(s.readyEpochsVal)
+}
+
+func (s *callTraceStream) removeExtentFromBacklogLocked(e *callTraceExtent) {
+	if e == nil || !e.countedInBacklog {
+		return
+	}
+	e.countedInBacklog = false
+	st := s.epochStats[e.epochID]
+	if st == nil {
+		return
+	}
+	wasComplete := st.complete
+	oldBytes := st.sealedBytes
+	b := uint64(e.publishedFileBytes)
+	if st.sealedBytes >= b {
+		st.sealedBytes -= b
+	} else {
+		st.sealedBytes = 0
+	}
+	if st.sealedCount > 0 {
+		st.sealedCount--
+	}
+	if e.publishedEpochComplete {
+		st.complete = false
+	}
+	if wasComplete && !st.complete {
+		if s.readyBytesVal >= oldBytes {
+			s.readyBytesVal -= oldBytes
 		} else {
-			curBytes += uint64(e.publishedFileBytes)
+			s.readyBytesVal = 0
 		}
-		if e.publishedEpochComplete {
-			totalBytes += curBytes
-			epochs++
-			hasEpoch = false
-			curBytes = 0
+		if s.readyEpochsVal > 0 {
+			s.readyEpochsVal--
+		}
+	} else if wasComplete && st.complete {
+		if s.readyBytesVal >= b {
+			s.readyBytesVal -= b
+		} else {
+			s.readyBytesVal = 0
 		}
 	}
-	s.readyBytes.Store(totalBytes)
-	s.readyEpochs.Store(epochs)
+	if st.sealedCount == 0 {
+		delete(s.epochStats, e.epochID)
+	}
+	s.readyBytes.Store(s.readyBytesVal)
+	s.readyEpochs.Store(s.readyEpochsVal)
 }
 
 func (s *callTraceStream) createExtentLocked(epoch, fromBlock, fromTxNum uint64) (*callTraceExtent, error) {
@@ -289,29 +361,325 @@ type parsedCallTraceFrame struct {
 	raw []byte
 }
 
-func (s *callTraceStream) validateFramesLocked(frames [][]byte) ([]parsedCallTraceFrame, error) {
+type callTraceWriteCheckpoint struct {
+	active                     *callTraceExtent
+	activeWrittenEndOff        uint64
+	activeWrittenDataEnd       uint64
+	activeWrittenToBlock       uint64
+	activeWrittenToTxNum       uint64
+	activeWrittenRecords       uint64
+	activeWrittenBlockDirLen   int
+	activePendingFramesLen     int
+	activeWrittenSealed        bool
+	activeWrittenEpochComplete bool
+	activeDirty                bool
+	dirtyExtentsLen            int
+	nextSeq                    uint64
+	pendingSync                bool
+	dirSyncNeeded              bool
+	hasWritten                 bool
+	lastBlock                  uint64
+	lastEndTx                  uint64
+	lastTxCount                uint32
+}
+
+func (s *callTraceStream) snapshotWriteCheckpointLocked() callTraceWriteCheckpoint {
+	cp := callTraceWriteCheckpoint{
+		active:          s.active,
+		dirtyExtentsLen: len(s.dirtyExtents),
+		nextSeq:         s.nextSeq,
+		pendingSync:     s.pendingSync,
+		dirSyncNeeded:   s.dirSyncNeeded,
+		hasWritten:      s.hasWritten,
+		lastBlock:       s.lastBlock,
+		lastEndTx:       s.lastEndTx,
+		lastTxCount:     s.lastTxCount,
+	}
+	if s.active != nil {
+		cp.activeWrittenEndOff = s.active.writtenEndOff
+		cp.activeWrittenDataEnd = s.active.writtenDataEnd
+		cp.activeWrittenToBlock = s.active.writtenToBlock
+		cp.activeWrittenToTxNum = s.active.writtenToTxNum
+		cp.activeWrittenRecords = s.active.writtenRecords
+		cp.activeWrittenBlockDirLen = len(s.active.writtenBlockDir)
+		cp.activePendingFramesLen = len(s.active.pendingFrames)
+		cp.activeWrittenSealed = s.active.writtenSealed
+		cp.activeWrittenEpochComplete = s.active.writtenEpochComplete
+		cp.activeDirty = s.active.dirty
+	}
+	return cp
+}
+
+func (s *callTraceStream) rollbackToCheckpointLocked(cp callTraceWriteCheckpoint) error {
+	var created []*callTraceExtent
+	s.mu.Lock()
+	kept := s.extents[:0]
+	for _, ext := range s.extents {
+		if ext.seq >= cp.nextSeq {
+			ext.detached = true
+			ext.unlinkOnRelease.Store(true)
+			created = append(created, ext)
+			continue
+		}
+		kept = append(kept, ext)
+	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
+	s.extents = kept
+	s.mu.Unlock()
+
+	var err error
+	for _, ext := range created {
+		err = errors.Join(err, ext.release())
+	}
+
+	if cp.active != nil {
+		err = errors.Join(err, cp.active.file.Truncate(int64(cp.activeWrittenEndOff)))
+		err = errors.Join(err, cp.active.file.MarkUnsealed())
+		cp.active.writtenEndOff = cp.activeWrittenEndOff
+		cp.active.writtenDataEnd = cp.activeWrittenDataEnd
+		cp.active.writtenToBlock = cp.activeWrittenToBlock
+		cp.active.writtenToTxNum = cp.activeWrittenToTxNum
+		cp.active.writtenRecords = cp.activeWrittenRecords
+		if cp.activeWrittenBlockDirLen <= len(cp.active.writtenBlockDir) {
+			cp.active.writtenBlockDir = cp.active.writtenBlockDir[:cp.activeWrittenBlockDirLen]
+		}
+		if cp.activePendingFramesLen <= len(cp.active.pendingFrames) {
+			cp.active.pendingFrames = cp.active.pendingFrames[:cp.activePendingFramesLen]
+		}
+		cp.active.writtenSealed = cp.activeWrittenSealed
+		cp.active.writtenEpochComplete = cp.activeWrittenEpochComplete
+		cp.active.dirty = cp.activeDirty
+	}
+
+	for i := cp.dirtyExtentsLen; i < len(s.dirtyExtents); i++ {
+		s.dirtyExtents[i] = nil
+	}
+	s.dirtyExtents = s.dirtyExtents[:cp.dirtyExtentsLen]
+	s.active = cp.active
+	s.pendingSync = cp.pendingSync
+	s.dirSyncNeeded = cp.dirSyncNeeded
+	s.hasWritten = cp.hasWritten
+	s.lastBlock = cp.lastBlock
+	s.lastEndTx = cp.lastEndTx
+	s.lastTxCount = cp.lastTxCount
+	if len(created) > 0 {
+		err = errors.Join(err, s.fs.syncDir(s.dir))
+	}
+	return err
+}
+
+func (s *callTraceStream) rollbackUnpublishedLocked() error {
 	if s.closed {
-		return nil, ErrJournalClosed
+		return ErrJournalClosed
+	}
+	if len(s.dirtyExtents) == 0 && !s.pendingSync {
+		return nil
+	}
+
+	var (
+		toRemove []*callTraceExtent
+		toRewind []*callTraceExtent
+	)
+	s.mu.Lock()
+	dirtySet := make(map[*callTraceExtent]struct{}, len(s.dirtyExtents))
+	for _, ext := range s.dirtyExtents {
+		dirtySet[ext] = struct{}{}
+	}
+	kept := s.extents[:0]
+	for _, ext := range s.extents {
+		if _, isDirty := dirtySet[ext]; isDirty && ext.publishedBlocks == 0 {
+			ext.detached = true
+			ext.unlinkOnRelease.Store(true)
+			toRemove = append(toRemove, ext)
+			continue
+		}
+		if _, isDirty := dirtySet[ext]; isDirty {
+			toRewind = append(toRewind, ext)
+		}
+		kept = append(kept, ext)
+	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
+	s.extents = kept
+	s.mu.Unlock()
+
+	var err error
+	for _, ext := range toRemove {
+		err = errors.Join(err, ext.release())
+	}
+	for _, ext := range toRewind {
+		s.mu.RLock()
+		pubEndOff := ext.publishedEndOff
+		pubDataEnd := ext.publishedDataEnd
+		pubToBlock := ext.publishedToBlock
+		pubToTxNum := ext.publishedToTxNum
+		pubRecords := ext.publishedRecords
+		pubSealed := ext.publishedSealed
+		pubEpochComplete := ext.publishedEpochComplete
+		pubBlocks := ext.publishedBlocks
+		pubDir := append([]BlockMeta(nil), ext.blockDir[:pubBlocks]...)
+		s.mu.RUnlock()
+
+		if truncErr := ext.file.Truncate(int64(pubEndOff)); truncErr != nil {
+			err = errors.Join(err, truncErr)
+		}
+		if syncErr := ext.file.Sync(); syncErr != nil {
+			err = errors.Join(err, syncErr)
+		}
+		if unsealErr := ext.file.MarkUnsealed(); unsealErr != nil {
+			err = errors.Join(err, unsealErr)
+		}
+		ext.writtenEndOff = pubEndOff
+		ext.writtenDataEnd = pubDataEnd
+		ext.writtenToBlock = pubToBlock
+		ext.writtenToTxNum = pubToTxNum
+		ext.writtenRecords = pubRecords
+		ext.writtenSealed = pubSealed
+		ext.writtenEpochComplete = pubEpochComplete
+		ext.writtenBlockDir = pubDir
+		ext.pendingFrames = nil
+		ext.dirty = false
+	}
+
+	s.mu.RLock()
+	if len(s.extents) == 0 {
+		s.active = nil
+		s.hasWritten = s.publishedHasWritten
+		s.lastBlock = s.publishedLastBlock
+		s.lastEndTx = s.publishedLastEndTx
+		s.lastTxCount = s.publishedLastTxCount
+	} else {
+		lastExt := s.extents[len(s.extents)-1]
+		s.hasWritten = true
+		s.lastBlock = lastExt.publishedToBlock
+		if lastExt.publishedBlocks > 0 {
+			lastBM := lastExt.blockDir[lastExt.publishedBlocks-1]
+			s.lastEndTx = lastBM.EndTxNum
+			s.lastTxCount = lastBM.RowCount
+		} else {
+			s.lastEndTx = lastExt.publishedToTxNum
+			s.lastTxCount = 0
+		}
+		if !lastExt.publishedSealed {
+			s.active = lastExt
+		} else {
+			s.active = nil
+		}
+	}
+	s.mu.RUnlock()
+
+	for i := range s.dirtyExtents {
+		s.dirtyExtents[i] = nil
+	}
+	s.dirtyExtents = s.dirtyExtents[:0]
+	s.pendingSync = false
+	s.dirSyncNeeded = false
+	if len(toRemove) > 0 {
+		err = errors.Join(err, s.fs.syncDir(s.dir))
+	}
+	return err
+}
+
+func callTraceFrameEndTx(hdr CallTraceFrameHeader) uint64 {
+	if hdr.TxCount > 0 {
+		return hdr.BeginTxNum + uint64(hdr.TxCount) - 1
+	}
+	return hdr.BeginTxNum
+}
+
+func checkCallTraceTxMonotonic(prevEndTx uint64, prevTxCount uint32, nextBeginTx uint64, nextBlock uint64) error {
+	if prevTxCount > 0 {
+		if nextBeginTx <= prevEndTx {
+			return fmt.Errorf("%w: calltrace beginTx %d <= prevEndTx %d at block %d", ErrNonMonotonicBlock, nextBeginTx, prevEndTx, nextBlock)
+		}
+		return nil
+	}
+	if nextBeginTx < prevEndTx {
+		return fmt.Errorf("%w: calltrace beginTx %d < prevEndTx %d at block %d", ErrNonMonotonicBlock, nextBeginTx, prevEndTx, nextBlock)
+	}
+	return nil
+}
+
+func (s *callTraceStream) matchesUnpublishedTailLocked(parsed []parsedCallTraceFrame) bool {
+	if len(parsed) == 0 || len(s.dirtyExtents) == 0 {
+		return false
+	}
+	type pendingRef struct {
+		ext  *callTraceExtent
+		meta BlockMeta
+	}
+	var pending []pendingRef
+	for _, ext := range s.dirtyExtents {
+		for _, pf := range ext.pendingFrames {
+			pending = append(pending, pendingRef{ext: ext, meta: pf.meta})
+		}
+	}
+	if len(parsed) > len(pending) {
+		return false
+	}
+	tail := pending[len(pending)-len(parsed):]
+	var diskBuf []byte
+	for i, pf := range parsed {
+		bm := tail[i].meta
+		if bm.BlockNum != pf.hdr.BlockNum || bm.BlockHash != pf.hdr.BlockHash ||
+			bm.BeginTxNum != pf.hdr.BeginTxNum || bm.RowCount != pf.hdr.TxCount ||
+			int(bm.FrameLen) != len(pf.raw) {
+			return false
+		}
+		if cap(diskBuf) < len(pf.raw) {
+			diskBuf = make([]byte, len(pf.raw))
+		} else {
+			diskBuf = diskBuf[:len(pf.raw)]
+		}
+		if _, err := tail[i].ext.file.ReadAt(diskBuf, int64(bm.FrameOff)); err != nil {
+			return false
+		}
+		if !bytes.Equal(diskBuf, pf.raw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *callTraceStream) validateFramesOrIdempotentReplayLocked(frames [][]byte) ([]parsedCallTraceFrame, bool, error) {
+	if s.closed {
+		return nil, false, ErrJournalClosed
 	}
 	parsed := make([]parsedCallTraceFrame, len(frames))
-	prevBlk := s.lastBlock
-	hasPrev := s.hasWritten
 	for i, raw := range frames {
 		hdr, err := DecodeCallTraceFrameHeader(raw)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if len(raw) != CallTraceFrameHeaderSize+int(hdr.PayloadLen) {
-			return nil, fmt.Errorf("%w: calltrace frame size %d != %d", ErrCorruptFrame, len(raw), CallTraceFrameHeaderSize+int(hdr.PayloadLen))
+			return nil, false, fmt.Errorf("%w: calltrace frame size %d != %d", ErrCorruptFrame, len(raw), CallTraceFrameHeaderSize+int(hdr.PayloadLen))
 		}
-		if hasPrev && hdr.BlockNum != prevBlk+1 {
-			return nil, fmt.Errorf("%w: calltrace block %d after %d", ErrNonMonotonicBlock, hdr.BlockNum, prevBlk)
+		if i > 0 {
+			prev := parsed[i-1].hdr
+			if hdr.BlockNum != prev.BlockNum+1 {
+				return nil, false, fmt.Errorf("%w: calltrace block %d after %d", ErrNonMonotonicBlock, hdr.BlockNum, prev.BlockNum)
+			}
+			if err := checkCallTraceTxMonotonic(callTraceFrameEndTx(prev), prev.TxCount, hdr.BeginTxNum, hdr.BlockNum); err != nil {
+				return nil, false, err
+			}
 		}
 		parsed[i] = parsedCallTraceFrame{hdr: hdr, raw: raw}
-		prevBlk = hdr.BlockNum
-		hasPrev = true
 	}
-	return parsed, nil
+	if s.hasWritten {
+		if parsed[0].hdr.BlockNum <= s.lastBlock && s.matchesUnpublishedTailLocked(parsed) {
+			return parsed, true, nil
+		}
+		if parsed[0].hdr.BlockNum != s.lastBlock+1 {
+			return nil, false, fmt.Errorf("%w: calltrace block %d after %d", ErrNonMonotonicBlock, parsed[0].hdr.BlockNum, s.lastBlock)
+		}
+		if err := checkCallTraceTxMonotonic(s.lastEndTx, s.lastTxCount, parsed[0].hdr.BeginTxNum, parsed[0].hdr.BlockNum); err != nil {
+			return nil, false, err
+		}
+	}
+	return parsed, false, nil
 }
 
 func (s *callTraceStream) writeValidatedFramesLocked(parsed []parsedCallTraceFrame) error {
@@ -380,6 +748,8 @@ func (s *callTraceStream) writeValidatedFramesLocked(parsed []parsedCallTraceFra
 		s.pendingSync = true
 		s.hasWritten = true
 		s.lastBlock = pf.hdr.BlockNum
+		s.lastEndTx = endTx
+		s.lastTxCount = pf.hdr.TxCount
 
 		if pf.hdr.BlockNum == epochEnd {
 			if err := s.sealExtentWriteLocked(ext, true); err != nil {
@@ -397,11 +767,16 @@ func (s *callTraceStream) AppendFrames(frames [][]byte) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	parsed, err := s.validateFramesLocked(frames)
-	if err != nil {
+	parsed, replay, err := s.validateFramesOrIdempotentReplayLocked(frames)
+	if err != nil || replay {
 		return err
 	}
-	return s.writeValidatedFramesLocked(parsed)
+	cp := s.snapshotWriteCheckpointLocked()
+	if err := s.writeValidatedFramesLocked(parsed); err != nil {
+		_ = s.rollbackToCheckpointLocked(cp)
+		return err
+	}
+	return nil
 }
 
 func (s *callTraceStream) Sync() error {
@@ -416,6 +791,9 @@ func (s *callTraceStream) Sync() error {
 		}
 		if ext.writtenSealed {
 			if err := ext.file.CloseWrite(); err != nil {
+				return err
+			}
+			if err := ext.file.MarkSealed(); err != nil {
 				return err
 			}
 		}
@@ -475,17 +853,26 @@ func (s *callTraceStream) PublishAppended() error {
 		ext.publishedSealed = ext.writtenSealed
 		ext.publishedEpochComplete = ext.writtenEpochComplete
 		ext.publishedFileBytes = int64(ext.writtenEndOff)
+		if ext.writtenSealed {
+			ext.writtenBlockDir = nil
+		}
 		ext.dirty = false
+		s.addExtentToBacklogLocked(ext)
+	}
+	for i := range s.dirtyExtents {
+		s.dirtyExtents[i] = nil
 	}
 	s.dirtyExtents = s.dirtyExtents[:0]
-	s.recomputeBacklogLocked()
+	s.publishedHasWritten = s.hasWritten
+	s.publishedLastBlock = s.lastBlock
+	s.publishedLastEndTx = s.lastEndTx
+	s.publishedLastTxCount = s.lastTxCount
 	s.mu.Unlock()
 	return nil
 }
 
 func newCallTraceExtentHandleLocked(ext *callTraceExtent) *ExtentHandle {
-	blocks := make([]BlockMeta, ext.publishedBlocks)
-	copy(blocks, ext.blockDir[:ext.publishedBlocks])
+	blocks := ext.blockDir[:ext.publishedBlocks:ext.publishedBlocks]
 	return &ExtentHandle{
 		meta:     ext.publishedMetaLocked(),
 		file:     ext.file,
@@ -536,6 +923,7 @@ func (s *callTraceStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed u
 		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
+			s.removeExtentFromBacklogLocked(ext)
 			detached = append(detached, ext)
 			removed++
 			bytesFreed += uint64(ext.publishedFileBytes)
@@ -543,8 +931,10 @@ func (s *callTraceStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed u
 			kept = append(kept, ext)
 		}
 	}
+	for i := len(kept); i < len(s.extents); i++ {
+		s.extents[i] = nil
+	}
 	s.extents = kept
-	s.recomputeBacklogLocked()
 	s.mu.Unlock()
 
 	for _, ext := range detached {
@@ -570,9 +960,9 @@ func (s *callTraceStream) Close() error {
 	s.dirtyExtents = nil
 	for _, ext := range all {
 		ext.detached = true
+		ext.countedInBacklog = false
 	}
-	s.readyBytes.Store(0)
-	s.readyEpochs.Store(0)
+	s.resetBacklogLocked()
 	s.mu.Unlock()
 
 	var err error
@@ -717,6 +1107,12 @@ func (v *CallTraceView) IterateAddressCallTraces(
 	}
 	if toBlock < fromBlock {
 		return nil
+	}
+	if useCursor {
+		fromBlock, toBlock, ok = v.tightenRangeForCursor(fromBlock, toBlock, desc, cursorTxNum)
+		if !ok || toBlock < fromBlock {
+			return nil
+		}
 	}
 
 	// Partition [fromBlock, toBlock] into ordered segments:
@@ -875,6 +1271,67 @@ func (v *CallTraceView) IterateAddressCallTraces(
 	return nil
 }
 
+// tightenRangeForCursor narrows [fromBlock, toBlock] in O(log E + log B) using
+// each pinned extent's monotonic BlockDir txNum bounds so cursor-paginated
+// CallTrace scans seek directly to the cursor block instead of reading earlier
+// (or later) blocks from disk.
+func (v *CallTraceView) tightenRangeForCursor(fromBlock, toBlock uint64, desc bool, cursorTxNum uint64) (uint64, uint64, bool) {
+	if len(v.extents) == 0 || toBlock < fromBlock {
+		return 0, 0, false
+	}
+	if !desc {
+		// Ascending: need txNum > cursorTxNum -> first block with EndTxNum > cursorTxNum.
+		extIdx := sort.Search(len(v.extents), func(i int) bool {
+			b := v.extents[i].blocks
+			last := b[len(b)-1]
+			return last.BlockNum >= fromBlock && last.EndTxNum > cursorTxNum
+		})
+		if extIdx >= len(v.extents) {
+			return 0, 0, false
+		}
+		blocks := v.extents[extIdx].blocks
+		if blocks[0].BlockNum > toBlock {
+			return 0, 0, false
+		}
+		blkIdx := sort.Search(len(blocks), func(i int) bool {
+			return blocks[i].BlockNum >= fromBlock && blocks[i].EndTxNum > cursorTxNum
+		})
+		if blkIdx >= len(blocks) {
+			return 0, 0, false
+		}
+		seekBlk := blocks[blkIdx].BlockNum
+		if seekBlk > toBlock {
+			return 0, 0, false
+		}
+		return max(fromBlock, seekBlk), toBlock, true
+	}
+
+	// Descending: need txNum < cursorTxNum -> last block with BeginTxNum < cursorTxNum.
+	// Find the first extent whose first block already violates BeginTxNum >= cursorTxNum or BlockNum > toBlock.
+	extEnd := sort.Search(len(v.extents), func(i int) bool {
+		first := v.extents[i].blocks[0]
+		return first.BlockNum > toBlock || first.BeginTxNum >= cursorTxNum
+	})
+	if extEnd == 0 {
+		return 0, 0, false
+	}
+	blocks := v.extents[extEnd-1].blocks
+	if blocks[len(blocks)-1].BlockNum < fromBlock {
+		return 0, 0, false
+	}
+	blkEnd := sort.Search(len(blocks), func(i int) bool {
+		return blocks[i].BlockNum > toBlock || blocks[i].BeginTxNum >= cursorTxNum
+	})
+	if blkEnd == 0 {
+		return 0, 0, false
+	}
+	seekBlk := blocks[blkEnd-1].BlockNum
+	if seekBlk < fromBlock {
+		return 0, 0, false
+	}
+	return fromBlock, min(toBlock, seekBlk), true
+}
+
 func (v *CallTraceView) scanRawBlocks(
 	ctx context.Context,
 	addr common.AccountID,
@@ -885,15 +1342,41 @@ func (v *CallTraceView) scanRawBlocks(
 	useCursor bool,
 	fn func(rawdb.CallTraceHit) (bool, error),
 ) (bool, error) {
-	processBlock := func(blk uint64) (bool, error) {
+	if toBlock < fromBlock || len(v.extents) == 0 {
+		return true, nil
+	}
+	var frameBuf []byte
+	processMeta := func(pe *pinnedCallTraceExtent, bm BlockMeta) (bool, error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
 		}
-		hdr, rec, ok, err := v.ReadBlock(blk)
-		if err != nil || !ok || rec == nil || len(rec.Entries) == 0 {
-			return true, err
+		if bm.RowCount == 0 {
+			return true, nil
+		}
+		if useCursor {
+			if !desc && bm.EndTxNum <= cursorTxNum {
+				return true, nil
+			}
+			if desc && bm.BeginTxNum >= cursorTxNum {
+				return true, nil
+			}
+		}
+		if cap(frameBuf) < int(bm.FrameLen) {
+			frameBuf = make([]byte, int(bm.FrameLen))
+		} else {
+			frameBuf = frameBuf[:int(bm.FrameLen)]
+		}
+		if _, err := pe.extent.file.ReadAt(frameBuf, int64(bm.FrameOff)); err != nil {
+			return false, err
+		}
+		hdr, rec, err := DecodeCallTraceBlockFrame(frameBuf, true)
+		if err != nil {
+			return false, err
+		}
+		if rec == nil || len(rec.Entries) == 0 {
+			return true, nil
 		}
 		idx := sort.Search(len(rec.Entries), func(i int) bool {
 			return bytes.Compare(rec.Entries[i].Addr[:], addr[:]) >= 0
@@ -915,7 +1398,7 @@ func (v *CallTraceView) scanRawBlocks(
 				if roleFilter != 0 && e.Role&roleFilter == 0 {
 					continue
 				}
-				cont, err := fn(rawdb.CallTraceHit{BlockNum: blk, TxIndex: e.TxIndex, TxNum: txNum, Role: e.Role})
+				cont, err := fn(rawdb.CallTraceHit{BlockNum: bm.BlockNum, TxIndex: e.TxIndex, TxNum: txNum, Role: e.Role})
 				if err != nil || !cont {
 					return false, err
 				}
@@ -931,7 +1414,7 @@ func (v *CallTraceView) scanRawBlocks(
 			if roleFilter != 0 && e.Role&roleFilter == 0 {
 				continue
 			}
-			cont, err := fn(rawdb.CallTraceHit{BlockNum: blk, TxIndex: e.TxIndex, TxNum: txNum, Role: e.Role})
+			cont, err := fn(rawdb.CallTraceHit{BlockNum: bm.BlockNum, TxIndex: e.TxIndex, TxNum: txNum, Role: e.Role})
 			if err != nil || !cont {
 				return false, err
 			}
@@ -939,22 +1422,53 @@ func (v *CallTraceView) scanRawBlocks(
 		return true, nil
 	}
 
+	firstExt := sort.Search(len(v.extents), func(i int) bool {
+		b := v.extents[i].blocks
+		return b[len(b)-1].BlockNum >= fromBlock
+	})
+	if firstExt >= len(v.extents) {
+		return true, nil
+	}
+	lastExtExcl := sort.Search(len(v.extents), func(i int) bool {
+		return v.extents[i].blocks[0].BlockNum > toBlock
+	})
+	if firstExt >= lastExtExcl {
+		return true, nil
+	}
+
 	if !desc {
-		for blk := fromBlock; blk <= toBlock; blk++ {
-			cont, err := processBlock(blk)
-			if err != nil || !cont {
-				return cont, err
+		for ei := firstExt; ei < lastExtExcl; ei++ {
+			pe := &v.extents[ei]
+			blocks := pe.blocks
+			bi := sort.Search(len(blocks), func(i int) bool {
+				return blocks[i].BlockNum >= fromBlock
+			})
+			for ; bi < len(blocks); bi++ {
+				if blocks[bi].BlockNum > toBlock {
+					return true, nil
+				}
+				cont, err := processMeta(pe, blocks[bi])
+				if err != nil || !cont {
+					return cont, err
+				}
 			}
 		}
 		return true, nil
 	}
-	for blk := toBlock; ; blk-- {
-		cont, err := processBlock(blk)
-		if err != nil || !cont {
-			return cont, err
-		}
-		if blk == fromBlock {
-			break
+	for ei := lastExtExcl - 1; ei >= firstExt; ei-- {
+		pe := &v.extents[ei]
+		blocks := pe.blocks
+		biEnd := sort.Search(len(blocks), func(i int) bool {
+			return blocks[i].BlockNum > toBlock
+		})
+		for bi := biEnd - 1; bi >= 0; bi-- {
+			if blocks[bi].BlockNum < fromBlock {
+				return true, nil
+			}
+			cont, err := processMeta(pe, blocks[bi])
+			if err != nil || !cont {
+				return cont, err
+			}
 		}
 	}
 	return true, nil

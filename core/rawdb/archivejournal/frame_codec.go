@@ -843,6 +843,101 @@ func ScanStateExtentFrames(
 	return nil
 }
 
+// VerifyAndReadStateFrame reads the complete state block frame at bm from r
+// and verifies both HeaderCRC32C and PayloadCRC32C, returning ErrCorruptFrame
+// on any mismatch.
+func VerifyAndReadStateFrame(r io.ReaderAt, bm BlockMeta) ([]byte, StateFrameHeader, error) {
+	if bm.FrameLen < StateFrameHeaderSize {
+		return nil, StateFrameHeader{}, fmt.Errorf("%w: invalid state frame length %d at block %d", ErrCorruptFrame, bm.FrameLen, bm.BlockNum)
+	}
+	frame := make([]byte, int(bm.FrameLen))
+	if _, err := r.ReadAt(frame, int64(bm.FrameOff)); err != nil {
+		return nil, StateFrameHeader{}, fmt.Errorf("%w: read state frame block %d: %w", ErrCorruptFrame, bm.BlockNum, err)
+	}
+	hdr, err := DecodeStateFrameHeader(frame)
+	if err != nil {
+		return nil, StateFrameHeader{}, err
+	}
+	if hdr.BlockNum != bm.BlockNum || uint64(StateFrameHeaderSize)+uint64(hdr.PayloadLen) != uint64(bm.FrameLen) {
+		return nil, StateFrameHeader{}, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+	}
+	if crc32.Checksum(frame[StateFrameHeaderSize:], castagnoliTable) != hdr.PayloadCRC32C {
+		return nil, StateFrameHeader{}, fmt.Errorf("%w: state frame payload crc32c mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+	}
+	return frame, hdr, nil
+}
+
+// VerifyStateFrameAndExtract streams the complete state block frame at bm in
+// bounded 64 KiB chunks verifying HeaderCRC32C and PayloadCRC32C while
+// extracting [keyOff, keyOff+keyLen) and optionally [prevOff, prevOff+prevLen)
+// in one single pass (avoiding multi-MB full-frame heap allocation).
+func VerifyStateFrameAndExtract(
+	r io.ReaderAt,
+	bm BlockMeta,
+	keyOff uint64, keyLen uint16,
+	wantPrev bool, prevOff uint64, prevLen uint32,
+) (hdr StateFrameHeader, keyBytes []byte, prevBytes []byte, err error) {
+	if bm.FrameLen < StateFrameHeaderSize {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: invalid state frame length %d at block %d", ErrCorruptFrame, bm.FrameLen, bm.BlockNum)
+	}
+	var hdrRaw [StateFrameHeaderSize]byte
+	if _, err := r.ReadAt(hdrRaw[:], int64(bm.FrameOff)); err != nil {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: read state header block %d: %w", ErrCorruptFrame, bm.BlockNum, err)
+	}
+	hdr, err = DecodeStateFrameHeader(hdrRaw[:])
+	if err != nil {
+		return StateFrameHeader{}, nil, nil, err
+	}
+	if hdr.BlockNum != bm.BlockNum || uint64(StateFrameHeaderSize)+uint64(hdr.PayloadLen) != uint64(bm.FrameLen) {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+	}
+	payloadStart := bm.FrameOff + StateFrameHeaderSize
+	payloadEnd := payloadStart + uint64(hdr.PayloadLen)
+	keyEnd := keyOff + uint64(keyLen)
+	if keyLen > 0 && (keyOff < payloadStart || keyEnd < keyOff || keyEnd > payloadEnd) {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: key range [%d,%d) outside frame [%d,%d)", ErrCorruptFrame, keyOff, keyEnd, payloadStart, payloadEnd)
+	}
+	prevEnd := prevOff + uint64(prevLen)
+	if wantPrev && prevLen > 0 && (prevOff < payloadStart || prevEnd < prevOff || prevEnd > payloadEnd) {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: prev range [%d,%d) outside frame [%d,%d)", ErrCorruptFrame, prevOff, prevEnd, payloadStart, payloadEnd)
+	}
+
+	if keyLen > 0 {
+		keyBytes = make([]byte, int(keyLen))
+	}
+	if wantPrev && prevLen > 0 {
+		prevBytes = make([]byte, int(prevLen))
+	}
+
+	const chunkSize = 64 << 10
+	scratch := make([]byte, min(int(hdr.PayloadLen), chunkSize))
+	hasher := crc32.New(castagnoliTable)
+	for cur := payloadStart; cur < payloadEnd; {
+		take := min(uint64(len(scratch)), payloadEnd-cur)
+		buf := scratch[:int(take)]
+		if _, rerr := r.ReadAt(buf, int64(cur)); rerr != nil {
+			return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: read state frame payload block %d: %w", ErrCorruptFrame, bm.BlockNum, rerr)
+		}
+		_, _ = hasher.Write(buf)
+		chunkEnd := cur + take
+		if keyLen > 0 && cur < keyEnd && chunkEnd > keyOff {
+			ovStart := max(cur, keyOff)
+			ovEnd := min(chunkEnd, keyEnd)
+			copy(keyBytes[ovStart-keyOff:ovEnd-keyOff], buf[ovStart-cur:ovEnd-cur])
+		}
+		if wantPrev && prevLen > 0 && cur < prevEnd && chunkEnd > prevOff {
+			ovStart := max(cur, prevOff)
+			ovEnd := min(chunkEnd, prevEnd)
+			copy(prevBytes[ovStart-prevOff:ovEnd-prevOff], buf[ovStart-cur:ovEnd-cur])
+		}
+		cur = chunkEnd
+	}
+	if hasher.Sum32() != hdr.PayloadCRC32C {
+		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: state frame payload crc32c mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+	}
+	return hdr, keyBytes, prevBytes, nil
+}
+
 // CallTraceFrameHeader is the fixed 80-byte header preceding each CallTrace block frame.
 type CallTraceFrameHeader struct {
 	Flags                  uint32

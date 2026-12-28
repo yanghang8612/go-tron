@@ -781,3 +781,80 @@ func BenchmarkBuildV7History_JournalDescriptorVsLegacyDB(b *testing.B) {
 		}
 	})
 }
+
+func TestBuildV7HistoryFromJournalExtent_KeyArenaCapAndMultiSlabParity(t *testing.T) {
+	j, err := archivejournal.Open(archivejournal.Config{
+		Dir:          filepath.Join(t.TempDir(), "journal"),
+		StateEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	owner := testJournalAddr(common.AddressPrefixMainnet, 0x33)
+	var frames []archivejournal.FlushedBlockFrames
+	tx := uint64(1)
+	for blk := uint64(1); blk <= 8; blk++ {
+		h := common.Hash{byte(blk)}
+		beginTx := tx
+		var rows []*rawdb.StateDomainChange
+		for s := 0; s < 40; s++ {
+			slot := make([]byte, 32)
+			slot[0] = byte(blk)
+			slot[31] = byte(s)
+			rows = append(rows, &rawdb.StateDomainChange{
+				BlockNum: blk, BlockHash: h, TxNum: tx, Seq: uint64(s + 1),
+				FlatDomain: rawdb.StateFlatDomainKVLatest,
+				Owner:      owner, Domain: kvdomains.ContractStorage,
+				Key: slot, PrevExists: true, Prev: []byte("slab-parity-prev-value"),
+			})
+			tx++
+		}
+		sf, err := archivejournal.EncodeStateBlockFrame(&rawdb.StateTxRange{
+			BlockNum: blk, BlockHash: h, BeginTxNum: beginTx, EndTxNum: tx - 1,
+		}, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, archivejournal.FlushedBlockFrames{BlockNum: blk, StateFrame: sf})
+	}
+	if err := j.AppendBlockFrames(frames); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.PublishAppended(); err != nil {
+		t.Fatal(err)
+	}
+	handle, sealed, err := j.SealActiveStateIfNonEmpty()
+	if err != nil || !sealed {
+		t.Fatalf("seal: sealed=%v err=%v", sealed, err)
+	}
+	defer handle.Release()
+
+	// 1. Key arena cap smaller than total unique key bytes MUST fail cleanly!
+	if _, err := BuildV7HistoryFromJournalExtent(context.Background(), handle, t.TempDir(), 2, WithV7JournalKeyArenaCap(256)); err == nil {
+		t.Fatal("expected error when unique keys exceed WithV7JournalKeyArenaCap(256)")
+	}
+
+	// 2. Small key arena cap that fits across multiple slabs + small inline Prev arena cap
+	// produces byte-for-byte identical V7+V13 checksums as default caps!
+	refsDefault, err := BuildV7HistoryFromJournalExtent(context.Background(), handle, t.TempDir(), 2)
+	if err != nil {
+		t.Fatalf("default build failed: %v", err)
+	}
+	refsTight, err := BuildV7HistoryFromJournalExtent(
+		context.Background(), handle, t.TempDir(), 2,
+		WithV7JournalKeyArenaCap(64<<10),
+		WithV7JournalSmallPrevArenaCap(1024),
+	)
+	if err != nil {
+		t.Fatalf("tight-cap build failed: %v", err)
+	}
+	if refsDefault[0].Checksum != refsTight[0].Checksum || refsDefault[1].Checksum != refsTight[1].Checksum {
+		t.Fatalf("checksum mismatch between default and tight-cap builds: seg %s vs %s, acc %s vs %s",
+			refsDefault[0].Checksum, refsTight[0].Checksum, refsDefault[1].Checksum, refsTight[1].Checksum)
+	}
+}

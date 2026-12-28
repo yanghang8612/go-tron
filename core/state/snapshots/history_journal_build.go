@@ -33,6 +33,12 @@ const (
 	// 1.5 GiB LaneStateHistory budget.
 	DefaultV7JournalSmallPrevArenaCap = 256 << 20
 
+	// DefaultV7JournalKeyArenaCap hard-caps the unique logical-key interner
+	// arena at 256 MiB using fixed 4 MiB slabs (zero full-arena reallocation
+	// copies) so worst-case peak RAM stays strictly bounded inside LaneStateHistory.
+	DefaultV7JournalKeyArenaCap = 256 << 20
+
+	v7ArenaSlabBytes                = 4 << 20
 	v7JournalScanScratchBytes       = 64 << 10
 	v7JournalMaxRetainedReadBufSize = 8 << 20
 	v7PagePipePoolMaxCap            = 1 << 20
@@ -68,6 +74,8 @@ type v7JournalBuildConfig struct {
 	inlinePrevMaxSet   bool
 	smallPrevArenaCap  int
 	smallPrevCapSet    bool
+	keyArenaCap        int
+	keyArenaCapSet     bool
 	stats              *V7JournalBuildStats
 }
 
@@ -115,6 +123,14 @@ func WithV7JournalSmallPrevArenaCap(capBytes int) V7JournalBuildOption {
 	}
 }
 
+// WithV7JournalKeyArenaCap overrides the total logical-key interner arena cap.
+func WithV7JournalKeyArenaCap(capBytes int) V7JournalBuildOption {
+	return func(c *v7JournalBuildConfig) {
+		c.keyArenaCapSet = true
+		c.keyArenaCap = max(0, capBytes)
+	}
+}
+
 // WithV7JournalStats populates out with placement and size diagnostics on success.
 func WithV7JournalStats(out *V7JournalBuildStats) V7JournalBuildOption {
 	return func(c *v7JournalBuildConfig) {
@@ -123,11 +139,11 @@ func WithV7JournalStats(out *V7JournalBuildStats) V7JournalBuildOption {
 }
 
 // v7KeyEntry is a 16-byte pointer-free interned key descriptor referencing
-// contiguous unique logical keys in keyArena.
+// contiguous unique logical keys inside fixed-size slabs of v7KeyArenaInterner.
 type v7KeyEntry struct {
 	off    uint32
 	length uint16
-	_      uint16
+	slab   uint16
 	count  uint32
 	hash   uint32
 }
@@ -136,31 +152,41 @@ type v7KeyEntry struct {
 // smallPrevArena (when v7DescFlagInlinePrev is set) or the raw uncompressed Prev
 // bytes in-place inside the sealed .sjrn extent file.
 type v7RecordDesc struct {
-	keyID    uint32 // initially internID; remapped to sorted dense keyID during scatter
+	keyID    uint32 // internID
 	txSubSeq uint32 // dense 0-based per-tx ordinal
 	txNum    uint64
-	dataOff  uint64 // offset into smallPrevArena (inline) or .sjrn file (in-place)
+	dataOff  uint64 // packed (slabIdx<<32 | slabOff) for inline, or .sjrn file offset in-place
 	prevLen  uint32
 	flags    uint32 // bit 0 = prevExists, bit 1 = inlinePrev
 }
 
 type v7KeyArenaInterner struct {
-	arena   []byte
-	entries []v7KeyEntry
-	table   []uint32 // open-addressing slots storing internID + 1 (0 = empty)
-	mask    uint32
+	slabs         [][]byte
+	slabSize      int
+	maxArenaBytes int
+	totalBytes    int
+	entries       []v7KeyEntry
+	table         []uint32 // open-addressing slots storing internID + 1 (0 = empty)
+	mask          uint32
 }
 
-func newV7KeyArenaInterner(estKeys int) *v7KeyArenaInterner {
+func newV7KeyArenaInterner(estKeys int, maxArenaBytes int) *v7KeyArenaInterner {
+	if maxArenaBytes <= 0 {
+		maxArenaBytes = DefaultV7JournalKeyArenaCap
+	}
 	slots := 1024
 	for slots*6 < estKeys*10 {
 		slots <<= 1
 	}
+	slabSize := min(v7ArenaSlabBytes, max(4096, maxArenaBytes))
+	initSlabCap := min(slabSize, max(4096, estKeys*48))
 	return &v7KeyArenaInterner{
-		arena:   make([]byte, 0, max(4096, estKeys*48)),
-		entries: make([]v7KeyEntry, 0, max(256, estKeys)),
-		table:   make([]uint32, slots),
-		mask:    uint32(slots - 1),
+		slabs:         [][]byte{make([]byte, 0, initSlabCap)},
+		slabSize:      slabSize,
+		maxArenaBytes: maxArenaBytes,
+		entries:       make([]v7KeyEntry, 0, max(256, estKeys)),
+		table:         make([]uint32, slots),
+		mask:          uint32(slots - 1),
 	}
 }
 
@@ -183,6 +209,38 @@ func (in *v7KeyArenaInterner) grow() error {
 	return nil
 }
 
+func (in *v7KeyArenaInterner) appendKeyBytes(key []byte) (slab uint16, off uint32, err error) {
+	if in.totalBytes+len(key) > in.maxArenaBytes {
+		return 0, 0, fmt.Errorf("snapshots: V7 key arena exceeded cap (%d bytes)", in.maxArenaBytes)
+	}
+	curIdx := len(in.slabs) - 1
+	cur := in.slabs[curIdx]
+	if len(cur)+len(key) > cap(cur) {
+		// Grow initial undersized slab up to slabSize once, or allocate a fresh slab
+		// so we never copy hundreds of MiB across the full arena.
+		if len(in.slabs) == 1 && cap(cur) < in.slabSize && len(cur)+len(key) <= in.slabSize {
+			nextCap := min(in.slabSize, max(cap(cur)*2, len(cur)+len(key)))
+			grown := make([]byte, len(cur), nextCap)
+			copy(grown, cur)
+			in.slabs[0] = grown
+			cur = grown
+		} else {
+			if len(in.slabs) >= math.MaxUint16 {
+				return 0, 0, errors.New("snapshots: V7 key arena slab count exceeds uint16")
+			}
+			remCap := in.maxArenaBytes - in.totalBytes
+			allocCap := min(max(in.slabSize, len(key)), remCap)
+			cur = make([]byte, 0, allocCap)
+			in.slabs = append(in.slabs, cur)
+			curIdx = len(in.slabs) - 1
+		}
+	}
+	off = uint32(len(cur))
+	in.slabs[curIdx] = append(cur, key...)
+	in.totalBytes += len(key)
+	return uint16(curIdx), off, nil
+}
+
 func (in *v7KeyArenaInterner) intern(key []byte) (uint32, error) {
 	if len(key) == 0 || len(key) > math.MaxUint16 {
 		return 0, fmt.Errorf("snapshots: invalid V7 logical key length %d", len(key))
@@ -203,15 +261,15 @@ func (in *v7KeyArenaInterner) intern(key []byte) (uint32, error) {
 			if uint64(len(in.entries)) >= math.MaxUint32 {
 				return 0, errors.New("snapshots: V7 unique key count exceeds uint32")
 			}
-			if uint64(len(in.arena))+uint64(len(key)) > math.MaxUint32 {
-				return 0, errors.New("snapshots: V7 key arena exceeds 4 GiB uint32 offset limit")
+			slab, off, err := in.appendKeyBytes(key)
+			if err != nil {
+				return 0, err
 			}
 			id := uint32(len(in.entries))
-			off := uint32(len(in.arena))
-			in.arena = append(in.arena, key...)
 			in.entries = append(in.entries, v7KeyEntry{
 				off:    off,
 				length: uint16(len(key)),
+				slab:   slab,
 				count:  1,
 				hash:   h,
 			})
@@ -221,7 +279,7 @@ func (in *v7KeyArenaInterner) intern(key []byte) (uint32, error) {
 		id := rawID - 1
 		e := &in.entries[id]
 		if e.hash == h && int(e.length) == len(key) &&
-			bytes.Equal(in.arena[e.off:e.off+uint32(e.length)], key) {
+			bytes.Equal(in.slabs[e.slab][e.off:e.off+uint32(e.length)], key) {
 			if e.count == math.MaxUint32 {
 				return 0, errors.New("snapshots: V7 per-key record count exceeds uint32")
 			}
@@ -234,7 +292,50 @@ func (in *v7KeyArenaInterner) intern(key []byte) (uint32, error) {
 
 func (in *v7KeyArenaInterner) keySlice(internID uint32) []byte {
 	e := in.entries[internID]
-	return in.arena[e.off : e.off+uint32(e.length)]
+	return in.slabs[e.slab][e.off : e.off+uint32(e.length)]
+}
+
+// v7SlabArena stores small inline Prev payloads in fixed-size 4 MiB slabs
+// strictly capped at maxBytes with zero slice-doubling full-arena copies.
+type v7SlabArena struct {
+	slabs      [][]byte
+	slabSize   int
+	maxBytes   int
+	totalBytes int
+}
+
+func newV7SlabArena(maxBytes int) v7SlabArena {
+	slabSize := min(v7ArenaSlabBytes, max(4096, maxBytes))
+	return v7SlabArena{
+		slabSize: slabSize,
+		maxBytes: maxBytes,
+	}
+}
+
+func (a *v7SlabArena) canFit(n int) bool {
+	return a.maxBytes > 0 && n <= a.maxBytes-a.totalBytes
+}
+
+func (a *v7SlabArena) alloc(n int) (packedOff uint64, dst []byte) {
+	var curIdx int
+	if len(a.slabs) == 0 || len(a.slabs[len(a.slabs)-1])+n > cap(a.slabs[len(a.slabs)-1]) {
+		rem := a.maxBytes - a.totalBytes
+		allocCap := min(max(a.slabSize, n), rem)
+		a.slabs = append(a.slabs, make([]byte, 0, allocCap))
+	}
+	curIdx = len(a.slabs) - 1
+	cur := a.slabs[curIdx]
+	start := len(cur)
+	end := start + n
+	a.slabs[curIdx] = cur[:end]
+	a.totalBytes += n
+	return (uint64(curIdx) << 32) | uint64(start), a.slabs[curIdx][start:end]
+}
+
+func (a *v7SlabArena) slice(packedOff uint64, length uint32) []byte {
+	slabIdx := packedOff >> 32
+	start := uint32(packedOff)
+	return a.slabs[slabIdx][start : start+length]
 }
 
 // mixHistoryV7RecordHashReader computes the exact same 128-bit SplitMix64
@@ -357,6 +458,7 @@ func BuildV7HistoryFromJournalExtent(
 		aggregationSteps:   1,
 		inlinePrevMaxBytes: DefaultV7JournalInlinePrevMaxBytes,
 		smallPrevArenaCap:  DefaultV7JournalSmallPrevArenaCap,
+		keyArenaCap:        DefaultV7JournalKeyArenaCap,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -394,10 +496,10 @@ func BuildV7HistoryFromJournalExtent(
 	estRecs := int(min(meta.RecordCount, 4_000_000))
 	descs := make([]v7RecordDesc, 0, estRecs)
 	estKeys := max(256, min(estRecs/2, 1_500_000))
-	interner := newV7KeyArenaInterner(estKeys)
+	interner := newV7KeyArenaInterner(estKeys, cfg.keyArenaCap)
+	smallPrevArena := newV7SlabArena(cfg.smallPrevArenaCap)
 
 	var (
-		smallPrevArena   []byte
 		scanScratch      = make([]byte, v7JournalScanScratchBytes)
 		havePrevBlock    bool
 		prevBlockNum     uint64
@@ -492,18 +594,16 @@ func BuildV7HistoryFromJournalExtent(
 				lo, hi := mixHistoryV7RecordHash(internID, txNum, txSubSeq, prevExists, nil)
 				scanHashLo += lo
 				scanHashHi += hi
-			case int(prevLen) <= cfg.inlinePrevMaxBytes && len(smallPrevArena)+int(prevLen) <= cfg.smallPrevArenaCap:
-				start := len(smallPrevArena)
-				end := start + int(prevLen)
-				smallPrevArena = slices.Grow(smallPrevArena, int(prevLen))[:end]
-				if _, err := io.ReadFull(prevReader, smallPrevArena[start:end]); err != nil {
+			case int(prevLen) <= cfg.inlinePrevMaxBytes && smallPrevArena.canFit(int(prevLen)):
+				packedOff, dst := smallPrevArena.alloc(int(prevLen))
+				if _, err := io.ReadFull(prevReader, dst); err != nil {
 					return fmt.Errorf("snapshots: read inline prev at block %d tx %d: %w", hdr.BlockNum, txNum, err)
 				}
-				lo, hi := mixHistoryV7RecordHash(internID, txNum, txSubSeq, prevExists, smallPrevArena[start:end])
+				lo, hi := mixHistoryV7RecordHash(internID, txNum, txSubSeq, prevExists, dst)
 				scanHashLo += lo
 				scanHashHi += hi
 				flags |= v7DescFlagInlinePrev
-				dataOff = uint64(start)
+				dataOff = packedOff
 				inlinePrevCount++
 				inlinePrevBytes += uint64(prevLen)
 			default:
@@ -590,21 +690,20 @@ func BuildV7HistoryFromJournalExtent(
 	var dictDigest [sha256.Size]byte
 	copy(dictDigest[:], dictHash.Sum(nil))
 
-	var clustered []v7RecordDesc
+	// Build a compact 4-byte-per-record stable counting-scatter index instead
+	// of copying the full 32-byte v7RecordDesc slice (87.5% less peak scatter RAM).
+	var descOrder []uint32
 	if len(descs) > 0 {
-		clustered = make([]v7RecordDesc, len(descs))
+		descOrder = make([]uint32, len(descs))
 		writeCursor := make([]uint32, keyCount)
 		copy(writeCursor, keyOffsets[:keyCount])
 		for i := range descs {
-			d := descs[i]
-			kID := internToKeyID[d.keyID]
-			d.keyID = kID
+			kID := internToKeyID[descs[i].keyID]
 			pos := writeCursor[kID]
-			clustered[pos] = d
+			descOrder[pos] = uint32(i)
 			writeCursor[kID] = pos + 1
 		}
 	}
-	descs = nil
 	internToKeyID = nil
 
 	// Pass 3: Zero-seek streaming V7+V13 emission with parallel page compression.
@@ -673,12 +772,12 @@ func BuildV7HistoryFromJournalExtent(
 					return nil, err
 				}
 			}
-			d := clustered[pos]
+			d := descs[descOrder[pos]]
 			prevExists := d.flags&v7DescFlagPrevExists != 0
 			var prev []byte
 			if d.prevLen > 0 {
 				if d.flags&v7DescFlagInlinePrev != 0 {
-					prev = smallPrevArena[d.dataOff : d.dataOff+uint64(d.prevLen)]
+					prev = smallPrevArena.slice(d.dataOff, d.prevLen)
 				} else {
 					if cap(readBuf) < int(d.prevLen) {
 						readBuf = make([]byte, int(d.prevLen))
