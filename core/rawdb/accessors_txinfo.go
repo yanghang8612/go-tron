@@ -957,9 +957,9 @@ type ChainIndexSinceView interface {
 }
 
 // ChainIndexSincePinner is optionally implemented by a cold ChainIndexReader to
-// provide a manifest-pinned batch view.
+// provide a manifest-pinned batch view for lookups bounded by >= minBlock.
 type ChainIndexSincePinner interface {
-	PinChainIndexSinceReader() (ChainIndexSinceView, error)
+	PinChainIndexSinceReader(minBlock uint64) (ChainIndexSinceView, error)
 }
 
 // ReadTransactionIndexSinceStrict retrieves the block number for txHash if it

@@ -125,9 +125,12 @@ func (db *ChainDB) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, 
 }
 
 // PinChainIndexSinceReader captures a short-lived batch read view of the
-// attached cold chain-index sidecar (when supported) so batch dup prechecks
-// check manifest visibility once per batch instead of once per transaction.
-func (db *ChainDB) PinChainIndexSinceReader() (ChainIndexSinceView, error) {
+// attached cold chain-index sidecar (when supported) for lookups bounded by
+// >= minBlock so batch dup prechecks check manifest visibility once per batch
+// instead of once per transaction. When all published chain-index segments
+// lie strictly below minBlock, implementations release any retirement read
+// lease immediately and return a zero-cost empty view.
+func (db *ChainDB) PinChainIndexSinceReader(minBlock uint64) (ChainIndexSinceView, error) {
 	if db == nil || db.chainIndex == nil {
 		return nil, nil
 	}
@@ -135,7 +138,7 @@ func (db *ChainDB) PinChainIndexSinceReader() (ChainIndexSinceView, error) {
 	if !ok {
 		return nil, nil
 	}
-	return pinner.PinChainIndexSinceReader()
+	return pinner.PinChainIndexSinceReader(minBlock)
 }
 
 // OpenPointReadSnapshotWithCapacity opens a short-lived MVCC point-read

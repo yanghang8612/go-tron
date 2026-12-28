@@ -334,6 +334,10 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 	// Flatten the batch into independent preprocessing jobs so work is balanced
 	// across goroutines regardless of how txs are distributed between blocks.
 	jobs := make([]signaturePrewarmJob, 0, totalTx+blockJobs)
+	var (
+		hasDupJob     bool
+		batchMinBlock uint64
+	)
 	for _, block := range blocks {
 		if block == nil || block.Proto() == nil {
 			continue
@@ -346,6 +350,14 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 		blockNum := block.Number()
 		var blockSlots []txDupPrecheckSlot
 		if enableDupPrecheck && len(txs) > 0 && dupOffset+len(txs) <= len(allDupSlots) {
+			var minBlock uint64
+			if blockNum > recentTxWindowBlocks {
+				minBlock = blockNum - recentTxWindowBlocks
+			}
+			if !hasDupJob || minBlock < batchMinBlock {
+				batchMinBlock = minBlock
+				hasDupJob = true
+			}
 			blockSlots = allDupSlots[dupOffset : dupOffset+len(txs)]
 			dupOffset += len(txs)
 			txDupBlocks = append(txDupBlocks, blockTxDupPrecheck{
@@ -378,14 +390,16 @@ func startBlockSignaturePrewarmFull(blocks []*types.Block, engine headerSignatur
 	var txSnap pointread.Snapshot
 	var txPrefix []byte
 	var chainIndexView rawdb.ChainIndexSinceView
-	if enableDupPrecheck && workers > 0 {
+	if enableDupPrecheck && hasDupJob && workers > 0 {
 		if snap, err := chaindb.OpenPointReadSnapshotWithCapacity(workers); err == nil {
 			txSnap = snap
 			txPrefix = rawdb.TransactionIndexPrefix()
 			// Only pin the cold chain-index view once the hot snapshot is
 			// pinned so T_hot <= T_cold strictly holds (zero visibility gap
-			// across cold-publish-before-hot-prune).
-			if view, err := chaindb.PinChainIndexSinceReader(); err == nil {
+			// across cold-publish-before-hot-prune). Passing batchMinBlock lets
+			// snapshot-bootstrapped nodes drop the retirement read lease
+			// immediately once all published segments lie below batchMinBlock.
+			if view, err := chaindb.PinChainIndexSinceReader(batchMinBlock); err == nil {
 				chainIndexView = view
 			}
 		}

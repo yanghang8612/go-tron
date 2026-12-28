@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/metrics"
@@ -26,6 +27,7 @@ var (
 	prefetchBatchCounter           = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/batches", nil)
 	prefetchParallelBatchesCounter = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/parallel_batches", nil)
 	prefetchParallelWorkersCounter = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/parallel_workers", nil)
+	prefetchParallelCappedCounter  = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/parallel_capped", nil)
 	prefetchBatchDurableCounter    = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/durable_rows", nil)
 	prefetchRecheckAttempts        = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/recheck_attempts", nil)
 	prefetchRecheckEligible        = metrics.NewRegisteredCounter("blockbuffer/state_prefetch/recheck_eligible", nil)
@@ -255,9 +257,30 @@ var prefetchCoordinatorPool = sync.Pool{
 }
 
 var (
-	prefetchPoolOnce sync.Once
-	prefetchPoolCh   chan *prefetchWorkerTask
+	prefetchPoolOnce           sync.Once
+	prefetchPoolCh             chan *prefetchWorkerTask
+	prefetchHelperSem          = make(chan struct{}, prefetchMaxWorkers)
+	prefetchOverflowGoroutines atomic.Int64
 )
+
+func acquirePrefetchHelpers(wanted int) int {
+	acquired := 0
+	for acquired < wanted {
+		select {
+		case prefetchHelperSem <- struct{}{}:
+			acquired++
+		default:
+			return acquired
+		}
+	}
+	return acquired
+}
+
+func releasePrefetchHelpers(n int) {
+	for range n {
+		<-prefetchHelperSem
+	}
+}
 
 func dispatchPrefetchWorkerTask(task *prefetchWorkerTask) {
 	prefetchPoolOnce.Do(func() {
@@ -274,8 +297,10 @@ func dispatchPrefetchWorkerTask(task *prefetchWorkerTask) {
 	select {
 	case prefetchPoolCh <- task:
 	default:
-		// Never block or deadlock when multiple concurrent callers saturate the
-		// shared pool; overflow runs immediately and terminates when done.
+		// Defensive fallback only: callers bound in-flight helper tasks via
+		// prefetchHelperSem (cap prefetchMaxWorkers) while prefetchPoolCh holds
+		// prefetchMaxWorkers*2 items, so steady-state callers never overflow.
+		prefetchOverflowGoroutines.Add(1)
 		go func() {
 			task.execute()
 			task.wg.Done()
@@ -283,21 +308,33 @@ func dispatchPrefetchWorkerTask(task *prefetchWorkerTask) {
 	}
 }
 
-// partitionPrefetchRanges splits a sorted pending slice of >= prefetchParallelMinKeys
-// keys into 2..8 monotonic key-range partitions when the batch spans multiple
-// prefix buckets, nudging split points onto owner/prefix boundaries when nearby
-// so adjacent workers do not decode the same narrow prefix block twice.
-func partitionPrefetchRanges(keys [][]byte, pending []pendingPrefetch, maxWorkers int, bounds *[prefetchMaxWorkers + 1]int) int {
+func desiredPrefetchTargetWorkers(keys [][]byte, pending []pendingPrefetch, maxWorkers int) int {
 	n := len(pending)
 	if n < prefetchParallelMinKeys || maxWorkers < 2 {
 		return 1
 	}
 	maxW := min(prefetchMaxWorkers, maxWorkers, runtime.GOMAXPROCS(0))
-	if maxW < 2 {
+	if maxW < 2 || !hasMultiplePrefetchPrefixRanges(keys, pending) {
 		return 1
 	}
-	targetW := min(maxW, max(2, n/prefetchTargetKeysPerWorker))
-	if !hasMultiplePrefetchPrefixRanges(keys, pending) {
+	return min(maxW, max(2, n/prefetchTargetKeysPerWorker))
+}
+
+// partitionPrefetchRanges splits a sorted pending slice of >= prefetchParallelMinKeys
+// keys into 2..8 monotonic key-range partitions when the batch spans multiple
+// prefix buckets, nudging split points onto owner/prefix boundaries when nearby
+// so adjacent workers do not decode the same narrow prefix block twice.
+func partitionPrefetchRanges(keys [][]byte, pending []pendingPrefetch, maxWorkers int, bounds *[prefetchMaxWorkers + 1]int) int {
+	targetW := desiredPrefetchTargetWorkers(keys, pending, maxWorkers)
+	if targetW < 2 {
+		return 1
+	}
+	return partitionPrefetchRangesForTarget(keys, pending, targetW, bounds)
+}
+
+func partitionPrefetchRangesForTarget(keys [][]byte, pending []pendingPrefetch, targetW int, bounds *[prefetchMaxWorkers + 1]int) int {
+	n := len(pending)
+	if targetW < 2 {
 		return 1
 	}
 
@@ -471,7 +508,27 @@ func (b *Buffer) prefetchBatchWithWorkers(keys [][]byte, maxWorkers int, visit f
 		prefetchCoordinatorPool.Put(coord)
 	}()
 
-	workers := partitionPrefetchRanges(keys, pending, maxWorkers, &coord.bounds)
+	workers := 1
+	acquiredHelpers := 0
+	if targetW := desiredPrefetchTargetWorkers(keys, pending, maxWorkers); targetW >= 2 {
+		wantedHelpers := targetW - 1
+		acquiredHelpers = acquirePrefetchHelpers(wantedHelpers)
+		if acquiredHelpers < wantedHelpers {
+			prefetchParallelCappedCounter.Inc(1)
+		}
+		if acquiredHelpers > 0 {
+			defer func() {
+				if acquiredHelpers > 0 {
+					releasePrefetchHelpers(acquiredHelpers)
+				}
+			}()
+			workers = partitionPrefetchRangesForTarget(keys, pending, 1+acquiredHelpers, &coord.bounds)
+			if unused := acquiredHelpers - (workers - 1); unused > 0 {
+				releasePrefetchHelpers(unused)
+				acquiredHelpers -= unused
+			}
+		}
+	}
 	if workers >= 2 {
 		return b.prefetchBatchParallel(factory, cache, keys, pending, coord, workers, stableVersion, version, visit)
 	}

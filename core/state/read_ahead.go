@@ -30,30 +30,32 @@ const (
 )
 
 var (
-	stateReadAheadEnqueuedBlocksCounter = metrics.NewRegisteredCounter("core/state_read_ahead/enqueued/blocks", nil)
-	stateReadAheadEnqueuedBytesCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/enqueued/bytes", nil)
-	stateReadAheadQueuedBytesGauge      = metrics.NewRegisteredGauge("core/state_read_ahead/queue/bytes", nil)
-	stateReadAheadDroppedBlocksCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/dropped/blocks", nil)
-	stateReadAheadDroppedBytesCounter   = metrics.NewRegisteredCounter("core/state_read_ahead/dropped/bytes", nil)
-	stateReadAheadProcessedCounter      = metrics.NewRegisteredCounter("core/state_read_ahead/processed/blocks", nil)
-	stateReadAheadStaleCounter          = metrics.NewRegisteredCounter("core/state_read_ahead/stale/blocks", nil)
-	stateReadAheadRowsCounter           = metrics.NewRegisteredCounter("core/state_read_ahead/rows", nil)
-	stateReadAheadPresentCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/present", nil)
-	stateReadAheadMissingCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/missing", nil)
-	stateReadAheadErrorsCounter         = metrics.NewRegisteredCounter("core/state_read_ahead/errors", nil)
-	stateReadAheadBeforeApplyCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/completed_before_apply/blocks", nil)
-	stateReadAheadAfterApplyCounter     = metrics.NewRegisteredCounter("core/state_read_ahead/completed_after_apply/blocks", nil)
-	stateReadAheadAssetCapBlocksCounter = metrics.NewRegisteredCounter("core/state_read_ahead/asset/cap/blocks", nil)
-	stateReadAheadAssetCappedCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/asset/cap/rejected_attempts", nil)
-	stateReadAheadAssetLegacyCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/asset/legacy/rows", nil)
-	stateReadAheadAssetV2Counter        = metrics.NewRegisteredCounter("core/state_read_ahead/asset/v2/rows", nil)
-	stateReadAheadAssetBalanceCounter   = metrics.NewRegisteredCounter("core/state_read_ahead/asset/balance/rows", nil)
-	stateReadAheadAssetPlanFullCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/asset/plan_full/rows", nil)
-	stateReadAheadStorageLearnedCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/learned/contracts", nil)
-	stateReadAheadStorageRowsCounter    = metrics.NewRegisteredCounter("core/state_read_ahead/storage/rows", nil)
-	stateReadAheadStoragePresentCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/present", nil)
-	stateReadAheadStorageMissingCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/missing", nil)
-	stateReadAheadStorageCappedCounter  = metrics.NewRegisteredCounter("core/state_read_ahead/storage/capped_attempts", nil)
+	stateReadAheadEnqueuedBlocksCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/enqueued/blocks", nil)
+	stateReadAheadEnqueuedBytesCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/enqueued/bytes", nil)
+	stateReadAheadQueuedBytesGauge            = metrics.NewRegisteredGauge("core/state_read_ahead/queue/bytes", nil)
+	stateReadAheadDroppedBlocksCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/dropped/blocks", nil)
+	stateReadAheadDroppedBytesCounter         = metrics.NewRegisteredCounter("core/state_read_ahead/dropped/bytes", nil)
+	stateReadAheadProcessedCounter            = metrics.NewRegisteredCounter("core/state_read_ahead/processed/blocks", nil)
+	stateReadAheadStaleCounter                = metrics.NewRegisteredCounter("core/state_read_ahead/stale/blocks", nil)
+	stateReadAheadRowsCounter                 = metrics.NewRegisteredCounter("core/state_read_ahead/rows", nil)
+	stateReadAheadPresentCounter              = metrics.NewRegisteredCounter("core/state_read_ahead/present", nil)
+	stateReadAheadMissingCounter              = metrics.NewRegisteredCounter("core/state_read_ahead/missing", nil)
+	stateReadAheadErrorsCounter               = metrics.NewRegisteredCounter("core/state_read_ahead/errors", nil)
+	stateReadAheadBeforeApplyCounter          = metrics.NewRegisteredCounter("core/state_read_ahead/completed_before_apply/blocks", nil)
+	stateReadAheadAfterApplyCounter           = metrics.NewRegisteredCounter("core/state_read_ahead/completed_after_apply/blocks", nil)
+	stateReadAheadAssetCapBlocksCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/asset/cap/blocks", nil)
+	stateReadAheadAssetCappedCounter          = metrics.NewRegisteredCounter("core/state_read_ahead/asset/cap/rejected_attempts", nil)
+	stateReadAheadAssetLegacyCounter          = metrics.NewRegisteredCounter("core/state_read_ahead/asset/legacy/rows", nil)
+	stateReadAheadAssetV2Counter              = metrics.NewRegisteredCounter("core/state_read_ahead/asset/v2/rows", nil)
+	stateReadAheadAssetBalanceCounter         = metrics.NewRegisteredCounter("core/state_read_ahead/asset/balance/rows", nil)
+	stateReadAheadAssetPlanFullCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/asset/plan_full/rows", nil)
+	stateReadAheadStorageLearnedCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/storage/learned/contracts", nil)
+	stateReadAheadStorageRowsCounter          = metrics.NewRegisteredCounter("core/state_read_ahead/storage/rows", nil)
+	stateReadAheadStoragePresentCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/storage/present", nil)
+	stateReadAheadStorageMissingCounter       = metrics.NewRegisteredCounter("core/state_read_ahead/storage/missing", nil)
+	stateReadAheadStorageCappedCounter        = metrics.NewRegisteredCounter("core/state_read_ahead/storage/capped_attempts", nil)
+	stateReadAheadStorageLayoutSkippedCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/layout_skipped", nil)
+	stateReadAheadStorageFilterSkippedCounter = metrics.NewRegisteredCounter("core/state_read_ahead/storage/filter_skipped", nil)
 )
 
 // StateReadAheadConfig bounds the non-consensus bulk-sync warmup pipeline.
@@ -96,6 +98,8 @@ type StateReadAheadStats struct {
 	StoragePresent          uint64
 	StorageMissing          uint64
 	StorageCappedAttempts   uint64
+	StorageLayoutSkipped    uint64
+	StorageFilterSkipped    uint64
 }
 
 type stateReadAheadJob struct {
@@ -152,6 +156,8 @@ type StateReadAhead struct {
 	storagePresent          atomic.Uint64
 	storageMissing          atomic.Uint64
 	storageCappedAttempts   atomic.Uint64
+	storageLayoutSkipped    atomic.Uint64
+	storageFilterSkipped    atomic.Uint64
 }
 
 // NewStateReadAhead builds a bounded session-level read-ahead pipeline.
@@ -389,6 +395,8 @@ func (p *StateReadAhead) Stats() StateReadAheadStats {
 		StoragePresent:          p.storagePresent.Load(),
 		StorageMissing:          p.storageMissing.Load(),
 		StorageCappedAttempts:   p.storageCappedAttempts.Load(),
+		StorageLayoutSkipped:    p.storageLayoutSkipped.Load(),
+		StorageFilterSkipped:    p.storageFilterSkipped.Load(),
 	}
 }
 
@@ -528,6 +536,12 @@ const (
 	stateReadAheadScratchMaxSliceCap   = 2048
 )
 
+type stateReadAheadStorageProbeMeta struct {
+	key   contractGenKey
+	isOpt bool
+	track bool
+}
+
 // stateReadAheadWorkerScratch holds per-worker reusable collections for
 // StateReadAhead.warmBlockWithScratch. Each worker goroutine owns a private
 // instance, eliminating per-block map/slice allocations without locking.
@@ -554,6 +568,8 @@ type stateReadAheadWorkerScratch struct {
 	seenReward       map[tcommon.Address]bool
 	seenPendingVotes map[tcommon.Address]struct{}
 	seenKV           map[stateReadAheadKVTarget]struct{}
+	storageProbeMeta []stateReadAheadStorageProbeMeta
+	storageProbeHits map[contractGenKey]storageLayoutProbeStats
 }
 
 func (s *stateReadAheadWorkerScratch) resetTargets() {
@@ -582,6 +598,8 @@ func (s *stateReadAheadWorkerScratch) reset() {
 	s.seenReward = resetMapForReuse(s.seenReward, stateReadAheadScratchMaxMapEntries)
 	s.seenPendingVotes = resetMapForReuse(s.seenPendingVotes, stateReadAheadScratchMaxMapEntries)
 	s.seenKV = resetMapForReuse(s.seenKV, stateReadAheadScratchMaxMapEntries)
+	s.storageProbeMeta = resetSliceForReuse(s.storageProbeMeta, maxStoragePrefetchRows)
+	s.storageProbeHits = resetMapForReuse(s.storageProbeHits, stateReadAheadScratchMaxMapEntries)
 }
 
 type stateReadAheadRewardOwner struct {
@@ -1029,21 +1047,40 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 	if len(storageTriggers) > 0 && p.slotLearner != nil && p.layoutCache != nil &&
 		p.slotLearner.learnedCountFast() > 0 && (applying == 0 || job.block.Number() > applying+1) {
 		useOptimized := p.useOptimizedStorage != nil && p.useOptimizedStorage()
+		blockNum := job.block.Number()
+		storageFilter := rawdb.StorageFilterTrackerFor(p.db)
+		if storageFilter != nil && !storageFilter.IsSafeForNegativeReads() {
+			storageFilter = nil
+		}
 		storageRows := rawdb.AcquireStatePrefetchPlan(maxStoragePrefetchRows)
 		defer storageRows.Release()
-		var storagePlanned, storageCapped uint64
+		var (
+			storagePlanned       uint64
+			storageCapped        uint64
+			storageLayoutSkipped uint64
+			storageFilterSkipped uint64
+		)
 		nextStorageID := 0
+		if useOptimized && cap(scratch.storageProbeMeta) < maxStoragePrefetchRows {
+			scratch.storageProbeMeta = make([]stateReadAheadStorageProbeMeta, 0, maxStoragePrefetchRows)
+		}
+		probeMeta := scratch.storageProbeMeta[:0]
 		var predicted [24]tcommon.Hash
 		var optKeyBuf [OptimizedStorageRowKeyLength]byte
 		var (
-			lastSelKey    slotLearnerKey
-			lastTpl       storageSlotTemplate
-			lastHasTpl    bool
-			lastSelValid  bool
-			lastLayoutKey contractGenKey
-			lastLayout    contractStorageLayout
-			lastHasLayout bool
-			lastLayValid  bool
+			lastSelKey         slotLearnerKey
+			lastTpl            storageSlotTemplate
+			lastHasTpl         bool
+			lastSelValid       bool
+			lastLayoutKey      contractGenKey
+			lastLayout         contractStorageLayout
+			lastHasLayout      bool
+			lastLayValid       bool
+			lastProbeLegacy    bool
+			lastProbeOpt       bool
+			lastProbeBoth      bool
+			lastAcctID         tcommon.AccountID
+			lastFilterEnrolled bool
 		)
 		for i := range storageTriggers {
 			trig := &storageTriggers[i]
@@ -1075,6 +1112,18 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			} else {
 				layout, hasLayout = p.layoutCache.get(trig.contract, gen)
 				lastLayoutKey, lastLayout, lastHasLayout, lastLayValid = layKey, layout, hasLayout, true
+				if hasLayout {
+					lastProbeLegacy, lastProbeOpt = p.layoutCache.storageProbeKinds(trig.contract, gen, useOptimized, blockNum)
+					lastProbeBoth = useOptimized && lastProbeLegacy && lastProbeOpt
+					if storageFilter != nil {
+						lastAcctID = trig.contract.AccountID()
+						lastFilterEnrolled = storageFilter.IsEnrolled(lastAcctID, gen)
+					} else {
+						lastFilterEnrolled = false
+					}
+				} else {
+					lastProbeLegacy, lastProbeOpt, lastProbeBoth, lastFilterEnrolled = false, false, false, false
+				}
 			}
 			if !hasLayout {
 				continue
@@ -1089,23 +1138,54 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 					storageCapped += uint64(len(slots) - i)
 					break
 				}
-				legacyKey := storageRowKeyWithLayout(slot, layout.prefix, layout.hashSlot)
-				if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, legacyKey[:]); id == nextStorageID {
-					nextStorageID++
-					storagePlanned++
+				if lastProbeLegacy {
+					legacyKey := storageRowKeyWithLayout(slot, layout.prefix, layout.hashSlot)
+					if lastFilterEnrolled && storageFilter.DefinitelyAbsentInSolidified(lastAcctID, gen, legacyKey[:]) {
+						storageFilterSkipped++
+					} else if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, legacyKey[:]); id == nextStorageID {
+						nextStorageID++
+						storagePlanned++
+						if useOptimized {
+							probeMeta = append(probeMeta, stateReadAheadStorageProbeMeta{
+								key:   layKey,
+								isOpt: false,
+								track: lastProbeBoth,
+							})
+						}
+					}
+				} else if useOptimized {
+					storageLayoutSkipped++
 				}
-				if useOptimized {
+				if lastProbeOpt {
 					if storagePlanned >= maxStoragePrefetchRows {
 						storageCapped++
 						continue
 					}
 					optKey := appendOptimizedStorageRowKeyWithAddrHash(optKeyBuf[:0], layout.addrHash, slot)
-					if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, optKey); id == nextStorageID {
+					if lastFilterEnrolled && storageFilter.DefinitelyAbsentInSolidified(lastAcctID, gen, optKey) {
+						storageFilterSkipped++
+					} else if id := storageRows.AddKV(trig.contract, gen, kvdomains.ContractStorage, optKey); id == nextStorageID {
 						nextStorageID++
 						storagePlanned++
+						probeMeta = append(probeMeta, stateReadAheadStorageProbeMeta{
+							key:   layKey,
+							isOpt: true,
+							track: lastProbeBoth,
+						})
 					}
+				} else if useOptimized {
+					storageLayoutSkipped++
 				}
 			}
+		}
+		scratch.storageProbeMeta = probeMeta
+		if storageLayoutSkipped > 0 {
+			p.storageLayoutSkipped.Add(storageLayoutSkipped)
+			stateReadAheadStorageLayoutSkippedCounter.Inc(int64(storageLayoutSkipped))
+		}
+		if storageFilterSkipped > 0 {
+			p.storageFilterSkipped.Add(storageFilterSkipped)
+			stateReadAheadStorageFilterSkippedCounter.Inc(int64(storageFilterSkipped))
 		}
 		if storagePlanned > 0 {
 			p.storageRows.Add(storagePlanned)
@@ -1116,9 +1196,13 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 			stateReadAheadStorageCappedCounter.Inc(int64(storageCapped))
 		}
 		if storagePlanned > 0 {
-			var storagePresent, storageMissing uint64
+			var (
+				storagePresent uint64
+				storageMissing uint64
+				blockProbeHits map[contractGenKey]storageLayoutProbeStats
+			)
 			errStorageBehind := errors.New("state read-ahead storage behind apply")
-			err = storageRows.Execute(p.db, func(_ int, _ []byte, present bool, err error) error {
+			err = storageRows.Execute(p.db, func(id int, _ []byte, present bool, err error) error {
 				if job.epoch != p.epoch.Load() {
 					return stale
 				}
@@ -1129,12 +1213,34 @@ func (p *StateReadAhead) warmBlockWithScratch(job stateReadAheadJob, scratch *st
 				if err == nil {
 					if present {
 						storagePresent++
+						if id >= 0 && id < len(probeMeta) && probeMeta[id].track {
+							if blockProbeHits == nil {
+								if scratch.storageProbeHits == nil {
+									scratch.storageProbeHits = make(map[contractGenKey]storageLayoutProbeStats, 8)
+								}
+								blockProbeHits = scratch.storageProbeHits
+							}
+							meta := probeMeta[id]
+							st := blockProbeHits[meta.key]
+							if meta.isOpt {
+								st.optHits++
+							} else {
+								st.legacyHits++
+							}
+							blockProbeHits[meta.key] = st
+						}
 					} else {
 						storageMissing++
 					}
 				}
 				return nil
 			})
+			// Only feed unbiased, complete dual-probe batches into optStats;
+			// partial aborts (errStorageBehind/stale) can skew sorted 32B vs 48B
+			// row counts.
+			if err == nil && len(blockProbeHits) > 0 {
+				p.layoutCache.recordStorageProbeHitsWithEpoch(blockProbeHits, layoutCacheEpoch)
+			}
 			if storagePresent > 0 {
 				p.storagePresent.Add(storagePresent)
 				stateReadAheadStoragePresentCounter.Inc(int64(storagePresent))

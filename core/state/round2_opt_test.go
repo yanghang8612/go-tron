@@ -109,6 +109,54 @@ func TestWriteLegacyContractStorageRowKVParityAndCacheUpdate(t *testing.T) {
 	}
 }
 
+func TestUpdateCommittedLegacyStorageRowsSkipsDeadMapOnDelete(t *testing.T) {
+	addr := tcommon.BytesToAddress([]byte{0x41, 0x09, 0x08, 0x07, 0x06})
+	slot1 := tcommon.Hash{31: 0x11}
+	slot2 := tcommon.Hash{31: 0x22}
+	val1 := tcommon.Hash{31: 0xaa}
+
+	// Case 1: Proposal 108 contract with legacyStorageRows == nil deleting a
+	// migrated 32-byte legacy row must NOT allocate legacyStorageRows.
+	objNil := &stateObject{address: addr}
+	updateCommittedLegacyStorageRows(objNil, []kvCommitItem{
+		{
+			domain:     kvdomains.ContractStorage,
+			logicalKey: slot1[:],
+			entry:      kvEntry{deleted: true},
+		},
+	})
+	if objNil.legacyStorageRows != nil || objNil.legacyStorageRowsHighWater != 0 {
+		t.Fatalf("expected nil legacyStorageRows after delete on uncached object, got len=%d highWater=%d",
+			len(objNil.legacyStorageRows), objNil.legacyStorageRowsHighWater)
+	}
+
+	// Case 2: Pre-108 active contract with populated legacyStorageRows must
+	// still overwrite positive cached entries with negative tombstones so reads
+	// never observe stale values.
+	objCached := &stateObject{address: addr}
+	objCached.cacheLegacyStorageRow(slot1, legacyPhysicalRow{value: val1, exists: true, before32: true})
+	updateCommittedLegacyStorageRows(objCached, []kvCommitItem{
+		{
+			domain:     kvdomains.ContractStorage,
+			logicalKey: slot1[:],
+			entry:      kvEntry{deleted: true},
+		},
+		{
+			domain:     kvdomains.ContractStorage,
+			logicalKey: slot2[:],
+			entry:      kvEntry{deleted: true},
+		},
+	})
+	row1, ok1 := objCached.legacyStorageRows[slot1]
+	if !ok1 || row1.exists || !row1.hot {
+		t.Fatalf("deleted cached slot1 = (ok=%v row=%+v), want tombstone with hot=true", ok1, row1)
+	}
+	row2, ok2 := objCached.legacyStorageRows[slot2]
+	if !ok2 || row2.exists || row2.hot {
+		t.Fatalf("deleted uncached slot2 = (ok=%v row=%+v), want tombstone with hot=false", ok2, row2)
+	}
+}
+
 func TestVotesStoreScratchKeysAndReadOnlyVotesParity(t *testing.T) {
 	sdb := newTestStateDB(t)
 	voter := tcommon.BytesToAddress([]byte{0x41, 0x10, 0x20, 0x30})

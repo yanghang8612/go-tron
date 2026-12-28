@@ -22,7 +22,7 @@ func TestPinChainIndexSinceReaderEmptyManifestZeroAllocs(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	view, err := mgr.PinChainIndexSinceReader()
+	view, err := mgr.PinChainIndexSinceReader(0)
 	if err != nil {
 		t.Fatalf("PinChainIndexSinceReader: %v", err)
 	}
@@ -92,15 +92,51 @@ func TestPinChainIndexSinceReaderWithSegmentsAndLease(t *testing.T) {
 	if !ok {
 		t.Fatal("tryHistoryRetirement failed before pin")
 	}
-	busyView, err := mgr.PinChainIndexSinceReader()
+	busyView, err := mgr.PinChainIndexSinceReader(1)
 	unlock()
 	if err != nil || busyView != nil {
 		t.Fatalf("PinChainIndexSinceReader during retirement = (%v, %v), want (nil, nil)", busyView, err)
 	}
 
-	view, err := mgr.PinChainIndexSinceReader()
+	// When all published chain-index segments lie strictly below minBlock
+	// (ToTxNum=1 < minBlock=2), pinning releases historyReadLeaseGate
+	// immediately and returns a 0-alloc empty view.
+	aboveView, err := mgr.PinChainIndexSinceReader(2)
+	if err != nil || aboveView == nil {
+		t.Fatalf("PinChainIndexSinceReader(2) = (%v, %v), want non-nil empty view", aboveView, err)
+	}
+	if u, acquired := tryHistoryRetirement(); !acquired {
+		t.Fatal("PinChainIndexSinceReader(2) unexpectedly held historyReadLeaseGate above max ToTxNum")
+	} else {
+		u()
+	}
+	aboveAllocs := testing.AllocsPerRun(50, func() {
+		if num, found, lookupErr := aboveView.TransactionBlockNumberByHashSince(common.Hash(txHash), 2); lookupErr != nil || found || num != 0 {
+			t.Fatalf("above-frontier lookup = (%d, %v, %v), want (0, false, nil)", num, found, lookupErr)
+		}
+	})
+	if aboveAllocs != 0 {
+		t.Fatalf("above-frontier lookup allocated %.1f times, want 0", aboveAllocs)
+	}
+	if err := aboveView.Close(); err != nil {
+		t.Fatalf("aboveView.Close: %v", err)
+	}
+	// Repeat PinChainIndexSinceReader(2) with a warm manifest must not allocate
+	// a []SegmentRef slice just to discard it above ToTxNum.
+	pinAboveAllocs := testing.AllocsPerRun(50, func() {
+		v, pinErr := mgr.PinChainIndexSinceReader(2)
+		if pinErr != nil || v == nil {
+			t.Fatalf("warm PinChainIndexSinceReader(2) = (%v, %v)", v, pinErr)
+		}
+		_ = v.Close()
+	})
+	if pinAboveAllocs > 2 {
+		t.Fatalf("warm PinChainIndexSinceReader(2) allocated %.1f times, want <= 2 (no []SegmentRef copy)", pinAboveAllocs)
+	}
+
+	view, err := mgr.PinChainIndexSinceReader(1)
 	if err != nil || view == nil {
-		t.Fatalf("PinChainIndexSinceReader = (%v, %v), want non-nil", view, err)
+		t.Fatalf("PinChainIndexSinceReader(1) = (%v, %v), want non-nil", view, err)
 	}
 	// Non-empty view must hold the retirement lease until Close().
 	if u, acquired := tryHistoryRetirement(); acquired {

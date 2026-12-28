@@ -473,13 +473,17 @@ func (p *pinnedChainIndexSinceView) Close() error {
 }
 
 // PinChainIndexSinceReader captures the current manifest once for a batch of
-// bounded transaction-index lookups (such as block signature prewarm). When no
-// chain-index segments exist in the manifest, the read lease is released
-// immediately and lookups short-circuit in O(1) without statting manifest.json.
-// When chain-index segments are present, the read lease stays held until Close
-// so files cannot be physically retired mid-batch. If retirement is in progress,
-// (nil, nil) is returned so the caller falls back to live per-lookup reads.
-func (m *Manager) PinChainIndexSinceReader() (rawdb.ChainIndexSinceView, error) {
+// bounded transaction-index lookups with lower bound >= minBlock (such as
+// block signature prewarm). When no chain-index segments exist in the manifest
+// or every published segment's inclusive upper bound (ToTxNum) is strictly
+// below minBlock, the read lease is released immediately and lookups
+// short-circuit in O(1) without statting manifest.json or blocking history
+// retirement. When relevant chain-index segments are present, the read lease
+// stays held until Close so files cannot be physically retired mid-batch. If
+// retirement is in progress, (nil, nil) is returned so the caller falls back
+// to live per-lookup reads. Callers must only issue lookups with lower bound
+// >= minBlock against the returned view.
+func (m *Manager) PinChainIndexSinceReader(minBlock uint64) (rawdb.ChainIndexSinceView, error) {
 	if m == nil {
 		return nil, nil
 	}
@@ -496,7 +500,7 @@ func (m *Manager) PinChainIndexSinceReader() (rawdb.ChainIndexSinceView, error) 
 	if err != nil {
 		return nil, err
 	}
-	refs := chainIndexRefs(manifest)
+	refs := chainIndexRefsSince(manifest, minBlock)
 	if len(refs) == 0 {
 		return emptyChainIndexSinceView{}, nil
 	}
@@ -1045,6 +1049,35 @@ func checkChainIndexTxEntries(file io.ReaderAt, header chainIndexHeader, ref Seg
 		prev = entry.hash
 	}
 	return nil
+}
+
+func chainIndexRefsSince(manifest *Manifest, minBlock uint64) []SegmentRef {
+	if manifest == nil {
+		return nil
+	}
+	if rows, ok := manifestChainIndexRows(manifest); ok {
+		if len(rows) == 0 || manifest.Segments[rows[0]].ToTxNum < minBlock {
+			return nil
+		}
+		count := 0
+		for count < len(rows) && manifest.Segments[rows[count]].ToTxNum >= minBlock {
+			count++
+		}
+		refs := make([]SegmentRef, count)
+		for i := 0; i < count; i++ {
+			refs[i] = manifest.Segments[rows[i]]
+		}
+		return refs
+	}
+	refs := chainIndexRefs(manifest)
+	if len(refs) == 0 || refs[0].ToTxNum < minBlock {
+		return nil
+	}
+	count := 0
+	for count < len(refs) && refs[count].ToTxNum >= minBlock {
+		count++
+	}
+	return refs[:count]
 }
 
 func chainIndexRefs(manifest *Manifest) []SegmentRef {

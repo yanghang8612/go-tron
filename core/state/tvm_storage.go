@@ -629,8 +629,11 @@ func updateCommittedLegacyStorageRows(obj *stateObject, items []kvCommitItem) {
 		}
 		if item.entry.deleted {
 			if rows == nil {
-				obj.ensureLegacyStorageRows()
-				rows = obj.legacyStorageRows
+				// Proposal 108 (48-byte optimized storage) deletes migrated
+				// 32-byte legacy rows without ever reading through
+				// ReadLegacyTVMStorageRow. Avoid allocating a dead legacy
+				// tombstone map when no legacy rows are cached on obj.
+				continue
 			}
 			rows[rowKey] = legacyPhysicalRow{hot: existed}
 			if len(rows) > obj.legacyStorageRowsHighWater {

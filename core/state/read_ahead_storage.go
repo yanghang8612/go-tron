@@ -28,6 +28,10 @@ const (
 	maxTemplateConstSlots         = 4
 	maxTemplateTotalSlots         = 16
 	maxTriggerStorageArgs         = 4
+	storageProbeWarmupHits        = 32
+	storageProbeDominance         = 15
+	storageProbeDecaySum          = 128
+	storageProbeReprobeMask       = 63 // re-probe both 32B & 48B layouts every 64 blocks
 )
 
 var (
@@ -57,11 +61,18 @@ type contractStorageLayout struct {
 	hashSlot bool
 }
 
+type storageLayoutProbeStats struct {
+	legacyHits uint32
+	optHits    uint32
+}
+
 type contractStorageLayoutCache struct {
-	epoch       atomic.Uint64
-	mu          sync.RWMutex
-	entries     map[contractGenKey]contractStorageLayout
-	entriesPrev map[contractGenKey]contractStorageLayout
+	epoch        atomic.Uint64
+	mu           sync.RWMutex
+	entries      map[contractGenKey]contractStorageLayout
+	entriesPrev  map[contractGenKey]contractStorageLayout
+	optStats     map[contractGenKey]storageLayoutProbeStats
+	optStatsPrev map[contractGenKey]storageLayoutProbeStats
 }
 
 func (c *contractStorageLayoutCache) currentEpoch() uint64 {
@@ -145,6 +156,65 @@ func (c *contractStorageLayoutCache) setEncodedWithEpoch(addr tcommon.Address, g
 	c.mu.Unlock()
 }
 
+func (c *contractStorageLayoutCache) storageProbeKinds(addr tcommon.Address, generation uint64, useOptimized bool, blockNum uint64) (probeLegacy, probeOpt bool) {
+	if !useOptimized {
+		return true, false
+	}
+	if c == nil || (blockNum&storageProbeReprobeMask) == 0 {
+		return true, true
+	}
+	key := contractGenKey{address: addr, generation: generation}
+	c.mu.RLock()
+	stats, ok := c.optStats[key]
+	if !ok && c.optStatsPrev != nil {
+		stats, ok = c.optStatsPrev[key]
+	}
+	c.mu.RUnlock()
+	if !ok {
+		return true, true
+	}
+	if stats.optHits >= storageProbeWarmupHits && (stats.legacyHits == 0 || uint64(stats.optHits) >= uint64(stats.legacyHits)*storageProbeDominance) {
+		return false, true
+	}
+	if stats.legacyHits >= storageProbeWarmupHits && (stats.optHits == 0 || uint64(stats.legacyHits) >= uint64(stats.optHits)*storageProbeDominance) {
+		return true, false
+	}
+	return true, true
+}
+
+func (c *contractStorageLayoutCache) recordStorageProbeHitsWithEpoch(hits map[contractGenKey]storageLayoutProbeStats, expectedEpoch uint64) {
+	if c == nil || len(hits) == 0 || c.epoch.Load() != expectedEpoch {
+		return
+	}
+	c.mu.Lock()
+	if c.epoch.Load() == expectedEpoch {
+		if c.optStats == nil {
+			c.optStats = make(map[contractGenKey]storageLayoutProbeStats, 256)
+		}
+		for key, delta := range hits {
+			if delta.legacyHits == 0 && delta.optHits == 0 {
+				continue
+			}
+			cur, ok := c.optStats[key]
+			if !ok && c.optStatsPrev != nil {
+				cur = c.optStatsPrev[key]
+			}
+			cur.legacyHits += delta.legacyHits
+			cur.optHits += delta.optHits
+			for cur.legacyHits+cur.optHits >= storageProbeDecaySum {
+				cur.legacyHits >>= 1
+				cur.optHits >>= 1
+			}
+			if len(c.optStats) >= maxContractLayoutCacheEntries {
+				c.optStatsPrev = c.optStats
+				c.optStats = make(map[contractGenKey]storageLayoutProbeStats, 256)
+			}
+			c.optStats[key] = cur
+		}
+	}
+	c.mu.Unlock()
+}
+
 func (c *contractStorageLayoutCache) reset() {
 	if c == nil {
 		return
@@ -153,6 +223,8 @@ func (c *contractStorageLayoutCache) reset() {
 	c.epoch.Add(1)
 	clear(c.entries)
 	c.entriesPrev = nil
+	clear(c.optStats)
+	c.optStatsPrev = nil
 	c.mu.Unlock()
 }
 

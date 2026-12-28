@@ -1970,12 +1970,13 @@ func TestPrewarm_TxPoolSignerCacheSourceReuse(t *testing.T) {
 }
 
 type spyPinnedChainIndex struct {
-	dupHash     tcommon.Hash
-	dupBlock    uint64
-	pinCalls    atomic.Int64
-	closeCalls  atomic.Int64
-	pinnedReads atomic.Int64
-	directReads atomic.Int64
+	dupHash         tcommon.Hash
+	dupBlock        uint64
+	pinCalls        atomic.Int64
+	lastPinMinBlock atomic.Uint64
+	closeCalls      atomic.Int64
+	pinnedReads     atomic.Int64
+	directReads     atomic.Int64
 }
 
 func (s *spyPinnedChainIndex) BlockNumberByHash(tcommon.Hash) (uint64, bool, error) {
@@ -1995,8 +1996,9 @@ func (s *spyPinnedChainIndex) TransactionBlockNumberByHashSince(h tcommon.Hash, 
 	}
 	return 0, false, nil
 }
-func (s *spyPinnedChainIndex) PinChainIndexSinceReader() (rawdb.ChainIndexSinceView, error) {
+func (s *spyPinnedChainIndex) PinChainIndexSinceReader(minBlock uint64) (rawdb.ChainIndexSinceView, error) {
 	s.pinCalls.Add(1)
+	s.lastPinMinBlock.Store(minBlock)
 	return &spyPinnedChainIndexView{parent: s}, nil
 }
 
@@ -2060,6 +2062,9 @@ func TestSignaturePrewarmPinsChainIndexOncePerBatch(t *testing.T) {
 	if got := spy.pinCalls.Load(); got != 1 {
 		t.Fatalf("PinChainIndexSinceReader calls = %d, want 1", got)
 	}
+	if got := spy.lastPinMinBlock.Load(); got != 0 {
+		t.Fatalf("PinChainIndexSinceReader low-height minBlock = %d, want 0", got)
+	}
 	if got := spy.closeCalls.Load(); got != 1 {
 		t.Fatalf("pinned view Close calls = %d, want 1", got)
 	}
@@ -2095,5 +2100,34 @@ func TestSignaturePrewarmPinsChainIndexOncePerBatch(t *testing.T) {
 	}
 	if got := memSpy.directReads.Load(); got != int64(len(txs)) {
 		t.Fatalf("non-snapshot direct chain-index reads = %d, want %d", got, len(txs))
+	}
+
+	// 3. High-height multi-block batch must pass the minimum (blockNum - recentTxWindowBlocks)
+	//    across all blocks in the batch to PinChainIndexSinceReader(minBlock).
+	highBlkA := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: int64(recentTxWindowBlocks + 500), Timestamp: 3000},
+		},
+		Transactions: txPBs[:16],
+	})
+	highBlkB := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: int64(recentTxWindowBlocks + 400), Timestamp: 2900},
+		},
+		Transactions: txPBs[16:],
+	})
+	highSpy := &spyPinnedChainIndex{dupHash: dupHash, dupBlock: 5}
+	chaindb.SetChainIndexReader(highSpy)
+	runHigh := startBlockSignaturePrewarmFull([]*types.Block{highBlkA, highBlkB}, nil, false, nil, chaindb, &pending, &closed)
+	runHigh.Wait()
+
+	if got := highSpy.pinCalls.Load(); got != 1 {
+		t.Fatalf("high-height PinChainIndexSinceReader calls = %d, want 1", got)
+	}
+	if got := highSpy.lastPinMinBlock.Load(); got != 400 {
+		t.Fatalf("high-height PinChainIndexSinceReader minBlock = %d, want 400", got)
+	}
+	if got := highSpy.closeCalls.Load(); got != 1 {
+		t.Fatalf("high-height pinned view Close calls = %d, want 1", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -629,6 +630,112 @@ func TestPrefetchBatchHighQDMultiWorkerPartitioningAndSafety(t *testing.T) {
 	b3.SetBaseReadCacheSize(4 << 20)
 	if err := b3.PrefetchBatch(keys[:64], func(int, []byte, bool, error) error { return nil }); !errors.Is(err, wantCloseErr) {
 		t.Fatalf("parallel cursor close error not joined: got %v, want %v", err, wantCloseErr)
+	}
+}
+
+func TestPrefetchBatchGlobalHelperSemaphoreBoundsConcurrentFanOut(t *testing.T) {
+	disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+
+	const (
+		callers       = 16
+		keysPerCaller = 128
+		totalKeys     = callers * keysPerCaller
+	)
+	callerKeys := make([][][]byte, callers)
+	callerVals := make([][][]byte, callers)
+	batch := disk.NewBatch()
+	for c := 0; c < callers; c++ {
+		callerKeys[c] = make([][]byte, keysPerCaller)
+		callerVals[c] = make([][]byte, keysPerCaller)
+		for i := 0; i < keysPerCaller; i++ {
+			idx := c*keysPerCaller + i
+			var k []byte
+			k = append(k, []byte("kv3-")...)
+			var acct common.AccountID
+			acct[0] = byte((i * 13) ^ c)
+			acct[1] = byte(idx >> 4)
+			acct[19] = byte(idx)
+			k = append(k, acct[:]...)
+			k = append(k, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00)
+			var slot [32]byte
+			slot[30] = byte(c)
+			slot[31] = byte(i)
+			k = append(k, slot[:]...)
+			callerKeys[c][i] = k
+
+			val := append([]byte{0x01}, bytes.Repeat([]byte{byte((idx % 251) + 1)}, 32)...)
+			callerVals[c][i] = val
+			if err := batch.Put(k, val); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	batch.Reset()
+	if err := disk.Compact(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &highQDConcurrencySnapshotter{KeyValueStore: disk}
+	b := New(probe)
+	b.SetBaseReadCacheSize(8 << 20)
+
+	overflowBefore := prefetchOverflowGoroutines.Load()
+	startCh := make(chan struct{})
+	errCh := make(chan error, callers)
+	var wg sync.WaitGroup
+	for c := 0; c < callers; c++ {
+		wg.Add(1)
+		go func(cid int) {
+			defer wg.Done()
+			<-startCh
+			seen := make([]int, keysPerCaller)
+			err := b.PrefetchBatch(callerKeys[cid], func(idx int, value []byte, present bool, rErr error) error {
+				if rErr != nil {
+					return rErr
+				}
+				seen[idx]++
+				if !present || !bytes.Equal(value, callerVals[cid][idx]) {
+					return fmt.Errorf("caller %d key %d mismatch: present=%t got=%x want=%x", cid, idx, present, value, callerVals[cid][idx])
+				}
+				return nil
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			for i, cnt := range seen {
+				if cnt != 1 {
+					errCh <- fmt.Errorf("caller %d key %d visited %d times, want 1", cid, i, cnt)
+					return
+				}
+			}
+		}(c)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if got := prefetchOverflowGoroutines.Load() - overflowBefore; got != 0 {
+		t.Fatalf("unexpected overflow prefetch goroutines spawned: %d, want 0", got)
+	}
+	if maxActive := probe.maxActive.Load(); maxActive > callers+prefetchMaxWorkers {
+		t.Fatalf("peak concurrent cursor views = %d > callers(%d)+prefetchMaxWorkers(%d)", maxActive, callers, prefetchMaxWorkers)
+	}
+	if views := probe.totalViews.Load(); views != totalKeys {
+		t.Fatalf("total cursor views = %d, want %d", views, totalKeys)
+	}
+	if held := len(prefetchHelperSem); held != 0 {
+		t.Fatalf("prefetchHelperSem leaked %d tokens after concurrent batches", held)
 	}
 }
 

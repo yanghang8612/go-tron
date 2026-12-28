@@ -744,3 +744,247 @@ func TestGeneralizedWordsStructOffsetsRevealAndNegativeStoragePrefetch(t *testin
 		t.Fatalf("foreground negative SLOAD missed baseReadCache and hit durable base: %d -> %d", readsBeforeForeground, after)
 	}
 }
+
+func TestContractStorageLayoutCacheAdaptiveProbeKinds(t *testing.T) {
+	cache := newContractStorageLayoutCache()
+	cOpt := readAheadAddress(0xc1)
+	cLeg := readAheadAddress(0xc2)
+	cMix := readAheadAddress(0xc3)
+
+	// Pre-Proposal 108 always probes legacy only.
+	if pl, po := cache.storageProbeKinds(cOpt, 1, false, 10); !pl || po {
+		t.Fatalf("useOptimized=false probeKinds = (%v, %v), want (true, false)", pl, po)
+	}
+	// Unknown contract probes both during warmup.
+	if pl, po := cache.storageProbeKinds(cOpt, 1, true, 10); !pl || !po {
+		t.Fatalf("warmup probeKinds = (%v, %v), want (true, true)", pl, po)
+	}
+
+	ep := cache.currentEpoch()
+	cache.recordStorageProbeHitsWithEpoch(map[contractGenKey]storageLayoutProbeStats{
+		{address: cOpt, generation: 1}: {legacyHits: 0, optHits: storageProbeWarmupHits},
+		{address: cLeg, generation: 1}: {legacyHits: storageProbeWarmupHits, optHits: 0},
+		{address: cMix, generation: 1}: {legacyHits: 40, optHits: 40},
+	}, ep)
+
+	// 48B-dominant skips 32B on normal blocks, but re-probes both every 64 blocks.
+	if pl, po := cache.storageProbeKinds(cOpt, 1, true, 11); pl || !po {
+		t.Fatalf("48B-dominant block 11 = (%v, %v), want (false, true)", pl, po)
+	}
+	if pl, po := cache.storageProbeKinds(cOpt, 1, true, 64); !pl || !po {
+		t.Fatalf("48B-dominant reprobe block 64 = (%v, %v), want (true, true)", pl, po)
+	}
+
+	// 32B-dominant skips 48B on normal blocks, re-probes both every 64 blocks.
+	if pl, po := cache.storageProbeKinds(cLeg, 1, true, 11); !pl || po {
+		t.Fatalf("32B-dominant block 11 = (%v, %v), want (true, false)", pl, po)
+	}
+	if pl, po := cache.storageProbeKinds(cLeg, 1, true, 128); !pl || !po {
+		t.Fatalf("32B-dominant reprobe block 128 = (%v, %v), want (true, true)", pl, po)
+	}
+
+	// 50/50 mixed contract keeps probing both.
+	if pl, po := cache.storageProbeKinds(cMix, 1, true, 11); !pl || !po {
+		t.Fatalf("mixed contract block 11 = (%v, %v), want (true, true)", pl, po)
+	}
+
+	// Migration adaptation: 32B-dominant contract migrates hot slots to 48B;
+	// a single re-probe batch with optHits drops it back to dual-probe, and
+	// sustained optHits switches it to 48B-dominant.
+	cache.recordStorageProbeHitsWithEpoch(map[contractGenKey]storageLayoutProbeStats{
+		{address: cLeg, generation: 1}: {legacyHits: 0, optHits: 10},
+	}, ep)
+	if pl, po := cache.storageProbeKinds(cLeg, 1, true, 129); !pl || !po {
+		t.Fatalf("migrating contract block 129 = (%v, %v), want (true, true)", pl, po)
+	}
+	for range 6 {
+		cache.recordStorageProbeHitsWithEpoch(map[contractGenKey]storageLayoutProbeStats{
+			{address: cLeg, generation: 1}: {legacyHits: 0, optHits: 64},
+		}, ep)
+	}
+	if pl, po := cache.storageProbeKinds(cLeg, 1, true, 130); pl || !po {
+		t.Fatalf("post-migration contract block 130 = (%v, %v), want (false, true)", pl, po)
+	}
+
+	// Epoch mismatch after reset ignores stale hit batches.
+	cache.reset()
+	cache.recordStorageProbeHitsWithEpoch(map[contractGenKey]storageLayoutProbeStats{
+		{address: cOpt, generation: 1}: {legacyHits: 0, optHits: 64},
+	}, ep)
+	if pl, po := cache.storageProbeKinds(cOpt, 1, true, 131); !pl || !po {
+		t.Fatalf("post-reset stale epoch probeKinds = (%v, %v), want (true, true)", pl, po)
+	}
+}
+
+func TestStateReadAheadAdaptiveOptimizedLayoutAndFilterSkip(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	tracker := rawdb.NewEmptySloadTracker(rawdb.NewSolidifiedStorageFilter(4096, rawdb.DefaultStorageFilterBitsKey), 0)
+	wrappedDisk := rawdb.WrapStoreWithStorageFilter(disk, tracker)
+
+	contract := readAheadAddress(0xd1)
+	meta := &contractpb.SmartContract{
+		OriginAddress: readAheadAddress(0xd0).Bytes(),
+		TrxHash:       []byte{0x77, 0x88, 0x99},
+		Version:       1,
+	}
+	metaEncoded, err := statecodec.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contractEnv, err := (&StateAccountV3{Version: StateAccountVersion, AccountKVGeneration: 1}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateAccountLatest(wrappedDisk, contract, contractEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVLatest(wrappedDisk, contract, 1, kvdomains.ContractMetadata, contractMetaKVKey, metaEncoded); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 20 senders & recipients with 48B optimized rows ONLY (zero 32B legacy rows).
+	val := tcommon.Hash{31: 0x42}
+	senders := make([]tcommon.Address, 20)
+	recipients := make([]tcommon.Address, 20)
+	for i := range senders {
+		senders[i] = readAheadAddress(byte(0x10 + i))
+		recipients[i] = readAheadAddress(byte(0x40 + i))
+		env, encErr := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		if err := rawdb.WriteStateAccountLatest(wrappedDisk, senders[i], env); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateAccountLatest(wrappedDisk, recipients[i], env); err != nil {
+			t.Fatal(err)
+		}
+		for _, actor := range []tcommon.Address{senders[i], recipients[i]} {
+			slot := testMapSlot(actor.AccountID(), 0)
+			optRow := OptimizedStorageRowKey(contract, slot, meta)
+			if err := rawdb.WriteStateKVLatest(wrappedDisk, contract, 1, kvdomains.ContractStorage, optRow[:], val[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Train TRC20 transfer(address,uint256) template for balanceOf[caller] & balanceOf[arg0].
+	shared := NewReadAheadSharedCaches()
+	for i := 0; i < 2; i++ {
+		c, ok := ExtractTriggerStorageWords(senders[i][:], testTRC20Calldata(selectorERC20Transfer, recipients[i].AccountID()))
+		if !ok {
+			t.Fatal("ExtractTriggerStorageWords failed")
+		}
+		shared.slotLearner.observeWords(contract, 1, c, []tcommon.Hash{
+			testMapSlot(senders[i].AccountID(), 0),
+			testMapSlot(recipients[i].AccountID(), 0),
+		})
+	}
+	if shared.slotLearner.learnedCountFast() == 0 {
+		t.Fatal("expected learned TRC20 transfer template")
+	}
+
+	// Part 1: Before .sflt enrollment, verify 48B-dominant adaptive skipping.
+	buffer := blockbuffer.New(wrappedDisk)
+	buffer.SetBaseReadCacheSize(4 << 20)
+	prefetcher := NewStateReadAhead(buffer, StateReadAheadConfig{
+		Workers:             1,
+		QueueBlocks:         32,
+		QueueBytes:          4 << 20,
+		UseOptimizedStorage: func() bool { return true },
+		SharedCaches:        shared,
+	})
+	prefetcher.Start()
+	defer prefetcher.Close()
+
+	buildMultiTransferBlock := func(num uint64, count int) *types.Block {
+		txs := make([]*corepb.Transaction, 0, count)
+		for i := 0; i < count; i++ {
+			tc := &contractpb.TriggerSmartContract{
+				OwnerAddress:    senders[i].Bytes(),
+				ContractAddress: contract.Bytes(),
+				Data:            testTRC20Calldata(selectorERC20Transfer, recipients[i].AccountID()),
+			}
+			param, pErr := anypb.New(tc)
+			if pErr != nil {
+				t.Fatal(pErr)
+			}
+			txs = append(txs, &corepb.Transaction{
+				RawData: &corepb.TransactionRaw{
+					Contract: []*corepb.Transaction_Contract{{
+						Type:      corepb.Transaction_Contract_TriggerSmartContract,
+						Parameter: param,
+					}},
+				},
+			})
+		}
+		return types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: int64(num), Timestamp: int64(num) * 3000},
+			},
+			Transactions: txs,
+		})
+	}
+
+	// Block 1 warms ContractMetadata into layoutCache.
+	prefetcher.EnqueueBlocks([]*types.Block{buildMultiTransferBlock(1, 1)})
+	prefetcher.Wait()
+
+	// Block 2 (20 txs = 40 unique 48B hits, 0 legacy hits) completes warmup.
+	prefetcher.EnqueueBlocks([]*types.Block{buildMultiTransferBlock(2, 20)})
+	prefetcher.Wait()
+	stWarm := prefetcher.Stats()
+	if stWarm.StoragePresent < 40 {
+		t.Fatalf("warmup StoragePresent = %d, want >= 40", stWarm.StoragePresent)
+	}
+
+	// Block 3 must skip 32B legacy probes (only 40 48B rows queued, 40 layout-skipped).
+	prefetcher.EnqueueBlocks([]*types.Block{buildMultiTransferBlock(3, 20)})
+	prefetcher.Wait()
+	stAdapt := prefetcher.Stats()
+	if deltaRows := stAdapt.StorageRows - stWarm.StorageRows; deltaRows != 40 {
+		t.Fatalf("adapted block 3 StorageRows delta = %d, want 40 (48B-only)", deltaRows)
+	}
+	if deltaSkip := stAdapt.StorageLayoutSkipped - stWarm.StorageLayoutSkipped; deltaSkip != 40 {
+		t.Fatalf("adapted block 3 StorageLayoutSkipped delta = %d, want 40", deltaSkip)
+	}
+
+	// Block 64 (re-probe boundary) must probe BOTH 32B and 48B (80 rows, 0 layout-skipped).
+	prefetcher.EnqueueBlocks([]*types.Block{buildMultiTransferBlock(64, 20)})
+	prefetcher.Wait()
+	stReprobe := prefetcher.Stats()
+	if deltaRows := stReprobe.StorageRows - stAdapt.StorageRows; deltaRows != 80 {
+		t.Fatalf("reprobe block 64 StorageRows delta = %d, want 80 (dual-probe)", deltaRows)
+	}
+	if deltaSkip := stReprobe.StorageLayoutSkipped - stAdapt.StorageLayoutSkipped; deltaSkip != 0 {
+		t.Fatalf("reprobe block 64 StorageLayoutSkipped delta = %d, want 0", deltaSkip)
+	}
+
+	// Part 2: Enroll contract in .sflt; absent predicted slots must be skipped
+	// before hitting storageRows while existing slots still prefetch cleanly.
+	if _, err := tracker.EnrollContract(disk, contract, 1); err != nil {
+		t.Fatalf("EnrollContract: %v", err)
+	}
+	absentSender := readAheadAddress(0xf1)
+	absentRecipient := readAheadAddress(0xf2)
+	for _, actor := range []tcommon.Address{absentSender, absentRecipient} {
+		env, encErr := (&StateAccountV3{Version: StateAccountVersion}).Encode()
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		if err := rawdb.WriteStateAccountLatest(wrappedDisk, actor, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeFilter := prefetcher.Stats()
+	bAbsent := testTriggerBlock(t, 65, absentSender, contract, testTRC20Calldata(selectorERC20Transfer, absentRecipient.AccountID()))
+	prefetcher.EnqueueBlocks([]*types.Block{bAbsent})
+	prefetcher.Wait()
+	afterFilter := prefetcher.Stats()
+	if deltaFilterSkip := afterFilter.StorageFilterSkipped - beforeFilter.StorageFilterSkipped; deltaFilterSkip != 2 {
+		t.Fatalf("enrolled absent slots StorageFilterSkipped delta = %d, want 2", deltaFilterSkip)
+	}
+	if deltaRows := afterFilter.StorageRows - beforeFilter.StorageRows; deltaRows != 0 {
+		t.Fatalf("enrolled absent slots StorageRows delta = %d, want 0", deltaRows)
+	}
+}
