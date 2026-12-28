@@ -2748,6 +2748,19 @@ func (s *StateDB) setAccountKV(owner tcommon.Address, domain kvdomains.KVDomain,
 	return s.setAccountKVPrepared(owner, domain, key, value, nil, journal)
 }
 
+func (s *StateDB) warmStorageLayoutForConflictCheck(obj *stateObject, domain kvdomains.KVDomain) error {
+	if domain != kvdomains.ContractStorage || obj == nil || len(obj.dirtyStorage) == 0 {
+		return nil
+	}
+	if _, _, _, ok := s.resolveStorageLayoutForObject(obj); !ok {
+		if err := s.Error(); err != nil {
+			return err
+		}
+		return s.recordStateError("resolve storage layout", fmt.Errorf("resolve storage layout for %s failed", obj.address.Hex()))
+	}
+	return nil
+}
+
 func (s *StateDB) setAccountKVPrepared(owner tcommon.Address, domain kvdomains.KVDomain, key, value, ownedWrapped []byte, journal bool) error {
 	if !kvdomains.IsRegistered(domain) {
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
@@ -2764,6 +2777,13 @@ func (s *StateDB) setAccountKVPrepared(owner tcommon.Address, domain kvdomains.K
 		prevExists bool
 		prevLoaded bool
 	)
+	// Warm the contract storage layout BEFORE any borrowed durable read so a
+	// cold ContractMetadata reload cannot reuse s.kvDecodeScratch after
+	// prevValue is borrowed. Reconciliation still runs only after the durable
+	// read succeeds so read failures never mutate dirtyStorage or the journal.
+	if err := s.warmStorageLayoutForConflictCheck(obj, domain); err != nil {
+		return err
+	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	if !dirty {
 		if domain == kvdomains.ContractStorage && obj.overrideClearedStorage {
@@ -2808,6 +2828,9 @@ func (s *StateDB) setAccountKVWithPrev(owner tcommon.Address, domain kvdomains.K
 		}
 		return fmt.Errorf("account kv: create account %s failed", owner.Hex())
 	}
+	if err := s.warmStorageLayoutForConflictCheck(obj, domain); err != nil {
+		return err
+	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	return s.setAccountKVResolved(obj, domain, key, value, nil, journal, prevValue, prevExists, prevLoaded, prevDirty, dirty)
 }
@@ -2838,6 +2861,9 @@ func (s *StateDB) setAccountKVForObjectWithPrev(obj *stateObject, domain kvdomai
 	}
 	if !kvdomains.IsRegistered(domain) {
 		return s.recordAccountKVWriteErr(obj, domain, key, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
+	}
+	if err := s.warmStorageLayoutForConflictCheck(obj, domain); err != nil {
+		return s.recordAccountKVWriteErr(obj, domain, key, err)
 	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	if !dirty {
@@ -2888,6 +2914,16 @@ func (s *StateDB) writeLegacyContractStorageRowKV(obj *stateObject, key, value t
 	)
 	if len(obj.kvDirty) > 0 {
 		prevDirty, dirty = obj.kvDirty[string(lookup[:])]
+	}
+	// Warm the storage layout BEFORE readAccountKVLatestBorrowed so cold
+	// ContractMetadata reloads cannot overwrite s.kvDecodeScratch while
+	// preserving pre-mutation error atomicity if the storage read fails.
+	if err := s.warmStorageLayoutForConflictCheck(obj, kvdomains.ContractStorage); err != nil {
+		s.storageRowKeyScratch = key
+		if deleted {
+			return s.recordAccountKVDeleteErr(obj.address, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
+		}
+		return s.recordAccountKVWriteErr(obj, kvdomains.ContractStorage, s.storageRowKeyScratch[:], err)
 	}
 	if deleted {
 		noopDelete := false
@@ -2998,8 +3034,11 @@ func (s *StateDB) writeLegacyContractStorageRowKV(obj *stateObject, key, value t
 }
 
 // setAccountKVResolved receives the allocation-free dirty lookup performed by
-// its caller. Delay owning the composite map key until after no-op detection so
-// repeated writes of an identical dirty value allocate nothing.
+// its caller. Callers must warm the storage layout via
+// warmStorageLayoutForConflictCheck before borrowing s.kvDecodeScratch so
+// reconcileConflictingDirtyStorageForPhysicalKey never reloads ContractMetadata
+// over prevValue. Delay owning the composite map key until after no-op
+// detection so repeated writes of an identical dirty value allocate nothing.
 func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDomain, key, value, ownedWrapped []byte, journal bool, prevValue []byte, prevExists, prevLoaded bool, prevDirty kvEntry, dirty bool) error {
 	if domain == kvdomains.ContractStorage && len(key) == OptimizedStorageRowKeyLength {
 		s.db.markOptimizedStorageActive()
@@ -3223,6 +3262,14 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 	}
 	if !kvdomains.IsRegistered(domain) {
 		return s.recordStateError("delete rooted account kv", fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain)))
+	}
+	// Warm the storage layout BEFORE readAccountKVLatestBorrowed so cold
+	// ContractMetadata reloads cannot overwrite s.kvDecodeScratch while
+	// keeping dirtyStorage/journal untouched if the storage read fails.
+	if reconcileLogical {
+		if err := s.warmStorageLayoutForConflictCheck(obj, domain); err != nil {
+			return s.recordAccountKVDeleteErr(owner, domain, key, err)
+		}
 	}
 	prevDirty, dirty := lookupKVEntry(obj.kvDirty, domain, key)
 	noopDelete := false

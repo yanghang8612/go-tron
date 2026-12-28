@@ -522,6 +522,9 @@ func registerImmutableReadCache(dir string, c *ImmutableReadCache) {
 		for relPath, count := range active {
 			c.retiringPaths[relPath] += count
 		}
+		if c.callTrace != nil {
+			c.callTrace.inheritRetiringPaths(active)
+		}
 	}
 	if immutableReadCacheRegistry.byDir == nil {
 		immutableReadCacheRegistry.byDir = make(map[string]map[*ImmutableReadCache]struct{})
@@ -857,13 +860,13 @@ func (c *ImmutableReadCache) Close() (firstErr error) {
 	unregisterImmutableReadCache(c.dir, c)
 	var closers []func() error
 	defer func() {
-		for _, fn := range closers {
-			if err := fn(); err != nil && firstErr == nil {
+		if c.callTrace != nil {
+			if err := c.callTrace.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-		if c.callTrace != nil {
-			if err := c.callTrace.Close(); err != nil && firstErr == nil {
+		for _, fn := range closers {
+			if err := fn(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -1010,7 +1013,7 @@ func (c *ImmutableReadCache) evictPathWithPhys(relPath, physPath string) {
 		c.updateGaugesLocked()
 	}()
 	if c.callTrace != nil {
-		c.callTrace.EvictPath(relPath)
+		c.callTrace.evictPathWithPhys(relPath, physPath)
 	}
 }
 
@@ -1041,13 +1044,14 @@ func (c *ImmutableReadCache) beginEvictPathWithPhys(relPath, physPath string) (e
 		return false
 	}
 	completed := false
+	callTraceEntered := false
 	var closers []func() error
 	defer func() {
 		for _, fn := range closers {
 			_ = fn()
 		}
 		if entered && !completed {
-			c.endEvictPathWithPhys(relPath, physPath)
+			c.endEvictPathWithPhysOpts(relPath, physPath, callTraceEntered)
 		}
 	}()
 	func() {
@@ -1069,7 +1073,15 @@ func (c *ImmutableReadCache) beginEvictPathWithPhys(relPath, physPath string) (e
 		c.updateGaugesLocked()
 	}()
 	if !entered {
+		// A concurrent Close() may have flipped c.closed before closing
+		// c.callTrace; evict any matching call-trace reader before unlink.
+		if c.callTrace != nil {
+			c.callTrace.evictPathWithPhys(relPath, physPath)
+		}
 		return false
+	}
+	if c.callTrace != nil {
+		callTraceEntered = c.callTrace.beginEvictPath(relPath, physPath)
 	}
 	completed = true
 	return true
@@ -1080,27 +1092,38 @@ func (c *ImmutableReadCache) endEvictPath(relPath string) {
 }
 
 func (c *ImmutableReadCache) endEvictPathWithPhys(relPath, physPath string) {
+	c.endEvictPathWithPhysOpts(relPath, physPath, true)
+}
+
+func (c *ImmutableReadCache) endEvictPathWithPhysOpts(relPath, physPath string, endCallTrace bool) {
 	if c == nil || relPath == "" {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return
-	}
-	c.evictEpoch++
-	for _, p := range []string{relPath, physPath} {
-		if p == "" {
-			continue
+	var wasClosed bool
+	func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			wasClosed = true
+			return
 		}
-		if n := c.retiringPaths[p]; n <= 1 {
-			delete(c.retiringPaths, p)
-		} else {
-			c.retiringPaths[p] = n - 1
+		c.evictEpoch++
+		for _, p := range []string{relPath, physPath} {
+			if p == "" {
+				continue
+			}
+			if n := c.retiringPaths[p]; n <= 1 {
+				delete(c.retiringPaths, p)
+			} else {
+				c.retiringPaths[p] = n - 1
+			}
+			if physPath == relPath {
+				break
+			}
 		}
-		if physPath == relPath {
-			break
-		}
+	}()
+	if !wasClosed && endCallTrace && c.callTrace != nil {
+		c.callTrace.endEvictPath(relPath, physPath)
 	}
 }
 

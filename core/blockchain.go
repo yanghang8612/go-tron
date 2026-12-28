@@ -3754,6 +3754,9 @@ func (bc *BlockChain) rewindToLCALocked(lcaTarget *types.Block, dropBlocks []*ty
 	if err := bc.deleteOrphanedBlockMetadataWithExcess(orphaned, deleteBodiesAbove); err != nil {
 		return nil, fmt.Errorf("delete orphaned block metadata: %w", err)
 	}
+	// Invalidate any signature-lookahead prefetch that captured pruneGen after
+	// RewindAfter(lca) while orphaned tx-* rows were still readable on disk.
+	bc.pendingTxIndex.BumpPruneGeneration()
 	if dp := bc.cachedDynProps(); dp != nil && dp.NextMaintenanceTime() > 0 {
 		if _, err := rawdb.DeleteSrSignDataAbove(bc.db, bc.db, dp.NextMaintenanceTime()); err != nil {
 			return nil, fmt.Errorf("delete orphaned PBFT SRL sign data above %d: %w", dp.NextMaintenanceTime(), err)
