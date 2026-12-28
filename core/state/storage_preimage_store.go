@@ -538,19 +538,8 @@ func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StorageP
 	if target == nil || len(toWrite) == 0 {
 		return nil
 	}
-	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
-	if batcher, ok := target.(ethdb.Batcher); ok {
-		batch := batcher.NewBatch()
-		for _, item := range toWrite {
-			rec := &records[item.idx]
-			k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
-			if err := batch.Put(k, rec.RawSlot[:]); err != nil {
-				return err
-			}
-		}
-		return batch.Write()
-	}
 	if bw, ok := target.(storagePreimageMutationBatchWriter); ok {
+		var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
 		const fixedPrefixLen = 4 + tcommon.AccountIDLength + 8
 		totalKeyBytes := 0
 		for _, item := range toWrite {
@@ -563,6 +552,20 @@ func writeStoragePreimageRecords(target ethdb.KeyValueWriter, records []StorageP
 			return k, rec.RawSlot[:], false
 		})
 	}
+	if batcher, ok := target.(ethdb.Batcher); ok {
+		var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
+		batch := batcher.NewBatch()
+		defer batch.Close()
+		for _, item := range toWrite {
+			rec := &records[item.idx]
+			k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])
+			if err := batch.Put(k, rec.RawSlot[:]); err != nil {
+				return err
+			}
+		}
+		return batch.Write()
+	}
+	var keyBuf [4 + tcommon.AccountIDLength + 8 + rawdb.StateStoragePreimageOptimizedKeyLen]byte
 	for _, item := range toWrite {
 		rec := &records[item.idx]
 		k := rawdb.AppendStateStoragePreimageKey(keyBuf[:0], rec.Owner, rec.Generation, rec.PhysicalKey[:rec.PhysicalKeyLen])

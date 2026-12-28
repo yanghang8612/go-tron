@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/pointread"
@@ -180,5 +181,174 @@ func TestPrefixedHash8ReaderParityAndAllocs(t *testing.T) {
 	gotVal, gotLen, gotFound, err := dual.GetPrefixedHash8(nonExclPrefix, present)
 	if err != nil || !gotFound || gotLen != 8 || gotVal != wantVal {
 		t.Fatalf("DirectHistoryStore.GetPrefixedHash8(non-exclusive) = (%x, %d, %v, %v), want (%x, 8, true, nil)", gotVal, gotLen, gotFound, err, wantVal)
+	}
+}
+
+type stubPrefixedHash8ViewStore struct {
+	ethdb.KeyValueStore
+	prefixedCalls int
+	viewCalls     int
+	fixedVal      [8]byte
+	fixedViewVal  []byte
+}
+
+func (s *stubPrefixedHash8ViewStore) GetPrefixedHash8(prefix []byte, hash [32]byte) ([8]byte, int, bool, error) {
+	s.prefixedCalls++
+	return s.fixedVal, 8, true, nil
+}
+
+func (s *stubPrefixedHash8ViewStore) View(key []byte, fn func([]byte) error) error {
+	s.viewCalls++
+	return fn(s.fixedViewVal)
+}
+
+func TestPersistentSidecarsPrefixedHash8AndViewZeroAlloc(t *testing.T) {
+	// 1. Strict 0-alloc proof on sidecar wrapper forwarding (both .cidx and .sflt).
+	idx := NewCodeSizeIndex(64)
+	tracker := NewEmptySloadTracker(NewSolidifiedStorageFilter(64, 16), 4)
+	stub := &stubPrefixedHash8ViewStore{
+		KeyValueStore: memorydb.New(),
+		fixedVal:      [8]byte{0, 0, 0, 0, 0, 0, 0x12, 0x34},
+		fixedViewVal:  []byte{0xaa, 0xbb, 0xcc, 0xdd},
+	}
+	wrapped := &codeSizeIndexStore{
+		KeyValueStore: &storageFilterStore{
+			KeyValueStore: stub,
+			tracker:       tracker,
+		},
+		idx: idx,
+	}
+
+	var txHash [32]byte
+	txHash[0] = 0x55
+	allocs := testing.AllocsPerRun(50, func() {
+		got, gotLen, found, err := wrapped.GetPrefixedHash8(txPrefix, txHash)
+		if err != nil || !found || gotLen != 8 || got != stub.fixedVal {
+			t.Fatalf("wrapped.GetPrefixedHash8 = (%x, %d, %v, %v)", got, gotLen, found, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("wrapped.GetPrefixedHash8 allocated %.2f times/op, want 0", allocs)
+	}
+	if stub.prefixedCalls == 0 {
+		t.Fatal("expected wrapped.GetPrefixedHash8 to reach underlying PrefixedHash8Reader")
+	}
+
+	// Verify codeSizeIndexStore.GetPrefixedHash8 still observes stateCodePrefix if ever used.
+	var codeHash common.Hash
+	codeHash[0] = 0x99
+	if _, gotLen, found, err := wrapped.GetPrefixedHash8(stateCodePrefix, codeHash); err != nil || !found || gotLen != 8 {
+		t.Fatalf("GetPrefixedHash8(stateCodePrefix) = (%d, %v, %v)", gotLen, found, err)
+	}
+	if size, ok := idx.Lookup(codeHash); !ok || size != 8 {
+		t.Fatalf("expected codeSizeIndex observation via GetPrefixedHash8, got (%d, %v)", size, ok)
+	}
+
+	// Non-code View must bypass closure allocation completely (0 allocs/op).
+	nonCodeKey := append([]byte("skv-"), make([]byte, 40)...)
+	var seenLen int
+	cb := func(val []byte) error {
+		seenLen = len(val)
+		return nil
+	}
+	viewAllocs := testing.AllocsPerRun(50, func() {
+		if err := wrapped.View(nonCodeKey, cb); err != nil {
+			t.Fatalf("wrapped.View(non-code): %v", err)
+		}
+	})
+	if viewAllocs != 0 {
+		t.Fatalf("wrapped.View(non-code) allocated %.2f times/op, want 0", viewAllocs)
+	}
+	if seenLen != len(stub.fixedViewVal) {
+		t.Fatalf("wrapped.View saw len=%d, want %d", seenLen, len(stub.fixedViewVal))
+	}
+
+	// State-code View must still populate CodeSizeIndex.
+	var codeHash2 common.Hash
+	codeHash2[0] = 0x77
+	codeKey := StateCodeKey(codeHash2)
+	if err := wrapped.View(codeKey, cb); err != nil {
+		t.Fatalf("wrapped.View(code): %v", err)
+	}
+	if size, ok := idx.Lookup(codeHash2); !ok || size != uint32(len(stub.fixedViewVal)) {
+		t.Fatalf("codeSizeIndex after View(code) = (%d, %v), want (%d, true)", size, ok, len(stub.fixedViewVal))
+	}
+
+	// 2. End-to-end production stack: Pebble + DirectHistoryStore + EnablePersistentSidecars.
+	for _, tc := range []struct {
+		name              string
+		enableStorageFilt bool
+	}{
+		{"cidx_only", false},
+		{"cidx_and_sflt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hotDir := t.TempDir()
+			pdb, err := pebbledb.New(hotDir, 16, 64, "test-sidecar", false, pebbledb.Options{})
+			if err != nil {
+				t.Fatalf("pebbledb.New: %v", err)
+			}
+			defer pdb.Close()
+
+			dhs := NewDirectHistoryStore(pdb, memorydb.New())
+			opts := ProductionPersistentSidecarOptions()
+			opts.EnableStorageFilter = tc.enableStorageFilt
+			_, sidecars := EnablePersistentSidecars(dhs, opts)
+			if sidecars != nil {
+				defer sidecars.SaveAndClose(dhs)
+			}
+
+			if _, ok := dhs.hot.(pointread.PrefixedHash8Reader); !ok {
+				t.Fatalf("dhs.hot (%T) does not implement pointread.PrefixedHash8Reader", dhs.hot)
+			}
+
+			cdb := NewChainDB(dhs, NoopAncient{})
+			var present, missing, malformed common.Hash
+			present[0] = 0x41
+			missing[0] = 0x42
+			malformed[0] = 0x43
+			var encoded [8]byte
+			binary.BigEndian.PutUint64(encoded[:], 88888)
+			if err := dhs.Put(txKey(present[:]), encoded[:]); err != nil {
+				t.Fatalf("Put present: %v", err)
+			}
+			if err := dhs.Put(txKey(malformed[:]), []byte{1, 2}); err != nil {
+				t.Fatalf("Put malformed: %v", err)
+			}
+
+			num, ok, err := ReadHotTransactionIndexStrict(cdb, present[:])
+			if err != nil || !ok || num != 88888 {
+				t.Fatalf("present = (%d, %v, %v), want (88888, true, nil)", num, ok, err)
+			}
+			num, ok, err = ReadHotTransactionIndexStrict(cdb, missing[:])
+			if err != nil || ok || num != 0 {
+				t.Fatalf("missing = (%d, %v, %v), want (0, false, nil)", num, ok, err)
+			}
+			if _, _, err := ReadHotTransactionIndexStrict(cdb, malformed[:]); err == nil {
+				t.Fatal("malformed: expected error, got nil")
+			}
+
+			// Warm Pebble get-iter pool and check hit/miss alloc bounds.
+			_, _, _ = ReadHotTransactionIndexStrict(cdb, present[:])
+			_, _, _ = ReadHotTransactionIndexStrict(cdb, missing[:])
+			hitAllocs := testing.AllocsPerRun(50, func() {
+				gotNum, gotOK, gotErr := ReadHotTransactionIndexStrict(cdb, present[:])
+				if gotErr != nil || !gotOK || gotNum != 88888 {
+					t.Fatalf("unexpected hit: (%d, %v, %v)", gotNum, gotOK, gotErr)
+				}
+			})
+			if hitAllocs > 1 {
+				t.Fatalf("ReadHotTransactionIndexStrict(hit) with sidecars allocated %.1f times, want <= 1", hitAllocs)
+			}
+			missAllocs := testing.AllocsPerRun(50, func() {
+				_, gotOK, gotErr := ReadHotTransactionIndexStrict(cdb, missing[:])
+				if gotErr != nil || gotOK {
+					t.Fatalf("unexpected miss: (%v, %v)", gotOK, gotErr)
+				}
+			})
+			if missAllocs > 1 {
+				t.Fatalf("ReadHotTransactionIndexStrict(miss) with sidecars allocated %.1f times, want <= 1", missAllocs)
+			}
+		})
 	}
 }

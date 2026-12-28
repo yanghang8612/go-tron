@@ -111,7 +111,7 @@ func (c *physicalReadCallerClassifier) add(name string) {
 		c.roles |= 1 << callerCommitmentDemand
 	case bb + "(*commitmentParentReadSession).leadCommitmentParentPrefetch":
 		c.roles |= 1 << callerCommitmentPrefetch
-	case bb + "(*Buffer).PrefetchBatch":
+	case bb + "(*Buffer).PrefetchBatch", bb + "(*prefetchWorkerTask).execute":
 		c.roles |= 1 << callerStatePrefetch
 	case bb + "(*StorageReadScope).get":
 		c.roles |= 1 << callerCanonicalStorage

@@ -38,6 +38,10 @@ const (
 	v2DecoderConcurrency           = 4
 	v2MaxPooledCompressed          = 8 << 20
 	v2DefaultDictDecoderCacheLimit = 32
+	// Bound per-encoder Zstd history buffers to 1 MiB + low-mem mode while
+	// keeping full cross-block lookback on multi-MiB 64-block V2 frames and
+	// remaining well above v2BodiesDictMaxBytes (96 KiB).
+	v2EncoderWindowBytes = 1 << 20
 	// Reserved V2 header bytes [52:56] identify the table codec. Bodies codecs
 	// place a checksummed dictionary between the frame table and the first
 	// compressed frame; [60:64] stores its Castagnoli checksum. Codec 1 is the
@@ -1589,13 +1593,18 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 		file.Close()
 		os.Remove(tempName)
 	}()
-	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return err
-	}
+	var (
+		encoder            *zstd.Encoder
+		dictionary         []byte
+		dictionaryChecksum uint32
+		dictionaryEncoder  *zstd.Encoder
+	)
 	defer func() {
 		if encoder != nil {
 			encoder.Close()
+		}
+		if dictionaryEncoder != nil {
+			dictionaryEncoder.Close()
 		}
 	}()
 	frames := make([]v2FrameEntry, 0, frameCount)
@@ -1624,11 +1633,6 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 		v2Work.add(v2ReadRaw, int64(len(buffer)))
 		return first, records, nil
 	}
-	var (
-		dictionary         []byte
-		dictionaryChecksum uint32
-		dictionaryEncoder  *zstd.Encoder
-	)
 	if codec == v2CodecBodiesTrainedDict {
 		span := v2Work.begin(v2StageTrain)
 		dictionary, err = trainV2BodiesDictionary(start, count, level, dictionaryRead)
@@ -1653,15 +1657,15 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 	}
 	if codec == v2CodecBodiesTrainedDict {
 		dictionaryChecksum = crc32.Checksum(dictionary, v2CRC)
-		dictionaryEncoder, err = zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(level),
-			zstd.WithEncoderConcurrency(1),
-			zstd.WithEncoderDict(dictionary),
-		)
+		dictionaryEncoder, err = zstd.NewWriter(nil, v2ZstdEncoderOptions(level, dictionary)...)
 		if err != nil {
 			return err
 		}
-		defer dictionaryEncoder.Close()
+	} else {
+		encoder, err = zstd.NewWriter(nil, v2ZstdEncoderOptions(level, nil)...)
+		if err != nil {
+			return err
+		}
 	}
 	dataOffset := uint64(v2HeaderSize) + frameCount*v2FrameEntrySize + uint64(len(dictionary))
 	if _, err := file.Seek(int64(dataOffset), io.SeekStart); err != nil {
@@ -1702,26 +1706,17 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 	if err := writeFrame(first, records, codec == v2CodecBodiesTrainedDict); err != nil {
 		return err
 	}
-	if len(dictionary) != 0 {
-		// The bootstrap encoder is no longer needed once the independent first
-		// frame is written to the temporary file. Release its workspace before
-		// starting the dictionary encoders used by the bounded frame pipeline.
-		encoder.Close()
-		encoder = nil
-	}
 	remainingFrames := frameCount - 1
 	workers = min(workers, int(remainingFrames))
 	if workers > 1 {
 		activeEncoder := encoder
-		if len(dictionary) != 0 {
+		var workerDict []byte
+		if codec == v2CodecBodiesTrainedDict {
 			activeEncoder = dictionaryEncoder
+			workerDict = dictionary
 		}
 		newEncoder := func() (*zstd.Encoder, error) {
-			opts := []zstd.EOption{zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1)}
-			if codec == v2CodecBodiesTrainedDict {
-				opts = append(opts, zstd.WithEncoderDict(dictionary))
-			}
-			return zstd.NewWriter(nil, opts...)
+			return zstd.NewWriter(nil, v2ZstdEncoderOptions(level, workerDict)...)
 		}
 		readNextFrame := func(reusable []byte) (v2RawFrame, error) {
 			// Prepared-record delivery and ETL remain ordered. Ownership of this
@@ -1804,6 +1799,20 @@ func writeV2SegmentProfileWithCheckpoint(path string, start, count uint64, frame
 }
 
 var v2SegmentSyncDir = syncDir
+
+func v2ZstdEncoderOptions(level zstd.EncoderLevel, dictionary []byte) []zstd.EOption {
+	opts := make([]zstd.EOption, 0, 5)
+	opts = append(opts,
+		zstd.WithEncoderLevel(level),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(v2EncoderWindowBytes),
+		zstd.WithLowerEncoderMem(true),
+	)
+	if len(dictionary) > 0 {
+		opts = append(opts, zstd.WithEncoderDict(dictionary))
+	}
+	return opts
+}
 
 // trainV2BodiesDictionary samples immutable block bodies from evenly spaced
 // positions across a segment. The sample and history budgets are fixed, so

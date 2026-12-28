@@ -22,21 +22,21 @@ import (
 )
 
 const (
-	storageFilterWordsPerBlock   = 8  // 8 * 64 = 512 bits = 64 bytes = 1 CPU cache line
-	storageFilterBytesPerBlock   = 64 // hardware cache-line alignment unit
-	DefaultStorageFilterBitsKey  = 16
-	DefaultStorageFilterMinKeys  = 4096
-	storageFilterSidecarMagic    = "GTSFLT01"
-	storageFilterSidecarVersion  = uint32(1)
-	storageFilterDefaultSeed     = uint64(0x9e3779b97f4a7c15)
-	storageEnrollShardCount      = 32
-	storageEnrollShardMask       = storageEnrollShardCount - 1
-	minStorageEnrollShardSlots   = 16
-	storageEnrollStateEmpty      = uint32(0)
-	storageEnrollStateProbing    = uint32(1)
-	storageEnrollStateScanning   = uint32(2)
-	storageEnrollStateReady      = uint32(3)
-	storageEnrollStateOversized  = uint32(4)
+	storageFilterWordsPerBlock  = 8  // 8 * 64 = 512 bits = 64 bytes = 1 CPU cache line
+	storageFilterBytesPerBlock  = 64 // hardware cache-line alignment unit
+	DefaultStorageFilterBitsKey = 16
+	DefaultStorageFilterMinKeys = 4096
+	storageFilterSidecarMagic   = "GTSFLT01"
+	storageFilterSidecarVersion = uint32(1)
+	storageFilterDefaultSeed    = uint64(0x9e3779b97f4a7c15)
+	storageEnrollShardCount     = 32
+	storageEnrollShardMask      = storageEnrollShardCount - 1
+	minStorageEnrollShardSlots  = 16
+	storageEnrollStateEmpty     = uint32(0)
+	storageEnrollStateProbing   = uint32(1)
+	storageEnrollStateScanning  = uint32(2)
+	storageEnrollStateReady     = uint32(3)
+	storageEnrollStateOversized = uint32(4)
 
 	// MaxAutoEnrollContractSlots caps synchronous on-probe prefix scans so large
 	// contracts (e.g. USDT with 10^7+ slots) abort after 4,096 keys in <1 ms,
@@ -49,9 +49,9 @@ const (
 )
 
 var (
-	ErrCorruptStorageFilterSidecar         = errors.New("rawdb: corrupt or unsupported .sflt storage-filter sidecar")
+	ErrCorruptStorageFilterSidecar          = errors.New("rawdb: corrupt or unsupported .sflt storage-filter sidecar")
 	ErrContractStorageTooLargeForAutoEnroll = errors.New("rawdb: contract storage exceeds synchronous auto-enroll slot cap")
-	ErrStorageFilterSaturated              = errors.New("rawdb: solidified storage filter bit-density saturated")
+	ErrStorageFilterSaturated               = errors.New("rawdb: solidified storage filter bit-density saturated")
 )
 
 // StorageFilterMeta binds a persisted .sflt sidecar to a specific canonical
@@ -321,9 +321,9 @@ type EnrolledContractKey struct {
 // solidified prefix enrollment and write-hook tracking so negative SLOADs skip
 // Pebble with 0.000% false negatives.
 type EmptySloadTracker struct {
-	filter              *SolidifiedStorageFilter
-	shards              [storageEnrollShardCount]storageEnrollShard
-	enrollSerializeMu   sync.Mutex
+	filter            *SolidifiedStorageFilter
+	shards            [storageEnrollShardCount]storageEnrollShard
+	enrollSerializeMu sync.Mutex
 	// resetMu synchronizes Reset (and enrollment state transitions into Scanning)
 	// exclusively against concurrent batch/put writes and negative reads.
 	resetMu             sync.RWMutex
@@ -1318,6 +1318,33 @@ func (s *storageFilterStore) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return readPresentValue(s.KeyValueStore, key, "storage filter store")
 }
 
+func (s *storageFilterStore) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	if fast, ok := s.KeyValueStore.(pointread.PrefixedHash8Reader); ok {
+		return fast.GetPrefixedHash8(prefix, hash)
+	}
+	var keyBuf [64]byte
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(keyBuf) {
+		n := copy(keyBuf[:], prefix)
+		copy(keyBuf[n:], hash[:])
+		key = keyBuf[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	data, ok, err := s.GetWithPresence(key)
+	if err != nil || !ok {
+		return val, 0, false, err
+	}
+	valLen = len(data)
+	if valLen == len(val) {
+		copy(val[:], data)
+	}
+	return val, valLen, true, nil
+}
+
 func (s *storageFilterStore) View(key []byte, fn func([]byte) error) error {
 	if v, ok := s.KeyValueStore.(interface {
 		View([]byte, func([]byte) error) error
@@ -1494,6 +1521,11 @@ func (s *storageFilterStore) SupportsKeyValueSnapshots() bool {
 type storageFilterSnapshotStore struct {
 	storageFilterStore
 }
+
+var (
+	_ pointread.PrefixedHash8Reader = (*storageFilterStore)(nil)
+	_ pointread.PrefixedHash8Reader = (*storageFilterSnapshotStore)(nil)
+)
 
 func (s *storageFilterSnapshotStore) NewPointReadSnapshot() (pointread.Snapshot, error) {
 	return s.KeyValueStore.(pointread.Snapshotter).NewPointReadSnapshot()

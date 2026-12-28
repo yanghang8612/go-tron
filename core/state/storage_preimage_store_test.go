@@ -803,3 +803,96 @@ func TestStoragePreimageJournalSlabRevertAndReset(t *testing.T) {
 		t.Fatalf("slotNext preimage: got (%s, %v, %v), want %s", got.Hex(), ok, err, slotNext.Hex())
 	}
 }
+
+type trackingBufferPreimageTarget struct {
+	*blockbuffer.Buffer
+	mutationBatchCalls int
+	newBatchCalls      int
+}
+
+func (t *trackingBufferPreimageTarget) NewBatch() ethdb.Batch {
+	t.newBatchCalls++
+	return t.Buffer.NewBatch()
+}
+
+func (t *trackingBufferPreimageTarget) ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, val []byte, del bool)) error {
+	t.mutationBatchCalls++
+	return t.Buffer.ApplyMutationBatch(count, totalKeyBytes, totalValBytes, next)
+}
+
+type closingTrackingBatch struct {
+	ethdb.Batch
+	putErrAt int
+	puts     int
+	closed   int
+}
+
+func (b *closingTrackingBatch) Put(key, value []byte) error {
+	b.puts++
+	if b.putErrAt > 0 && b.puts == b.putErrAt {
+		return errors.New("injected batch put error")
+	}
+	return b.Batch.Put(key, value)
+}
+
+func (b *closingTrackingBatch) Close() {
+	b.closed++
+	b.Batch.Close()
+}
+
+type closingTrackingBatcher struct {
+	ethdb.KeyValueStore
+	putErrAt int
+	last     *closingTrackingBatch
+}
+
+func (b *closingTrackingBatcher) NewBatch() ethdb.Batch {
+	tb := &closingTrackingBatch{Batch: b.KeyValueStore.NewBatch(), putErrAt: b.putErrAt}
+	b.last = tb
+	return tb
+}
+
+func TestWriteStoragePreimageRecordsPrefersMutationBatchAndClosesBatcher(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	buf := blockbuffer.New(disk)
+	buf.BeginBlock(tcommon.Hash{31: 9}, 9)
+	target := &trackingBufferPreimageTarget{Buffer: buf}
+
+	addr := testAddr(79)
+	slot := tcommon.Hash{31: 0x42}
+	phys := LegacyStorageRowKey(addr, slot, nil)
+	var rec StoragePreimageRecord
+	rec.Owner = addr
+	rec.Generation = 0
+	rec.PhysicalKeyLen = tcommon.HashLength
+	copy(rec.PhysicalKey[:], phys[:])
+	rec.RawSlot = slot
+	records := []StoragePreimageRecord{rec}
+	toWrite := []pendingStoragePreimageWrite{{idx: 0}}
+
+	if err := writeStoragePreimageRecords(target, records, toWrite); err != nil {
+		t.Fatalf("writeStoragePreimageRecords(Buffer): %v", err)
+	}
+	if target.mutationBatchCalls != 1 || target.newBatchCalls != 0 {
+		t.Fatalf("expected ApplyMutationBatch=1 NewBatch=0, got ApplyMutationBatch=%d NewBatch=%d", target.mutationBatchCalls, target.newBatchCalls)
+	}
+	if got, ok, err := rawdb.ReadStateStoragePreimage(buf, addr, 0, phys[:]); err != nil || !ok || got != slot {
+		t.Fatalf("preimage in buffer = (%s, %v, %v), want %s", got.Hex(), ok, err, slot.Hex())
+	}
+
+	// Batcher fallback must always invoke batch.Close() on both success and Put error.
+	batcherOK := &closingTrackingBatcher{KeyValueStore: rawdb.NewMemoryDatabase()}
+	if err := writeStoragePreimageRecords(batcherOK, records, toWrite); err != nil {
+		t.Fatalf("writeStoragePreimageRecords(Batcher ok): %v", err)
+	}
+	if batcherOK.last == nil || batcherOK.last.closed != 1 {
+		t.Fatalf("expected batch.Close() once on success, got %v", batcherOK.last)
+	}
+	batcherErr := &closingTrackingBatcher{KeyValueStore: rawdb.NewMemoryDatabase(), putErrAt: 1}
+	if err := writeStoragePreimageRecords(batcherErr, records, toWrite); err == nil {
+		t.Fatal("expected error from failing batch.Put")
+	}
+	if batcherErr.last == nil || batcherErr.last.closed != 1 {
+		t.Fatalf("expected batch.Close() once on Put error, got %v", batcherErr.last)
+	}
+}

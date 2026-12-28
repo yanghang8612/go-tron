@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	codeSizeCRC32CTable      = crc32.MakeTable(crc32.Castagnoli)
+	codeSizeCRC32CTable       = crc32.MakeTable(crc32.Castagnoli)
 	ErrCorruptCodeSizeSidecar = errors.New("rawdb: corrupt or unsupported .cidx code-size sidecar")
 )
 
@@ -918,16 +918,60 @@ func (s *codeSizeIndexStore) GetWithPresence(key []byte) ([]byte, bool, error) {
 	return val, present, err
 }
 
+func (s *codeSizeIndexStore) GetPrefixedHash8(prefix []byte, hash [32]byte) (val [8]byte, valLen int, found bool, err error) {
+	if fast, ok := s.KeyValueStore.(pointread.PrefixedHash8Reader); ok {
+		val, valLen, found, err = fast.GetPrefixedHash8(prefix, hash)
+		if err == nil && found && valLen > 0 && uint64(valLen) <= math.MaxUint32 &&
+			s.idx != nil && hash != ([32]byte{}) &&
+			len(prefix) == len(stateCodePrefix) && bytes.Equal(prefix, stateCodePrefix) {
+			s.idx.Put(common.Hash(hash), uint32(valLen))
+		}
+		return val, valLen, found, err
+	}
+	var keyBuf [64]byte
+	var key []byte
+	need := len(prefix) + len(hash)
+	if need <= len(keyBuf) {
+		n := copy(keyBuf[:], prefix)
+		copy(keyBuf[n:], hash[:])
+		key = keyBuf[:need]
+	} else {
+		key = make([]byte, need)
+		n := copy(key, prefix)
+		copy(key[n:], hash[:])
+	}
+	data, ok, err := s.GetWithPresence(key)
+	if err != nil || !ok {
+		return val, 0, false, err
+	}
+	valLen = len(data)
+	if valLen == len(val) {
+		copy(val[:], data)
+	}
+	return val, valLen, true, nil
+}
+
 func (s *codeSizeIndexStore) View(key []byte, fn func([]byte) error) error {
+	hash, isCode := DecodeStateCodeKey(key)
 	if v, ok := s.KeyValueStore.(interface {
 		View([]byte, func([]byte) error) error
 	}); ok {
+		if s.idx == nil || !isCode || hash == (common.Hash{}) {
+			return v.View(key, fn)
+		}
 		return v.View(key, func(val []byte) error {
-			if len(val) > 0 {
-				s.idx.ObserveRawPut(key, val)
+			if len(val) > 0 && uint64(len(val)) <= math.MaxUint32 {
+				s.idx.Put(hash, uint32(len(val)))
 			}
 			return fn(val)
 		})
+	}
+	if s.idx == nil || !isCode || hash == (common.Hash{}) {
+		val, err := s.KeyValueStore.Get(key)
+		if err != nil {
+			return err
+		}
+		return fn(val)
 	}
 	val, err := s.Get(key)
 	if err != nil {
@@ -1092,6 +1136,11 @@ func (s *codeSizeIndexStore) SupportsKeyValueSnapshots() bool {
 type codeSizeIndexSnapshotStore struct {
 	codeSizeIndexStore
 }
+
+var (
+	_ pointread.PrefixedHash8Reader = (*codeSizeIndexStore)(nil)
+	_ pointread.PrefixedHash8Reader = (*codeSizeIndexSnapshotStore)(nil)
+)
 
 func (s *codeSizeIndexSnapshotStore) NewPointReadSnapshot() (pointread.Snapshot, error) {
 	return s.KeyValueStore.(pointread.Snapshotter).NewPointReadSnapshot()

@@ -1193,6 +1193,65 @@ func TestFreezerMigrateV2CancellationDoesNotPublish(t *testing.T) {
 	}
 }
 
+func TestV2BodiesBoundedZstdWindowMultiBlockRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bodies", v2SegmentName(0, 128))
+	records := make([][]byte, 128)
+	for number := range records {
+		// Frame 0 (records 0..31) is ~64 KiB (single <=128 KiB Zstd block);
+		// frames 1..3 (records 32..127) are ~2 MiB each (>1 MiB bounded window,
+		// multi-block Zstd frames with trained dictionary).
+		repeats := 48
+		if number >= 32 {
+			repeats = 1600
+		}
+		buf := make([]byte, 0, repeats*42+8)
+		state := uint64(number+1) * 0x9e3779b97f4a7c15
+		for j := 0; j < repeats; j++ {
+			buf = append(buf, "tron-block-body-contract-transfer-"...)
+			state = state*6364136223846793005 + 1442695040888963407
+			var salt [8]byte
+			binary.LittleEndian.PutUint64(salt[:], state)
+			buf = append(buf, salt[:]...)
+		}
+		var suffix [8]byte
+		binary.BigEndian.PutUint64(suffix[:], uint64(number))
+		records[number] = append(buf, suffix[:]...)
+	}
+	read := func(number uint64) ([]byte, error) {
+		return records[number], nil
+	}
+	if err := writeV2TableSegment(path, "bodies", 0, uint64(len(records)), 32, read, read); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := openV2Segment(path, "bodies")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reader.codec != v2CodecBodiesTrainedDict || len(reader.dictionary) < v2BodiesDictBytes || len(reader.dictionary) > v2BodiesDictMaxBytes {
+		_ = reader.Close()
+		t.Fatalf("body codec=%d dictionary=%d, want codec=%d dictionary=[%d,%d]", reader.codec, len(reader.dictionary), v2CodecBodiesTrainedDict, v2BodiesDictBytes, v2BodiesDictMaxBytes)
+	}
+	store := newTestV2Store(t, "bodies", reader)
+	decoder, err := newV2DecoderForSegments(store.segments)
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	store.decoder.Close()
+	store.decoder = decoder
+	for number, want := range records {
+		got, err := store.read("bodies", uint64(number))
+		if err != nil || !bytes.Equal(got, want) {
+			_ = store.Close()
+			t.Fatalf("body %d round trip err=%v equal=%v", number, err, bytes.Equal(got, want))
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newTestV2Store(t *testing.T, kind string, reader *v2SegmentReader) *v2Store {
 	t.Helper()
 	segments := map[string][]*v2SegmentReader{kind: {reader}}

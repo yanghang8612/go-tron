@@ -1190,7 +1190,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	if validateEnvelope && len(transactions) > 1 {
 		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
 	}
-	var txCallTrace calltrace.TxCollector
+	var txCallTrace *calltrace.TxCollector
 	type precompileHookCursor struct {
 		idx int
 		tx  *types.Transaction
@@ -1200,6 +1200,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		precompileCursor = &precompileHookCursor{}
 	}
 	if options.callTraceCollector != nil {
+		txCallTrace = new(calltrace.TxCollector)
 		options.callTraceCollector.Reset(block.Number(), len(transactions))
 		txScratch.callTraceHook = txCallTrace.HandleVMCallTrace
 		txScratch.marketMakerHook = txCallTrace.RecordMarketMaker
@@ -1308,7 +1309,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				}
 			}
 		}
-		if options.callTraceCollector != nil {
+		if txCallTrace != nil {
 			txCallTrace.Reset()
 		}
 		if precompileCursor != nil {
@@ -1341,7 +1342,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 			result.Logs = nil
 			return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, err)
 		}
-		if options.callTraceCollector != nil {
+		if txCallTrace != nil {
 			txSuccess := result != nil && (result.ContractRet == int32(corepb.Transaction_Result_SUCCESS) || result.ContractRet == int32(corepb.Transaction_Result_DEFAULT))
 			var createdAddr *tcommon.Address
 			if result != nil && len(result.ContractAddress) == tcommon.AddressLength && tx.ContractType() == corepb.Transaction_Contract_CreateSmartContract {
@@ -1349,7 +1350,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				createdAddr = &a
 			}
 			txCallTrace.RecordNativeContract(tx, createdAddr, txSuccess)
-			options.callTraceCollector.FlushTx(uint32(i), txSuccess, &txCallTrace)
+			options.callTraceCollector.FlushTx(uint32(i), txSuccess, txCallTrace)
 		}
 		if collectTxInfos {
 			txInfos[i] = slot.build(tx, result, block.Number(), block.Timestamp(), dynProps.AllowTransactionFeePool())

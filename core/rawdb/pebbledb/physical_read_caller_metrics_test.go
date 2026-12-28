@@ -57,6 +57,8 @@ func TestPhysicalReadCallerClassify(t *testing.T) {
 		{"demand", []string{bb + "(*commitmentParentReadSession).leadCommitmentParentView"}, callerCommitmentDemand},
 		{"prefetch", []string{bb + "(*commitmentParentReadSession).leadCommitmentParentPrefetch"}, callerCommitmentPrefetch},
 		{"state", []string{bb + "(*Buffer).PrefetchBatch"}, callerStatePrefetch},
+		{"state-worker-only", []string{bb + "(*prefetchWorkerTask).execute"}, callerStatePrefetch},
+		{"state-worker0-combined", []string{bb + "(*prefetchWorkerTask).execute", bb + "(*Buffer).PrefetchBatch"}, callerStatePrefetch},
 		{"flat", []string{bb + "readBaseIntoCachePooledKey", bb + "(*LayerView).GetNoCopyCachedStateKVLatest"}, callerPooledFlat},
 		{"generic-not-flat", []string{bb + "readBaseIntoCachePooledKey", bb + "(*Buffer).GetNoCopyCachedKeyParts"}, callerUnknown},
 		{"typed-only", []string{bb + "(*Buffer).GetNoCopyCachedStateKVLatest"}, callerUnknown},
