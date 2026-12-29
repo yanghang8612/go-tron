@@ -145,6 +145,8 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"domainStageRetainedNoJournalAccounts": "reset-temporal-capture",
 		"domainStageRetainedNoJournalKVs":      "reset-temporal-capture",
 		"storagePreimages":                     "reset-journal-buffer",
+		"storagePreimagesPoolPtr":              "reset-journal-buffer",
+		"storagePreimagesPreferPool":           "reset-journal-buffer",
 		"dynProps":                             "share-requires-explicit-copy-before-execution",
 		"originRoot":                           "copy",
 		"deferFold":                            "reset-commit-control", "capturedFold": "reset-commit-control", "activeAtomicScope": "reset-commit-control", "borrowedAtomicBuffer": "copy", "borrowedAtomicCommits": "copy", "copiedFromUnflushedAtomicScope": "copy",

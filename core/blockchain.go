@@ -705,12 +705,16 @@ func (b *flushBarrier) wait() {
 }
 
 // flushQueueCap caps the in-flight async-flush cutoffs the worker will
-// buffer ahead of itself. Steady state is one post per applyBlock; the
-// queue exists only to smooth out micro-bursts (e.g. a sync replay that
-// applies several blocks before the worker schedules in). When the queue
-// is full, applyBlock falls back to an inline flush — backpressure
-// guarantees a flush is never lost.
-const flushQueueCap = 8
+// buffer ahead of itself. Reverses the earlier 2026-10-17 cap=8 setting
+// (docs/archive/specs/2026-10-17-flush-queue-pressure.md): byte-level
+// backpressure (bufferSoftBytes/bufferHardBytes = 256/512 MiB) and
+// flushPending/WaitForFlushSettled now bound buffered memory and durability,
+// whereas cap=8 overflowed in 23–32 ms at 250–340 blk/s whenever the ~1.92s
+// coalesced background FlushUpTo (including ArchiveJournal.Sync() + Pebble
+// Batch.Commit) ran >32 ms, forcing foreground flushInlineFull stalls.
+// 1024 uint64 slots (8 KiB) gives ~3–4s of burst absorption while preserving
+// inline fallback when the queue is actually saturated.
+const flushQueueCap = 1024
 
 // flushCoalesceWait gives a caught-up worker one bounded window to collect
 // newly solidified cutoffs. Production attribution showed that the old 120 ms
@@ -3447,6 +3451,12 @@ func (bc *BlockChain) switchFork(newHead *types.Block) error {
 	// returned. We wait on the chainmu-holding caller's path; the flush
 	// worker holds only the buffer's internal mu, so this can't deadlock.
 	bc.flushPending.wait()
+	if errPtr := bc.flushErr.Load(); errPtr != nil {
+		if cur := bc.CurrentBlock(); cur != nil {
+			bc.khaosDB.SetHead(cur)
+		}
+		return fmt.Errorf("async buffer flush failed before fork rewind: %w", *errPtr)
+	}
 
 	bc.archiveSnapshotMu.Lock()
 	archiveSnapshotLocked := true
@@ -5360,13 +5370,8 @@ func (bc *BlockChain) hasTransactionBeforeHashes(rawHash, canonHash tcommon.Hash
 		return false, nil
 	}
 	if bc.loadUnfrozenTxIndex() != nil {
-		if found, err := bc.hasUnfrozenTransactionBefore(rawHash, blockNum); err != nil || found {
+		if found, err := bc.hasUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum); err != nil || found {
 			return found, err
-		}
-		if hasCanon {
-			if found, err := bc.hasUnfrozenTransactionBefore(canonHash, blockNum); err != nil || found {
-				return found, err
-			}
 		}
 	} else {
 		if bc.pendingTxIndex.HasBefore(rawHash, blockNum) {
@@ -5399,13 +5404,8 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 		return s != nil && s.hash == rawHash && s.hasCanon == hasCanon && (!hasCanon || s.canonHash == canonHash)
 	}
 	if bc.loadUnfrozenTxIndex() != nil {
-		if found, err := bc.hasUnfrozenTransactionBefore(rawHash, blockNum); err != nil || found {
+		if found, err := bc.hasUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum); err != nil || found {
 			return found, err
-		}
-		if hasCanon {
-			if found, err := bc.hasUnfrozenTransactionBefore(canonHash, blockNum); err != nil || found {
-				return found, err
-			}
 		}
 		if bc.chaindb == nil {
 			return false, nil
@@ -5727,6 +5727,58 @@ func (bc *BlockChain) readBlockForTxVerify(blockNum uint64) (*types.Block, bool,
 		return nil, false, nil
 	}
 	return rawdb.ReadBlockStrict(bc.chaindb, blockNum)
+}
+
+func (bc *BlockChain) hasUnfrozenTransactionBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64) (bool, error) {
+	if bc == nil || blockNum == 0 {
+		return false, nil
+	}
+	idx := bc.loadUnfrozenTxIndex()
+	if idx == nil {
+		return false, nil
+	}
+	frozenCov := idx.FrozenCoverage()
+	if frozenCov >= blockNum {
+		return false, nil
+	}
+	// Dual-hash live recentTxBloom short-circuit (ported from
+	// hasTransactionInChainDBBeforeHashes) over exact inclusive
+	// [frozenCov, blockNum-1]. Never clamp frozenCov up to coveredFrom: if the
+	// bloom does not cover every block from frozenCov through blockNum-1,
+	// MayContainInRange returns covered=false and falls through to
+	// UnfrozenTxIndex.LookupCandidates. Never short-circuit unless EVERY
+	// candidate hash (both rawHash and canonHash when distinct) misses.
+	needRaw := true
+	needCanon := hasCanon
+	rawCovered, rawMay := bc.recentTxBloom.MayContainInRange(rawHash, frozenCov, blockNum-1)
+	canonCovered, canonMay := true, false
+	if hasCanon {
+		canonCovered, canonMay = bc.recentTxBloom.MayContainInRange(canonHash, frozenCov, blockNum-1)
+	}
+	if rawCovered && !rawMay {
+		needRaw = false
+	}
+	if hasCanon && canonCovered && !canonMay {
+		needCanon = false
+	}
+	if !needRaw && !needCanon {
+		txDupBloomHitsCounter.Inc(1)
+		return false, nil
+	}
+	if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
+		txDupBloomFallthroughCounter.Inc(1)
+	}
+	if needRaw {
+		if found, err := bc.hasUnfrozenTransactionBefore(rawHash, blockNum); err != nil || found {
+			return found, err
+		}
+	}
+	if needCanon {
+		if found, err := bc.hasUnfrozenTransactionBefore(canonHash, blockNum); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 func (bc *BlockChain) hasUnfrozenTransactionBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {

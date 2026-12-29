@@ -481,3 +481,175 @@ func TestVerifyBlockSignatureOnNetwork_RejectsHybridPQHeaderOnNilePostPQ1(t *tes
 		t.Fatalf("pre-PQ1 block with unknown PqAuthSig field err = %v, want nil", err)
 	}
 }
+
+func TestPrewarmHeaderSignatureWithMode(t *testing.T) {
+	k0, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w0 := crypto.PubkeyToAddress(&k0.PublicKey)
+	parent := buildBlock(1, 3000, [32]byte{})
+	engine := New(nil)
+
+	// 1. nil block is a safe no-op for both prewarm helpers.
+	engine.PrewarmHeaderSignature(nil)
+	engine.PrewarmHeaderSignatureWithMode(nil, false)
+	engine.PrewarmHeaderSignatureWithMode(nil, true)
+
+	// 2. Valid canonical signature: prewarm under both strict=false and strict=true
+	//    populates the mode-specific memo so subsequent lookups never re-run ecrecover.
+	for _, strict := range []bool{false, true} {
+		blk := signedHeaderBlock(t, 2, 6000, parent.Hash(), w0, k0)
+		engine.PrewarmHeaderSignatureWithMode(blk, strict)
+
+		calls := 0
+		got, err := blk.CachedRecoveredWitnessMode(strict, func(*types.Block) (common.Address, error) {
+			calls++
+			return common.Address{}, errors.New("unexpected cache miss")
+		})
+		if err != nil || got != w0 || calls != 0 {
+			t.Fatalf("strict=%v cache hit: got=%s err=%v calls=%d, want %s/nil/0", strict, got.Hex(), err, calls, w0.Hex())
+		}
+		dp := state.NewDynamicProperties()
+		if strict {
+			dp.Set("allow_strict_ecdsa_validation", 1)
+		}
+		if err := VerifyBlockSignatureOnNetwork(blk, w0, false, dp); err != nil {
+			t.Fatalf("VerifyBlockSignatureOnNetwork(strict=%v) after prewarm: %v", strict, err)
+		}
+	}
+
+	// 3. P0 Guard: A 65-byte s==0 signature is recoverable under java-tron's
+	//    legacy BouncyCastle compat mode (strict=false) but MUST be rejected
+	//    under Proposal 100 strict mode (strict=true, SigToAddressStrictJava).
+	//    Proves PrewarmHeaderSignatureWithMode calls recoverWitnessWithMode(b, strict)
+	//    and NEVER legacy recoverWitness!
+	baseBlk := signedHeaderBlock(t, 2, 6000, parent.Hash(), w0, k0)
+	zeroSSig := append([]byte(nil), baseBlk.WitnessSignature()...)
+	clear(zeroSSig[32:64]) // s == 0, valid r on curve, len == 65
+
+	legacyZeroS := types.NewBlockFromPB(proto.Clone(baseBlk.Proto()).(*corepb.Block))
+	legacyZeroS.Proto().BlockHeader.WitnessSignature = append([]byte(nil), zeroSSig...)
+	engine.PrewarmHeaderSignatureWithMode(legacyZeroS, false)
+	legacyCalls := 0
+	gotLegacy, errLegacy := legacyZeroS.CachedRecoveredWitnessMode(false, func(*types.Block) (common.Address, error) {
+		legacyCalls++
+		return common.Address{}, errors.New("unexpected cache miss")
+	})
+	if errLegacy != nil || gotLegacy == (common.Address{}) || legacyCalls != 0 {
+		t.Fatalf("s==0 strict=false prewarm: got=%s err=%v calls=%d, want recovered addr/nil/0", gotLegacy.Hex(), errLegacy, legacyCalls)
+	}
+
+	strictZeroS := types.NewBlockFromPB(proto.Clone(baseBlk.Proto()).(*corepb.Block))
+	strictZeroS.Proto().BlockHeader.WitnessSignature = append([]byte(nil), zeroSSig...)
+	engine.PrewarmHeaderSignatureWithMode(strictZeroS, true)
+	strictCalls := 0
+	_, errStrict := strictZeroS.CachedRecoveredWitnessMode(true, func(*types.Block) (common.Address, error) {
+		strictCalls++
+		return gotLegacy, nil
+	})
+	if errStrict == nil || strictCalls != 0 {
+		t.Fatalf("s==0 strict=true prewarm MUST cache rejection without re-running recover: err=%v calls=%d", errStrict, strictCalls)
+	}
+	dpStrict := state.NewDynamicProperties()
+	dpStrict.Set("allow_strict_ecdsa_validation", 1)
+	if err := VerifyBlockSignatureOnNetwork(strictZeroS, gotLegacy, false, dpStrict); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("VerifyBlockSignatureOnNetwork(strict=true) on prewarmed s==0 err = %v, want ErrInvalidSignature", err)
+	}
+
+	// 4. Trailing-byte >68B signature is accepted when strict=false and rejected
+	//    when prewarmed with strict=true.
+	strictLong := types.NewBlockFromPB(proto.Clone(baseBlk.Proto()).(*corepb.Block))
+	strictLong.Proto().BlockHeader.WitnessSignature = append(append([]byte(nil), baseBlk.WitnessSignature()...), 1, 2, 3, 4)
+	engine.PrewarmHeaderSignatureWithMode(strictLong, true)
+	longCalls := 0
+	_, errLong := strictLong.CachedRecoveredWitnessMode(true, func(*types.Block) (common.Address, error) {
+		longCalls++
+		return w0, nil
+	})
+	if !errors.Is(errLong, ErrInvalidSignature) || longCalls != 0 {
+		t.Fatalf("69B sig strict=true prewarm: err=%v calls=%d, want ErrInvalidSignature/0", errLong, longCalls)
+	}
+
+	// 5. PQ block early return: GetPqAuthSig() != nil MUST NOT populate the ECDSA
+	//    witness recovery cache.
+	pqPB := proto.Clone(baseBlk.Proto()).(*corepb.Block)
+	pqPB.BlockHeader.WitnessSignature = nil
+	pqPB.BlockHeader.PqAuthSig = &corepb.PQAuthSig{Scheme: corepb.PQScheme_ML_DSA_44, Signature: []byte{0x01}}
+	pqBlk := types.NewBlockFromPB(pqPB)
+	engine.PrewarmHeaderSignatureWithMode(pqBlk, true)
+	pqCalls := 0
+	_, _ = pqBlk.CachedRecoveredWitnessMode(true, func(*types.Block) (common.Address, error) {
+		pqCalls++
+		return common.Address{}, ErrInvalidSignature
+	})
+	if pqCalls != 1 {
+		t.Fatalf("PQ block prewarm populated ECDSA cache unexpectedly: callback calls = %d, want 1", pqCalls)
+	}
+}
+
+func BenchmarkPrewarmHeaderSignatureWithMode(b *testing.B) {
+	k0, err := crypto.GenerateKey()
+	if err != nil {
+		b.Fatal(err)
+	}
+	w0 := crypto.PubkeyToAddress(&k0.PublicKey)
+	parent := buildBlock(1, 3000, [32]byte{})
+	raw := &corepb.BlockHeaderRaw{
+		Number:         2,
+		Timestamp:      6000,
+		ParentHash:     parent.Hash().Bytes(),
+		WitnessAddress: w0.Bytes(),
+	}
+	data, err := proto.Marshal(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hash := sha256.Sum256(data)
+	sig, err := crypto.Sign(hash[:], k0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	basePB := &corepb.Block{
+		BlockHeader: &corepb.BlockHeader{RawData: raw, WitnessSignature: sig},
+	}
+	engine := New(nil)
+
+	for _, tc := range []struct {
+		name    string
+		strict  bool
+		prewarm bool
+	}{
+		{"cold_legacy", false, false},
+		{"prewarmed_legacy", false, true},
+		{"cold_strict", true, false},
+		{"prewarmed_strict", true, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dp := state.NewDynamicProperties()
+			if tc.strict {
+				dp.Set("allow_strict_ecdsa_validation", 1)
+			}
+			if tc.prewarm {
+				blk := types.NewBlockFromPB(basePB)
+				engine.PrewarmHeaderSignatureWithMode(blk, tc.strict)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					if err := VerifyBlockSignatureOnNetwork(blk, w0, false, dp); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				blk := types.NewBlockFromPB(basePB)
+				if err := VerifyBlockSignatureOnNetwork(blk, w0, false, dp); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"sync"
 	"testing"
 	"unsafe"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -1070,5 +1073,348 @@ func BenchmarkAppendJournalDomainChanges(b *testing.B) {
 			b.Fatal(err)
 		}
 		benchmarkDomainCommitmentTouchCount = len(changes)
+	}
+}
+
+func TestCommitmentBeforeArenaLifecycleAndOversizedRelease(t *testing.T) {
+	// 1. Oversized updates/keyArena early return in commitmentUpdateBatch.release()
+	//    MUST still recycle a bounded beforeArena back to commitmentBeforeArenaPool.
+	smallArena := make([]byte, 32, 256)
+	smallArenaPtr := &smallArena
+	oversizedBatch := &commitmentUpdateBatch{
+		updates:     make([]rawdb.StateCommitmentUpdate, 0, maxPooledCommitmentUpdates+1),
+		keyArena:    make([]byte, 0, maxPooledCommitmentKeyArena+1),
+		beforeArena: smallArenaPtr,
+	}
+	oversizedBatch.release()
+	if oversizedBatch.beforeArena != nil {
+		t.Fatal("oversized commitmentUpdateBatch.release() failed to clear/release beforeArena")
+	}
+	if len(*smallArenaPtr) != 0 {
+		t.Fatalf("released beforeArena len = %d, want 0", len(*smallArenaPtr))
+	}
+
+	// Oversized beforeArena (> maxPooledCommitmentBeforeArena) must NOT be pooled.
+	hugeArena := make([]byte, 16, maxPooledCommitmentBeforeArena+1)
+	hugeArenaPtr := &hugeArena
+	releaseCommitmentBeforeArena(hugeArenaPtr)
+	if *hugeArenaPtr != nil {
+		t.Fatal("oversized beforeArena was not dropped")
+	}
+
+	// 2. Standalone latestUpdatesFromTouches() remains non-pooled (beforeArena == nil).
+	standaloneState := newTestStateDB(t)
+	owner := testAddr(0x89)
+	if err := rawdb.WriteStateAccountLatest(standaloneState.db.DiskDB(), owner, []byte("after-standalone")); err != nil {
+		t.Fatal(err)
+	}
+	commitment := NewDomainCommitmentState(standaloneState)
+	commitment.recordAccountLatestBefore(owner, []byte("before-standalone"), true, true)
+	commitment.recordAccountLatestTouch(owner)
+	batch, err := commitment.latestUpdateBatchFromTouchesSorted(true)
+	if err != nil {
+		t.Fatalf("latestUpdateBatchFromTouchesSorted: %v", err)
+	}
+	if batch.beforeArena != nil {
+		t.Fatal("standalone latestUpdateBatchFromTouchesSorted unexpectedly attached pooled beforeArena")
+	}
+	batch.release()
+	updates, err := commitment.latestUpdatesFromTouches()
+	if err != nil || len(updates) != 1 || string(updates[0].Before) != "before-standalone" || string(updates[0].Value) != "after-standalone" {
+		t.Fatalf("standalone latestUpdatesFromTouches = %+v err=%v", updates, err)
+	}
+
+	// 3. Error-path commit before ownership transfer to touchBatch must release
+	//    pooled beforeArena and clear touchValues[].before without leaking.
+	disk := ethrawdb.NewMemoryDatabase()
+	defer disk.Close()
+	db := NewDatabase(disk)
+	sdb, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := testAddr(0x8a)
+	sdb.CreateAccount(addr, corepb.AccountType_Normal)
+	sdb.AddBalance(addr, 1000)
+	if err := sdb.SetAccountKV(addr, kvdomains.ContractStorage, []byte("k1"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	root1, err := sdb.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sdb, err = New(root1, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := sdb.NewCommitScope()
+	defer scope.Close()
+	sdb.AddBalance(addr, 500)
+	if err := sdb.SetAccountKV(addr, kvdomains.ContractStorage, []byte("k1"), []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected flush latest error")
+	_, _, err = sdb.CommitWithStatsOptionsInScope(scope, CommitOptions{
+		FlushLatestDomain: func() error { return injected },
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("error-path commit err = %v, want %v", err, injected)
+	}
+	if scope.commitmentState != nil {
+		if len(scope.commitmentState.touchValues) != 0 || len(scope.commitmentState.touchKeys) != 0 {
+			t.Fatalf("error-path finishCommit left %d/%d touch entries", len(scope.commitmentState.touchKeys), len(scope.commitmentState.touchValues))
+		}
+		if cap(scope.commitmentState.touchValues) > 0 {
+			if backing := scope.commitmentState.touchValues[:1][0]; backing.before != nil || backing.encodedValue != nil {
+				t.Fatalf("error-path finishCommit left uncleared before/value slice: %+v", backing)
+			}
+		}
+	}
+
+	// 4. Concurrent depth-4 deferFold Fold() + Release() under -race must match
+	//    a synchronous reference run's MuHash roots bit-for-bit.
+	runBlocks := func(t *testing.T, async bool) []tcommon.Hash {
+		t.Helper()
+		mem := ethrawdb.NewMemoryDatabase()
+		defer mem.Close()
+		buf := blockbuffer.New(mem)
+		if async {
+			buf.SetMaxInflight(8)
+		}
+		stateDB := NewDatabase(mem)
+		s, err := New(tcommon.Hash{}, stateDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetAccountKVIndexStore(buf)
+		sc := s.NewCommitScope()
+		defer sc.Close()
+
+		type job struct {
+			blockNum uint64
+			cap      *CapturedCommit
+			layer    blockbuffer.InflightHandle
+			view     blockbuffer.LayerView
+		}
+		const blocks = 16
+		roots := make([]tcommon.Hash, blocks)
+		var (
+			jobs  chan job
+			wg    sync.WaitGroup
+			errCh = make(chan error, 1)
+			addrs = [4]tcommon.Address{testAddr(0x91), testAddr(0x92), testAddr(0x93), testAddr(0x94)}
+		)
+		if async {
+			jobs = make(chan job, 4)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					r, foldErr := j.cap.Fold(&j.view)
+					if foldErr != nil {
+						select {
+						case errCh <- foldErr:
+						default:
+						}
+						return
+					}
+					if commitErr := buf.CommitInflight(j.layer); commitErr != nil {
+						select {
+						case errCh <- commitErr:
+						default:
+						}
+						return
+					}
+					roots[j.blockNum-1] = r
+				}
+			}()
+		}
+
+		for i := uint64(1); i <= blocks; i++ {
+			blkHash := tcommon.Hash{31: byte(i)}
+			parentHash := tcommon.Hash{31: byte(i - 1)}
+			buf.BeginBlock(blkHash, i)
+			a := addrs[i%uint64(len(addrs))]
+			if !s.AccountExists(a) {
+				s.CreateAccount(a, corepb.AccountType_Normal)
+			}
+			s.AddBalance(a, int64(100+i))
+			key := []byte{0x01, byte(i % 6)}
+			val := []byte{byte(i), byte(i * 3), 0x55}
+			if i%5 == 0 {
+				if err := s.DeleteAccountKV(a, kvdomains.ContractStorage, key); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := s.SetAccountKV(a, kvdomains.ContractStorage, key, val); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if async {
+				s.SetDeferFold(true)
+			}
+			opts := CommitOptions{
+				BlockNumber:     i,
+				BlockHash:       blkHash,
+				ParentHash:      parentHash,
+				CommitmentTxNum: i * 10,
+			}
+			root, _, err := s.CommitWithStatsOptionsInScope(sc, opts)
+			if err != nil {
+				t.Fatalf("block %d commit: %v", i, err)
+			}
+			if async {
+				capCommit := s.TakeCapturedFold()
+				layer, active := buf.NewestInflight()
+				if !active {
+					t.Fatalf("block %d missing inflight layer", i)
+				}
+				var view blockbuffer.LayerView
+				buf.ViewLayerInto(layer, &view)
+				jobs <- job{blockNum: i, cap: capCommit, layer: layer, view: view}
+			} else {
+				buf.CommitBlock()
+				roots[i-1] = root
+			}
+		}
+		if async {
+			close(jobs)
+			wg.Wait()
+			select {
+			case foldErr := <-errCh:
+				t.Fatalf("async fold error: %v", foldErr)
+			default:
+			}
+		}
+		return roots
+	}
+
+	syncRoots := runBlocks(t, false)
+	asyncRoots := runBlocks(t, true)
+	for i := range syncRoots {
+		if syncRoots[i] != asyncRoots[i] {
+			t.Fatalf("block %d root mismatch: sync=%x async=%x", i+1, syncRoots[i], asyncRoots[i])
+		}
+	}
+}
+
+func TestDomainCommitmentLinearTouchesAndDelPrefixArenaSize(t *testing.T) {
+	sdb := newTestStateDB(t)
+	owner := testAddr(0x8b)
+	if err := rawdb.WriteStateAccountLatest(sdb.db.DiskDB(), owner, []byte("acc-new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStateKVGeneration(sdb.db.DiskDB(), owner, 2); err != nil {
+		t.Fatal(err)
+	}
+	commitment := NewDomainCommitmentState(sdb)
+
+	// 1. Seed AccountLatest, KVGeneration, and KVLatest as before-only (touched=false).
+	commitment.recordAccountLatestBefore(owner, []byte("acc-old"), true, false)
+	commitment.recordKVGenerationBefore(owner, rawdb.EncodeStateKVGenerationValue(1), true, false)
+	commitment.recordKVLatestBefore(owner, 1, kvdomains.SystemReward, []byte("p/1"), rawdb.EncodeStateKVLatestValue([]byte("v1")), true, false, false)
+	commitment.recordKVLatestBefore(owner, 1, kvdomains.SystemReward, []byte("p/2"), rawdb.EncodeStateKVLatestValue([]byte("v2")), true, false, false)
+	commitment.recordKVLatestBefore(owner, 1, kvdomains.SystemReward, []byte("other"), rawdb.EncodeStateKVLatestValue([]byte("vo")), true, false, false)
+
+	if len(commitment.touchKeys) != len(commitment.touchValues) || len(commitment.touchKeys) != 5 {
+		t.Fatalf("parallel slice len mismatch: keys=%d vals=%d, want 5/5", len(commitment.touchKeys), len(commitment.touchValues))
+	}
+	wantSeedArena := len(rawdb.StateAccountLatestCommitmentKey(owner)) + len(rawdb.StateKVGenerationCommitmentKey(owner))
+	if commitment.touchedCount != 2 || commitment.touchedKeyArenaSize != wantSeedArena {
+		t.Fatalf("after seed touchedCount/arenaSize = %d/%d, want 2/%d (AccountLatest+KVGen touched, 3 KVLatest before-only)",
+			commitment.touchedCount, commitment.touchedKeyArenaSize, wantSeedArena)
+	}
+
+	// 2. Re-touch AccountLatest & KVGeneration (already touched -> must NOT double-count)
+	//    and touch p/1 directly (false->true); leave p/2 and other before-only.
+	commitment.recordAccountLatestTouch(owner)
+	commitment.recordKVGenerationTouch(owner)
+	commitment.recordKVLatestEncodedValue(owner, 1, kvdomains.SystemReward, []byte("p/1"), rawdb.EncodeStateKVLatestValue([]byte("v1-tmp")))
+	// Re-touching p/1 must NOT double-count touchedCount or touchedKeyArenaSize.
+	commitment.recordKVLatestEncodedValue(owner, 1, kvdomains.SystemReward, []byte("p/1"), rawdb.EncodeStateKVLatestValue([]byte("v1-tmp2")))
+
+	wantCount := 3
+	wantArena := len(rawdb.StateAccountLatestCommitmentKey(owner)) +
+		len(rawdb.StateKVGenerationCommitmentKey(owner)) +
+		len(rawdb.StateKVLatestCommitmentKey(owner, 1, kvdomains.SystemReward, []byte("p/1")))
+	if commitment.touchedCount != wantCount || commitment.touchedKeyArenaSize != wantArena {
+		t.Fatalf("after direct touches: count=%d arena=%d, want %d/%d", commitment.touchedCount, commitment.touchedKeyArenaSize, wantCount, wantArena)
+	}
+
+	// 3. MutationDelPrefix over "p/" touches p/2 (false->true) and updates p/1
+	//    (already true -> must NOT increment count or arena size again!).
+	commitment.generation = func(tcommon.Address) (uint64, error) { return 1, nil }
+	if err := commitment.RecordCommitmentMutations(context.Background(), []statedomains.Mutation{{
+		Kind:   statedomains.MutationDelPrefix,
+		Owner:  owner,
+		Domain: kvdomains.SystemReward,
+		Key:    []byte("p/"),
+	}}); err != nil {
+		t.Fatalf("RecordCommitmentMutations(MutationDelPrefix): %v", err)
+	}
+	wantCount++
+	wantArena += len(rawdb.StateKVLatestCommitmentKey(owner, 1, kvdomains.SystemReward, []byte("p/2")))
+	if commitment.touchedCount != wantCount || commitment.touchedKeyArenaSize != wantArena {
+		t.Fatalf("after DelPrefix: count=%d arena=%d, want %d/%d", commitment.touchedCount, commitment.touchedKeyArenaSize, wantCount, wantArena)
+	}
+	if len(commitment.touchKeys) != len(commitment.touchValues) {
+		t.Fatalf("parallel slice desync after DelPrefix: keys=%d vals=%d", len(commitment.touchKeys), len(commitment.touchValues))
+	}
+
+	// 4. Both unsorted and sorted batch builders must produce exact keyArena length
+	//    matching touchedKeyArenaSize and include p/2 deletion while excluding untouched "other".
+	for _, sorted := range []bool{false, true} {
+		batch, err := commitment.latestUpdateBatchFromTouchesSorted(sorted)
+		if err != nil {
+			t.Fatalf("latestUpdateBatchFromTouchesSorted(%v): %v", sorted, err)
+		}
+		if len(batch.updates) != wantCount {
+			t.Fatalf("sorted=%v updates len = %d, want %d", sorted, len(batch.updates), wantCount)
+		}
+		if len(batch.keyArena) != wantArena {
+			t.Fatalf("sorted=%v keyArena len = %d, want %d", sorted, len(batch.keyArena), wantArena)
+		}
+		byKey := stateCommitmentUpdatesByKey(batch.updates)
+		assertCommitmentDelete(t, byKey, rawdb.StateKVLatestCommitmentKey(owner, 1, kvdomains.SystemReward, []byte("p/1")))
+		assertCommitmentDelete(t, byKey, rawdb.StateKVLatestCommitmentKey(owner, 1, kvdomains.SystemReward, []byte("p/2")))
+		if _, exists := byKey[string(rawdb.StateKVLatestCommitmentKey(owner, 1, kvdomains.SystemReward, []byte("other")))]; exists {
+			t.Fatalf("sorted=%v unexpectedly included untouched key 'other'", sorted)
+		}
+		batch.release()
+	}
+
+	// 5. finishCommit must clear parallel touchKeys/touchValues and counters.
+	commitment.finishCommit()
+	if len(commitment.touchKeys) != 0 || len(commitment.touchValues) != 0 || commitment.touchedCount != 0 || commitment.touchedKeyArenaSize != 0 {
+		t.Fatalf("finishCommit left state: keys=%d vals=%d count=%d arena=%d",
+			len(commitment.touchKeys), len(commitment.touchValues), commitment.touchedCount, commitment.touchedKeyArenaSize)
+	}
+	if cap(commitment.touchKeys) > 0 && commitment.touchKeys[:1][0] != (domainCommitmentTouch{}) {
+		t.Fatal("finishCommit left uncleared touchKeys backing entry")
+	}
+}
+
+func BenchmarkDomainCommitmentLatestUpdateBatchFromTouches(b *testing.B) {
+	const count = 1024
+	owner := testAddr(0x7f)
+	commitment := NewDomainCommitmentState(&StateDB{})
+	commitment.reserveTouches(count)
+	for i := range count {
+		key := make([]byte, 32)
+		binary.BigEndian.PutUint64(key[24:], uint64(i))
+		value := rawdb.EncodeStateKVLatestValue([]byte{byte(i), 1, 2, 3})
+		commitment.recordKVLatestBefore(owner, 7, kvdomains.ContractStorage, key, value, true, true, true)
+		commitment.recordKVLatestEncodedValue(owner, 7, kvdomains.ContractStorage, key, value)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		batch, err := commitment.latestUpdateBatchFromTouchesSorted(false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDomainCommitmentTouchCount = len(batch.updates)
+		batch.release()
 	}
 }

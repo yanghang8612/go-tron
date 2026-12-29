@@ -32,10 +32,24 @@ func (d *DPoS) VerifyHeader(chain consensus.ChainReader, block *types.Block) err
 // parallel pre-verification pass in core; satisfies the optional
 // headerSignaturePrewarmer interface there via duck typing.
 func (d *DPoS) PrewarmHeaderSignature(block *types.Block) {
-	if block != nil && block.Proto().GetBlockHeader().GetPqAuthSig() != nil {
+	if block == nil || block.Proto().GetBlockHeader().GetPqAuthSig() != nil {
 		return
 	}
 	_, _ = block.CachedRecoveredWitness(recoverWitness)
+}
+
+// PrewarmHeaderSignatureWithMode warms the block's witness-recovery memo under
+// the active ECDSA validation mode (legacy vs Proposal 100 strict) so
+// VerifyBlockSignatureOnNetwork hits the memo cache after Proposal 100
+// activates. Satisfies core's optional headerSignaturePrewarmerWithMode
+// interface via duck typing.
+func (d *DPoS) PrewarmHeaderSignatureWithMode(block *types.Block, strict bool) {
+	if block == nil || block.Proto().GetBlockHeader().GetPqAuthSig() != nil {
+		return
+	}
+	_, _ = block.CachedRecoveredWitnessMode(strict, func(b *types.Block) (common.Address, error) {
+		return recoverWitnessWithMode(b, strict)
+	})
 }
 
 // VerifyHeaderWithDynProps lets hot-path callers (applyBlock) thread an

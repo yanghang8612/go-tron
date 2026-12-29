@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -895,4 +896,357 @@ func TestWriteStoragePreimageRecordsPrefersMutationBatchAndClosesBatcher(t *test
 	if batcherErr.last == nil || batcherErr.last.closed != 1 {
 		t.Fatalf("expected batch.Close() once on Put error, got %v", batcherErr.last)
 	}
+}
+
+func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
+	t.Run("sync_commit_never_pools", func(t *testing.T) {
+		s, _, _ := newPreimageTestState(t, DatabaseConfig{RecordStoragePreimages: true})
+		addr := testAddr(80)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetState(addr, tcommon.Hash{31: 1}, tcommon.Hash{31: 2})
+		if _, err := s.Commit(); err != nil {
+			t.Fatalf("sync Commit: %v", err)
+		}
+		if s.storagePreimagesPreferPool || s.storagePreimagesPoolPtr != nil {
+			t.Fatalf("sync commit touched preimage pool: prefer=%v ptr=%v", s.storagePreimagesPreferPool, s.storagePreimagesPoolPtr)
+		}
+	})
+
+	t.Run("error_rollback_before_handoff_preserves_preCommitPreimageLen", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		defer disk.Close()
+		buf := blockbuffer.New(disk)
+		db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+		defer db.Close()
+		s, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetAccountKVIndexStore(buf)
+		scope := s.NewCommitScope()
+		defer scope.Close()
+
+		addr := testAddr(81)
+		slotKeep := tcommon.Hash{31: 0x11}
+		slotZero := tcommon.Hash{31: 0x22}
+		buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetState(addr, slotKeep, tcommon.Hash{31: 9})
+		// Create + delete in same block marks a terminalDeleteRollbackOnly record (R15/R16).
+		s.SetState(addr, slotZero, tcommon.Hash{31: 8})
+		s.SetState(addr, slotZero, tcommon.Hash{})
+		preLen := len(s.storagePreimages)
+		if preLen == 0 {
+			t.Fatal("expected buffered storage preimages before failing commit")
+		}
+
+		injected := errors.New("injected deferFold flush failure")
+		s.SetDeferFold(true)
+		_, _, err = s.CommitWithStatsOptionsInScope(scope, CommitOptions{
+			BlockNumber:       1,
+			BlockHash:         tcommon.Hash{31: 1},
+			FlushLatestDomain: func() error { return injected },
+		})
+		if !errors.Is(err, injected) {
+			t.Fatalf("failing deferFold commit err = %v, want %v", err, injected)
+		}
+		// P0 Guard 1: terminalDeleteRollbackOnly compaction must NOT have run before
+		// the error return, so s.storagePreimages rolls back cleanly to preLen.
+		if len(s.storagePreimages) != preLen {
+			t.Fatalf("post-error storagePreimages len = %d, want preserved %d", len(s.storagePreimages), preLen)
+		}
+		if failedLayer, ok := buf.NewestInflight(); ok {
+			buf.DiscardInflight(failedLayer)
+		}
+
+		// Retry on a fresh block layer must succeed and persist slotKeep.
+		buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+		s.SetDeferFold(true)
+		if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
+			BlockNumber: 1,
+			BlockHash:   tcommon.Hash{31: 1},
+		}); err != nil {
+			t.Fatalf("retry deferFold commit: %v", err)
+		}
+		capCommit := s.TakeCapturedFold()
+		layer, active := buf.NewestInflight()
+		if !active {
+			t.Fatal("missing inflight view on retry")
+		}
+		var view blockbuffer.LayerView
+		buf.ViewLayerInto(layer, &view)
+		if _, err := capCommit.Fold(&view); err != nil {
+			t.Fatalf("retry Fold: %v", err)
+		}
+		if err := buf.CommitInflight(layer); err != nil {
+			t.Fatalf("CommitInflight: %v", err)
+		}
+		physKeep := LegacyStorageRowKey(addr, slotKeep, nil)
+		if got, ok, err := rawdb.ReadStateStoragePreimage(buf, addr, 0, physKeep[:]); err != nil || !ok || got != slotKeep {
+			t.Fatalf("slotKeep after retry = (%s, %v, %v), want %s", got.Hex(), ok, err, slotKeep.Hex())
+		}
+	})
+
+	t.Run("r15_r16_compaction_and_resetJournal_detach", func(t *testing.T) {
+		disk := ethrawdb.NewMemoryDatabase()
+		defer disk.Close()
+		buf := blockbuffer.New(disk)
+		db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+		defer db.Close()
+		s, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetAccountKVIndexStore(buf)
+		scope := s.NewCommitScope()
+		defer scope.Close()
+
+		addr := testAddr(82)
+		slotKeep := tcommon.Hash{31: 0x31}
+		slotRollbackOnly := tcommon.Hash{31: 0x32}
+		buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+		s.CreateAccount(addr, corepb.AccountType_Contract)
+		s.SetState(addr, slotKeep, tcommon.Hash{31: 7})
+		// Inject a synthetic terminalDeleteRollbackOnly record alongside slotKeep.
+		physRO := LegacyStorageRowKey(addr, slotRollbackOnly, nil)
+		recRO, ok := makeStoragePreimageRecord(addr, 0, physRO[:], slotRollbackOnly)
+		if !ok {
+			t.Fatal("makeStoragePreimageRecord failed")
+		}
+		recRO.terminalDeleteRollbackOnly = true
+		s.storagePreimages = append(s.storagePreimages, recRO)
+
+		s.SetDeferFold(true)
+		if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
+			BlockNumber: 1,
+			BlockHash:   tcommon.Hash{31: 1},
+		}); err != nil {
+			t.Fatalf("deferFold commit: %v", err)
+		}
+		// P0 Guard 2: s.storagePreimages and poolPtr must be detached before resetJournal().
+		if s.storagePreimages != nil || s.storagePreimagesPoolPtr != nil {
+			t.Fatalf("StateDB retained preimage slice after deferFold detach: len=%d ptr=%v", len(s.storagePreimages), s.storagePreimagesPoolPtr)
+		}
+		capCommit := s.TakeCapturedFold()
+		defer capCommit.Release()
+		// Commit may legitimately append additional commit-time records for
+		// slotKeep (deduplicated at flush); the invariant is that EVERY
+		// rollback-only record is filtered and slotKeep survives intact (not
+		// zeroed by resetJournal()).
+		if len(capCommit.storagePreimages) == 0 {
+			t.Fatal("captured preimages empty after compaction")
+		}
+		sawKeep := false
+		for i, rec := range capCommit.storagePreimages {
+			if rec.terminalDeleteRollbackOnly || rec.RawSlot == slotRollbackOnly {
+				t.Fatalf("captured[%d] retained rollback-only record: %+v", i, rec)
+			}
+			if rec == (StoragePreimageRecord{}) {
+				t.Fatalf("captured[%d] zeroed by resetJournal", i)
+			}
+			if rec.RawSlot == slotKeep {
+				sawKeep = true
+			}
+		}
+		if !sawKeep {
+			t.Fatalf("captured preimages missing slotKeep: %+v", capCommit.storagePreimages)
+		}
+		buf.CommitBlock()
+	})
+
+	t.Run("release_independent_of_batch_nil_double_release_and_oversized", func(t *testing.T) {
+		// Synthetic CapturedCommit with batch == nil MUST still recycle poolPtr.
+		buf := make([]StoragePreimageRecord, 2, 16)
+		buf[0] = StoragePreimageRecord{RawSlot: tcommon.Hash{31: 0xaa}}
+		ptr := &buf
+		capNilBatch := &CapturedCommit{
+			batch:                   nil,
+			storagePreimages:        buf,
+			storagePreimagesPoolPtr: ptr,
+		}
+		capNilBatch.Release()
+		if capNilBatch.storagePreimages != nil || capNilBatch.storagePreimagesPoolPtr != nil {
+			t.Fatal("Release did not clear storagePreimages/poolPtr when batch == nil")
+		}
+		if len(*ptr) != 0 || (*ptr)[:1][0] != (StoragePreimageRecord{}) {
+			t.Fatal("Release did not zero and reset pooled preimage slice when batch == nil")
+		}
+		// Second Release MUST be a safe idempotent no-op.
+		capNilBatch.Release()
+
+		// Zero-touch deferFold commit + double Release.
+		disk := ethrawdb.NewMemoryDatabase()
+		defer disk.Close()
+		bb := blockbuffer.New(disk)
+		db := NewDatabaseWithConfig(disk, DatabaseConfig{RecordStoragePreimages: true})
+		defer db.Close()
+		s, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetAccountKVIndexStore(bb)
+		scope := s.NewCommitScope()
+		defer scope.Close()
+		bb.BeginBlock(tcommon.Hash{31: 1}, 1)
+		s.SetDeferFold(true)
+		if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 1, BlockHash: tcommon.Hash{31: 1}}); err != nil {
+			t.Fatalf("zero-touch deferFold commit: %v", err)
+		}
+		zeroCap := s.TakeCapturedFold()
+		zeroCap.Release()
+		zeroCap.Release()
+		bb.CommitBlock()
+
+		// Oversized cap (> storagePreimageMaxRetainedCap) MUST be dropped, not pooled.
+		bigBuf := make([]StoragePreimageRecord, 1, storagePreimageMaxRetainedCap+1)
+		bigBuf[0] = StoragePreimageRecord{RawSlot: tcommon.Hash{31: 0xbb}}
+		bigPtr := &bigBuf
+		releaseStoragePreimageSlice(bigPtr)
+		if *bigPtr != nil {
+			t.Fatal("oversized preimage buffer was not dropped")
+		}
+	})
+
+	t.Run("concurrent_deferFold_fold_and_release_under_race", func(t *testing.T) {
+		runSeq := func(t *testing.T, async bool) ([]tcommon.Hash, map[string]tcommon.Hash) {
+			t.Helper()
+			mem := ethrawdb.NewMemoryDatabase()
+			defer mem.Close()
+			bb := blockbuffer.New(mem)
+			if async {
+				bb.SetMaxInflight(8)
+			}
+			db := NewDatabaseWithConfig(mem, DatabaseConfig{RecordStoragePreimages: true})
+			defer db.Close()
+			s, err := New(tcommon.Hash{}, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetAccountKVIndexStore(bb)
+			sc := s.NewCommitScope()
+			defer sc.Close()
+
+			const blocks = 32
+			roots := make([]tcommon.Hash, blocks)
+			addr := testAddr(83)
+			type job struct {
+				num   uint64
+				cap   *CapturedCommit
+				layer blockbuffer.InflightHandle
+				view  blockbuffer.LayerView
+			}
+			var (
+				jobs  chan job
+				wg    sync.WaitGroup
+				errCh = make(chan error, 1)
+			)
+			if async {
+				jobs = make(chan job, 4)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for j := range jobs {
+						r, foldErr := j.cap.Fold(&j.view)
+						if foldErr != nil {
+							select {
+							case errCh <- foldErr:
+							default:
+							}
+							return
+						}
+						if commitErr := bb.CommitInflight(j.layer); commitErr != nil {
+							select {
+							case errCh <- commitErr:
+							default:
+							}
+							return
+						}
+						roots[j.num-1] = r
+					}
+				}()
+			}
+
+			for i := uint64(1); i <= blocks; i++ {
+				bh := tcommon.Hash{31: byte(i)}
+				ph := tcommon.Hash{31: byte(i - 1)}
+				bb.BeginBlock(bh, i)
+				if i == 1 {
+					s.CreateAccount(addr, corepb.AccountType_Contract)
+				}
+				slotA := tcommon.Hash{30: 1, 31: byte(i)}
+				slotB := tcommon.Hash{30: 2, 31: byte(i)}
+				s.SetState(addr, slotA, tcommon.Hash{31: byte(i)})
+				if i%4 == 0 {
+					// Transient rollback-only delete mixed with real writes.
+					s.SetState(addr, slotB, tcommon.Hash{31: 0xfe})
+					s.SetState(addr, slotB, tcommon.Hash{})
+				}
+				if async {
+					s.SetDeferFold(true)
+				}
+				r, _, err := s.CommitWithStatsOptionsInScope(sc, CommitOptions{
+					BlockNumber:     i,
+					BlockHash:       bh,
+					ParentHash:      ph,
+					CommitmentTxNum: i * 10,
+				})
+				if err != nil {
+					t.Fatalf("block %d commit: %v", i, err)
+				}
+				if async {
+					capCommit := s.TakeCapturedFold()
+					layer, active := bb.NewestInflight()
+					if !active {
+						t.Fatalf("block %d missing inflight view", i)
+					}
+					var view blockbuffer.LayerView
+					bb.ViewLayerInto(layer, &view)
+					jobs <- job{num: i, cap: capCommit, layer: layer, view: view}
+				} else {
+					bb.CommitBlock()
+					roots[i-1] = r
+				}
+			}
+			if async {
+				close(jobs)
+				wg.Wait()
+				select {
+				case foldErr := <-errCh:
+					t.Fatalf("async fold error: %v", foldErr)
+				default:
+				}
+			}
+			if err := bb.FlushUpTo(blocks, mem); err != nil {
+				t.Fatalf("FlushUpTo: %v", err)
+			}
+			gotPreimages := make(map[string]tcommon.Hash)
+			it := mem.NewIterator([]byte("sp1-"), nil)
+			defer it.Release()
+			for it.Next() {
+				var slot tcommon.Hash
+				copy(slot[:], it.Value())
+				gotPreimages[string(it.Key())] = slot
+			}
+			if err := it.Error(); err != nil {
+				t.Fatal(err)
+			}
+			return roots, gotPreimages
+		}
+
+		syncRoots, syncPreimages := runSeq(t, false)
+		asyncRoots, asyncPreimages := runSeq(t, true)
+		for i := range syncRoots {
+			if syncRoots[i] != asyncRoots[i] {
+				t.Fatalf("block %d root mismatch: sync=%x async=%x", i+1, syncRoots[i], asyncRoots[i])
+			}
+		}
+		if len(syncPreimages) == 0 || len(syncPreimages) != len(asyncPreimages) {
+			t.Fatalf("preimage count mismatch: sync=%d async=%d", len(syncPreimages), len(asyncPreimages))
+		}
+		for k, want := range syncPreimages {
+			if got, ok := asyncPreimages[k]; !ok || got != want {
+				t.Fatalf("preimage %x mismatch: got=(%x,%v) want=%x", []byte(k), got, ok, want)
+			}
+		}
+	})
 }

@@ -44,10 +44,18 @@ type EncodedOwnedWriter interface {
 // EncodedOwnedMutationBatchWriter consumes one overlay's ordered mutation set
 // synchronously. Writers use this optional boundary when ownership decisions
 // benefit from seeing the whole batch, such as packing immutable physical keys
-// into one arena. The writer may retain mutation storage after success.
+// into one arena. After success, the writer may retain each Mutation's nested
+// byte slices (Key, Value, EncodedValue), but MUST NOT retain the mutations
+// slice header itself — FlushTo clears and reuses the slice backing array
+// across subsequent blocks (bounded by maxRetainedOverlayOps).
 type EncodedOwnedMutationBatchWriter interface {
 	DomainApplyEncodedOwnedMutations(mutations []Mutation) error
 }
+
+// maxRetainedOverlayOps bounds the backing slice capacity retained by Overlay
+// across FlushTo/Discard cycles (~448 KiB at ~112 B/Mutation) so oversized
+// outlier blocks do not pin memory indefinitely.
+const maxRetainedOverlayOps = 4096
 
 type IterateFunc func(key, value []byte) (bool, error)
 
@@ -241,6 +249,7 @@ func (o *Overlay) FlushTo(w Writer) error {
 			o.ops = ops
 			return err
 		}
+		o.ops = ops
 		o.Discard()
 		return nil
 	}
@@ -298,7 +307,22 @@ func (o *Overlay) Discard() {
 	clear(o.prefixes)
 	clear(o.ops)
 	o.prefixes = o.prefixes[:0]
-	o.ops = o.ops[:0]
+	if cap(o.ops) > maxRetainedOverlayOps {
+		o.ops = nil
+	} else {
+		o.ops = o.ops[:0]
+	}
+}
+
+// ReserveMutations ensures the pending operation slice has capacity for at
+// least n mutations before a batch of writes begins.
+func (o *Overlay) ReserveMutations(n int) {
+	if o == nil || n <= cap(o.ops) {
+		return
+	}
+	grown := make([]Mutation, len(o.ops), n)
+	copy(grown, o.ops)
+	o.ops = grown
 }
 
 func (o *Overlay) Mutations() []Mutation {

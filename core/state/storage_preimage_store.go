@@ -838,11 +838,96 @@ func makeStoragePreimageRecord(addr tcommon.Address, generation uint64, physical
 	return rec, true
 }
 
+// storagePreimageSlicePool recycles []StoragePreimageRecord buffers handed off
+// from StateDB to CapturedCommit on the async deferFold path. Synchronous
+// commits never draw from this pool. Retained capacity is strictly capped at
+// storagePreimageMaxRetainedCap (4096 records * ~120 B ≈ 480 KiB <= 1 MiB).
+var storagePreimageSlicePool = sync.Pool{
+	New: func() any {
+		buf := make([]StoragePreimageRecord, 0, 128)
+		return &buf
+	},
+}
+
+func releaseStoragePreimageSlice(ptr *[]StoragePreimageRecord) {
+	if ptr == nil {
+		return
+	}
+	buf := *ptr
+	if len(buf) > 0 {
+		clear(buf)
+	}
+	if cap(buf) > storagePreimageMaxRetainedCap {
+		*ptr = nil
+		return
+	}
+	*ptr = buf[:0]
+	storagePreimageSlicePool.Put(ptr)
+}
+
+func (s *StateDB) ensureStoragePreimagePoolBuf() {
+	if s.storagePreimages != nil || !s.storagePreimagesPreferPool {
+		return
+	}
+	ptr := storagePreimageSlicePool.Get().(*[]StoragePreimageRecord)
+	s.storagePreimages = (*ptr)[:0]
+	s.storagePreimagesPoolPtr = ptr
+}
+
+// takeDeferredCommitStoragePreimages transfers ownership of the block's
+// effective storage preimage records from StateDB to CapturedCommit on the
+// async deferFold path without cloning.
+//
+// Mandatory P0 invariants:
+//  1. Must be called strictly AFTER all error returns in commitWithStatsOptions
+//     so in-place terminalDeleteRollbackOnly (R15/R16) compaction can never
+//     desynchronize preCommitPreimageLen error rollback.
+//  2. Detaches s.storagePreimages = nil and s.storagePreimagesPoolPtr = nil
+//     strictly BEFORE s.resetJournal() so resetStoragePreimages() never clears
+//     the live captured slice.
+func (s *StateDB) takeDeferredCommitStoragePreimages() ([]StoragePreimageRecord, *[]StoragePreimageRecord) {
+	if s == nil || len(s.storagePreimages) == 0 {
+		return nil, nil
+	}
+	n := 0
+	for i := range s.storagePreimages {
+		rec := s.storagePreimages[i]
+		if rec.terminalDeleteRollbackOnly {
+			continue
+		}
+		if n != i {
+			s.storagePreimages[n] = rec
+		}
+		n++
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if n < len(s.storagePreimages) {
+		clear(s.storagePreimages[n:])
+	}
+	full := s.storagePreimages[:n]
+	captured := full[:n:n]
+	poolPtr := s.storagePreimagesPoolPtr
+	if poolPtr != nil {
+		*poolPtr = full
+	} else if cap(full) <= storagePreimageMaxRetainedCap {
+		p := new([]StoragePreimageRecord)
+		*p = full
+		poolPtr = p
+	}
+	s.storagePreimages = nil
+	s.storagePreimagesPoolPtr = nil
+	s.storagePreimagesPreferPool = true
+	return captured, poolPtr
+}
+
 func (s *StateDB) recordStoragePreimage(addr tcommon.Address, generation uint64, physicalKey []byte, rawSlot tcommon.Hash) {
 	rec, ok := makeStoragePreimageRecord(addr, generation, physicalKey, rawSlot)
 	if !ok {
 		return
 	}
+	s.ensureStoragePreimagePoolBuf()
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, rec)
 	s.journal.append(s.journal.allocStoragePreimageChange(s, prevLen, 1))
@@ -853,6 +938,7 @@ func (s *StateDB) recordStoragePreimageForCommit(addr tcommon.Address, generatio
 	if !ok {
 		return
 	}
+	s.ensureStoragePreimagePoolBuf()
 	s.storagePreimages = append(s.storagePreimages, rec)
 }
 
@@ -906,6 +992,7 @@ func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
 	if !s.shouldCaptureStoragePreimages() || len(records) == 0 {
 		return
 	}
+	s.ensureStoragePreimagePoolBuf()
 	prevLen := len(s.storagePreimages)
 	s.storagePreimages = append(s.storagePreimages, records...)
 	s.journal.append(s.journal.allocStoragePreimageChange(s, prevLen, len(records)))
@@ -917,7 +1004,11 @@ func (s *StateDB) resetStoragePreimages() {
 	}
 	if cap(s.storagePreimages) > storagePreimageMaxRetainedCap {
 		s.storagePreimages = nil
+		s.storagePreimagesPoolPtr = nil
 	} else {
 		s.storagePreimages = s.storagePreimages[:0]
+		if s.storagePreimagesPoolPtr != nil {
+			*s.storagePreimagesPoolPtr = s.storagePreimages
+		}
 	}
 }

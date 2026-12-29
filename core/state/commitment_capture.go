@@ -114,11 +114,10 @@ func (d *DomainCommitmentState) recordStructuredBefore(touch domainCommitmentTou
 		d.touches = make(map[domainCommitmentTouch]int)
 	}
 	if index, ok := d.touches[touch]; ok {
-		entry := &d.touchValues[index]
-		if markTouched && !entry.touched {
-			entry.touched = true
-			d.touchedCount++
+		if markTouched {
+			d.markTouchIndexTouched(index)
 		}
+		entry := &d.touchValues[index]
 		if entry.beforeKnown {
 			return
 		}
@@ -141,19 +140,12 @@ func (d *DomainCommitmentState) recordStructuredBefore(touch domainCommitmentTou
 			ownedBefore = bytes.Clone(value)
 		}
 	}
-	d.touches[touch] = len(d.touchValues)
-	d.touchValues = append(d.touchValues, domainCommitmentCapturedValue{
+	d.appendTouchEntry(touch, domainCommitmentCapturedValue{
 		touched:      markTouched,
 		before:       ownedBefore,
 		beforeExists: exists,
 		beforeKnown:  true,
 	})
-	if markTouched {
-		d.touchedCount++
-	}
-	if len(d.touches) > d.touchCapacityHint {
-		d.touchCapacityHint = len(d.touches)
-	}
 }
 
 func (d *DomainCommitmentState) hasPhysicalBefore(key []byte) bool {

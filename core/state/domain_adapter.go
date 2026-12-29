@@ -14,23 +14,61 @@ import (
 )
 
 const (
-	maxPooledCommitmentUpdates  = 4096
-	maxPooledCommitmentKeyArena = 1 << 20
+	maxPooledCommitmentUpdates     = 4096
+	maxPooledCommitmentKeyArena    = 1 << 20
+	maxPooledCommitmentBeforeArena = 1 << 20
 )
 
-// commitmentUpdateBatch owns the transient update descriptors and their
-// packed physical keys until the commitment fold returns. Values continue to
-// borrow immutable latest-state storage and collector-owned before images. Keeping both
+// commitmentUpdateBatch owns the transient update descriptors, their packed
+// physical keys, and (when pooled via commitWithStatsOptions) the pre-encoded
+// KV before-image arena until the commitment fold returns. Keeping these
 // allocations behind one explicit lifetime lets the synchronous fold and the
 // async CapturedCommit return them safely without changing any layer value's
 // ownership.
 type commitmentUpdateBatch struct {
-	updates  []rawdb.StateCommitmentUpdate
-	keyArena []byte
+	updates     []rawdb.StateCommitmentUpdate
+	keyArena    []byte
+	beforeArena *[]byte
 }
 
 var commitmentUpdateBatchPool = sync.Pool{
 	New: func() any { return new(commitmentUpdateBatch) },
+}
+
+var commitmentBeforeArenaPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 4<<10)
+		return &buf
+	},
+}
+
+func borrowCommitmentBeforeArena(size int) *[]byte {
+	if size <= 0 {
+		return nil
+	}
+	if size > maxPooledCommitmentBeforeArena {
+		buf := make([]byte, 0, size)
+		return &buf
+	}
+	ptr := commitmentBeforeArenaPool.Get().(*[]byte)
+	if cap(*ptr) < size {
+		*ptr = make([]byte, 0, size)
+	} else {
+		*ptr = (*ptr)[:0]
+	}
+	return ptr
+}
+
+func releaseCommitmentBeforeArena(ptr *[]byte) {
+	if ptr == nil {
+		return
+	}
+	if cap(*ptr) > maxPooledCommitmentBeforeArena {
+		*ptr = nil
+		return
+	}
+	*ptr = (*ptr)[:0]
+	commitmentBeforeArenaPool.Put(ptr)
 }
 
 func borrowCommitmentUpdateBatch(updateCount, keyArenaSize int) *commitmentUpdateBatch {
@@ -45,12 +83,20 @@ func borrowCommitmentUpdateBatch(updateCount, keyArenaSize int) *commitmentUpdat
 	} else {
 		batch.keyArena = batch.keyArena[:0]
 	}
+	batch.beforeArena = nil
 	return batch
 }
 
 func (b *commitmentUpdateBatch) release() {
 	if b == nil {
 		return
+	}
+	// Release beforeArena unconditionally BEFORE the oversized early-return
+	// check on updates/keyArena so a large key/update batch never strands a
+	// normal-sized pooled before-image buffer.
+	if b.beforeArena != nil {
+		releaseCommitmentBeforeArena(b.beforeArena)
+		b.beforeArena = nil
 	}
 	clear(b.updates)
 	if cap(b.updates) > maxPooledCommitmentUpdates || cap(b.keyArena) > maxPooledCommitmentKeyArena {
@@ -161,8 +207,10 @@ type DomainCommitmentState struct {
 	latestReader          domainCommitmentLatestReader
 	touches               map[domainCommitmentTouch]int
 	touchCapacityHint     int
+	touchKeys             []domainCommitmentTouch
 	touchValues           []domainCommitmentCapturedValue
 	touchedCount          int
+	touchedKeyArenaSize   int
 	captureBeforeOnRecord bool
 }
 
@@ -270,9 +318,12 @@ func (d *DomainCommitmentState) finishCommit() {
 	}
 	clear(d.legacyBefore)
 	clear(d.touches)
+	clear(d.touchKeys)
 	clear(d.touchValues)
+	d.touchKeys = d.touchKeys[:0]
 	d.touchValues = d.touchValues[:0]
 	d.touchedCount = 0
+	d.touchedKeyArenaSize = 0
 	d.generation = nil
 	d.latestReader = nil
 }
@@ -285,11 +336,49 @@ func (d *DomainCommitmentState) release() {
 	d.state = nil
 	d.touches = nil
 	d.touchCapacityHint = 0
+	d.touchKeys = nil
 	d.touchValues = nil
 }
 
+func touchCommitmentKeySize(touch domainCommitmentTouch) int {
+	switch touch.flatDomain {
+	case rawdb.StateFlatDomainAccountLatest:
+		return rawdb.StateAccountLatestCommitmentKeySize()
+	case rawdb.StateFlatDomainKVGeneration:
+		return rawdb.StateKVGenerationCommitmentKeySize()
+	case rawdb.StateFlatDomainKVLatest:
+		return rawdb.StateKVLatestCommitmentKeySize(len(touch.key))
+	default:
+		return 0
+	}
+}
+
+func (d *DomainCommitmentState) markTouchIndexTouched(index int) {
+	entry := &d.touchValues[index]
+	if entry.touched {
+		return
+	}
+	entry.touched = true
+	d.touchedCount++
+	d.touchedKeyArenaSize += touchCommitmentKeySize(d.touchKeys[index])
+}
+
+func (d *DomainCommitmentState) appendTouchEntry(touch domainCommitmentTouch, captured domainCommitmentCapturedValue) {
+	idx := len(d.touchValues)
+	d.touches[touch] = idx
+	d.touchKeys = append(d.touchKeys, touch)
+	d.touchValues = append(d.touchValues, captured)
+	if captured.touched {
+		d.touchedCount++
+		d.touchedKeyArenaSize += touchCommitmentKeySize(touch)
+	}
+	if len(d.touches) > d.touchCapacityHint {
+		d.touchCapacityHint = len(d.touches)
+	}
+}
+
 // reserveTouches sizes the per-commit mutation index and its parallel captured-
-// value slice from the commit plan's already-known upper bound. Scoped range
+// key/value slices from the commit plan's already-known upper bound. Scoped range
 // execution retains these containers across blocks; standalone commits still
 // reserve once instead of growing and rehashing through multiple sizes.
 func (d *DomainCommitmentState) reserveTouches(capacity int) {
@@ -300,6 +389,9 @@ func (d *DomainCommitmentState) reserveTouches(capacity int) {
 		if d.touchCapacityHint > 4096 {
 			d.touches = nil
 			d.touchCapacityHint = 0
+		}
+		if cap(d.touchKeys) > 4096 {
+			d.touchKeys = nil
 		}
 		if cap(d.touchValues) > 4096 {
 			d.touchValues = nil
@@ -324,6 +416,15 @@ func (d *DomainCommitmentState) reserveTouches(capacity int) {
 		}
 		d.touches = touches
 		d.touchCapacityHint = capacity
+	}
+	resizeKeys := cap(d.touchKeys) < capacity
+	if cap(d.touchKeys) > 4096 && capacity < cap(d.touchKeys)/4 {
+		resizeKeys = true
+	}
+	if resizeKeys {
+		keys := make([]domainCommitmentTouch, len(d.touchKeys), capacity)
+		copy(keys, d.touchKeys)
+		d.touchKeys = keys
 	}
 	resizeValues := cap(d.touchValues) < capacity
 	if cap(d.touchValues) > 4096 && capacity < cap(d.touchValues)/4 {
@@ -402,13 +503,10 @@ func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, m
 			// later mutations in the loop can overwrite it normally.
 			ownerID := mutation.Owner.AccountID()
 			prefix := string(mutation.Key)
-			for touch, index := range d.touches {
+			for index, touch := range d.touchKeys {
 				if touch.flatDomain == rawdb.StateFlatDomainKVLatest && touch.owner == ownerID && touch.generation == generation && touch.domain == mutation.Domain && strings.HasPrefix(touch.key, prefix) {
+					d.markTouchIndexTouched(index)
 					entry := &d.touchValues[index]
-					if !entry.touched {
-						entry.touched = true
-						d.touchedCount++
-					}
 					entry.encodedValue = nil
 					entry.encodedBorrowed = false
 					entry.exists = false
@@ -483,23 +581,9 @@ func (d *DomainCommitmentState) latestUpdateBatchFromTouchesSorted(sorted bool) 
 		return borrowCommitmentUpdateBatch(0, 0), nil
 	}
 	reader := d.latestReaderOrDefault()
-	keyArenaSize := 0
-	for touch, index := range d.touches {
-		if !d.touchValues[index].touched {
-			continue
-		}
-		switch touch.flatDomain {
-		case rawdb.StateFlatDomainAccountLatest:
-			keyArenaSize += rawdb.StateAccountLatestCommitmentKeySize()
-		case rawdb.StateFlatDomainKVGeneration:
-			keyArenaSize += rawdb.StateKVGenerationCommitmentKeySize()
-		case rawdb.StateFlatDomainKVLatest:
-			keyArenaSize += rawdb.StateKVLatestCommitmentKeySize(len(touch.key))
-		}
-	}
-	batch := borrowCommitmentUpdateBatch(d.touchedCount, keyArenaSize)
+	batch := borrowCommitmentUpdateBatch(d.touchedCount, d.touchedKeyArenaSize)
 	updatePos := 0
-	for touch, index := range d.touches {
+	for index, touch := range d.touchKeys {
 		captured := d.touchValues[index]
 		if !captured.touched {
 			continue
@@ -628,11 +712,8 @@ func (d *DomainCommitmentState) recordKVLatestValue(owner tcommon.Address, gener
 	}
 	ownerID := owner.AccountID()
 	if index, ok := d.kvLatestTouchIndex(ownerID, generation, domain, key); ok {
+		d.markTouchIndexTouched(index)
 		captured := &d.touchValues[index]
-		if !captured.touched {
-			captured.touched = true
-			d.touchedCount++
-		}
 		captured.exists = exists
 		captured.loaded = true
 		if exists {
@@ -673,11 +754,8 @@ func (d *DomainCommitmentState) recordKVLatestEncodedValue(owner tcommon.Address
 	}
 	ownerID := owner.AccountID()
 	if index, ok := d.kvLatestTouchIndex(ownerID, generation, domain, key); ok {
+		d.markTouchIndexTouched(index)
 		captured := &d.touchValues[index]
-		if !captured.touched {
-			captured.touched = true
-			d.touchedCount++
-		}
 		captured.encodedValue = encodedValue
 		captured.encodedBorrowed = true
 		captured.exists = true
@@ -729,11 +807,10 @@ func (d *DomainCommitmentState) recordTouchWithValue(touch domainCommitmentTouch
 		d.touches = make(map[domainCommitmentTouch]int)
 	}
 	if index, exists := d.touches[touch]; exists {
-		entry := &d.touchValues[index]
-		if captured.touched && !entry.touched {
-			entry.touched = true
-			d.touchedCount++
+		if captured.touched {
+			d.markTouchIndexTouched(index)
 		}
+		entry := &d.touchValues[index]
 		if captured.loaded {
 			entry.encodedValue = captured.encodedValue
 			entry.encodedBorrowed = captured.encodedBorrowed
@@ -747,14 +824,7 @@ func (d *DomainCommitmentState) recordTouchWithValue(touch domainCommitmentTouch
 		}
 		return
 	}
-	d.touches[touch] = len(d.touchValues)
-	d.touchValues = append(d.touchValues, captured)
-	if captured.touched {
-		d.touchedCount++
-	}
-	if len(d.touches) > d.touchCapacityHint {
-		d.touchCapacityHint = len(d.touches)
-	}
+	d.appendTouchEntry(touch, captured)
 }
 
 func (d *DomainCommitmentState) resolveGeneration(owner tcommon.Address) (uint64, error) {

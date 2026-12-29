@@ -11,7 +11,9 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 type flushBatchProbe struct {
@@ -521,4 +523,89 @@ func TestAsyncCommit_PostEnqueueFlushFailureKeepsCanonicalKhaosHead(t *testing.T
 	if bc.khaosDB.GetBlock(cur.Hash()) == nil {
 		t.Fatalf("CurrentBlock %d (%x) was erroneously deleted from KhaosDB on post-enqueue flush error", cur.Number(), cur.Hash())
 	}
+}
+
+// TestSwitchFork_AbortsBeforeCanonicalMutationOnFlushErr pins the B1 P1 guard:
+// switchFork must drain flushPending and check bc.flushErr BEFORE mutating any
+// canonical state, buffer, or KhaosDB head, and flushQueueCap must be 1024.
+func TestSwitchFork_AbortsBeforeCanonicalMutationOnFlushErr(t *testing.T) {
+	if flushQueueCap != 1024 {
+		t.Fatalf("flushQueueCap = %d, want 1024", flushQueueCap)
+	}
+	witnessAddr := testInsertAddr(1)
+	bc, _ := newAsyncFlushChain(t, witnessAddr)
+	defer func() { _ = bc.Close() }()
+
+	if cap(bc.flushQueue) != 1024 {
+		t.Fatalf("cap(bc.flushQueue) = %d, want 1024", cap(bc.flushQueue))
+	}
+
+	genesis := bc.genesisBlock
+	b1 := buildTestBlock(bc, witnessAddr, 3000)
+	if err := bc.InsertBlock(b1); err != nil {
+		t.Fatalf("InsertBlock(b1): %v", err)
+	}
+	bc.WaitForCommitSettled()
+	bc.WaitForFlushSettled()
+
+	// Build a competing longer fork off genesis and add it to KhaosDB so
+	// switchFork would otherwise rewind b1 and apply forkB1 -> forkB2.
+	forkB1 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         1,
+				Timestamp:      6000,
+				ParentHash:     genesis.Hash().Bytes(),
+				WitnessAddress: witnessAddr.Bytes(),
+			},
+		},
+	})
+	forkB2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      9000,
+				ParentHash:     forkB1.Hash().Bytes(),
+				WitnessAddress: witnessAddr.Bytes(),
+			},
+		},
+	})
+	if _, err := bc.khaosDB.Push(forkB1); err != nil {
+		t.Fatalf("khaosDB.Push(forkB1): %v", err)
+	}
+	if _, err := bc.khaosDB.Push(forkB2); err != nil {
+		t.Fatalf("khaosDB.Push(forkB2): %v", err)
+	}
+
+	// Hold flushPending in-flight briefly, record flushErr from the "worker"
+	// goroutine, and release flushPending so we verify switchFork waits for
+	// flushPending.wait() BEFORE checking bc.flushErr.Load().
+	injected := errors.New("simulated async buffer flush failure before switchFork")
+	bc.flushPending.post()
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		bc.flushErr.CompareAndSwap(nil, &injected)
+		bc.flushPending.done()
+	}()
+
+	bc.chainmu.Lock()
+	err := bc.switchFork(forkB2)
+	bc.chainmu.Unlock()
+	if err == nil || !errors.Is(err, injected) {
+		t.Fatalf("switchFork err = %v, want wrapped %v", err, injected)
+	}
+
+	// Canonical tip, KhaosDB head, and rooted state must remain untouched at b1.
+	if cur := bc.CurrentBlock(); cur == nil || cur.Hash() != b1.Hash() {
+		t.Fatalf("CurrentBlock mutated after flushErr abort: got %v, want %x", cur, b1.Hash())
+	}
+	if head := bc.khaosDB.Head(); head == nil || head.Hash() != b1.Hash() {
+		t.Fatalf("khaosDB head mutated after flushErr abort: got %v, want %x", head, b1.Hash())
+	}
+	w := readWitnessAtHead(t, bc, witnessAddr)
+	if w.TotalProduced() != 1 || w.LatestBlockNum() != 1 {
+		t.Fatalf("canonical witness state mutated: produced=%d latest=%d, want 1/1", w.TotalProduced(), w.LatestBlockNum())
+	}
+	// Clear injected error so deferred Close succeeds cleanly without error noise.
+	bc.flushErr.Store(nil)
 }

@@ -2,6 +2,7 @@ package domains
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
@@ -245,5 +246,139 @@ func TestOverlayRejectsUnregisteredDomain(t *testing.T) {
 	}
 	if _, _, err := overlay.GetLatest(owner, kvdomains.KVDomain(0x0099), []byte("k")); err == nil {
 		t.Fatal("unregistered domain read accepted")
+	}
+}
+
+type failingOwnedMutationBatchWriter struct {
+	ownedFlushWriter
+	err error
+}
+
+func (w *failingOwnedMutationBatchWriter) DomainApplyEncodedOwnedMutations([]Mutation) error {
+	return w.err
+}
+
+type noopEncodedOwnedBatchWriter struct {
+	ownedFlushWriter
+	count int
+}
+
+func (w *noopEncodedOwnedBatchWriter) DomainApplyEncodedOwnedMutations(mutations []Mutation) error {
+	w.count += len(mutations)
+	return nil
+}
+
+func TestOverlayFlushRetainsAndCapsOpsCapacity(t *testing.T) {
+	owner := testAddress(0x2c)
+	overlay := NewOverlay(nil)
+	overlay.ReserveMutations(64)
+	if cap(overlay.ops) < 64 {
+		t.Fatalf("ReserveMutations(64) cap = %d, want >= 64", cap(overlay.ops))
+	}
+	if err := overlay.DomainPut(owner, kvdomains.ContractStorage, []byte("k1"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	origFirst := &overlay.ops[0]
+	origCap := cap(overlay.ops)
+
+	// Failing batch flush MUST restore o.ops intact.
+	failErr := errors.New("batch apply failed")
+	if err := overlay.FlushTo(&failingOwnedMutationBatchWriter{err: failErr}); !errors.Is(err, failErr) {
+		t.Fatalf("failing FlushTo err = %v, want %v", err, failErr)
+	}
+	if len(overlay.ops) != 1 || string(overlay.ops[0].Key) != "k1" || string(overlay.ops[0].Value) != "v1" {
+		t.Fatalf("failing FlushTo corrupted restored ops: %+v", overlay.ops)
+	}
+
+	// Successful batch flush retains backing slice up to maxRetainedOverlayOps
+	// and zeroes flushed slots so old byte references are not retained.
+	writer := new(ownedMutationBatchWriter)
+	if err := overlay.FlushTo(writer); err != nil {
+		t.Fatal(err)
+	}
+	if len(overlay.ops) != 0 || cap(overlay.ops) != origCap {
+		t.Fatalf("post-FlushTo ops len/cap = %d/%d, want 0/%d", len(overlay.ops), cap(overlay.ops), origCap)
+	}
+	backing := overlay.ops[:1]
+	if backing[0].Key != nil || backing[0].Value != nil {
+		t.Fatalf("Discard left uncleared mutation pointers in backing array: %+v", backing[0])
+	}
+	if err := overlay.DomainPut(owner, kvdomains.ContractStorage, []byte("k2"), []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	if &overlay.ops[0] != origFirst {
+		t.Fatal("subsequent DomainPut did not reuse retained ops backing array")
+	}
+
+	// Explicit Discard() also clears elements while retaining bounded cap.
+	overlay.Discard()
+	if len(overlay.ops) != 0 || cap(overlay.ops) != origCap {
+		t.Fatalf("post-Discard ops len/cap = %d/%d, want 0/%d", len(overlay.ops), cap(overlay.ops), origCap)
+	}
+	if overlay.ops[:1][0].Key != nil || overlay.ops[:1][0].Value != nil {
+		t.Fatal("Discard left uncleared element references")
+	}
+
+	// Oversized cap (> maxRetainedOverlayOps) MUST be dropped on Discard/FlushTo.
+	overlay.ReserveMutations(maxRetainedOverlayOps + 1)
+	if cap(overlay.ops) <= maxRetainedOverlayOps {
+		t.Fatalf("oversized ReserveMutations cap = %d, want > %d", cap(overlay.ops), maxRetainedOverlayOps)
+	}
+	if err := overlay.DomainPut(owner, kvdomains.ContractStorage, []byte("big"), []byte("val")); err != nil {
+		t.Fatal(err)
+	}
+	if err := overlay.FlushTo(new(noopEncodedOwnedBatchWriter)); err != nil {
+		t.Fatal(err)
+	}
+	if overlay.ops != nil || cap(overlay.ops) != 0 {
+		t.Fatalf("oversized ops backing array was retained: len=%d cap=%d", len(overlay.ops), cap(overlay.ops))
+	}
+
+	// SharedDomainTx.ReserveMutations forwards to underlying overlay cleanly.
+	tx := NewSharedDomainTx(SharedDomainTxConfig{Writer: new(noopEncodedOwnedBatchWriter)})
+	tx.ReserveMutations(128)
+	if cap(tx.overlay.ops) < 128 {
+		t.Fatalf("SharedDomainTx.ReserveMutations(128) cap = %d, want >= 128", cap(tx.overlay.ops))
+	}
+	if err := tx.DomainPutOwned(owner, kvdomains.ContractStorage, []byte("txk"), []byte("txv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.overlay.ops) != 0 || cap(tx.overlay.ops) < 128 {
+		t.Fatalf("SharedDomainTx post-Flush ops len/cap = %d/%d, want 0/>=128", len(tx.overlay.ops), cap(tx.overlay.ops))
+	}
+}
+
+func BenchmarkOverlayFlushEncodedOwnedBatch(b *testing.B) {
+	const count = 256
+	owner := testAddress(0x2d)
+	keys := make([][]byte, count)
+	vals := make([][]byte, count)
+	for i := range count {
+		keys[i] = []byte{byte(i >> 8), byte(i), 0xaa, 0xbb}
+		vals[i] = []byte{byte(i), 0x11, 0x22, 0x33}
+	}
+	overlay := NewOverlay(nil, withoutPendingReadIndex())
+	sink := new(noopEncodedOwnedBatchWriter)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		overlay.ReserveMutations(count)
+		for i := range count {
+			if err := overlay.appendOwnedMutation(Mutation{
+				Kind:   MutationPut,
+				Owner:  owner,
+				Domain: kvdomains.ContractStorage,
+				Key:    keys[i],
+				Value:  vals[i],
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := overlay.FlushTo(sink); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

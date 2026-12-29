@@ -341,8 +341,12 @@ type StateDB struct {
 	// mappings for the current uncommitted block. Entries recorded during
 	// transaction execution are journaled via storagePreimageChange so reverted
 	// calls/transactions roll them back cleanly before Commit flushes them to
-	// chaindata under the sp1- prefix.
-	storagePreimages []StoragePreimageRecord
+	// chaindata under the sp1- prefix. On async deferFold commits, ownership of
+	// the slice (and its optional pool wrapper) transfers zero-copy to
+	// CapturedCommit and recycles in CapturedCommit.Release().
+	storagePreimages           []StoragePreimageRecord
+	storagePreimagesPoolPtr    *[]StoragePreimageRecord
+	storagePreimagesPreferPool bool
 
 	dynProps *DynamicProperties
 
@@ -10875,19 +10879,21 @@ func appendAccountLatestObjectFromProto(dst []byte, obj *stateObject, accBytes [
 // appendAccountLatestObjectPrepared encodes an uncached storage-core directly
 // into the final commit-wide value arena. The encoded sub-slice also becomes
 // the state object's post-image cache, avoiding a second owned copy.
-func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bool, accountProtoSize int, prepared types.AccountStorageV4Prepared, hasPrepared bool) ([]byte, bool, error) {
+// freshEncoded is true ONLY when the storage-core was freshly encoded from live
+// obj.account in this call (false on cached-proto and error paths).
+func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bool, accountProtoSize int, prepared types.AccountStorageV4Prepared, hasPrepared bool) (out []byte, exists bool, freshEncoded bool, err error) {
 	if obj == nil || obj.deleted || obj.selfDestructed || obj.account == nil {
-		return dst, false, nil
+		return dst, false, false, nil
 	}
 	if obj.accountProto != nil && types.IsAccountStorageCoreV4(obj.accountProto) {
-		return appendAccountLatestObjectFromProto(dst, obj, obj.accountProto, flatRoot), true, nil
+		return appendAccountLatestObjectFromProto(dst, obj, obj.accountProto, flatRoot), true, false, nil
 	}
 	obj.accountProto = nil
 	obj.accountProtoLoaded = false
 	if accountProtoSize == 1 {
 		// accountLatestObjectEncodedSize materializes and caches this exceptional
 		// value so the byte-aware ordinary path above handles its RLP encoding.
-		return dst, false, errors.New("one-byte account proto missing prepared cache")
+		return dst, false, false, errors.New("one-byte account proto missing prepared cache")
 	}
 	accountKVRoot := obj.accountKVRoot
 	if flatRoot {
@@ -10896,23 +10902,22 @@ func appendAccountLatestObjectPrepared(dst []byte, obj *stateObject, flatRoot bo
 	reference := obj.codeHash != (tcommon.Hash{}) && bytes.Equal(obj.account.Proto().CodeHash, obj.codeHash[:])
 	dst = appendStateAccountV5Prefix(dst, accountProtoSize, accountKVRoot, obj.accountKVGeneration, obj.codeHash, reference)
 	protoStart := len(dst)
-	var err error
 	if hasPrepared {
 		dst, err = obj.account.AppendPreparedStorageCoreV4(dst, prepared)
 	} else {
 		dst, err = obj.account.AppendStorageCoreV4(dst, obj.address)
 	}
 	if err != nil {
-		return dst, false, err
+		return dst, false, false, err
 	}
 	protoEnd := len(dst)
 	if protoEnd-protoStart != accountProtoSize {
-		return dst, false, fmt.Errorf("account storage core size changed during commit: encoded %d, want %d", protoEnd-protoStart, accountProtoSize)
+		return dst, false, false, fmt.Errorf("account storage core size changed during commit: encoded %d, want %d", protoEnd-protoStart, accountProtoSize)
 	}
 	dst = appendStateAccountV5Trailer(dst, accountKVRoot, obj.accountKVGeneration, obj.codeHash, reference)
 	obj.accountProto = dst[protoStart:protoEnd:protoEnd]
 	obj.accountProtoLoaded = false
-	return dst, true, nil
+	return dst, true, true, nil
 }
 
 func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commitment *DomainCommitmentState, latestWriter *accountKVLatestBatch, physicalKey, accountLatestData []byte, accountLatestExists bool) error {
@@ -11036,6 +11041,7 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 		var physicalKey []byte
 		var accountLatestData []byte
 		var accountLatestExists bool
+		var accountLatestFreshEncoded bool
 		if plan != nil && (plan.deleteAccount || plan.accountLatestDirty) {
 			start := len(keyArena)
 			keyArena = rawdb.AppendStateAccountLatestCommitmentKey(keyArena, plan.addr)
@@ -11044,7 +11050,7 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 		if plan != nil && !plan.deleteAccount && plan.accountLatestDirty {
 			start := len(valueArena)
 			var err error
-			valueArena, accountLatestExists, err = appendAccountLatestObjectPrepared(valueArena, plan.obj, flatRoot, plan.accountProtoSize, plan.accountV4Prepared, plan.hasAccountV4Prepared)
+			valueArena, accountLatestExists, accountLatestFreshEncoded, err = appendAccountLatestObjectPrepared(valueArena, plan.obj, flatRoot, plan.accountProtoSize, plan.accountV4Prepared, plan.hasAccountV4Prepared)
 			if err != nil {
 				return err
 			}
@@ -11062,7 +11068,7 @@ func (s *StateDB) writeFlatAccountLatestPlans(plans []*accountCommitPlan, flatRo
 					return fmt.Errorf("state commit blocked: account %s deletion state changed after single-pass domain change finalization", plan.addr.Hex())
 				}
 			} else {
-				if plan.obj != nil && plan.obj.account != nil && plan.obj.accountProto != nil {
+				if !accountLatestFreshEncoded && plan.obj != nil && plan.obj.account != nil && plan.obj.accountProto != nil {
 					var coreScratch [256]byte
 					liveCore, err := plan.obj.account.AppendStorageCoreV4(coreScratch[:0], plan.obj.address)
 					if err != nil {
@@ -11413,6 +11419,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	stats.Accounts = len(plans)
 	stats.Mutations = summarizeCommitMutations(plans)
 	commitmentTouchCapacity := 0
+	beforeBytes := 0
 	for _, plan := range plans {
 		if plan == nil || plan.obj == nil {
 			continue
@@ -11433,9 +11440,25 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 			stats.KVAccounts++
 			stats.KVItems += len(plan.kvPlan.items)
 			commitmentTouchCapacity += len(plan.kvPlan.items)
+			for i := range plan.kvPlan.items {
+				entry := &plan.kvPlan.items[i].entry
+				if entry.prevLoaded && entry.prevExists {
+					beforeBytes += rawdb.StateKVLatestValueSize(entry.prev)
+				}
+			}
 		}
 	}
 	mark(&stats.Prepare)
+
+	// Register beforeArena cleanup BEFORE commitmentState.finishCommit() so
+	// LIFO defer execution always clears touchValues[].before prior to
+	// returning any un-transferred buffer to commitmentBeforeArenaPool.
+	var beforeArenaPtr *[]byte
+	defer func() {
+		if beforeArenaPtr != nil {
+			releaseCommitmentBeforeArena(beforeArenaPtr)
+		}
+	}()
 
 	accountKVIndex := s.accountKVIndex()
 	generationResolver := accountCommitPlanGenerationResolver(plans)
@@ -11450,6 +11473,7 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		defer commitmentState.finishCommit()
 	} else {
 		commitmentState = NewDomainCommitmentStateWithGenerationResolver(s, generationResolver)
+		defer commitmentState.finishCommit()
 	}
 	// The commit plans expose the exact maximum number of distinct commitment
 	// touches before any writes begin. Reserve it once instead of growing the
@@ -11482,6 +11506,11 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		defer tx.Close()
 		accountKVTemporalTx = tx
 	}
+	if stats.KVItems > 0 {
+		if stx, ok := accountKVTemporalTx.(*statedomains.SharedDomainTx); ok {
+			stx.ReserveMutations(stats.KVItems)
+		}
+	}
 	// Tag this block's overlay puts with its number so a later partial flush can
 	// prune the entries whose puts become durable, instead of accumulating the
 	// whole staged range (the deep async-commit overlay leak). On the fresh-writer
@@ -11490,21 +11519,29 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 	defer func() { accountKVLatestWriter.commitment = nil }()
 	accountKVLatestWriter.commitBlock = opts.BlockNumber
 	accountKVLatestWriter.deepAsync = opts.DeepAsync
-	var beforeArena kvEntryArena
+	var beforeBuf []byte
+	if beforeBytes > 0 {
+		beforeArenaPtr = borrowCommitmentBeforeArena(beforeBytes)
+		beforeBuf = (*beforeArenaPtr)[:0]
+	}
 	for _, plan := range plans {
 		if plan.kvPlan != nil {
-			for _, item := range plan.kvPlan.items {
+			for i := range plan.kvPlan.items {
+				item := &plan.kvPlan.items[i]
 				if item.entry.prevLoaded {
 					var before []byte
 					if item.entry.prevExists {
-						buf := beforeArena.alloc(rawdb.StateKVLatestValueSize(item.entry.prev))
-						before = rawdb.AppendStateKVLatestValue(buf[:0], item.entry.prev)
-						before = before[:len(before):len(before)]
+						start := len(beforeBuf)
+						beforeBuf = rawdb.AppendStateKVLatestValue(beforeBuf, item.entry.prev)
+						before = beforeBuf[start:len(beforeBuf):len(beforeBuf)]
 					}
 					commitmentState.recordKVLatestBefore(plan.addr, plan.obj.accountKVGeneration, item.domain, item.logicalKey, before, item.entry.prevExists, true, true)
 				}
 			}
 		}
+	}
+	if beforeArenaPtr != nil {
+		*beforeArenaPtr = beforeBuf
 	}
 	for _, plan := range plans {
 		if err := s.applyAccountPlanFlat(plan, accountKVIndex, accountKVTemporalTx); err != nil {
@@ -11587,7 +11624,13 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		}
 		return tcommon.Hash{}, stats, err
 	}
+	// Clear d.touchValues[].before BEFORE touchBatch.release() can return
+	// beforeArenaPtr to commitmentBeforeArenaPool (both on synchronous fold
+	// below and on async CapturedCommit.Release).
+	commitmentState.finishCommit()
 	if touchBatch != nil {
+		touchBatch.beforeArena = beforeArenaPtr
+		beforeArenaPtr = nil
 		stats.CommitmentUpdates = len(touchBatch.updates)
 	}
 	preMaterialized := flushedLatest && sameLatestStore(accountKVLatestWriter.index, accountKVIndex)
@@ -11610,20 +11653,23 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		// folding. Re-arming per block keeps the async path correct while making
 		// any accidental sync commit fold normally.
 		var capturedPreimages []StoragePreimageRecord
+		var capturedPreimagesPoolPtr *[]StoragePreimageRecord
 		var preimageCache *storagePreimageCache
 		var canonicalDisk ethdb.KeyValueWriter
-		commitPreimages := s.effectiveCommitStoragePreimages()
-		if s.db != nil && s.db.storagePreimages != nil && len(commitPreimages) > 0 {
-			capturedPreimages = slices.Clone(commitPreimages)
-			preimageCache = s.db.storagePreimages
-			canonicalDisk = s.db.DiskDB()
+		if s.db != nil && s.db.storagePreimages != nil && len(s.storagePreimages) > 0 {
+			capturedPreimages, capturedPreimagesPoolPtr = s.takeDeferredCommitStoragePreimages()
+			if len(capturedPreimages) > 0 {
+				preimageCache = s.db.storagePreimages
+				canonicalDisk = s.db.DiskDB()
+			}
 		}
 		captured := &CapturedCommit{
-			batch:            touchBatch,
-			identity:         statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum},
-			storagePreimages: capturedPreimages,
-			preimageCache:    preimageCache,
-			canonicalDisk:    canonicalDisk,
+			batch:                   touchBatch,
+			identity:                statedomains.CommitmentIdentity{BlockNum: opts.BlockNumber, BlockHash: opts.BlockHash, ParentHash: opts.ParentHash, TxNum: opts.CommitmentTxNum},
+			storagePreimages:        capturedPreimages,
+			storagePreimagesPoolPtr: capturedPreimagesPoolPtr,
+			preimageCache:           preimageCache,
+			canonicalDisk:           canonicalDisk,
 		}
 		if preMaterialized {
 			if buf, ok := accountKVIndex.(*blockbuffer.Buffer); ok {
@@ -11758,15 +11804,16 @@ type CapturedCommit struct {
 	batch    *commitmentUpdateBatch
 	// Only bare-store captures retain a scope. Their owner must join Fold
 	// before another Commit/Flush/Close; canonical captures are fully severed.
-	privateScope          *CommitScope
-	privateLayer          blockbuffer.InflightHandle
-	preMaterialized       bool
-	preMaterializedTarget statedomains.CommitmentDB
-	preMaterializedBuffer *blockbuffer.Buffer
-	preMaterializedLayer  blockbuffer.InflightHandle
-	storagePreimages      []StoragePreimageRecord
-	preimageCache         *storagePreimageCache
-	canonicalDisk         ethdb.KeyValueWriter
+	privateScope            *CommitScope
+	privateLayer            blockbuffer.InflightHandle
+	preMaterialized         bool
+	preMaterializedTarget   statedomains.CommitmentDB
+	preMaterializedBuffer   *blockbuffer.Buffer
+	preMaterializedLayer    blockbuffer.InflightHandle
+	storagePreimages        []StoragePreimageRecord
+	storagePreimagesPoolPtr *[]StoragePreimageRecord
+	preimageCache           *storagePreimageCache
+	canonicalDisk           ethdb.KeyValueWriter
 }
 
 // Fold runs the captured commitment fold against index and returns the root.
@@ -11842,18 +11889,27 @@ func sameLatestStore(a, b any) bool {
 // worker can defer it across early-failure paths while Fold also releases its
 // storage immediately after consumption.
 func (c *CapturedCommit) Release() {
-	if c == nil || c.batch == nil {
+	if c == nil {
 		return
 	}
-	c.batch.release()
-	c.batch = nil
+	// Recycle storagePreimagesPoolPtr independently of c.batch == nil so zero-
+	// touch commits, synthetic tests, and double-Release calls stay leak-free
+	// and strictly idempotent.
+	if c.storagePreimagesPoolPtr != nil {
+		releaseStoragePreimageSlice(c.storagePreimagesPoolPtr)
+		c.storagePreimagesPoolPtr = nil
+	}
+	c.storagePreimages = nil
+	c.preimageCache = nil
+	c.canonicalDisk = nil
+	if c.batch != nil {
+		c.batch.release()
+		c.batch = nil
+	}
 	c.preMaterialized = false
 	c.preMaterializedTarget = nil
 	c.preMaterializedBuffer = nil
 	c.preMaterializedLayer = blockbuffer.InflightHandle{}
-	c.storagePreimages = nil
-	c.preimageCache = nil
-	c.canonicalDisk = nil
 	if c.privateScope != nil {
 		c.privateScope.discard()
 		c.privateScope = nil

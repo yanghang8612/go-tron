@@ -173,9 +173,9 @@ func TestStateAccountV5PreparedWriterMatchesOrdinaryBothRoots(t *testing.T) {
 				prefix := []byte{1, 2, 3}
 				arena := make([]byte, len(prefix), len(prefix)+size)
 				copy(arena, prefix)
-				out, ok, err := appendAccountLatestObjectPrepared(arena, obj, flatRoot, coreSize, prepared, hasPrepared)
-				if err != nil || !ok || !bytes.Equal(out[len(prefix):], want) || !bytes.Equal(out[:len(prefix)], prefix) || cap(out) != len(out) {
-					t.Fatalf("prepared writer mismatch: %v", err)
+				out, ok, freshEncoded, err := appendAccountLatestObjectPrepared(arena, obj, flatRoot, coreSize, prepared, hasPrepared)
+				if err != nil || !ok || freshEncoded != !cached || !bytes.Equal(out[len(prefix):], want) || !bytes.Equal(out[:len(prefix)], prefix) || cap(out) != len(out) {
+					t.Fatalf("prepared writer mismatch (cached=%v freshEncoded=%v): %v", cached, freshEncoded, err)
 				}
 				if !bytes.Equal(obj.accountProto, core) {
 					t.Fatal("core cache changed")
@@ -249,7 +249,7 @@ func BenchmarkStateAccountV5PreparedCommit(b *testing.B) {
 						if err != nil || !ok {
 							b.Fatal(err)
 						}
-						out, ok, err := appendAccountLatestObjectPrepared(make([]byte, 0, size), obj, true, coreSize, prepared, hasPrepared)
+						out, ok, _, err := appendAccountLatestObjectPrepared(make([]byte, 0, size), obj, true, coreSize, prepared, hasPrepared)
 						if err != nil || !ok {
 							b.Fatal(err)
 						}

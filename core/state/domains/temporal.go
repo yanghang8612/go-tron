@@ -208,6 +208,15 @@ func (tx *SharedDomainTx) DomainDelOwned(owner common.Address, domain kvdomains.
 	})
 }
 
+// ReserveMutations pre-sizes the underlying overlay's mutation slice for at
+// least n expected writes before a commit flush.
+func (tx *SharedDomainTx) ReserveMutations(n int) {
+	if tx == nil || tx.closed || tx.overlay == nil {
+		return
+	}
+	tx.overlay.ReserveMutations(n)
+}
+
 func (tx *SharedDomainTx) Flush(ctx context.Context) error {
 	if err := tx.checkOpen(); err != nil {
 		return err
