@@ -437,7 +437,9 @@ func iterateHistoryRoutingDictionaryKeysForRanges(
 		cachedRecords  []stateDomainChangeBinaryAccessorV6Record
 		haveCached     bool
 		decodedBlocks  uint64
+		v13Scratch     v13BlockDecodeScratch
 	)
+	defer v13Scratch.reset()
 
 	emitBlockRecords := func(records []stateDomainChangeBinaryAccessorV6Record, rng historyRoutingKeyRange) error {
 		for _, rec := range records {
@@ -495,8 +497,10 @@ func iterateHistoryRoutingDictionaryKeysForRanges(
 					return err
 				}
 				blockIdx := pos + uint64(i)
-				records, err := stateDomainChangeBinaryAccessorV6ReadBlock(
-					win, size, h, blk, uint32(blockIdx*uint64(h.effectiveBlockKeys())),
+				haveCached = false
+				cachedRecords = nil
+				records, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(
+					win, size, h, blk, uint32(blockIdx*uint64(h.effectiveBlockKeys())), &v13Scratch,
 				)
 				if err != nil {
 					return err

@@ -148,6 +148,7 @@ type callTraceStream struct {
 	dirtyExtents         []*callTraceExtent
 	pendingSync          bool
 	dirSyncNeeded        bool
+	validateScratch      rawdb.CallTraceDecodeScratch // guarded strictly by writeMu
 	hasWritten              bool
 	lastBlock               uint64
 	lastEndTx               uint64
@@ -688,7 +689,7 @@ func (s *callTraceStream) validateFramesOrIdempotentReplayLocked(frames [][]byte
 	}
 	parsed := make([]parsedCallTraceFrame, len(frames))
 	for i, raw := range frames {
-		hdr, _, err := DecodeCallTraceBlockFrame(raw, true)
+		hdr, err := ValidateCallTraceBlockFrame(raw, true, &s.validateScratch)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1008,6 +1009,7 @@ func (s *callTraceStream) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.validateScratch.Reset()
 	s.mu.Lock()
 	all := s.extents
 	s.extents = nil

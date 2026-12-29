@@ -27,7 +27,7 @@ const (
 
 	callTracePostingMemBytes      = 16
 	callTraceMapEntryOverheadByte = 64
-	callTraceMaxRetainedFrameBuf  = 4 << 20
+	callTraceMaxRetainedFrameBuf  = 1 << 20 // 1 MiB drax-0 / oversized frame retention cap
 )
 
 // BuildCallTraceSegmentFromJournalEpoch builds an immutable cold .cti segment
@@ -234,7 +234,11 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 	}
 
 	// Single sequential scan over each extent's frame region [ExtentHeaderSize, DataEndOff).
-	var hdrRaw [archivejournal.CallTraceFrameHeaderSize]byte
+	var (
+		hdrRaw    [archivejournal.CallTraceFrameHeaderSize]byte
+		ctScratch rawdb.CallTraceDecodeScratch
+	)
+	defer ctScratch.Reset()
 	for _, h := range handles {
 		meta := h.Meta()
 		sr := h.NewDataSectionReader()
@@ -271,50 +275,57 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 					return SegmentRef{}, fmt.Errorf("snapshots: read calltrace frame payload block %d: %w", hdr.BlockNum, err)
 				}
 			}
-			decHdr, rec, err := archivejournal.DecodeCallTraceBlockFrame(frameBuf, true)
-			if err != nil {
-				return SegmentRef{}, fmt.Errorf("snapshots: decode calltrace block frame %d: %w", hdr.BlockNum, err)
-			}
-			if decHdr.BlockNum != expectedBlock {
-				return SegmentRef{}, fmt.Errorf("snapshots: calltrace block %d out of order (expected %d)", decHdr.BlockNum, expectedBlock)
-			}
-			if blkIdx >= blockCount {
-				return SegmentRef{}, fmt.Errorf("snapshots: calltrace epoch %d frame count exceeds expected %d blocks", epoch, blockCount)
-			}
-
-			if !haveFirst {
-				fromTxNum = decHdr.BeginTxNum
-				toTxNum = decHdr.BeginTxNum
-				haveFirst = true
-			}
-			blockTable[blkIdx] = callTraceBlockTxEntry{
-				beginTxNum: decHdr.BeginTxNum,
-				txCount:    rec.TxCount,
-			}
-			precompileMask |= rec.PrecompilePresenceMask
-			endTx := decHdr.BeginTxNum
-			if rec.TxCount > 0 {
-				endTx = decHdr.BeginTxNum + uint64(rec.TxCount) - 1
-			}
-			if endTx > toTxNum {
-				toTxNum = endTx
-			}
-			if decHdr.BlockNum == toBlock {
-				sourceBlockHash = decHdr.BlockHash
-			}
-
-			for _, e := range rec.Entries {
-				absTx := decHdr.BeginTxNum + uint64(e.TxIndex)
-				if absTx < fromTxNum {
-					return SegmentRef{}, fmt.Errorf("snapshots: calltrace txNum %d < segment fromTxNum %d", absTx, fromTxNum)
+			var curBeginTxNum uint64
+			if _, err := archivejournal.VisitCallTraceBlockFrame(
+				frameBuf,
+				true,
+				&ctScratch,
+				func(decHdr archivejournal.CallTraceFrameHeader) error {
+					if decHdr.BlockNum != expectedBlock {
+						return fmt.Errorf("snapshots: calltrace block %d out of order (expected %d)", decHdr.BlockNum, expectedBlock)
+					}
+					if blkIdx >= blockCount {
+						return fmt.Errorf("snapshots: calltrace epoch %d frame count exceeds expected %d blocks", epoch, blockCount)
+					}
+					if !haveFirst {
+						fromTxNum = decHdr.BeginTxNum
+						toTxNum = decHdr.BeginTxNum
+						haveFirst = true
+					}
+					blockTable[blkIdx] = callTraceBlockTxEntry{
+						beginTxNum: decHdr.BeginTxNum,
+						txCount:    decHdr.TxCount,
+					}
+					precompileMask |= decHdr.PrecompilePresenceMask
+					endTx := decHdr.BeginTxNum
+					if decHdr.TxCount > 0 {
+						endTx = decHdr.BeginTxNum + uint64(decHdr.TxCount) - 1
+					}
+					if endTx > toTxNum {
+						toTxNum = endTx
+					}
+					if decHdr.BlockNum == toBlock {
+						sourceBlockHash = decHdr.BlockHash
+					}
+					curBeginTxNum = decHdr.BeginTxNum
+					return nil
+				},
+				func(addr common.AccountID, txIndex uint32, role rawdb.CallTraceRole) error {
+					absTx := curBeginTxNum + uint64(txIndex)
+					if absTx < fromTxNum {
+						return fmt.Errorf("snapshots: calltrace txNum %d < segment fromTxNum %d", absTx, fromTxNum)
+					}
+					rel := absTx - fromTxNum
+					if absTx > toTxNum {
+						toTxNum = absTx
+					}
+					return addPosting(addr, rel, role)
+				},
+			); err != nil {
+				if errors.Is(err, archivejournal.ErrCorruptFrame) {
+					return SegmentRef{}, fmt.Errorf("snapshots: decode calltrace block frame %d: %w", hdr.BlockNum, err)
 				}
-				rel := absTx - fromTxNum
-				if absTx > toTxNum {
-					toTxNum = absTx
-				}
-				if err := addPosting(e.Addr, rel, e.Role); err != nil {
-					return SegmentRef{}, err
-				}
+				return SegmentRef{}, err
 			}
 
 			off += uint64(frameLen)

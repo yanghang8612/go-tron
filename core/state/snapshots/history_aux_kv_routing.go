@@ -358,7 +358,9 @@ func scanAuxKVRoutingKeyBlock(
 			if err := contextError(ctx); err != nil {
 				return err
 			}
-			return visit(key)
+			// Copy before passing to visit because decodeHistoryAccessorV13KeysOnly
+			// reuses curKey on the next key (matching history_metadata_routing.go).
+			return visit(append([]byte(nil), key...))
 		}
 		return nil
 	})

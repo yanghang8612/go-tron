@@ -48,7 +48,17 @@ const (
 	historyKeyClusteredInlineMaxBytes              = 2 << 20
 	historyKeyClusteredCompanionInlineOrdinalLimit = 262144
 	stateDomainChangeV7VerificationBufferLimit     = 32 << 20
+	v7CompressedBufPoolMaxCap                      = 1 << 20 // 1 MiB drax-0 pool retention cap
+	v7StreamMaxRetainedScratch                     = 1 << 20 // 1 MiB cap for sequential page/writer scratch
 )
+
+func putCBCompressedBuf(bufPtr *[]byte, stored []byte) {
+	if bufPtr == nil || cap(stored) > v7CompressedBufPoolMaxCap {
+		return
+	}
+	*bufPtr = stored[:0]
+	cbCompressedBufPool.Put(bufPtr)
+}
 
 type historyChronoETLOptionsContextKey struct{}
 
@@ -580,19 +590,16 @@ func (r *historyKeyClusteredSegmentReader) readPageRaw(ctx context.Context, page
 		}
 		_, err := (contextReaderAt{ctx: ctx, r: r.f}).ReadAt(stored, int64(entry.physOff))
 		if err != nil {
-			*bufPtr = stored[:0]
-			cbCompressedBufPool.Put(bufPtr)
+			putCBCompressedBuf(bufPtr, stored)
 			return nil, err
 		}
 		_, dec, decErr := cbCodec()
 		if decErr != nil {
-			*bufPtr = stored[:0]
-			cbCompressedBufPool.Put(bufPtr)
+			putCBCompressedBuf(bufPtr, stored)
 			return nil, decErr
 		}
 		raw, err = dec.DecodeAll(stored, make([]byte, 0, entry.rawLen))
-		*bufPtr = stored[:0]
-		cbCompressedBufPool.Put(bufPtr)
+		putCBCompressedBuf(bufPtr, stored)
 		if err != nil {
 			return nil, fmt.Errorf("snapshots: decode key-clustered V7 page %d: %w", pageIdx, err)
 		}
@@ -632,6 +639,82 @@ func (r *historyKeyClusteredSegmentReader) readPageRaw(ctx context.Context, page
 			}
 		}
 		r.mu.Unlock()
+	}
+	return raw, nil
+}
+
+// readPageRawInto decodes pageIdx directly into caller-owned scratch dst,
+// bypassing BOTH sharedBlocks and the private page LRU so sequential
+// compaction and verification scans neither allocate per page nor evict hot
+// RPC cache entries. Returned bytes alias dst until the next call.
+func (r *historyKeyClusteredSegmentReader) readPageRawInto(ctx context.Context, pageIdx int, dst []byte) ([]byte, error) {
+	if err := contextError(ctx); err != nil {
+		return dst[:0], err
+	}
+	if pageIdx < 0 || pageIdx >= len(r.pages) {
+		return dst[:0], fmt.Errorf("snapshots: key-clustered V7 page %d out of range [0,%d)", pageIdx, len(r.pages))
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return dst[:0], os.ErrClosed
+	}
+
+	entry := r.pages[pageIdx]
+	storedBytes := int(entry.storedLen &^ historyKeyClusteredStoredRaw)
+	isRaw := entry.storedLen&historyKeyClusteredStoredRaw != 0
+	rawLen := int(entry.rawLen)
+
+	var raw []byte
+	if isRaw {
+		if cap(dst) < storedBytes {
+			dst = make([]byte, storedBytes)
+		} else {
+			dst = dst[:storedBytes]
+		}
+		if _, err := (contextReaderAt{ctx: ctx, r: r.f}).ReadAt(dst, int64(entry.physOff)); err != nil {
+			return dst[:0], err
+		}
+		raw = dst
+	} else {
+		bufPtr := cbCompressedBufPool.Get().(*[]byte)
+		stored := *bufPtr
+		if cap(stored) < storedBytes {
+			stored = make([]byte, storedBytes)
+		} else {
+			stored = stored[:storedBytes]
+		}
+		_, err := (contextReaderAt{ctx: ctx, r: r.f}).ReadAt(stored, int64(entry.physOff))
+		if err != nil {
+			putCBCompressedBuf(bufPtr, stored)
+			return dst[:0], err
+		}
+		_, dec, decErr := cbCodec()
+		if decErr != nil {
+			putCBCompressedBuf(bufPtr, stored)
+			return dst[:0], decErr
+		}
+		if cap(dst) < rawLen {
+			dst = make([]byte, 0, rawLen)
+		}
+		raw, err = dec.DecodeAll(stored, dst[:0:rawLen])
+		putCBCompressedBuf(bufPtr, stored)
+		if err != nil {
+			return dst[:0], fmt.Errorf("snapshots: decode key-clustered V7 page %d: %w", pageIdx, err)
+		}
+		// Restore full backing capacity on the returned slice (keeping len == len(raw))
+		// so sequential callers reusing pageRaw never lose high-water capacity after
+		// decoding a smaller page.
+		if len(raw) > 0 && cap(dst) >= len(raw) && &raw[0] == &dst[:1][0] {
+			raw = dst[:len(raw)]
+		}
+	}
+	if uint64(len(raw)) != uint64(entry.rawLen) {
+		return raw[:0], fmt.Errorf("snapshots: key-clustered V7 page %d raw length %d != expected %d", pageIdx, len(raw), entry.rawLen)
+	}
+	if crc32.Checksum(raw, historyKeyClusteredCastagnoli) != entry.crc32c {
+		return raw[:0], fmt.Errorf("snapshots: key-clustered V7 page %d CRC32C mismatch", pageIdx)
 	}
 	return raw, nil
 }
@@ -1162,6 +1245,8 @@ func (r *historyKeyClusteredSegmentReader) IterateChronological(
 	blockKeys := uint64(v13Header.effectiveBlockKeys())
 	var cachedBlockIdx uint64 = math.MaxUint64
 	var cachedRecords []stateDomainChangeBinaryAccessorV6Record
+	var v13Scratch v13BlockDecodeScratch
+	defer v13Scratch.reset()
 	keyByID := func(keyID uint32) ([]byte, error) {
 		if uint64(keyID) >= v13Header.keyCount {
 			return nil, errors.New("snapshots: V7 keyID outside V13 dictionary")
@@ -1172,7 +1257,9 @@ func (r *historyKeyClusteredSegmentReader) IterateChronological(
 			if err != nil {
 				return nil, err
 			}
-			recs, err := stateDomainChangeBinaryAccessorV6ReadBlock(accReader, accSize, v13Header, blk, uint32(bi*blockKeys))
+			cachedBlockIdx = math.MaxUint64
+			cachedRecords = nil
+			recs, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(accReader, accSize, v13Header, blk, uint32(bi*blockKeys), &v13Scratch)
 			if err != nil {
 				return nil, err
 			}
@@ -1256,15 +1343,20 @@ func (r *historyKeyClusteredSegmentReader) IterateChronological(
 		return nil
 	}
 
+	var pageRaw []byte
 	for _, pageIdx := range overlapping {
 		if err := contextError(ctx); err != nil {
 			return err
 		}
 		entry := r.pages[pageIdx]
-		raw, err := r.readPageRaw(ctx, pageIdx)
+		if cap(pageRaw) > v7StreamMaxRetainedScratch {
+			pageRaw = nil
+		}
+		raw, err := r.readPageRawInto(ctx, pageIdx, pageRaw)
 		if err != nil {
 			return err
 		}
+		pageRaw = raw
 		var lastKeyID uint32 = math.MaxUint32
 		var lastKeyBytes []byte
 		err = iterateClusteredPageRecords(raw, entry, func(keyID uint32, txNum uint64, txSubSeq uint32, prevExists bool, prev []byte) error {
@@ -1527,11 +1619,73 @@ type historyAccessorV13KeyEntry struct {
 	maxTxNum     uint64
 }
 
+type v13BlockEncodeScratch struct {
+	keysStream   []byte
+	countsStream []byte
+	pagesStream  []byte
+	spansStream  []byte
+	minTxStream  []byte
+	spanTxStream []byte
+	raw          []byte
+}
+
+func (s *v13BlockEncodeScratch) reset() {
+	if s == nil {
+		return
+	}
+	s.keysStream = nil
+	s.countsStream = nil
+	s.pagesStream = nil
+	s.spansStream = nil
+	s.minTxStream = nil
+	s.spanTxStream = nil
+	s.raw = nil
+}
+
+func (s *v13BlockEncodeScratch) trimOversized() {
+	if s == nil {
+		return
+	}
+	if cap(s.keysStream) > v7StreamMaxRetainedScratch {
+		s.keysStream = nil
+	}
+	if cap(s.countsStream) > v7StreamMaxRetainedScratch {
+		s.countsStream = nil
+	}
+	if cap(s.pagesStream) > v7StreamMaxRetainedScratch {
+		s.pagesStream = nil
+	}
+	if cap(s.spansStream) > v7StreamMaxRetainedScratch {
+		s.spansStream = nil
+	}
+	if cap(s.minTxStream) > v7StreamMaxRetainedScratch {
+		s.minTxStream = nil
+	}
+	if cap(s.spanTxStream) > v7StreamMaxRetainedScratch {
+		s.spanTxStream = nil
+	}
+	if cap(s.raw) > v7StreamMaxRetainedScratch {
+		s.raw = nil
+	}
+}
+
 func encodeStateDomainChangeBinaryAccessorV13Block(keys []historyAccessorV13KeyEntry, fromTxNum uint64) ([]byte, error) {
+	return encodeStateDomainChangeBinaryAccessorV13BlockInto(keys, fromTxNum, nil)
+}
+
+func encodeStateDomainChangeBinaryAccessorV13BlockInto(keys []historyAccessorV13KeyEntry, fromTxNum uint64, scratch *v13BlockEncodeScratch) ([]byte, error) {
 	if len(keys) == 0 || uint32(len(keys)) > stateDomainChangeBinaryAccessorV13BlockKeys {
 		return nil, errors.New("snapshots: invalid V13 key block count")
 	}
 	var keysStream, countsStream, pagesStream, spansStream, minTxStream, spanTxStream []byte
+	if scratch != nil {
+		keysStream = scratch.keysStream[:0]
+		countsStream = scratch.countsStream[:0]
+		pagesStream = scratch.pagesStream[:0]
+		spansStream = scratch.spansStream[:0]
+		minTxStream = scratch.minTxStream[:0]
+		spanTxStream = scratch.spanTxStream[:0]
+	}
 	var prevKey []byte
 	var prevPage uint32
 	for i, k := range keys {
@@ -1568,7 +1722,16 @@ func encodeStateDomainChangeBinaryAccessorV13Block(keys []historyAccessorV13KeyE
 		prevPage = k.firstSegPage
 	}
 
-	raw := make([]byte, 0, 1+5*binary.MaxVarintLen64+len(keysStream)+len(countsStream)+len(pagesStream)+len(spansStream)+len(minTxStream)+len(spanTxStream))
+	needRaw := 1 + 5*binary.MaxVarintLen64 + len(keysStream) + len(countsStream) + len(pagesStream) + len(spansStream) + len(minTxStream) + len(spanTxStream)
+	var raw []byte
+	if scratch != nil {
+		if cap(scratch.raw) < needRaw {
+			scratch.raw = make([]byte, 0, needRaw)
+		}
+		raw = scratch.raw[:0]
+	} else {
+		raw = make([]byte, 0, needRaw)
+	}
 	raw = append(raw, 0) // flags = 0
 	raw = binary.AppendUvarint(raw, uint64(len(keysStream)))
 	raw = binary.AppendUvarint(raw, uint64(len(countsStream)))
@@ -1581,6 +1744,15 @@ func encodeStateDomainChangeBinaryAccessorV13Block(keys []historyAccessorV13KeyE
 	raw = append(raw, spansStream...)
 	raw = append(raw, minTxStream...)
 	raw = append(raw, spanTxStream...)
+	if scratch != nil {
+		scratch.keysStream = keysStream[:0]
+		scratch.countsStream = countsStream[:0]
+		scratch.pagesStream = pagesStream[:0]
+		scratch.spansStream = spansStream[:0]
+		scratch.minTxStream = minTxStream[:0]
+		scratch.spanTxStream = spanTxStream[:0]
+		scratch.raw = raw
+	}
 	return raw, nil
 }
 
@@ -1639,11 +1811,32 @@ func parseV13KeyBlockStreams(decoded []byte) (keysStream, countsStream, pagesStr
 }
 
 func decodeStateDomainChangeBinaryAccessorV13Block(decoded []byte, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32) ([]stateDomainChangeBinaryAccessorV6Record, error) {
+	return decodeStateDomainChangeBinaryAccessorV13BlockInto(decoded, h, block, firstKeyID, nil)
+}
+
+func decodeStateDomainChangeBinaryAccessorV13BlockInto(decoded []byte, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32, scratch *v13BlockDecodeScratch) (retRecords []stateDomainChangeBinaryAccessorV6Record, retErr error) {
 	keysStream, countsStream, pagesStream, spansStream, minTxStream, spanTxStream, err := parseV13KeyBlockStreams(decoded)
 	if err != nil {
 		return nil, err
 	}
-	records := make([]stateDomainChangeBinaryAccessorV6Record, block.keyCount)
+	var records []stateDomainChangeBinaryAccessorV6Record
+	if scratch != nil {
+		if cap(scratch.records) < int(block.keyCount) {
+			scratch.records = make([]stateDomainChangeBinaryAccessorV6Record, block.keyCount)
+		} else {
+			scratch.records = scratch.records[:block.keyCount]
+			clear(scratch.records)
+		}
+		records = scratch.records
+		defer func() {
+			if retErr != nil {
+				clear(scratch.records)
+				scratch.records = scratch.records[:0]
+			}
+		}()
+	} else {
+		records = make([]stateDomainChangeBinaryAccessorV6Record, block.keyCount)
+	}
 
 	// Pass 1: validate and collect prefix/suffix bounds in keysStream for a single arena allocation.
 	var prefixes [stateDomainChangeBinaryAccessorV13BlockKeys]uint16
@@ -1677,7 +1870,17 @@ func decodeStateDomainChangeBinaryAccessorV13Block(decoded []byte, h stateDomain
 		return nil, errors.New("snapshots: V13 keysStream trailing bytes")
 	}
 
-	keyArena := make([]byte, totalKeyBytes)
+	var keyArena []byte
+	if scratch != nil {
+		if cap(scratch.keyArena) < totalKeyBytes {
+			scratch.keyArena = make([]byte, totalKeyBytes)
+		} else {
+			scratch.keyArena = scratch.keyArena[:totalKeyBytes]
+		}
+		keyArena = scratch.keyArena
+	} else {
+		keyArena = make([]byte, totalKeyBytes)
+	}
 	keyAt := 0
 	var previous []byte
 	cPos, pPos, sPos, mPos, stPos := 0, 0, 0, 0, 0
@@ -1847,7 +2050,9 @@ func iterateHistoryKeyClusteredByAccessorKeysLazyContext(
 		haveCachedBlock bool
 		cachedBlockIdx  uint64
 		cachedRecords   []stateDomainChangeBinaryAccessorV6Record
+		v13Scratch      v13BlockDecodeScratch
 	)
+	defer v13Scratch.reset()
 	search := historyAccessorKeySearch{r: pages, h: h}
 
 	hydrateMinTx := coldHydrateMinTxNum(ctx)
@@ -1888,7 +2093,9 @@ func iterateHistoryKeyClusteredByAccessorKeysLazyContext(
 			continue
 		}
 		if !haveCachedBlock || cachedBlockIdx != blockIndex {
-			cachedRecords, err = stateDomainChangeBinaryAccessorV6ReadBlock(accessor, accessorSize, h, block, uint32(blockIndex*blockKeys))
+			haveCachedBlock = false
+			cachedRecords = nil
+			cachedRecords, err = stateDomainChangeBinaryAccessorV6ReadBlockInto(accessor, accessorSize, h, block, uint32(blockIndex*blockKeys), &v13Scratch)
 			if err != nil {
 				return err
 			}
@@ -2018,6 +2225,8 @@ func iterateHistoryKeyClusteredByAccessorPrefixLazyContext(
 		return err
 	}
 	blockKeys := uint64(h.effectiveBlockKeys())
+	var v13Scratch v13BlockDecodeScratch
+	defer v13Scratch.reset()
 	for blockIndex := start; blockIndex < h.blockCount; blockIndex++ {
 		if err := contextError(ctx); err != nil {
 			return err
@@ -2026,7 +2235,7 @@ func iterateHistoryKeyClusteredByAccessorPrefixLazyContext(
 		if err != nil {
 			return err
 		}
-		records, err := stateDomainChangeBinaryAccessorV6ReadBlock(accessor, accessorSize, h, block, uint32(blockIndex*blockKeys))
+		records, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(accessor, accessorSize, h, block, uint32(blockIndex*blockKeys), &v13Scratch)
 		if err != nil {
 			return err
 		}
@@ -2088,14 +2297,19 @@ func checkHistoryKeyClusteredSegment(ctx context.Context, r io.ReaderAt, ref Seg
 	var lastTx uint64
 	var lastSub uint32
 	havePrev := false
+	var pageRaw []byte
 	for i, entry := range kc.pages {
 		if err := contextError(ctx); err != nil {
 			return err
 		}
-		raw, err := kc.readPageRaw(ctx, i)
+		if cap(pageRaw) > v7StreamMaxRetainedScratch {
+			pageRaw = nil
+		}
+		raw, err := kc.readPageRawInto(ctx, i, pageRaw)
 		if err != nil {
 			return fmt.Errorf("snapshots: V7 segment %q page %d: %w", ref.Path, i, err)
 		}
+		pageRaw = raw
 		if err := iterateClusteredPageRecords(raw, entry, func(keyID uint32, txNum uint64, txSubSeq uint32, _ bool, _ []byte) error {
 			if havePrev {
 				if keyID < lastKey {
@@ -2141,15 +2355,20 @@ func validateTrustedBuiltHistoryKeyClusteredSegment(ctx context.Context, r io.Re
 	}
 	samples := []int{0, len(kc.pages) / 2, len(kc.pages) - 1}
 	seen := make(map[int]struct{}, len(samples))
+	var pageRaw []byte
 	for _, idx := range samples {
 		if _, dup := seen[idx]; dup {
 			continue
 		}
 		seen[idx] = struct{}{}
-		raw, err := kc.readPageRaw(ctx, idx)
+		if cap(pageRaw) > v7StreamMaxRetainedScratch {
+			pageRaw = nil
+		}
+		raw, err := kc.readPageRawInto(ctx, idx, pageRaw)
 		if err != nil {
 			return fmt.Errorf("snapshots: trusted V7 sample page %d: %w", idx, err)
 		}
+		pageRaw = raw
 		if err := iterateClusteredPageRecords(raw, kc.pages[idx], nil); err != nil {
 			return fmt.Errorf("snapshots: trusted V7 sample page %d parse: %w", idx, err)
 		}
@@ -2175,11 +2394,13 @@ func checkStateDomainChangeBinaryAccessorV13(ctx context.Context, r io.ReaderAt,
 	var prevKey []byte
 	var prevFirstPage uint32
 	var seenKeys, seenRecs uint64
+	var v13Scratch v13BlockDecodeScratch
+	defer v13Scratch.reset()
 	for bi, blk := range blocks {
 		if err := contextError(ctx); err != nil {
 			return err
 		}
-		recs, err := stateDomainChangeBinaryAccessorV6ReadBlock(r, fileSize, h, blk, uint32(uint64(bi)*blockKeys))
+		recs, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(r, fileSize, h, blk, uint32(uint64(bi)*blockKeys), &v13Scratch)
 		if err != nil {
 			return err
 		}
@@ -2195,7 +2416,9 @@ func checkStateDomainChangeBinaryAccessorV13(ctx context.Context, r io.ReaderAt,
 			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(rec.key)))
 			_, _ = dictHash.Write(lenBuf[:])
 			_, _ = dictHash.Write(rec.key)
-			prevKey = rec.key
+			// Copy prevKey out of v13Scratch.keyArena so cross-block sortedness
+			// comparisons never alias the next block's overwritten arena.
+			prevKey = append(prevKey[:0], rec.key...)
 			prevFirstPage = rec.firstSegPage
 			seenKeys++
 			seenRecs += uint64(rec.postings)
@@ -2309,6 +2532,8 @@ func verifyHistoryKeyClusteredCompanionPairWithOptions(ctx context.Context, kc *
 	blockKeys := uint64(h.effectiveBlockKeys())
 	curBlockIdx := -1
 	var curBlockRecs []stateDomainChangeBinaryAccessorV6Record
+	var v13Scratch v13BlockDecodeScratch
+	defer v13Scratch.reset()
 	dictHash := sha256.New()
 	var lenBuf [4]byte
 	var prevDictKey []byte
@@ -2320,7 +2545,9 @@ func verifyHistoryKeyClusteredCompanionPairWithOptions(ctx context.Context, kc *
 		}
 		bi := int(nextKeyID / blockKeys)
 		if bi != curBlockIdx {
-			recs, err := stateDomainChangeBinaryAccessorV6ReadBlock(accReader, accSize, h, blocks[bi], uint32(uint64(bi)*blockKeys))
+			curBlockIdx = -1
+			curBlockRecs = nil
+			recs, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(accReader, accSize, h, blocks[bi], uint32(uint64(bi)*blockKeys), &v13Scratch)
 			if err != nil {
 				return stateDomainChangeBinaryAccessorV6Record{}, err
 			}
@@ -2343,7 +2570,9 @@ func verifyHistoryKeyClusteredCompanionPairWithOptions(ctx context.Context, kc *
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(rec.key)))
 		_, _ = dictHash.Write(lenBuf[:])
 		_, _ = dictHash.Write(rec.key)
-		prevDictKey = rec.key
+		// Copy prevDictKey out of v13Scratch.keyArena so cross-block sortedness
+		// checks never alias the next block's overwritten arena.
+		prevDictKey = append(prevDictKey[:0], rec.key...)
 		prevFirstPage = rec.firstSegPage
 		nextKeyID++
 		return rec, nil
@@ -2389,14 +2618,19 @@ func verifyHistoryKeyClusteredCompanionPairWithOptions(ctx context.Context, kc *
 		return nil
 	}
 
+	var pageRaw []byte
 	for pageIdx, entry := range kc.pages {
 		if err := contextError(ctx); err != nil {
 			return err
 		}
-		raw, err := kc.readPageRaw(ctx, pageIdx)
+		if cap(pageRaw) > v7StreamMaxRetainedScratch {
+			pageRaw = nil
+		}
+		raw, err := kc.readPageRawInto(ctx, pageIdx, pageRaw)
 		if err != nil {
 			return err
 		}
+		pageRaw = raw
 		if err := iterateClusteredPageRecords(raw, entry, func(keyID uint32, txNum uint64, txSubSeq uint32, _ bool, _ []byte) error {
 			if err := recordTxOrd(txNum, txSubSeq, keyID); err != nil {
 				return err
@@ -2567,6 +2801,8 @@ type historyKeyClusteredWriter struct {
 	kvKeyOff     uint64
 	kvBlocks     []stateDomainChangeBinaryAccessorV6Block
 	kvPending    []historyAccessorV13KeyEntry
+	kvKeyArena   []byte // growing block-scoped arena for kvPending[].key (never aliased by prevKey)
+	kvEncScratch v13BlockEncodeScratch
 
 	dictHash      hash.Hash
 	pageDir       []historyKeyClusteredPageDirEntry
@@ -2725,6 +2961,27 @@ func (w *historyKeyClusteredWriter) writeSeg(p []byte) error {
 	return nil
 }
 
+func (w *historyKeyClusteredWriter) releaseScratch() {
+	if w == nil {
+		return
+	}
+	clear(w.kvPending)
+	w.kvPending = nil
+	w.kvKeyArena = nil
+	w.kvEncScratch.reset()
+	w.prevKey = nil
+	w.curKey = nil
+	w.pendingRecs = nil
+	w.pendingPrev = nil
+	w.countsScratch = nil
+	w.txScratch = nil
+	w.subFlagScratch = nil
+	w.prevLenScratch = nil
+	w.pageRawScratch = nil
+	w.pageCmpScratch = nil
+	w.kvCmpScratch = nil
+}
+
 func (w *historyKeyClusteredWriter) Abort() {
 	if w == nil {
 		return
@@ -2749,6 +3006,7 @@ func (w *historyKeyClusteredWriter) Abort() {
 		_ = os.Remove(w.kvKeyTmpPath)
 		w.kvKeyTmpPath = ""
 	}
+	w.releaseScratch()
 }
 
 func (w *historyKeyClusteredWriter) BeginKey(key []byte) error {
@@ -2856,12 +3114,16 @@ func (w *historyKeyClusteredWriter) EndKey() error {
 	_, _ = w.dictHash.Write(lenBuf[:])
 	_, _ = w.dictHash.Write(w.curKey)
 
-	keyCopy := append([]byte(nil), w.curKey...)
-	w.prevKey = keyCopy
+	// Keep w.prevKey strictly independent from w.kvKeyArena so flushKVBlock
+	// resetting kvKeyArena never aliases or overwrites the cross-block sort key.
+	w.prevKey = append(w.prevKey[:0], w.curKey...)
 	w.totalKeys++
 
+	keyStart := len(w.kvKeyArena)
+	w.kvKeyArena = append(w.kvKeyArena, w.curKey...)
+	keyEnd := len(w.kvKeyArena)
 	w.kvPending = append(w.kvPending, historyAccessorV13KeyEntry{
-		key:          keyCopy,
+		key:          w.kvKeyArena[keyStart:keyEnd:keyEnd],
 		versionCount: w.curKeyRecs,
 		firstSegPage: w.curKeyFirstPg,
 		segPageSpan:  w.curKeyLastPg - w.curKeyFirstPg + 1,
@@ -3031,7 +3293,7 @@ func (w *historyKeyClusteredWriter) flushKVBlock() error {
 	if err := contextError(w.ctx); err != nil {
 		return err
 	}
-	raw, err := encodeStateDomainChangeBinaryAccessorV13Block(w.kvPending, w.opts.FromTxNum)
+	raw, err := encodeStateDomainChangeBinaryAccessorV13BlockInto(w.kvPending, w.opts.FromTxNum, &w.kvEncScratch)
 	if err != nil {
 		return err
 	}
@@ -3075,7 +3337,16 @@ func (w *historyKeyClusteredWriter) flushKVBlock() error {
 		keyCount: uint32(len(w.kvPending)),
 	})
 	w.kvKeyOff += uint64(len(stored))
+	// Clear pending slice headers and reset/trim block-scoped key arena strictly
+	// AFTER firstKey was cloned and raw checksum/write completed.
+	clear(w.kvPending)
 	w.kvPending = w.kvPending[:0]
+	if cap(w.kvKeyArena) > v7StreamMaxRetainedScratch {
+		w.kvKeyArena = nil
+	} else {
+		w.kvKeyArena = w.kvKeyArena[:0]
+	}
+	w.kvEncScratch.trimOversized()
 	return nil
 }
 
@@ -3096,6 +3367,7 @@ func (w *historyKeyClusteredWriter) Finish() (historyKeyClusteredBuiltFiles, err
 	if err := w.flushKVBlock(); err != nil {
 		return historyKeyClusteredBuiltFiles{}, err
 	}
+	w.releaseScratch()
 
 	var dictDigest [sha256.Size]byte
 	copy(dictDigest[:], w.dictHash.Sum(nil))
@@ -3342,6 +3614,14 @@ type historyKeyClusteredStreamRecord struct {
 	prev       []byte
 }
 
+type historyKeyClusteredPageRecord struct {
+	keyID      uint32
+	txNum      uint64
+	txSubSeq   uint32
+	prevExists bool
+	prev       []byte // borrows from stream.pageRaw for the current page only
+}
+
 type historyKeyClusteredStream struct {
 	ctx        context.Context
 	kc         *historyKeyClusteredSegmentReader
@@ -3351,20 +3631,25 @@ type historyKeyClusteredStream struct {
 	accBlocks  []stateDomainChangeBinaryAccessorV6Block
 	accBlkIdx  int
 	accBlkRecs []stateDomainChangeBinaryAccessorV6Record
+	v13Scratch v13BlockDecodeScratch // strictly per-stream; never shared across streams
 	blockKeys  uint64
 
 	pageIdx    int
-	pageBuf    []historyKeyClusteredStreamRecord
+	pageRaw    []byte
+	pageBuf    []historyKeyClusteredPageRecord
 	pagePos    int
 	lastKeyID  uint32
 	lastKey    []byte
 	haveLastID bool
+	err        error // latched terminal stream error
 	closed     bool
 	closers    []func() error
 }
 
 func openHistoryKeyClusteredStream(ctx context.Context, dir string, source stateDomainChangeBinaryCompactionSource) (*historyKeyClusteredStream, error) {
-	segReader, segHeader, _, err := openStateDomainChangeBinarySegmentReaderWithCacheLimitContext(ctx, dir, source.history, 1)
+	// Sequential compaction reads every V7 page once via readPageRawInto and
+	// never consults or populates the private page LRU (cacheLimit = 0).
+	segReader, segHeader, _, err := openStateDomainChangeBinarySegmentReaderWithCacheLimitContext(ctx, dir, source.history, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -3420,11 +3705,39 @@ func openHistoryKeyClusteredStream(ctx context.Context, dir string, source state
 	}, nil
 }
 
+func (s *historyKeyClusteredStream) clearBuffers() {
+	if s == nil {
+		return
+	}
+	clear(s.pageBuf)
+	s.pageBuf = nil
+	s.pagePos = 0
+	s.pageRaw = nil
+	s.accBlkIdx = -1
+	s.accBlkRecs = nil
+	s.lastKeyID = 0
+	s.lastKey = nil
+	s.haveLastID = false
+	s.v13Scratch.reset()
+}
+
+func (s *historyKeyClusteredStream) fail(err error) error {
+	if s != nil {
+		if s.err == nil {
+			s.err = err
+		}
+		s.clearBuffers()
+		return s.err
+	}
+	return err
+}
+
 func (s *historyKeyClusteredStream) Close() error {
 	if s == nil || s.closed {
 		return nil
 	}
 	s.closed = true
+	s.clearBuffers()
 	var err error
 	for _, fn := range s.closers {
 		err = errors.Join(err, fn())
@@ -3433,6 +3746,9 @@ func (s *historyKeyClusteredStream) Close() error {
 }
 
 func (s *historyKeyClusteredStream) keyByID(keyID uint32) ([]byte, error) {
+	if uint64(keyID) >= s.v13Header.keyCount {
+		return nil, errors.New("snapshots: V7 stream keyID outside V13 dictionary")
+	}
 	if s.haveLastID && keyID == s.lastKeyID {
 		return s.lastKey, nil
 	}
@@ -3441,8 +3757,13 @@ func (s *historyKeyClusteredStream) keyByID(keyID uint32) ([]byte, error) {
 		return nil, errors.New("snapshots: V7 stream keyID outside V13 blocks")
 	}
 	if bi != s.accBlkIdx {
-		recs, err := stateDomainChangeBinaryAccessorV6ReadBlock(s.accReader, s.accSize, s.v13Header, s.accBlocks[bi], uint32(uint64(bi)*s.blockKeys))
+		s.accBlkIdx = -1
+		s.accBlkRecs = nil
+		s.haveLastID = false
+		s.lastKey = nil
+		recs, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(s.accReader, s.accSize, s.v13Header, s.accBlocks[bi], uint32(uint64(bi)*s.blockKeys), &s.v13Scratch)
 		if err != nil {
+			s.v13Scratch.reset()
 			return nil, err
 		}
 		s.accBlkIdx = bi
@@ -3458,46 +3779,76 @@ func (s *historyKeyClusteredStream) keyByID(keyID uint32) ([]byte, error) {
 	return s.lastKey, nil
 }
 
+// Next returns the next record in (key, txNum, txSubSeq) order.
+// Returned rec.key and rec.prev borrow stream-owned scratch buffers and remain
+// valid ONLY until the next Next() or Close() call on this stream.
 func (s *historyKeyClusteredStream) Next() (historyKeyClusteredStreamRecord, bool, error) {
+	if s == nil || s.closed {
+		return historyKeyClusteredStreamRecord{}, false, os.ErrClosed
+	}
+	if s.err != nil {
+		return historyKeyClusteredStreamRecord{}, false, s.err
+	}
 	for {
 		if s.pagePos < len(s.pageBuf) {
-			rec := s.pageBuf[s.pagePos]
+			pr := s.pageBuf[s.pagePos]
+			k, err := s.keyByID(pr.keyID)
+			if err != nil {
+				return historyKeyClusteredStreamRecord{}, false, s.fail(err)
+			}
 			s.pagePos++
-			return rec, true, nil
+			return historyKeyClusteredStreamRecord{
+				key:        k,
+				txNum:      pr.txNum,
+				txSubSeq:   pr.txSubSeq,
+				prevExists: pr.prevExists,
+				prev:       pr.prev,
+			}, true, nil
 		}
+		// Clear previously populated page records before resetting so hidden
+		// capacity never pins references to oversized pages.
+		clear(s.pageBuf)
+		s.pageBuf = s.pageBuf[:0]
+		s.pagePos = 0
+
 		if s.pageIdx >= len(s.kc.pages) {
+			s.clearBuffers()
 			return historyKeyClusteredStreamRecord{}, false, nil
 		}
 		if err := contextError(s.ctx); err != nil {
-			return historyKeyClusteredStreamRecord{}, false, err
+			return historyKeyClusteredStreamRecord{}, false, s.fail(err)
 		}
 		entry := s.kc.pages[s.pageIdx]
-		raw, err := s.kc.readPageRaw(s.ctx, s.pageIdx)
-		if err != nil {
-			return historyKeyClusteredStreamRecord{}, false, err
+		if uint64(entry.lastKeyID) >= s.v13Header.keyCount || int(uint64(entry.lastKeyID)/s.blockKeys) >= len(s.accBlocks) {
+			return historyKeyClusteredStreamRecord{}, false, s.fail(errors.New("snapshots: V7 stream page keyID outside V13 blocks"))
 		}
+		if cap(s.pageRaw) > v7StreamMaxRetainedScratch {
+			s.pageRaw = nil
+		}
+		raw, err := s.kc.readPageRawInto(s.ctx, s.pageIdx, s.pageRaw)
+		if err != nil {
+			return historyKeyClusteredStreamRecord{}, false, s.fail(err)
+		}
+		s.pageRaw = raw
 		s.pageIdx++
-		s.pageBuf = s.pageBuf[:0]
-		s.pagePos = 0
 		if err := iterateClusteredPageRecords(raw, entry, func(keyID uint32, txNum uint64, txSubSeq uint32, prevExists bool, prev []byte) error {
-			k, err := s.keyByID(keyID)
-			if err != nil {
-				return err
+			if uint64(keyID) >= s.v13Header.keyCount {
+				return errors.New("snapshots: V7 stream record keyID outside V13 dictionary")
 			}
-			var prevCopy []byte
+			var prevSlice []byte
 			if len(prev) > 0 {
-				prevCopy = append([]byte(nil), prev...)
+				prevSlice = prev
 			}
-			s.pageBuf = append(s.pageBuf, historyKeyClusteredStreamRecord{
-				key:        k,
+			s.pageBuf = append(s.pageBuf, historyKeyClusteredPageRecord{
+				keyID:      keyID,
 				txNum:      txNum,
 				txSubSeq:   txSubSeq,
 				prevExists: prevExists,
-				prev:       prevCopy,
+				prev:       prevSlice,
 			})
 			return nil
 		}); err != nil {
-			return historyKeyClusteredStreamRecord{}, false, err
+			return historyKeyClusteredStreamRecord{}, false, s.fail(err)
 		}
 	}
 }

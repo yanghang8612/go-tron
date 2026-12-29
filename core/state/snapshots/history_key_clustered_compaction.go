@@ -2,7 +2,6 @@ package snapshots
 
 import (
 	"bytes"
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
@@ -18,23 +17,65 @@ type v7MergeHeapItem struct {
 	rec       historyKeyClusteredStreamRecord
 }
 
+// v7MergeHeap is a concrete non-interface min-heap ordered strictly by
+// (rec.key, streamIdx) to avoid container/heap interface boxing per record.
 type v7MergeHeap []v7MergeHeapItem
 
-func (h v7MergeHeap) Len() int { return len(h) }
-func (h v7MergeHeap) Less(i, j int) bool {
+func (h v7MergeHeap) less(i, j int) bool {
 	if cmp := bytes.Compare(h[i].rec.key, h[j].rec.key); cmp != 0 {
 		return cmp < 0
 	}
 	return h[i].streamIdx < h[j].streamIdx
 }
-func (h v7MergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *v7MergeHeap) Push(x any)   { *h = append(*h, x.(v7MergeHeapItem)) }
-func (h *v7MergeHeap) Pop() any {
+
+func (h v7MergeHeap) siftUp(j int) {
+	for {
+		i := (j - 1) / 2
+		if i == j || !h.less(j, i) {
+			break
+		}
+		h[i], h[j] = h[j], h[i]
+		j = i
+	}
+}
+
+func (h v7MergeHeap) siftDown(i0 int) {
+	n := len(h)
+	i := i0
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && h.less(j2, j1) {
+			j = j2
+		}
+		if !h.less(j, i) {
+			break
+		}
+		h[i], h[j] = h[j], h[i]
+		i = j
+	}
+}
+
+func (h *v7MergeHeap) push(item v7MergeHeapItem) {
+	*h = append(*h, item)
+	h.siftUp(len(*h) - 1)
+}
+
+func (h *v7MergeHeap) popDiscardRoot() {
 	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
+	n := len(old) - 1
+	if n > 0 {
+		old[0] = old[n]
+	}
+	// Clear vacated tail slot so GC does not retain borrowed slice headers.
+	old[n] = v7MergeHeapItem{}
+	*h = old[:n]
+	if n > 1 {
+		h.siftDown(0)
+	}
 }
 
 // writeCompactedHistoryKeyClusteredFiles merges contiguous V7+V13 sources via
@@ -296,8 +337,7 @@ func compactPureV7SourcesToKeyClustered(
 		}
 	}()
 
-	h := &v7MergeHeap{}
-	heap.Init(h)
+	h := make(v7MergeHeap, 0, len(sources))
 	for i, src := range sources {
 		if err := contextError(ctx); err != nil {
 			return historyKeyClusteredBuiltFiles{}, err
@@ -312,7 +352,7 @@ func compactPureV7SourcesToKeyClustered(
 			return historyKeyClusteredBuiltFiles{}, err
 		}
 		if ok {
-			heap.Push(h, v7MergeHeapItem{streamIdx: i, rec: rec})
+			h.push(v7MergeHeapItem{streamIdx: i, rec: rec})
 		}
 	}
 
@@ -320,7 +360,7 @@ func compactPureV7SourcesToKeyClustered(
 	var curKey []byte
 	inKey := false
 	var processed uint64
-	for h.Len() > 0 {
+	for len(h) > 0 {
 		if processed&4095 == 0 {
 			if err := yieldForForegroundContext(ctx); err != nil {
 				return historyKeyClusteredBuiltFiles{}, err
@@ -330,32 +370,37 @@ func compactPureV7SourcesToKeyClustered(
 				return historyKeyClusteredBuiltFiles{}, err
 			}
 		}
-		item := heap.Pop(h).(v7MergeHeapItem)
-		if !inKey || !bytes.Equal(curKey, item.rec.key) {
+		top := h[0]
+		if !inKey || !bytes.Equal(curKey, top.rec.key) {
 			if inKey {
 				if err := writer.EndKey(); err != nil {
 					return historyKeyClusteredBuiltFiles{}, err
 				}
 			}
-			if err := writer.BeginKey(item.rec.key); err != nil {
+			if err := writer.BeginKey(top.rec.key); err != nil {
 				return historyKeyClusteredBuiltFiles{}, err
 			}
-			curKey = append(curKey[:0], item.rec.key...)
+			curKey = append(curKey[:0], top.rec.key...)
 			inKey = true
 		}
-		if err := writer.AddRecord(item.rec.txNum, item.rec.txSubSeq, item.rec.prevExists, item.rec.prev); err != nil {
+		if err := writer.AddRecord(top.rec.txNum, top.rec.txSubSeq, top.rec.prevExists, top.rec.prev); err != nil {
 			return historyKeyClusteredBuiltFiles{}, err
 		}
 		processed++
 		if processed&4095 == 0 {
 			progress.setRecordsProcessed(processed)
 		}
-		nextRec, ok, err := streams[item.streamIdx].Next()
+		// Writer copied both top.rec.key and top.rec.prev above; safe to advance
+		// the stream and overwrite h[0] in place.
+		nextRec, ok, err := streams[top.streamIdx].Next()
 		if err != nil {
 			return historyKeyClusteredBuiltFiles{}, err
 		}
 		if ok {
-			heap.Push(h, v7MergeHeapItem{streamIdx: item.streamIdx, rec: nextRec})
+			h[0].rec = nextRec
+			h.siftDown(0)
+		} else {
+			h.popDiscardRoot()
 		}
 	}
 	if inKey {

@@ -1,11 +1,14 @@
 package archivejournal
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"io"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -437,4 +440,425 @@ func TestCallTraceBlockFrameCodecAndCorruption(t *testing.T) {
 	if _, _, err := DecodeCallTraceBlockFrame(badMeta, true); !errors.Is(err, ErrCorruptFrame) {
 		t.Fatalf("expected ErrCorruptFrame on header/body txCount mismatch, got %v", err)
 	}
+}
+
+func TestUvarintLenExactMatchesStdlib(t *testing.T) {
+	vals := []uint64{
+		0, 1, 0x7f, 0x80,
+		(1 << 14) - 1, 1 << 14,
+		(1 << 21) - 1, 1 << 21,
+		(1 << 28) - 1, 1 << 28,
+		(1 << 35) - 1, 1 << 35,
+		(1 << 42) - 1, 1 << 42,
+		(1 << 49) - 1, 1 << 49,
+		(1 << 56) - 1, 1 << 56,
+		(1 << 63) - 1, 1 << 63,
+		math.MaxUint64,
+	}
+	var scratch [binary.MaxVarintLen64]byte
+	for _, v := range vals {
+		want := binary.PutUvarint(scratch[:], v)
+		if got := uvarintLen(v); got != want {
+			t.Fatalf("uvarintLen(%#x) = %d, want %d", v, got, want)
+		}
+	}
+}
+
+func referenceEncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainChange) []byte {
+	buf := make([]byte, StateFrameHeaderSize)
+	var prevSeq uint64
+	for i, c := range changes {
+		k := EncodeLogicalKeyFromChange(nil, c)
+		txDelta := c.TxNum - tr.BeginTxNum
+		seqDelta := c.Seq
+		if i > 0 {
+			seqDelta = c.Seq - prevSeq
+		}
+		prevLenFlag := uint64(len(c.Prev)) << 1
+		if c.PrevExists {
+			prevLenFlag |= 1
+		}
+		buf = binary.AppendUvarint(buf, txDelta)
+		buf = binary.AppendUvarint(buf, seqDelta)
+		buf = binary.AppendUvarint(buf, uint64(len(k)))
+		buf = binary.AppendUvarint(buf, prevLenFlag)
+		buf = append(buf, k...)
+		buf = append(buf, c.Prev...)
+		prevSeq = c.Seq
+	}
+	payload := buf[StateFrameHeaderSize:]
+	binary.BigEndian.PutUint32(buf[0:4], StateFrameMagic)
+	binary.BigEndian.PutUint32(buf[4:8], 0)
+	binary.BigEndian.PutUint64(buf[8:16], tr.BlockNum)
+	copy(buf[16:48], tr.BlockHash[:])
+	binary.BigEndian.PutUint64(buf[48:56], tr.BeginTxNum)
+	binary.BigEndian.PutUint64(buf[56:64], tr.EndTxNum)
+	binary.BigEndian.PutUint32(buf[64:68], uint32(len(changes)))
+	binary.BigEndian.PutUint32(buf[68:72], uint32(len(payload)))
+	binary.BigEndian.PutUint32(buf[72:76], crc32.Checksum(payload, castagnoliTable))
+	binary.BigEndian.PutUint32(buf[76:80], crc32.Checksum(buf[:76], castagnoliTable))
+	return buf
+}
+
+func TestEncodeStateBlockFrame_ExactWireParityAndFailFastGuards(t *testing.T) {
+	tr := &rawdb.StateTxRange{
+		BlockNum:   9_999_999,
+		BlockHash:  testHash(0x77),
+		BeginTxNum: 1000,
+		EndTxNum:   1000 + (1 << 30),
+	}
+	o1 := testAddr(0x11)
+	o2 := testAddr(0x22)
+	bigKey := bytes.Repeat([]byte{0xab}, math.MaxUint16-31) // exact uint16 boundary
+	changes := []*rawdb.StateDomainChange{
+		{
+			BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum, Seq: 0,
+			FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: o1,
+			PrevExists: false, Prev: nil,
+		},
+		{
+			// Equal seqDelta == 0 must stay permitted, present-empty Prev distinct from absent.
+			BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum, Seq: 0,
+			FlatDomain: rawdb.StateFlatDomainKVGeneration, Owner: o1,
+			PrevExists: true, Prev: []byte{},
+		},
+		{
+			// Large multi-byte uvarints (> 16B total across the 4 uvarints) + max-len KV key.
+			BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum + (1 << 29), Seq: 1 << 40,
+			FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: o2, Generation: 99, Domain: kvdomains.ContractStorage,
+			Key: bigKey, PrevExists: true, Prev: bytes.Repeat([]byte{0xcd}, 4096),
+		},
+		{
+			// Empty KV key.
+			BlockNum: tr.BlockNum, TxNum: tr.EndTxNum, Seq: (1 << 40) + 1,
+			FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: o2, Generation: 0, Domain: kvdomains.AccountAssetV2,
+			Key: nil, PrevExists: true, Prev: []byte("tail"),
+		},
+	}
+
+	got, err := EncodeStateBlockFrame(tr, changes)
+	if err != nil {
+		t.Fatalf("EncodeStateBlockFrame: %v", err)
+	}
+	want := referenceEncodeStateBlockFrame(tr, changes)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("EncodeStateBlockFrame bytes differ from reference (len=%d want=%d)", len(got), len(want))
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("expected exact-sized single allocation cap==len, got cap=%d len=%d", cap(got), len(got))
+	}
+
+	// Nil-check-first error ordering: invalid domain at index 0, nil at index 1 MUST report nil first.
+	_, err = EncodeStateBlockFrame(tr, []*rawdb.StateDomainChange{
+		{BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum, FlatDomain: rawdb.StateFlatDomain(99)},
+		nil,
+	})
+	if err == nil || !strings.Contains(err.Error(), "nil StateDomainChange") {
+		t.Fatalf("expected nil-check-first error, got %v", err)
+	}
+
+	// Fail-fast on exactPayload > MaxFramePayloadBytes BEFORE allocating a 256 MiB frame.
+	sharedChunk := make([]byte, 4<<20)
+	oversizeChanges := make([]*rawdb.StateDomainChange, 65) // 65 * 4 MiB = 260 MiB > 256 MiB
+	for i := range oversizeChanges {
+		oversizeChanges[i] = &rawdb.StateDomainChange{
+			BlockNum:   tr.BlockNum,
+			TxNum:      tr.BeginTxNum,
+			Seq:        uint64(i),
+			FlatDomain: rawdb.StateFlatDomainAccountLatest,
+			Owner:      o1,
+			PrevExists: true,
+			Prev:       sharedChunk,
+		}
+	}
+	if _, err := EncodeStateBlockFrame(tr, oversizeChanges); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("expected MaxFramePayloadBytes rejection, got %v", err)
+	}
+}
+
+type shortReadWithEOFRdr struct {
+	data []byte
+	pos  int
+	step int
+}
+
+func (r *shortReadWithEOFRdr) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.step, len(r.data)-r.pos)
+	copy(p[:n], r.data[r.pos:r.pos+n])
+	r.pos += n
+	if r.pos >= len(r.data) {
+		// Intentionally return both n > 0 AND io.EOF to exercise crcTeeReader
+		// hashing partial bytes alongside a non-nil error.
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestScanStateExtentFrames_ShortReadCRCAndMultiFrameReset(t *testing.T) {
+	o1 := testAddr(0x01)
+	o2 := testAddr(0x02)
+	var stream bytes.Buffer
+	for b := uint64(1); b <= 3; b++ {
+		tr := &rawdb.StateTxRange{BlockNum: b, BlockHash: testHash(byte(b)), BeginTxNum: b * 10, EndTxNum: b*10 + 5}
+		rows := []*rawdb.StateDomainChange{
+			{BlockNum: b, TxNum: b * 10, Seq: 1, FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: o1, PrevExists: true, Prev: bytes.Repeat([]byte{byte(b)}, 512)},
+			{BlockNum: b, TxNum: b*10 + 2, Seq: 2, FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: o2, Generation: b, Domain: kvdomains.ContractStorage, Key: []byte{byte(b), 0xaa}, PrevExists: true, Prev: bytes.Repeat([]byte{byte(b + 10)}, 77)},
+		}
+		f, err := EncodeStateBlockFrame(tr, rows)
+		if err != nil {
+			t.Fatalf("EncodeStateBlockFrame(%d): %v", b, err)
+		}
+		stream.Write(f)
+	}
+	raw := stream.Bytes()
+	dataStart := uint64(ExtentHeaderSize)
+	dataEnd := dataStart + uint64(len(raw))
+
+	// Exercise partial read + unread drain + full read under short-read-with-EOF reader.
+	var blocks, rows int
+	err := ScanStateExtentFrames(&shortReadWithEOFRdr{data: raw, step: 7}, dataStart, dataEnd,
+		func(h StateFrameHeader, _ uint64) error {
+			blocks++
+			return nil
+		},
+		func(_ StateFrameHeader, _, _ uint64, _ []byte, _ bool, _ uint64, prevLen uint32, prevReader io.Reader) error {
+			rows++
+			switch rows % 3 {
+			case 0:
+				// Consume all
+				got, rerr := io.ReadAll(prevReader)
+				if rerr != nil || uint32(len(got)) != prevLen {
+					return errors.New("full prev read mismatch")
+				}
+			case 1:
+				// Consume partial (13 bytes); scanner must drain remaining into CRC!
+				var p [13]byte
+				if _, rerr := io.ReadFull(prevReader, p[:]); rerr != nil {
+					return rerr
+				}
+			case 2:
+				// Consume none; scanner must drain all into CRC!
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ScanStateExtentFrames(shortReadWithEOF): %v", err)
+	}
+	if blocks != 3 || rows != 6 {
+		t.Fatalf("blocks=%d rows=%d, want 3/6", blocks, rows)
+	}
+
+	// Flip 1 byte in frame 2 -> CRC mismatch MUST fail closed.
+	corrupt := append([]byte(nil), raw...)
+	corrupt[len(corrupt)/2] ^= 0x01
+	if err := ScanStateExtentFrames(&shortReadWithEOFRdr{data: corrupt, step: 5}, dataStart, dataEnd, nil, nil); !errors.Is(err, ErrCorruptFrame) {
+		t.Fatalf("expected ErrCorruptFrame on mid-stream flip, got %v", err)
+	}
+}
+
+func TestVisitAndValidateCallTraceBlockFrame_ZeroSideEffects(t *testing.T) {
+	a1 := testAddr(0x01).AccountID()
+	a2 := testAddr(0x02).AccountID()
+	rec := &rawdb.CallTraceBlockRecord{
+		BlockNum:               555,
+		TxCount:                8,
+		PrecompilePresenceMask: 0x1234,
+		Entries: []rawdb.CallTraceBlockEntry{
+			{Addr: a1, TxIndex: 1, Role: rawdb.CallTraceRoleFrom},
+			{Addr: a2, TxIndex: 4, Role: rawdb.CallTraceRoleTo | rawdb.CallTraceRoleInternal},
+		},
+	}
+	frame, err := EncodeNormalizedCallTraceBlockFrame(rec, testHash(0x33), 9000)
+	if err != nil {
+		t.Fatalf("EncodeNormalizedCallTraceBlockFrame: %v", err)
+	}
+
+	var scratch rawdb.CallTraceDecodeScratch
+	defer scratch.Reset()
+
+	hdr, err := ValidateCallTraceBlockFrame(frame, true, &scratch)
+	if err != nil || hdr.BlockNum != 555 || hdr.TxCount != 8 || hdr.PrecompilePresenceMask != 0x1234 {
+		t.Fatalf("ValidateCallTraceBlockFrame mismatch: hdr=%+v err=%v", hdr, err)
+	}
+
+	var got []rawdb.CallTraceBlockEntry
+	hdrCalls := 0
+	_, err = VisitCallTraceBlockFrame(frame, true, &scratch,
+		func(h CallTraceFrameHeader) error {
+			hdrCalls++
+			return nil
+		},
+		func(addr common.AccountID, txIdx uint32, role rawdb.CallTraceRole) error {
+			got = append(got, rawdb.CallTraceBlockEntry{Addr: addr, TxIndex: txIdx, Role: role})
+			return nil
+		},
+	)
+	if err != nil || hdrCalls != 1 || len(got) != 2 || got[0] != rec.Entries[0] || got[1] != rec.Entries[1] {
+		t.Fatalf("VisitCallTraceBlockFrame mismatch: hdrCalls=%d got=%+v err=%v", hdrCalls, got, err)
+	}
+
+	// Build a valid-CRC frame whose body has valid addr 0 + truncated addr 1:
+	// MUST return ErrCorruptFrame with 0 onHeader and 0 onEntry invocations!
+	var badBody []byte
+	badBody = binary.AppendUvarint(badBody, 2)
+	badBody = append(badBody, a1[:]...)
+	badBody = binary.AppendUvarint(badBody, 1)
+	badBody = binary.AppendUvarint(badBody, 1)
+	badBody = append(badBody, byte(rawdb.CallTraceRoleFrom))
+	badBody = append(badBody, a2[:]...)
+	badBody = binary.AppendUvarint(badBody, 1)
+	badBody = binary.AppendUvarint(badBody, 2)
+	// missing role byte for a2
+
+	var badPayload []byte
+	badPayload = append(badPayload, 1, 0) // version 1, uncompressed
+	badPayload = binary.AppendUvarint(badPayload, 8)
+	badPayload = binary.BigEndian.AppendUint64(badPayload, 0x1234)
+	badPayload = append(badPayload, badBody...)
+
+	badFrame := make([]byte, CallTraceFrameHeaderSize+len(badPayload))
+	binary.BigEndian.PutUint32(badFrame[0:4], CallTraceFrameMagic)
+	binary.BigEndian.PutUint64(badFrame[8:16], 555)
+	binary.BigEndian.PutUint64(badFrame[48:56], 9000)
+	binary.BigEndian.PutUint32(badFrame[56:60], 8)
+	binary.BigEndian.PutUint32(badFrame[60:64], uint32(len(badPayload)))
+	binary.BigEndian.PutUint64(badFrame[64:72], 0x1234)
+	binary.BigEndian.PutUint32(badFrame[72:76], crc32.Checksum(badPayload, castagnoliTable))
+	binary.BigEndian.PutUint32(badFrame[76:80], crc32.Checksum(badFrame[:76], castagnoliTable))
+	copy(badFrame[CallTraceFrameHeaderSize:], badPayload)
+
+	hdrCalls, entryCalls := 0, 0
+	if _, err := VisitCallTraceBlockFrame(badFrame, true, &scratch,
+		func(CallTraceFrameHeader) error { hdrCalls++; return nil },
+		func(common.AccountID, uint32, rawdb.CallTraceRole) error { entryCalls++; return nil },
+	); !errors.Is(err, ErrCorruptFrame) {
+		t.Fatalf("expected ErrCorruptFrame for corrupt body, got %v", err)
+	}
+	if hdrCalls != 0 || entryCalls != 0 {
+		t.Fatalf("corrupt frame triggered callbacks: hdr=%d entries=%d", hdrCalls, entryCalls)
+	}
+}
+
+func BenchmarkEncodeStateBlockFrame(b *testing.B) {
+	tr := &rawdb.StateTxRange{BlockNum: 10_000_000, BlockHash: testHash(0x42), BeginTxNum: 1_000_000, EndTxNum: 1_000_300}
+	changes := make([]*rawdb.StateDomainChange, 200)
+	for i := range changes {
+		var slot [32]byte
+		binary.BigEndian.PutUint64(slot[24:], uint64(i))
+		if i%3 == 0 {
+			changes[i] = &rawdb.StateDomainChange{
+				BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum + uint64(i), Seq: uint64(i + 1),
+				FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: testAddr(byte(i)),
+				PrevExists: true, Prev: bytes.Repeat([]byte{byte(i)}, 96),
+			}
+		} else {
+			changes[i] = &rawdb.StateDomainChange{
+				BlockNum: tr.BlockNum, TxNum: tr.BeginTxNum + uint64(i), Seq: uint64(i + 1),
+				FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: testAddr(byte(i)), Generation: 1,
+				Domain: kvdomains.ContractStorage, Key: slot[:],
+				PrevExists: true, Prev: bytes.Repeat([]byte{byte(i)}, 32),
+			}
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := EncodeStateBlockFrame(tr, changes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkScanStateExtentFrames(b *testing.B) {
+	var stream bytes.Buffer
+	for blk := uint64(1); blk <= 32; blk++ {
+		tr := &rawdb.StateTxRange{BlockNum: blk, BlockHash: testHash(byte(blk)), BeginTxNum: blk * 100, EndTxNum: blk*100 + 99}
+		changes := make([]*rawdb.StateDomainChange, 64)
+		for i := range changes {
+			var slot [32]byte
+			binary.BigEndian.PutUint64(slot[24:], uint64(i))
+			changes[i] = &rawdb.StateDomainChange{
+				BlockNum: blk, TxNum: tr.BeginTxNum + uint64(i), Seq: uint64(i + 1),
+				FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: testAddr(byte(i)), Generation: 1,
+				Domain: kvdomains.ContractStorage, Key: slot[:],
+				PrevExists: true, Prev: bytes.Repeat([]byte{byte(i)}, 32),
+			}
+		}
+		f, err := EncodeStateBlockFrame(tr, changes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		stream.Write(f)
+	}
+	raw := stream.Bytes()
+	dataStart := uint64(ExtentHeaderSize)
+	dataEnd := dataStart + uint64(len(raw))
+	var rdr bytes.Reader
+	br := bufio.NewReaderSize(&rdr, 1<<20)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rdr.Reset(raw)
+		br.Reset(&rdr)
+		if err := ScanStateExtentFrames(br, dataStart, dataEnd, nil, func(_ StateFrameHeader, _, _ uint64, _ []byte, _ bool, _ uint64, _ uint32, _ io.Reader) error {
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkValidateAndVisitCallTraceBlockFrame(b *testing.B) {
+	entries := make([]rawdb.CallTraceBlockEntry, 0, 600)
+	for i := 0; i < 200; i++ {
+		var addr common.AccountID
+		binary.BigEndian.PutUint64(addr[12:], uint64(i+1))
+		for k := 0; k < 3; k++ {
+			entries = append(entries, rawdb.CallTraceBlockEntry{Addr: addr, TxIndex: uint32(k*5 + 1), Role: rawdb.CallTraceRoleFrom | rawdb.CallTraceRoleTo})
+		}
+	}
+	frame, err := EncodeNormalizedCallTraceBlockFrame(&rawdb.CallTraceBlockRecord{
+		BlockNum:               1_000_000,
+		TxCount:                50,
+		PrecompilePresenceMask: 0x3,
+		Entries:                entries,
+	}, testHash(0x99), 5_000_000)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ValidateOnly", func(b *testing.B) {
+		var scratch rawdb.CallTraceDecodeScratch
+		defer scratch.Reset()
+		if _, err := ValidateCallTraceBlockFrame(frame, true, &scratch); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := ValidateCallTraceBlockFrame(frame, true, &scratch); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("VisitEntries", func(b *testing.B) {
+		var scratch rawdb.CallTraceDecodeScratch
+		defer scratch.Reset()
+		if _, err := VisitCallTraceBlockFrame(frame, true, &scratch, nil, func(common.AccountID, uint32, rawdb.CallTraceRole) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := VisitCallTraceBlockFrame(frame, true, &scratch, nil, func(common.AccountID, uint32, rawdb.CallTraceRole) error { return nil }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

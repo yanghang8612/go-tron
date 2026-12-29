@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -385,6 +386,20 @@ type StateFrameHeader struct {
 	PayloadCRC32C uint32
 }
 
+func uvarintLen(x uint64) int {
+	n := 1
+	for x >= 0x80 {
+		x >>= 7
+		n++
+	}
+	return n
+}
+
+func checkedAddUint64(a, b uint64) (uint64, bool) {
+	sum := a + b
+	return sum, sum < a
+}
+
 // EncodeStateBlockFrame encodes one block's StateTxRange and canonical-ordered
 // StateDomainChange rows into an 80B-framed zero-RLP, raw in-place Prev payload.
 func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainChange) ([]byte, error) {
@@ -398,24 +413,20 @@ func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainC
 		return nil, fmt.Errorf("archivejournal: state row count %d overflows uint32", len(changes))
 	}
 
-	// Estimate exact frame size so we perform a single allocation.
-	estPayload := 0
+	// Preserve strict nil-check-first error ordering before per-row field checks.
 	for _, c := range changes {
 		if c == nil {
 			return nil, errors.New("archivejournal: nil StateDomainChange")
 		}
-		keyLen := 1 + common.AccountIDLength
-		if c.FlatDomain == rawdb.StateFlatDomainKVLatest {
-			keyLen += 10 + len(c.Key)
-		}
-		estPayload += 16 + keyLen + len(c.Prev)
 	}
 
-	buf := make([]byte, StateFrameHeaderSize, StateFrameHeaderSize+estPayload)
+	// Pass 1: validate every row and compute exact unsigned payload size with
+	// overflow checking so MaxFramePayloadBytes fails closed before allocating.
 	var (
-		prevTx  uint64
-		prevSeq uint64
-		keyBuf  []byte
+		exactPayload    uint64
+		payloadOverflow bool
+		prevTx          uint64
+		prevSeq         uint64
 	)
 	for i, c := range changes {
 		if c.BlockNum != 0 && c.BlockNum != tr.BlockNum {
@@ -427,8 +438,11 @@ func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainC
 		if !c.PrevExists && len(c.Prev) != 0 {
 			return nil, fmt.Errorf("archivejournal: change at block %d tx %d has non-empty Prev with PrevExists=false", tr.BlockNum, c.TxNum)
 		}
+		keyLen := uint64(1 + common.AccountIDLength)
 		switch c.FlatDomain {
-		case rawdb.StateFlatDomainAccountLatest, rawdb.StateFlatDomainKVLatest, rawdb.StateFlatDomainKVGeneration:
+		case rawdb.StateFlatDomainAccountLatest, rawdb.StateFlatDomainKVGeneration:
+		case rawdb.StateFlatDomainKVLatest:
+			keyLen += 10 + uint64(len(c.Key))
 		default:
 			return nil, fmt.Errorf("archivejournal: invalid flat domain %d at block %d", c.FlatDomain, tr.BlockNum)
 		}
@@ -440,10 +454,8 @@ func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainC
 				return nil, fmt.Errorf("archivejournal: non-monotonic seq %d < %d in block %d", c.Seq, prevSeq, tr.BlockNum)
 			}
 		}
-
-		keyBuf = EncodeLogicalKeyFromChange(keyBuf[:0], c)
-		if len(keyBuf) > math.MaxUint16 {
-			return nil, fmt.Errorf("archivejournal: logical key length %d exceeds uint16", len(keyBuf))
+		if keyLen > math.MaxUint16 {
+			return nil, fmt.Errorf("archivejournal: logical key length %d exceeds uint16", keyLen)
 		}
 
 		txDelta := c.TxNum - tr.BeginTxNum
@@ -458,20 +470,63 @@ func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainC
 			prevLenFlag |= 1
 		}
 
-		buf = binary.AppendUvarint(buf, txDelta)
-		buf = binary.AppendUvarint(buf, seqDelta)
-		buf = binary.AppendUvarint(buf, uint64(len(keyBuf)))
-		buf = binary.AppendUvarint(buf, prevLenFlag)
-		buf = append(buf, keyBuf...)
-		buf = append(buf, c.Prev...)
+		rowBytes := uint64(uvarintLen(txDelta)) +
+			uint64(uvarintLen(seqDelta)) +
+			uint64(uvarintLen(keyLen)) +
+			uint64(uvarintLen(prevLenFlag)) +
+			keyLen
+		var ov bool
+		rowBytes, ov = checkedAddUint64(rowBytes, uint64(len(c.Prev)))
+		if ov {
+			payloadOverflow = true
+		} else {
+			exactPayload, ov = checkedAddUint64(exactPayload, rowBytes)
+			if ov {
+				payloadOverflow = true
+			}
+		}
 
 		prevTx = c.TxNum
 		prevSeq = c.Seq
 	}
+	if payloadOverflow || exactPayload > MaxFramePayloadBytes {
+		return nil, fmt.Errorf("archivejournal: state block %d payload %d exceeds max %d", tr.BlockNum, exactPayload, MaxFramePayloadBytes)
+	}
+
+	// Pass 2: single exact-sized allocation; append logical keys directly into
+	// buf with zero intermediate keyBuf allocation or copy.
+	buf := make([]byte, StateFrameHeaderSize, StateFrameHeaderSize+int(exactPayload))
+	prevSeq = 0
+	for i, c := range changes {
+		keyLen := 1 + common.AccountIDLength
+		if c.FlatDomain == rawdb.StateFlatDomainKVLatest {
+			keyLen += 10 + len(c.Key)
+		}
+		txDelta := c.TxNum - tr.BeginTxNum
+		var seqDelta uint64
+		if i == 0 {
+			seqDelta = c.Seq
+		} else {
+			seqDelta = c.Seq - prevSeq
+		}
+		prevLenFlag := uint64(len(c.Prev)) << 1
+		if c.PrevExists {
+			prevLenFlag |= 1
+		}
+
+		buf = binary.AppendUvarint(buf, txDelta)
+		buf = binary.AppendUvarint(buf, seqDelta)
+		buf = binary.AppendUvarint(buf, uint64(keyLen))
+		buf = binary.AppendUvarint(buf, prevLenFlag)
+		buf = AppendLogicalKey(buf, c.FlatDomain, c.Owner, c.Generation, c.Domain, c.Key)
+		buf = append(buf, c.Prev...)
+
+		prevSeq = c.Seq
+	}
 
 	payload := buf[StateFrameHeaderSize:]
-	if len(payload) > MaxFramePayloadBytes {
-		return nil, fmt.Errorf("archivejournal: state block %d payload %d exceeds max %d", tr.BlockNum, len(payload), MaxFramePayloadBytes)
+	if uint64(len(payload)) != exactPayload {
+		return nil, fmt.Errorf("archivejournal: state block %d encoded payload %d != expected %d", tr.BlockNum, len(payload), exactPayload)
 	}
 	payloadCRC := crc32.Checksum(payload, castagnoliTable)
 	binary.BigEndian.PutUint32(buf[0:4], StateFrameMagic)
@@ -679,13 +734,58 @@ func IterateStateFrameRows(
 	return hdr, nil
 }
 
+// crcTeeReader streams bytes from r into a CRC32C hash without per-frame
+// io.TeeReader heap allocations. Always hashes p[:n] whenever n > 0, including
+// when r.Read returns partial bytes alongside a non-nil error.
+type crcTeeReader struct {
+	r io.Reader
+	h hash.Hash32
+}
+
+func (t *crcTeeReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		_, _ = t.h.Write(p[:n])
+	}
+	return n, err
+}
+
+func readLimitedStreamUvarint(lim *io.LimitedReader, byteBuf *[1]byte, payloadPos *uint64) (uint64, error) {
+	var x uint64
+	var s uint
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		var b byte
+		for {
+			n, err := lim.Read(byteBuf[:])
+			if n == 1 {
+				b = byteBuf[0]
+				*payloadPos++
+				break
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				return 0, errors.New("varint overflow")
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return 0, errors.New("varint overflow")
+}
+
 // ScanStateExtentFrames performs a single sequential streaming pass over raw
 // state frames in [startOff, endOff), verifying every frame's header & payload
 // CRC32C without copying multi-MB Prev values into heap.
 //
 // For each row, prevReader yields exactly prevLen bytes (any bytes not consumed
 // by onRow are drained through a reusable 64 KiB scratch buffer into the CRC).
-// logicalKey passed to onRow is reused across rows and must be copied if retained.
+// Both logicalKey and prevReader are reused across rows and MUST NOT be
+// retained after onRow returns.
 func ScanStateExtentFrames(
 	r io.Reader,
 	startOff, endOff uint64,
@@ -700,11 +800,15 @@ func ScanStateExtentFrames(
 		br = bufio.NewReaderSize(r, 1<<20)
 	}
 	var (
-		off        = startOff
-		hdrBuf     [StateFrameHeaderSize]byte
-		keyBuf     []byte
-		discardBuf = make([]byte, 64<<10)
-		crcHasher  = crc32.New(castagnoliTable)
+		off          = startOff
+		hdrBuf       [StateFrameHeaderSize]byte
+		keyBuf       []byte
+		discardBuf   = make([]byte, 64<<10)
+		crcHasher    = crc32.New(castagnoliTable)
+		tee          = crcTeeReader{r: br, h: crcHasher}
+		payloadLimit io.LimitedReader
+		rowPrevLim   io.LimitedReader
+		byteBuf      [1]byte
 	)
 
 	for off < endOff {
@@ -729,48 +833,24 @@ func ScanStateExtentFrames(
 		}
 
 		crcHasher.Reset()
-		payloadLimit := &io.LimitedReader{R: io.TeeReader(br, crcHasher), N: int64(hdr.PayloadLen)}
+		tee.r = br
+		tee.h = crcHasher
+		payloadLimit.R = &tee
+		payloadLimit.N = int64(hdr.PayloadLen)
 		var (
 			payloadPos uint64
 			prevTx     uint64
 			prevSeq    uint64
-			byteBuf    [1]byte
 		)
-		readByte := func() (byte, error) {
-			if _, err := io.ReadFull(payloadLimit, byteBuf[:]); err != nil {
-				return 0, err
-			}
-			payloadPos++
-			return byteBuf[0], nil
-		}
-		readUvarint := func() (uint64, error) {
-			var x uint64
-			var s uint
-			for i := 0; i < binary.MaxVarintLen64; i++ {
-				b, err := readByte()
-				if err != nil {
-					return 0, err
-				}
-				if b < 0x80 {
-					if i == binary.MaxVarintLen64-1 && b > 1 {
-						return 0, errors.New("varint overflow")
-					}
-					return x | uint64(b)<<s, nil
-				}
-				x |= uint64(b&0x7f) << s
-				s += 7
-			}
-			return 0, errors.New("varint overflow")
-		}
 
 		for i := uint32(0); i < hdr.RowCount; i++ {
-			txDelta, err := readUvarint()
+			txDelta, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil || txDelta > hdr.EndTxNum-hdr.BeginTxNum {
 				return fmt.Errorf("%w: bad stream txDelta at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
 			txNum := hdr.BeginTxNum + txDelta
 
-			seqDelta, err := readUvarint()
+			seqDelta, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil {
 				return fmt.Errorf("%w: bad stream seqDelta at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
@@ -784,11 +864,11 @@ func ScanStateExtentFrames(
 				seq = prevSeq + seqDelta
 			}
 
-			keyLenU64, err := readUvarint()
+			keyLenU64, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil || keyLenU64 == 0 || keyLenU64 > math.MaxUint16 || keyLenU64 > uint64(payloadLimit.N) {
 				return fmt.Errorf("%w: bad stream keyLen at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
-			prevLenFlag, err := readUvarint()
+			prevLenFlag, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil {
 				return fmt.Errorf("%w: bad stream prevLenFlag at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
@@ -806,15 +886,16 @@ func ScanStateExtentFrames(
 			} else {
 				keyBuf = keyBuf[:int(keyLenU64)]
 			}
-			if _, err := io.ReadFull(payloadLimit, keyBuf); err != nil {
+			if _, err := io.ReadFull(&payloadLimit, keyBuf); err != nil {
 				return fmt.Errorf("%w: read stream key at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
 			}
 			payloadPos += keyLenU64
 
 			prevFileOff := off + StateFrameHeaderSize + payloadPos
-			rowPrevLim := &io.LimitedReader{R: payloadLimit, N: int64(prevLenU64)}
+			rowPrevLim.R = &payloadLimit
+			rowPrevLim.N = int64(prevLenU64)
 			if onRow != nil {
-				if err := onRow(hdr, txNum, seq, keyBuf, prevExists, prevFileOff, uint32(prevLenU64), rowPrevLim); err != nil {
+				if err := onRow(hdr, txNum, seq, keyBuf, prevExists, prevFileOff, uint32(prevLenU64), &rowPrevLim); err != nil {
 					return err
 				}
 			}
@@ -824,7 +905,7 @@ func ScanStateExtentFrames(
 				if rowPrevLim.N < n {
 					n = rowPrevLim.N
 				}
-				if _, err := io.ReadFull(rowPrevLim, discardBuf[:n]); err != nil {
+				if _, err := io.ReadFull(&rowPrevLim, discardBuf[:n]); err != nil {
 					return fmt.Errorf("%w: drain stream prev at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
 				}
 			}
@@ -1047,6 +1128,80 @@ func DecodeCallTraceFrameHeader(raw []byte) (CallTraceFrameHeader, error) {
 		PrecompilePresenceMask: binary.BigEndian.Uint64(raw[64:72]),
 		PayloadCRC32C:          binary.BigEndian.Uint32(raw[72:76]),
 	}, nil
+}
+
+// ValidateCallTraceBlockFrame verifies a complete CallTrace block frame (header
+// CRC32C, exact frame length, optional payload CRC32C, header/body metadata
+// consistency, and complete structural body validation) with zero entry
+// allocations using reusable scratch.
+func ValidateCallTraceBlockFrame(frame []byte, verifyCRC bool, scratch *rawdb.CallTraceDecodeScratch) (CallTraceFrameHeader, error) {
+	return VisitCallTraceBlockFrame(frame, verifyCRC, scratch, nil, nil)
+}
+
+// VisitCallTraceBlockFrame verifies a complete CallTrace block frame and, ONLY
+// after header CRC, optional payload CRC, header/body metadata consistency, and
+// complete structural body validation have ALL succeeded, invokes onHeader (if
+// non-nil) followed by onEntry (if non-nil) for every normalized entry.
+// This guarantees zero partial callback side effects on any malformed frame.
+func VisitCallTraceBlockFrame(
+	frame []byte,
+	verifyCRC bool,
+	scratch *rawdb.CallTraceDecodeScratch,
+	onHeader func(CallTraceFrameHeader) error,
+	onEntry func(addr common.AccountID, txIndex uint32, role rawdb.CallTraceRole) error,
+) (CallTraceFrameHeader, error) {
+	hdr, err := DecodeCallTraceFrameHeader(frame)
+	if err != nil {
+		return CallTraceFrameHeader{}, err
+	}
+	totalLen := CallTraceFrameHeaderSize + int(hdr.PayloadLen)
+	if len(frame) != totalLen {
+		return CallTraceFrameHeader{}, fmt.Errorf("%w: calltrace frame length %d != %d", ErrCorruptFrame, len(frame), totalLen)
+	}
+	payload := frame[CallTraceFrameHeaderSize:]
+	if verifyCRC && crc32.Checksum(payload, castagnoliTable) != hdr.PayloadCRC32C {
+		return CallTraceFrameHeader{}, fmt.Errorf("%w: calltrace payload crc32c mismatch at block %d", ErrCorruptFrame, hdr.BlockNum)
+	}
+	var callbackErr error
+	_, _, err = rawdb.VisitCallTraceBlock(
+		hdr.BlockNum,
+		payload,
+		scratch,
+		func(txCount uint32, precompileMask uint64) error {
+			if txCount != hdr.TxCount || precompileMask != hdr.PrecompilePresenceMask {
+				return fmt.Errorf("%w: calltrace header/body metadata mismatch at block %d", ErrCorruptFrame, hdr.BlockNum)
+			}
+			return nil
+		},
+		func(_ uint32, _ uint64) error {
+			if onHeader != nil {
+				if herr := onHeader(hdr); herr != nil {
+					callbackErr = herr
+					return herr
+				}
+			}
+			return nil
+		},
+		func(addr common.AccountID, txIndex uint32, role rawdb.CallTraceRole) error {
+			if onEntry != nil {
+				if eerr := onEntry(addr, txIndex, role); eerr != nil {
+					callbackErr = eerr
+					return eerr
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		if callbackErr != nil {
+			return CallTraceFrameHeader{}, callbackErr
+		}
+		if errors.Is(err, ErrCorruptFrame) {
+			return CallTraceFrameHeader{}, err
+		}
+		return CallTraceFrameHeader{}, fmt.Errorf("%w: decode calltrace block %d: %w", ErrCorruptFrame, hdr.BlockNum, err)
+	}
+	return hdr, nil
 }
 
 // DecodeCallTraceBlockFrame decodes a complete CallTrace block frame.

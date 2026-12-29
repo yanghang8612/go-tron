@@ -301,50 +301,305 @@ func encodeCallTraceBlock(rec *CallTraceBlockRecord, normalized bool) ([]byte, e
 	return out, nil
 }
 
-// DecodeCallTraceBlock decodes a persisted call-trace-block-v1 value.
-func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, error) {
+const (
+	callTraceDecodeBufPoolMaxCap = 1 << 20 // 1 MiB cap for pooled Zstd decode buffers
+	callTraceTxIdxScratchMaxCap  = 65536   // 256 KiB cap for reusable txIndex scratch
+)
+
+var callTraceDecodeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 16<<10)
+		return &b
+	},
+}
+
+func putCallTraceDecodeBuf(bufPtr *[]byte, b []byte) {
+	if bufPtr == nil || cap(b) > callTraceDecodeBufPoolMaxCap {
+		return
+	}
+	*bufPtr = b[:0]
+	callTraceDecodeBufPool.Put(bufPtr)
+}
+
+// CallTraceDecodeScratch holds reusable scratch buffers for zero-alloc
+// CallTrace block validation and streaming visits. Not safe for concurrent use.
+type CallTraceDecodeScratch struct {
+	decodeBuf []byte
+	txIdxBuf  []uint32
+}
+
+// Reset releases retained scratch backing arrays.
+func (s *CallTraceDecodeScratch) Reset() {
+	if s == nil {
+		return
+	}
+	s.decodeBuf = nil
+	s.txIdxBuf = nil
+}
+
+func (s *CallTraceDecodeScratch) trimOversized() {
+	if s == nil {
+		return
+	}
+	if cap(s.decodeBuf) > callTraceDecodeBufPoolMaxCap {
+		s.decodeBuf = nil
+	}
+	if cap(s.txIdxBuf) > callTraceTxIdxScratchMaxCap {
+		s.txIdxBuf = nil
+	}
+}
+
+func parseCallTraceBlockHeader(blockNum uint64, data []byte) (flags uint8, txCount uint32, mask uint64, body []byte, err error) {
 	if len(data) < 11 {
-		return nil, fmt.Errorf("rawdb: call-trace block %d truncated header (%d bytes)", blockNum, len(data))
+		return 0, 0, 0, nil, fmt.Errorf("rawdb: call-trace block %d truncated header (%d bytes)", blockNum, len(data))
 	}
 	if data[0] != callTraceBlockFormatVersion {
-		return nil, fmt.Errorf("rawdb: unsupported call-trace block format version %d", data[0])
+		return 0, 0, 0, nil, fmt.Errorf("rawdb: unsupported call-trace block format version %d", data[0])
 	}
-	flags := data[1]
+	flags = data[1]
 	if flags&^callTraceBlockFlagCompressed != 0 {
-		return nil, fmt.Errorf("rawdb: unknown call-trace block flags 0x%x", flags)
+		return 0, 0, 0, nil, fmt.Errorf("rawdb: unknown call-trace block flags 0x%x", flags)
 	}
 	txCountU64, n := binary.Uvarint(data[2:])
 	if n <= 0 || txCountU64 > math.MaxUint32 {
-		return nil, fmt.Errorf("rawdb: invalid call-trace block %d txCount", blockNum)
+		return 0, 0, 0, nil, fmt.Errorf("rawdb: invalid call-trace block %d txCount", blockNum)
 	}
 	off := 2 + n
 	if len(data)-off < 8 {
-		return nil, fmt.Errorf("rawdb: call-trace block %d truncated precompile mask", blockNum)
+		return 0, 0, 0, nil, fmt.Errorf("rawdb: call-trace block %d truncated precompile mask", blockNum)
 	}
-	mask := binary.BigEndian.Uint64(data[off : off+8])
+	mask = binary.BigEndian.Uint64(data[off : off+8])
 	off += 8
+	return flags, uint32(txCountU64), mask, data[off:], nil
+}
 
-	body := data[off:]
-	if flags&callTraceBlockFlagCompressed != 0 {
-		rawLenU64, rn := binary.Uvarint(body)
-		if rn <= 0 || rawLenU64 > callTraceBlockMaxDecodedSize {
-			return nil, fmt.Errorf("rawdb: invalid call-trace block %d compressed rawLen", blockNum)
+func decompressCallTraceBlockBody(blockNum uint64, flags uint8, body []byte, scratch *CallTraceDecodeScratch) (decoded []byte, poolBuf *[]byte, err error) {
+	if flags&callTraceBlockFlagCompressed == 0 {
+		return body, nil, nil
+	}
+	rawLenU64, rn := binary.Uvarint(body)
+	if rn <= 0 || rawLenU64 > callTraceBlockMaxDecodedSize {
+		return nil, nil, fmt.Errorf("rawdb: invalid call-trace block %d compressed rawLen", blockNum)
+	}
+	body = body[rn:]
+	_, dec, err := callTraceZstdCodecs()
+	if err != nil {
+		return nil, nil, err
+	}
+	rawLen := int(rawLenU64)
+	if scratch != nil {
+		scratch.trimOversized()
+		if cap(scratch.decodeBuf) < rawLen {
+			scratch.decodeBuf = make([]byte, 0, rawLen)
 		}
-		body = body[rn:]
-		_, dec, err := callTraceZstdCodecs()
-		if err != nil {
-			return nil, err
+		out, decErr := dec.DecodeAll(body, scratch.decodeBuf[:0:rawLen])
+		if decErr != nil {
+			return nil, nil, fmt.Errorf("rawdb: decompress call-trace block %d: %w", blockNum, decErr)
 		}
-		decoded, err := dec.DecodeAll(body, make([]byte, 0, int(rawLenU64)))
-		if err != nil {
-			return nil, fmt.Errorf("rawdb: decompress call-trace block %d: %w", blockNum, err)
+		if cap(out) > cap(scratch.decodeBuf) {
+			scratch.decodeBuf = out
 		}
-		if uint64(len(decoded)) != rawLenU64 {
-			return nil, fmt.Errorf("rawdb: call-trace block %d decoded size %d != %d", blockNum, len(decoded), rawLenU64)
+		if uint64(len(out)) != rawLenU64 {
+			return nil, nil, fmt.Errorf("rawdb: call-trace block %d decoded size %d != %d", blockNum, len(out), rawLenU64)
 		}
-		body = decoded
+		return out, nil, nil
 	}
 
+	bufPtr := callTraceDecodeBufPool.Get().(*[]byte)
+	dst := *bufPtr
+	if cap(dst) < rawLen {
+		dst = make([]byte, 0, rawLen)
+	}
+	out, decErr := dec.DecodeAll(body, dst[:0:rawLen])
+	if decErr != nil {
+		putCallTraceDecodeBuf(bufPtr, dst)
+		return nil, nil, fmt.Errorf("rawdb: decompress call-trace block %d: %w", blockNum, decErr)
+	}
+	if uint64(len(out)) != rawLenU64 {
+		putCallTraceDecodeBuf(bufPtr, out)
+		return nil, nil, fmt.Errorf("rawdb: call-trace block %d decoded size %d != %d", blockNum, len(out), rawLenU64)
+	}
+	return out, bufPtr, nil
+}
+
+// validateCallTraceBlockBody verifies the complete decompressed body layout
+// (address ordering, posting counts, overflow-safe txIndex deltas & bounds,
+// role byte availability with no role-value whitelist, and zero trailing bytes)
+// with zero heap allocations.
+func validateCallTraceBlockBody(blockNum uint64, txCount uint32, body []byte) error {
+	txCountU64 := uint64(txCount)
+	uniqueAddrs, n := binary.Uvarint(body)
+	if n <= 0 || uniqueAddrs > uint64(len(body)/20+1) {
+		return fmt.Errorf("rawdb: invalid call-trace block %d uniqueAddrCount", blockNum)
+	}
+	pos := n
+	var prevAddr common.AccountID
+	for a := uint64(0); a < uniqueAddrs; a++ {
+		if len(body)-pos < common.AccountIDLength {
+			return fmt.Errorf("rawdb: call-trace block %d truncated address %d", blockNum, a)
+		}
+		var addr common.AccountID
+		copy(addr[:], body[pos:pos+common.AccountIDLength])
+		pos += common.AccountIDLength
+		if a > 0 && bytes.Compare(prevAddr[:], addr[:]) >= 0 {
+			return fmt.Errorf("rawdb: call-trace block %d addresses out of order", blockNum)
+		}
+		prevAddr = addr
+
+		count, cn := binary.Uvarint(body[pos:])
+		if cn <= 0 || count == 0 || count > uint64(len(body)-pos) {
+			return fmt.Errorf("rawdb: call-trace block %d invalid posting count", blockNum)
+		}
+		pos += cn
+
+		var prevTx uint64
+		for k := uint64(0); k < count; k++ {
+			delta, dn := binary.Uvarint(body[pos:])
+			if dn <= 0 {
+				return fmt.Errorf("rawdb: call-trace block %d truncated txIndex", blockNum)
+			}
+			pos += dn
+			var cur uint64
+			if k == 0 {
+				cur = delta
+			} else {
+				if delta == 0 || delta > math.MaxUint32 || prevTx > math.MaxUint32-delta {
+					return fmt.Errorf("rawdb: call-trace block %d invalid txIndex delta", blockNum)
+				}
+				cur = prevTx + delta
+			}
+			if cur > math.MaxUint32 || (txCountU64 > 0 && cur >= txCountU64) || (txCountU64 == 0 && cur > 0) {
+				return fmt.Errorf("rawdb: call-trace block %d txIndex %d out of bounds (txCount=%d)", blockNum, cur, txCountU64)
+			}
+			prevTx = cur
+		}
+		if len(body)-pos < int(count) {
+			return fmt.Errorf("rawdb: call-trace block %d truncated role bytes", blockNum)
+		}
+		pos += int(count)
+	}
+	if pos != len(body) {
+		return fmt.Errorf("rawdb: call-trace block %d has %d trailing bytes", blockNum, len(body)-pos)
+	}
+	return nil
+}
+
+// VisitCallTraceBlock validates and optionally streams every (addr, txIndex, role)
+// entry from a persisted call-trace-block-v1 payload using reusable scratch.
+//
+// Validation order guarantees zero callback side effects on malformed blocks:
+//  1. Header fields (txCount, precompileMask) are parsed and checked via checkMeta (if non-nil).
+//  2. The full decompressed body is structurally validated end-to-end (including trailing bytes).
+//  3. Only after complete validation succeeds are onValidated (if non-nil) and onEntry (if non-nil) invoked.
+func VisitCallTraceBlock(
+	blockNum uint64,
+	data []byte,
+	scratch *CallTraceDecodeScratch,
+	checkMeta func(txCount uint32, precompileMask uint64) error,
+	onValidated func(txCount uint32, precompileMask uint64) error,
+	onEntry func(addr common.AccountID, txIndex uint32, role CallTraceRole) error,
+) (uint32, uint64, error) {
+	flags, txCount, mask, rawBody, err := parseCallTraceBlockHeader(blockNum, data)
+	if err != nil {
+		return 0, 0, err
+	}
+	if checkMeta != nil {
+		if err := checkMeta(txCount, mask); err != nil {
+			return 0, 0, err
+		}
+	}
+	body, poolBuf, err := decompressCallTraceBlockBody(blockNum, flags, rawBody, scratch)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() {
+		if poolBuf != nil {
+			putCallTraceDecodeBuf(poolBuf, body)
+		} else if scratch != nil && cap(scratch.decodeBuf) > callTraceDecodeBufPoolMaxCap {
+			scratch.decodeBuf = nil
+		}
+	}()
+
+	if err := validateCallTraceBlockBody(blockNum, txCount, body); err != nil {
+		return 0, 0, err
+	}
+	if onValidated != nil {
+		if err := onValidated(txCount, mask); err != nil {
+			return 0, 0, err
+		}
+	}
+	if onEntry == nil {
+		return txCount, mask, nil
+	}
+
+	uniqueAddrs, n := binary.Uvarint(body)
+	pos := n
+	var txIdxBuf []uint32
+	if scratch != nil {
+		scratch.trimOversized()
+		txIdxBuf = scratch.txIdxBuf
+	}
+	defer func() {
+		if scratch != nil {
+			if cap(txIdxBuf) > callTraceTxIdxScratchMaxCap {
+				scratch.txIdxBuf = nil
+			} else {
+				scratch.txIdxBuf = txIdxBuf[:0]
+			}
+		}
+	}()
+
+	for a := uint64(0); a < uniqueAddrs; a++ {
+		var addr common.AccountID
+		copy(addr[:], body[pos:pos+common.AccountIDLength])
+		pos += common.AccountIDLength
+
+		count, cn := binary.Uvarint(body[pos:])
+		pos += cn
+
+		c := int(count)
+		if cap(txIdxBuf) < c {
+			txIdxBuf = make([]uint32, c)
+		} else {
+			txIdxBuf = txIdxBuf[:c]
+		}
+		var prevTx uint64
+		for k := 0; k < c; k++ {
+			delta, dn := binary.Uvarint(body[pos:])
+			pos += dn
+			if k == 0 {
+				prevTx = delta
+			} else {
+				prevTx += delta
+			}
+			txIdxBuf[k] = uint32(prevTx)
+		}
+		roles := body[pos : pos+c]
+		pos += c
+		for k := 0; k < c; k++ {
+			if err := onEntry(addr, txIdxBuf[k], CallTraceRole(roles[k])); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	return txCount, mask, nil
+}
+
+// DecodeCallTraceBlock decodes a persisted call-trace-block-v1 value.
+func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, error) {
+	flags, txCount, mask, rawBody, err := parseCallTraceBlockHeader(blockNum, data)
+	if err != nil {
+		return nil, err
+	}
+	body, poolBuf, err := decompressCallTraceBlockBody(blockNum, flags, rawBody, nil)
+	if err != nil {
+		return nil, err
+	}
+	if poolBuf != nil {
+		defer putCallTraceDecodeBuf(poolBuf, body)
+	}
+
+	txCountU64 := uint64(txCount)
 	uniqueAddrs, n := binary.Uvarint(body)
 	if n <= 0 || uniqueAddrs > uint64(len(body)/20+1) {
 		return nil, fmt.Errorf("rawdb: invalid call-trace block %d uniqueAddrCount", blockNum)
@@ -382,7 +637,7 @@ func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, 
 			if k == 0 {
 				cur = delta
 			} else {
-				if delta == 0 || prevTx > math.MaxUint32-delta {
+				if delta == 0 || delta > math.MaxUint32 || prevTx > math.MaxUint32-delta {
 					return nil, fmt.Errorf("rawdb: call-trace block %d invalid txIndex delta", blockNum)
 				}
 				cur = prevTx + delta
@@ -409,7 +664,7 @@ func DecodeCallTraceBlock(blockNum uint64, data []byte) (*CallTraceBlockRecord, 
 	}
 	return &CallTraceBlockRecord{
 		BlockNum:               blockNum,
-		TxCount:                uint32(txCountU64),
+		TxCount:                txCount,
 		PrecompilePresenceMask: mask,
 		Entries:                entries,
 	}, nil

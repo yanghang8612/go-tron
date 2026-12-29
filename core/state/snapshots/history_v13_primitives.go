@@ -198,7 +198,60 @@ func stateDomainChangeBinaryAccessorV6ReadBlockDirectory(r io.ReaderAt, h stateD
 	return blocks, nil
 }
 
+const v13BlockDecodeScratchMaxCap = 1 << 20 // 1 MiB cap for retained V13 scratch buffers
+
+// v13BlockDecodeScratch holds per-stream/per-cursor reusable buffers for full
+// V13 key-block decoding. Never share a single instance across concurrent
+// readers or across multiple compaction streams.
+type v13BlockDecodeScratch struct {
+	stored   []byte
+	decoded  []byte // strictly disjoint from stored (never aliased on raw blocks)
+	keyArena []byte
+	records  []stateDomainChangeBinaryAccessorV6Record
+}
+
+func (s *v13BlockDecodeScratch) reset() {
+	if s == nil {
+		return
+	}
+	clear(s.records)
+	s.stored = nil
+	s.decoded = nil
+	s.keyArena = nil
+	s.records = nil
+}
+
+func (s *v13BlockDecodeScratch) trimOversized() {
+	if s == nil {
+		return
+	}
+	if cap(s.stored) > v13BlockDecodeScratchMaxCap {
+		s.stored = nil
+	}
+	if cap(s.decoded) > v13BlockDecodeScratchMaxCap {
+		s.decoded = nil
+	}
+	if cap(s.keyArena) > v13BlockDecodeScratchMaxCap {
+		s.keyArena = nil
+	}
+	if cap(s.records) > int(stateDomainChangeBinaryAccessorV13BlockKeys) {
+		clear(s.records)
+		s.records = nil
+	}
+}
+
 func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32) ([]stateDomainChangeBinaryAccessorV6Record, error) {
+	return stateDomainChangeBinaryAccessorV6ReadBlockInto(r, fileSize, h, block, firstKeyID, nil)
+}
+
+func stateDomainChangeBinaryAccessorV6ReadBlockInto(
+	r io.ReaderAt,
+	fileSize uint64,
+	h stateDomainChangeBinaryAccessorV6Header,
+	block stateDomainChangeBinaryAccessorV6Block,
+	firstKeyID uint32,
+	scratch *v13BlockDecodeScratch,
+) ([]stateDomainChangeBinaryAccessorV6Record, error) {
 	if !isHistoryKeyClusteredAccessor(h.version) {
 		return nil, unsupportedLegacyHistoryAccessorError(h.version)
 	}
@@ -217,25 +270,57 @@ func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, 
 	if storedLen == 0 || storedLen > uint64(block.rawLen) || (block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw != 0 && storedLen != uint64(block.rawLen)) {
 		return nil, errors.New("snapshots: V13 accessor key block stored length exceeds raw length")
 	}
-	stored := make([]byte, storedLen)
+	if scratch != nil {
+		// Clear stale record slices before mutating scratch backing arrays.
+		clear(scratch.records)
+		scratch.records = scratch.records[:0]
+		scratch.trimOversized()
+	}
+	var stored []byte
+	if scratch != nil {
+		if cap(scratch.stored) < int(storedLen) {
+			scratch.stored = make([]byte, storedLen)
+		} else {
+			scratch.stored = scratch.stored[:storedLen]
+		}
+		stored = scratch.stored
+	} else {
+		stored = make([]byte, storedLen)
+	}
 	if _, err := r.ReadAt(stored, int64(block.dataOff)); err != nil {
 		return nil, err
 	}
+	// Keep scratch.decoded strictly independent of scratch.stored: for raw
+	// blocks, decoded aliases stored locally only and is NEVER stored into
+	// scratch.decoded so a subsequent compressed DecodeAll can never alias
+	// its own source buffer.
 	decoded := stored
 	if block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw == 0 {
 		_, dec, err := cbCodec()
 		if err != nil {
 			return nil, err
 		}
-		decoded, err = dec.DecodeAll(stored, make([]byte, 0, block.rawLen))
+		var decDst []byte
+		if scratch != nil {
+			if cap(scratch.decoded) < int(block.rawLen) {
+				scratch.decoded = make([]byte, 0, block.rawLen)
+			}
+			decDst = scratch.decoded[:0:block.rawLen]
+		} else {
+			decDst = make([]byte, 0, block.rawLen)
+		}
+		decoded, err = dec.DecodeAll(stored, decDst)
 		if err != nil {
 			return nil, err
+		}
+		if scratch != nil && cap(decoded) > cap(scratch.decoded) {
+			scratch.decoded = decoded
 		}
 	}
 	if len(decoded) != int(block.rawLen) || crc32.ChecksumIEEE(decoded) != block.checksum {
 		return nil, errors.New("snapshots: V13 accessor key block checksum mismatch")
 	}
-	return decodeStateDomainChangeBinaryAccessorV13Block(decoded, h, block, firstKeyID)
+	return decodeStateDomainChangeBinaryAccessorV13BlockInto(decoded, h, block, firstKeyID, scratch)
 }
 
 // iterateStateDomainChangeBinaryAccessorV6Keys walks the immutable V13
