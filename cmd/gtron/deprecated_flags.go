@@ -18,11 +18,62 @@ var (
 		Usage:  "Deprecated: history capture is enabled by default; use --prune.mode=minimal for lightweight nodes",
 		Hidden: true,
 	}
+	historyBlockDedupFlag = &cli.BoolFlag{
+		Name:   "history.block-dedup",
+		Usage:  "Deprecated: retired in greenfield archive-journal layout (ignored with warning for systemd unit compatibility)",
+		Value:  true,
+		Hidden: true,
+	}
 	historyCrossBlockDedupFlag = &cli.BoolFlag{
 		Name:   "history.cross-block-dedup",
-		Usage:  "Removed in greenfield archive-journal layout: history/ Pebble cross-block dedup is retired (only false is accepted; omit this flag)",
+		Usage:  "Deprecated: retired in greenfield archive-journal layout (ignored with warning for systemd drop-in compatibility; legacy history/ dirs still fail closed)",
 		Value:  false,
 		Hidden: true,
+	}
+	historyCompressionFormatFlag = &cli.StringFlag{
+		Name:    "history.compression-format",
+		Value:   "auto",
+		EnvVars: []string{"GTRON_HISTORY_COMPRESSION_FORMAT"},
+		Usage:   "Deprecated: cold history format is locked to key-clustered V7+V13 in v1.0",
+		Hidden:  true,
+	}
+	historyCatchupModeFlag = &cli.StringFlag{
+		Name:   "history.catchup-mode",
+		Value:  "throughput",
+		Usage:  "Deprecated: history maintenance scheduling is managed by ResourceScheduler in greenfield v1.0",
+		Hidden: true,
+	}
+	historyReferenceContainerFlag = &cli.BoolFlag{
+		Name:   "history.reference-container",
+		Value:  false,
+		Usage:  "Deprecated: removed in v1.0 (only false is accepted for existing unit compatibility)",
+		Hidden: true,
+	}
+	historySharedReadWorkersFlag = &cli.IntFlag{
+		Name:   "history.shared-read-workers",
+		Value:  0,
+		Usage:  "Deprecated: retired in greenfield archive-journal layout (ignored with warning)",
+		Hidden: true,
+	}
+	historySharedChunkCacheFlag = &cli.BoolFlag{
+		Name:   "history.shared-chunk-cache",
+		Value:  true,
+		Usage:  "Deprecated: retired in greenfield archive-journal layout (ignored with warning)",
+		Hidden: true,
+	}
+	snapshotCompactEventLogsFlag = &cli.BoolFlag{
+		Name:    "snapshot.compact-event-logs",
+		Usage:   "Deprecated: cold event-log epochs are streamed directly in single-pass V8+V3",
+		Value:   true,
+		EnvVars: []string{"GTRON_SNAPSHOT_COMPACT_EVENT_LOGS"},
+		Hidden:  true,
+	}
+	snapshotEventLogVersionFlag = &cli.UintFlag{
+		Name:    "snapshot.event-log.version",
+		Usage:   "Deprecated: cold event-log format is locked to V8 in v1.0 (only 8 is accepted)",
+		Value:   8,
+		EnvVars: []string{"GTRON_SNAPSHOT_EVENT_LOG_VERSION"},
+		Hidden:  true,
 	}
 	execParallelTransfersFlag = &cli.BoolFlag{
 		Name:    "exec.parallel-transfers",
@@ -118,8 +169,16 @@ func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 	if err := validateRetiredMaintenanceHoldEnv(); err != nil {
 		return err
 	}
-	if ctx.Bool(historyCrossBlockDedupFlag.Name) {
-		return fmt.Errorf("--%s=true is permanently retired in the greenfield archive-journal layout (history/ Pebble has been removed); omit this flag", historyCrossBlockDedupFlag.Name)
+	if ctx.Bool(historyReferenceContainerFlag.Name) {
+		return fmt.Errorf("--%s=true is no longer supported in v1.0; omit this flag", historyReferenceContainerFlag.Name)
+	}
+	if format := ctx.String(historyCompressionFormatFlag.Name); format != "" && format != "auto" && format != "7" {
+		return fmt.Errorf("--%s=%q is no longer supported in v1.0 (only key-clustered V7+V13 is written; omit this flag)", historyCompressionFormatFlag.Name, format)
+	}
+	if ctx.IsSet(snapshotEventLogVersionFlag.Name) {
+		if ver := ctx.Uint(snapshotEventLogVersionFlag.Name); ver != 8 {
+			return fmt.Errorf("--%s=%d is no longer supported in v1.0 (cold event logs are locked to V8; omit this flag)", snapshotEventLogVersionFlag.Name, ver)
+		}
 	}
 	for _, flag := range []*cli.BoolFlag{
 		execParallelTransfersFlag,
@@ -133,7 +192,15 @@ func validateAndWarnDeprecatedFlags(ctx *cli.Context, logger log.Module) error {
 	var passed []string
 	for _, name := range []string{
 		historyEnabledFlag.Name,
+		historyBlockDedupFlag.Name,
 		historyCrossBlockDedupFlag.Name,
+		historyCompressionFormatFlag.Name,
+		historyCatchupModeFlag.Name,
+		historyReferenceContainerFlag.Name,
+		historySharedReadWorkersFlag.Name,
+		historySharedChunkCacheFlag.Name,
+		snapshotCompactEventLogsFlag.Name,
+		snapshotEventLogVersionFlag.Name,
 		syncAsyncCommitFlag.Name,
 		execParallelTransfersFlag.Name,
 		execParallelVMFlag.Name,

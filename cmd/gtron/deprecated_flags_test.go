@@ -1,7 +1,6 @@
 package main
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -43,19 +42,36 @@ func TestGreenfieldProductionExecStartFlagsAccepted(t *testing.T) {
 	}
 }
 
-func TestRetiredCrossBlockDedupRejectsTrueAndAcceptsFalse(t *testing.T) {
-	for _, arg := range []string{"--history.cross-block-dedup", "--history.cross-block-dedup=true"} {
-		t.Run(arg, func(t *testing.T) {
-			ctx := storedReplayTestContext(t, arg)
-			err := validateAndWarnDeprecatedFlags(ctx, nodeLog)
-			if err == nil || !strings.Contains(err.Error(), "permanently retired") {
-				t.Fatalf("expected fail-closed error for %s, got %v", arg, err)
-			}
-		})
-	}
-	okCtx := storedReplayTestContext(t, "--history.cross-block-dedup=false")
+func TestTransitionHistoryDropInFlagsWarnAndAcceptSafeValues(t *testing.T) {
+	// Existing systemd drop-ins (e.g. zz-memory-budget-20260918.conf) must parse
+	// and warn without failing node startup; legacy history/ dirs are blocked by
+	// ensureGreenfieldNoLegacyHistoryDir instead.
+	okCtx := storedReplayTestContext(t,
+		"--history.cross-block-dedup",
+		"--history.cross-block-dedup=true",
+		"--history.block-dedup=true",
+		"--history.compression-format=auto",
+		"--history.catchup-mode=throughput",
+		"--history.reference-container=false",
+		"--history.shared-read-workers=4",
+		"--history.shared-chunk-cache=true",
+		"--snapshot.compact-event-logs=true",
+		"--snapshot.event-log.version=8",
+	)
 	if err := validateAndWarnDeprecatedFlags(okCtx, nodeLog); err != nil {
-		t.Fatalf("--history.cross-block-dedup=false rejected: %v", err)
+		t.Fatalf("transition systemd drop-in flags rejected: %v", err)
+	}
+
+	// Unsupported removed formats/containers must still fail closed.
+	for _, bad := range [][]string{
+		{"--history.reference-container=true"},
+		{"--history.compression-format=v5"},
+		{"--snapshot.event-log.version=7"},
+	} {
+		badCtx := storedReplayTestContext(t, bad...)
+		if err := validateAndWarnDeprecatedFlags(badCtx, nodeLog); err == nil {
+			t.Fatalf("expected %v to fail closed", bad)
+		}
 	}
 }
 

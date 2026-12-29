@@ -123,8 +123,24 @@ func (e *MissingBlockError) Error() string {
 }
 
 func syncKVStore(db ethdb.KeyValueStore) error {
-	if syncer, ok := db.(interface{ SyncKeyValue() error }); ok {
-		return syncer.SyncKeyValue()
+	cur := db
+	const maxUnwrapDepth = 16
+	for depth := 0; cur != nil && depth < maxUnwrapDepth; depth++ {
+		if syncer, ok := cur.(interface{ SyncKeyValue() error }); ok {
+			return syncer.SyncKeyValue()
+		}
+		unwrapper, ok := cur.(interface{ Unwrap() ethdb.KeyValueStore })
+		if !ok {
+			return nil
+		}
+		next := unwrapper.Unwrap()
+		if next == nil || next == cur {
+			return nil
+		}
+		cur = next
+	}
+	if cur != nil {
+		return fmt.Errorf("freezer: exceeded max KV store unwrap depth looking for SyncKeyValue")
 	}
 	return nil
 }

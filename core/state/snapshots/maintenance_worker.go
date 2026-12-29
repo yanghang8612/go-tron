@@ -196,6 +196,8 @@ type ColdMaintenanceWorker struct {
 	cfg ColdMaintenanceWorkerConfig
 
 	mu             sync.Mutex
+	stepMu         sync.Mutex
+	stepCancel     context.CancelFunc
 	started        bool
 	cancel         context.CancelFunc
 	doneCh         chan struct{}
@@ -276,6 +278,25 @@ func (w *ColdMaintenanceWorker) NotifyWork() {
 	}
 }
 
+// Pause preempts any in-flight StepOnce pass and prevents new passes from
+// starting until the returned resume closure is invoked.
+func (w *ColdMaintenanceWorker) Pause() func() {
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	cancel := w.stepCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.stepMu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(w.stepMu.Unlock)
+	}
+}
+
 // Stats returns a point-in-time snapshot of maintenance statistics.
 func (w *ColdMaintenanceWorker) Stats() ColdMaintenanceWorkerStats {
 	if w == nil {
@@ -311,8 +332,10 @@ func (w *ColdMaintenanceWorker) loop(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			w.recordError(err)
-			coldSnapshotLog.Warn("ColdMaintenanceWorker step failed; will retry", "err", err)
+			if !errors.Is(err, context.Canceled) {
+				w.recordError(err)
+				coldSnapshotLog.Warn("ColdMaintenanceWorker step failed; will retry", "err", err)
+			}
 		} else {
 			w.recordError(nil)
 			if (res.HistoryMerged || res.CallTraceMerged || res.CallTraceRoutingBuilt ||
@@ -343,6 +366,22 @@ func (w *ColdMaintenanceWorker) StepOnce(ctx context.Context) (ColdMaintenancePa
 	if err := ctx.Err(); err != nil {
 		return ColdMaintenancePassResult{}, err
 	}
+	w.stepMu.Lock()
+	defer w.stepMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return ColdMaintenancePassResult{}, err
+	}
+	stepCtx, stepCancel := context.WithCancel(ctx)
+	w.mu.Lock()
+	w.stepCancel = stepCancel
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.stepCancel = nil
+		w.mu.Unlock()
+		stepCancel()
+	}()
+	ctx = stepCtx
 
 	var out ColdMaintenancePassResult
 	manifest, err := loadProductionManifestReadOnly(w.cfg.Dir)
@@ -1295,7 +1334,7 @@ func NewScopedCachedActiveManifestVerifier() ActiveManifestVerifier {
 		mu.Lock()
 		prev, ok := verified[cacheKey(dir, ref.Path)]
 		mu.Unlock()
-		return id, ok && prev == id, nil
+		return id, ok && prev.size == id.size && prev.checksum == id.checksum && prev.fp.hasChangeTime && id.fp.hasChangeTime && prev.fp.same(id.fp), nil
 	}
 
 	recordCached := func(dir string, ref SegmentRef, id scopedVerifiedIdentity) {

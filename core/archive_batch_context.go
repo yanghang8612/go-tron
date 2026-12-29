@@ -667,13 +667,27 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 	live.SetStateCodeReader(base.snapshot)
 	live.SetAccountKVIndexStore(base.snapshot)
 
-	historyDB := rawdb.WithStateHistoryQueryTailCache(base.snapshot)
+	var (
+		hotHistory state.HotStateHistoryReader
+		historyDB  rawdb.StateKVHistoryReader = base.snapshot
+	)
+	if hh := base.snapshot.HotHistory(); hh != nil {
+		hotHistory = hh
+	} else {
+		historyDB = rawdb.WithStateHistoryQueryTailCache(base.snapshot)
+	}
 	reader := state.NewPersistentHistoryReaderWithColdHistory(historyDB, live, base.headNum, base.coldHistory)
+	if hotHistory != nil {
+		reader.SetHotHistoryReader(hotHistory)
+	}
 	reader.SetContext(ctx)
 	reader.SetSharedFirstMemo(base.sharedMemo)
 
 	session := &archiveStateSession{
 		reader:      reader,
+		historyDB:   historyDB,
+		live:        live,
+		ctx:         ctx,
 		headNum:     base.headNum,
 		headHash:    base.headHash,
 		headBlock:   base.headBlock,
@@ -683,6 +697,7 @@ func (b *TronBackend) archiveStateFromBatch(ctx context.Context, batch *archiveB
 		txRangeKV:   base.snapshot,
 		chainView:   base.chainView,
 		coldHistory: base.coldHistory,
+		hotHistory:  hotHistory,
 		release:     batch.releaseRef,
 	}
 	if err := reader.SetHotHistoryBlockRange(blockNum, base.headNum); err != nil {

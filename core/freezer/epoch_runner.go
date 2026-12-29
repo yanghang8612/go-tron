@@ -834,14 +834,25 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 	// crashed before O(1) hot DeleteRange + stage updates completed.
 	if v2Cov > 0 && r.cleanHotPruneCov.Load() < v2Cov {
 		hi := v2Cov - 1
-		handled, res, err := r.maybeFinishLaggingHotPrune(ctx, v2Cov, hi)
-		if err != nil {
-			return zero, false, err
+		fullyCovered := true
+		if r.finishValidAtomic.Load() {
+			if fin := r.finishBlockAtomic.Load(); fin < hi {
+				hi = fin
+				fullyCovered = false
+			}
 		}
-		r.cleanHotPruneCov.Store(v2Cov)
-		if handled {
-			r.updateMetrics()
-			return res, true, nil
+		if hi >= 1 {
+			handled, res, err := r.maybeFinishLaggingHotPrune(ctx, v2Cov, hi)
+			if err != nil {
+				return zero, false, err
+			}
+			if fullyCovered {
+				r.cleanHotPruneCov.Store(v2Cov)
+			}
+			if handled {
+				r.updateMetrics()
+				return res, true, nil
+			}
 		}
 	}
 

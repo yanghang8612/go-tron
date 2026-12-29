@@ -62,8 +62,23 @@ func newUnpublishedRestore(db ethdb.KeyValueWriter) (*unpublishedRestore, error)
 	if err := rawdb.WriteStateCommitmentRestoreMarker(store); err != nil {
 		return nil, err
 	}
-	syncer, ok := store.(interface{ SyncKeyValue() error })
-	if !ok {
+	var syncer interface{ SyncKeyValue() error }
+	for cur, depth := store, 0; cur != nil && depth < 8; depth++ {
+		if s, ok := cur.(interface{ SyncKeyValue() error }); ok {
+			syncer = s
+			break
+		}
+		u, ok := cur.(interface{ Unwrap() ethdb.KeyValueStore })
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	if syncer == nil {
 		return nil, errors.New("snapshots: durable restore marker requires SyncKeyValue capability")
 	}
 	if err := syncer.SyncKeyValue(); err != nil {

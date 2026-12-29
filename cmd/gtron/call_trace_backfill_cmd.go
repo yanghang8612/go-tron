@@ -27,6 +27,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/forks"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -339,11 +340,25 @@ func (s bfVMKVStore) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool,
 
 type bfUnwinder struct {
 	histDB          ethdb.KeyValueStore
+	journalDir      string
+	journalIdx      *archivejournal.ReadOnlyStateJournalIndex
 	snapMgr         *statesnapshots.Manager
 	coldChunkBlocks uint64
 	coldFrom        uint64
 	coldTo          uint64
 	coldByBlock     map[uint64][]*rawdb.StateDomainChange
+}
+
+func (u *bfUnwinder) ensureJournalIndex() (*archivejournal.ReadOnlyStateJournalIndex, error) {
+	if u.journalIdx != nil || u.journalDir == "" {
+		return u.journalIdx, nil
+	}
+	idx, err := archivejournal.OpenReadOnlyStateJournalIndex(u.journalDir)
+	if err != nil {
+		return nil, err
+	}
+	u.journalIdx = idx
+	return idx, nil
 }
 
 func bfChangeKey(c *rawdb.StateDomainChange) (string, error) {
@@ -413,6 +428,16 @@ func (u *bfUnwinder) unwindRange(ctx context.Context, dst ethdb.KeyValueStore, f
 		if u.histDB != nil {
 			_, hasHot, _ = rawdb.ReadStateTxRange(u.histDB, cur)
 		}
+		hasJournal := false
+		var jIdx *archivejournal.ReadOnlyStateJournalIndex
+		if !hasHot && u.journalDir != "" {
+			var jErr error
+			jIdx, jErr = u.ensureJournalIndex()
+			if jErr != nil {
+				return fmt.Errorf("unwind: open read-only journal %q: %w", u.journalDir, jErr)
+			}
+			hasJournal = jIdx != nil && jIdx.HasBlock(cur)
+		}
 		earliest := make(map[string]*rawdb.StateDomainChange, 4096)
 		var nextCur uint64
 		if hasHot {
@@ -441,6 +466,34 @@ func (u *bfUnwinder) unwindRange(ctx context.Context, dst ethdb.KeyValueStore, f
 				if b == chunkStart {
 					break
 				}
+			}
+			nextCur = actual - 1
+		} else if hasJournal {
+			chunkStart := toBlock + 1
+			if cur > 2048 && cur-2048+1 > chunkStart {
+				chunkStart = cur - 2048 + 1
+			}
+			actual := cur
+			for b := cur; b >= chunkStart; b-- {
+				if !jIdx.HasBlock(b) {
+					break
+				}
+				actual = b
+				if b == chunkStart {
+					break
+				}
+			}
+			if err := jIdx.IterateStateDomainChanges(ctx, actual, cur, func(c *rawdb.StateDomainChange) (bool, error) {
+				k, err := bfChangeKey(c)
+				if err != nil {
+					return false, err
+				}
+				if prev, ok := earliest[k]; !ok || bfEarlier(c, prev) {
+					earliest[k] = c
+				}
+				return true, nil
+			}); err != nil {
+				return fmt.Errorf("unwind: scan journal [%d,%d]: %w", actual, cur, err)
 			}
 			nextCur = actual - 1
 		} else {
@@ -503,6 +556,31 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 		if _, hasHot, herr := rawdb.ReadStateTxRange(u.histDB, blockNum); herr == nil && hasHot {
 			earliest := make(map[string]*rawdb.StateDomainChange, 128)
 			if err := rawdb.IterateStateDomainChanges(u.histDB, blockNum, func(c *rawdb.StateDomainChange) (bool, error) {
+				k, kerr := bfChangeKey(c)
+				if kerr != nil {
+					return false, kerr
+				}
+				if prev, ok := earliest[k]; !ok || bfEarlier(c, prev) {
+					earliest[k] = c
+				}
+				return true, nil
+			}); err != nil {
+				return false, err
+			}
+			changes = make([]*rawdb.StateDomainChange, 0, len(earliest))
+			for _, c := range earliest {
+				changes = append(changes, c)
+			}
+		}
+	}
+	if changes == nil && u.journalDir != "" {
+		jIdx, jErr := u.ensureJournalIndex()
+		if jErr != nil {
+			return false, fmt.Errorf("unwind: open read-only journal %q: %w", u.journalDir, jErr)
+		}
+		if jIdx != nil && jIdx.HasBlock(blockNum) {
+			earliest := make(map[string]*rawdb.StateDomainChange, 128)
+			if err := jIdx.IterateStateDomainChanges(context.Background(), blockNum, blockNum, func(c *rawdb.StateDomainChange) (bool, error) {
 				k, kerr := bfChangeKey(c)
 				if kerr != nil {
 					return false, kerr
@@ -594,6 +672,7 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 type callTraceBackfillConfig struct {
 	HotDB                   ethdb.KeyValueStore
 	HistDB                  ethdb.KeyValueStore
+	JournalDir              string
 	ChainDB                 *rawdb.ChainDB
 	SnapMgr                 *statesnapshots.Manager
 	HeadBlock               uint64
@@ -610,9 +689,14 @@ type callTraceBackfillConfig struct {
 	ProgressOut             io.Writer
 }
 
-func resolveBackfillBeginTxNum(histDB ethdb.KeyValueReader, snapMgr *statesnapshots.Manager, blk uint64) uint64 {
+func resolveBackfillBeginTxNum(histDB ethdb.KeyValueReader, journalIdx *archivejournal.ReadOnlyStateJournalIndex, snapMgr *statesnapshots.Manager, blk uint64) uint64 {
 	if histDB != nil {
 		if tr, ok, err := rawdb.ReadStateTxRange(histDB, blk); err == nil && ok {
+			return tr.BeginTxNum
+		}
+	}
+	if journalIdx != nil {
+		if tr, ok, err := journalIdx.ReadStateTxRange(blk); err == nil && ok && tr != nil {
 			return tr.BeginTxNum
 		}
 	}
@@ -756,6 +840,14 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 	}
 
 	if len(pending) > 0 {
+		var sharedJournalIdx *archivejournal.ReadOnlyStateJournalIndex
+		if cfg.JournalDir != "" {
+			var jErr error
+			sharedJournalIdx, jErr = archivejournal.OpenReadOnlyStateJournalIndex(cfg.JournalDir)
+			if jErr != nil {
+				return nil, fmt.Errorf("open read-only state journal %q: %w", cfg.JournalDir, jErr)
+			}
+		}
 		// Partition pending segments across W workers (each worker owns a
 		// contiguous shard of segments, pre-unwinding once from HeadBlock to its
 		// shard's top block and walking downward so unwind work is amortized!).
@@ -801,6 +893,8 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 
 				unwinder := &bfUnwinder{
 					histDB:          cfg.HistDB,
+					journalDir:      cfg.JournalDir,
+					journalIdx:      sharedJournalIdx,
 					snapMgr:         cfg.SnapMgr,
 					coldChunkBlocks: cfg.ColdChunkBlocks,
 				}
@@ -880,7 +974,7 @@ func runCallTraceBackfill(ctx context.Context, cfg callTraceBackfillConfig) (*ca
 							terminalHash = blk.Hash()
 						}
 						slot := int(blkNum - job.from)
-						beginTxNums[slot] = resolveBackfillBeginTxNum(cfg.HistDB, cfg.SnapMgr, blkNum)
+						beginTxNums[slot] = resolveBackfillBeginTxNum(cfg.HistDB, sharedJournalIdx, cfg.SnapMgr, blkNum)
 
 						if !blockHasVMOrMarketTx(blk) {
 							// Ultra-fast pure body parse (>20,000 blk/s on pre-TVM & transfer-only blocks).
@@ -1341,6 +1435,7 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	prog, err := runCallTraceBackfill(ctx, callTraceBackfillConfig{
 		HotDB:                   hotDB,
 		HistDB:                  histDB,
+		JournalDir:              filepath.Join(base, "journal"),
 		ChainDB:                 chainDB,
 		SnapMgr:                 snapMgr,
 		HeadBlock:               headBlock,

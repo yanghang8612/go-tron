@@ -723,23 +723,16 @@ func TestSystemdServiceGreenfieldDefaults(t *testing.T) {
 		sections[curSection] = append(sections[curSection], trimmed)
 	}
 
-	// Kimi P2-8: StartLimitInterval / StartLimitBurst MUST live in [Unit], NOT [Service].
-	for _, wantUnit := range []string{"StartLimitInterval=300", "StartLimitBurst=5"} {
-		if !slices.Contains(sections["[Unit]"], wantUnit) {
-			t.Fatalf("[Unit] missing %q (got %v)", wantUnit, sections["[Unit]"])
-		}
-		if slices.Contains(sections["[Service]"], wantUnit) {
-			t.Fatalf("[Service] must not contain %q (must be in [Unit])", wantUnit)
-		}
-	}
-
-	// Active [Service] directives (excluding comments).
+	// Active [Service] directives (excluding comments; CentOS 7 systemd 219 + cgroup v1 compatible).
 	for _, wantSvc := range []string{
 		"Environment=GOMEMLIMIT=20GiB",
 		"Environment=GOGC=100",
 		"Environment=MALLOC_ARENA_MAX=4",
 		"Environment=GTRON_ASYNC_COMMIT_DEPTH=4",
+		"StartLimitInterval=300",
+		"StartLimitBurst=5",
 		"LimitNOFILE=131072",
+		"MemoryLimit=40G",
 		"MemoryMax=40G",
 		"TimeoutStopSec=600",
 	} {

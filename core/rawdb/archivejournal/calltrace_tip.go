@@ -10,13 +10,17 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
+
+var callTraceTipWriteErrorsMeter = metrics.NewRegisteredCounter("archivejournal/calltrace/tip_write_errors", nil)
 
 const (
 	callTraceTipChunkMagic      = "gtctip01"
@@ -24,6 +28,7 @@ const (
 	callTraceTipChunkHeaderSize = 64
 	callTraceTipDirEntrySize    = 32 // addr(20) + dataOff(4) + dataLen(4) + count(3) + aggRole(1)
 	callTraceTipHitChargeBytes  = 40
+	maxCallTraceTipChunkBytes   = 512 << 20
 )
 
 type callTraceTipDirEntry struct {
@@ -39,14 +44,16 @@ type callTraceTipDirEntry struct {
 // live tip so address CallTrace queries stay sub-millisecond with <=32 MiB RAM
 // and zero Pebble writes.
 type callTraceTipChunk struct {
-	fs        journalFS
-	path      string
-	file      extentFile
-	epoch     uint64
-	fromBlock uint64
-	toBlock   uint64
-	dataBase  uint64
-	dir       []callTraceTipDirEntry
+	fs           journalFS
+	path         string
+	file         extentFile
+	epoch        uint64
+	fromBlock    uint64
+	toBlock      uint64
+	seq          uint64
+	chainBindCRC uint32
+	dataBase     uint64
+	dir          []callTraceTipDirEntry
 
 	refCount        atomic.Int64
 	unlinkOnRelease atomic.Bool
@@ -151,15 +158,42 @@ func decodeTipChunkPostings(buf []byte, count int) ([]rawdb.CallTraceHit, error)
 	return hits, nil
 }
 
-func tipChunkFileName(epoch, fromBlock, toBlock uint64) string {
-	return fmt.Sprintf("tip-e%08d-%010d-%010d.ctip", epoch, fromBlock, toBlock)
+func tipChunkFileName(epoch, fromBlock, toBlock, seq uint64) string {
+	return fmt.Sprintf("tip-e%08d-%010d-%010d-s%012d.ctip", epoch, fromBlock, toBlock, seq)
 }
 
 func isTipChunkFileName(name string) bool {
 	return strings.HasPrefix(name, "tip-e") && strings.HasSuffix(name, ".ctip")
 }
 
-func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock uint64, byAddr map[common.AccountID][]rawdb.CallTraceHit) (*callTraceTipChunk, error) {
+func parseTipChunkFileSeq(name string) uint64 {
+	if !isTipChunkFileName(name) {
+		return 0
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "tip-e"), ".ctip")
+	idx := strings.LastIndex(stem, "-s")
+	if idx < 0 {
+		return 0
+	}
+	seq, err := strconv.ParseUint(stem[idx+2:], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return seq
+}
+
+func tipChainBindCRC(firstHash, lastHash common.Hash) uint32 {
+	var buf [64]byte
+	copy(buf[0:32], firstHash[:])
+	copy(buf[32:64], lastHash[:])
+	crc := crc32.Checksum(buf[:], castagnoliTable)
+	if crc == 0 {
+		crc = 1
+	}
+	return crc
+}
+
+func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock, seq uint64, firstHash, lastHash common.Hash, byAddr map[common.AccountID][]rawdb.CallTraceHit) (*callTraceTipChunk, error) {
 	addrs := make([]common.AccountID, 0, len(byAddr))
 	for a, h := range byAddr {
 		if len(h) > 0 {
@@ -210,6 +244,7 @@ func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock uint6
 		binary.BigEndian.PutUint32(dirRaw[off+28:off+32], (e.count<<8)|uint32(e.aggRole))
 	}
 
+	bindCRC := tipChainBindCRC(firstHash, lastHash)
 	var hdr [callTraceTipChunkHeaderSize]byte
 	copy(hdr[0:8], callTraceTipChunkMagic)
 	binary.BigEndian.PutUint32(hdr[8:12], callTraceTipChunkVersion)
@@ -220,9 +255,10 @@ func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock uint6
 	binary.BigEndian.PutUint64(hdr[40:48], uint64(len(payload)))
 	binary.BigEndian.PutUint32(hdr[48:52], crc32.Checksum(dirRaw, castagnoliTable))
 	binary.BigEndian.PutUint32(hdr[52:56], crc32.Checksum(payload, castagnoliTable))
+	binary.BigEndian.PutUint32(hdr[56:60], bindCRC)
 	binary.BigEndian.PutUint32(hdr[60:64], crc32.Checksum(hdr[:60], castagnoliTable))
 
-	path := filepath.Join(dir, tipChunkFileName(epoch, fromBlock, toBlock))
+	path := filepath.Join(dir, tipChunkFileName(epoch, fromBlock, toBlock, seq))
 	_ = fs.removeFile(path)
 	f, err := fs.createFile(path)
 	if err != nil {
@@ -264,14 +300,16 @@ func writeTipChunkFile(fs journalFS, dir string, epoch, fromBlock, toBlock uint6
 	_ = fs.syncDir(dir)
 
 	chunk := &callTraceTipChunk{
-		fs:        fs,
-		path:      path,
-		file:      f,
-		epoch:     epoch,
-		fromBlock: fromBlock,
-		toBlock:   toBlock,
-		dataBase:  uint64(callTraceTipChunkHeaderSize) + uint64(len(dirRaw)),
-		dir:       dirEntries,
+		fs:           fs,
+		path:         path,
+		file:         f,
+		epoch:        epoch,
+		fromBlock:    fromBlock,
+		toBlock:      toBlock,
+		seq:          seq,
+		chainBindCRC: bindCRC,
+		dataBase:     uint64(callTraceTipChunkHeaderSize) + uint64(len(dirRaw)),
+		dir:          dirEntries,
 	}
 	chunk.refCount.Store(1)
 	return chunk, nil
@@ -283,9 +321,9 @@ func openTipChunkFile(fs journalFS, path string) (*callTraceTipChunk, error) {
 		return nil, err
 	}
 	size, err := f.StatSize()
-	if err != nil || size < callTraceTipChunkHeaderSize {
+	if err != nil || size < callTraceTipChunkHeaderSize || size > maxCallTraceTipChunkBytes {
 		_ = f.Close()
-		return nil, errors.New("archivejournal: truncated ctip header")
+		return nil, errors.New("archivejournal: invalid ctip size")
 	}
 	var hdr [callTraceTipChunkHeaderSize]byte
 	if _, err := f.ReadAt(hdr[:], 0); err != nil {
@@ -305,10 +343,12 @@ func openTipChunkFile(fs journalFS, path string) (*callTraceTipChunk, error) {
 	payloadLen := binary.BigEndian.Uint64(hdr[40:48])
 	wantDirCRC := binary.BigEndian.Uint32(hdr[48:52])
 	wantPayloadCRC := binary.BigEndian.Uint32(hdr[52:56])
+	bindCRC := binary.BigEndian.Uint32(hdr[56:60])
 
+	uSize := uint64(size)
 	dirLen := uint64(dirCount) * callTraceTipDirEntrySize
-	expectedSize := uint64(callTraceTipChunkHeaderSize) + dirLen + payloadLen
-	if uint64(size) != expectedSize || toBlock < fromBlock {
+	if toBlock < fromBlock || uSize < uint64(callTraceTipChunkHeaderSize)+dirLen ||
+		payloadLen != uSize-uint64(callTraceTipChunkHeaderSize)-dirLen {
 		_ = f.Close()
 		return nil, errors.New("archivejournal: ctip size mismatch")
 	}
@@ -339,25 +379,37 @@ func openTipChunkFile(fs journalFS, path string) (*callTraceTipChunk, error) {
 		off := int(i) * callTraceTipDirEntrySize
 		var a common.AccountID
 		copy(a[:], dirRaw[off:off+20])
+		dataOff := binary.BigEndian.Uint32(dirRaw[off+20 : off+24])
+		dataLen := binary.BigEndian.Uint32(dirRaw[off+24 : off+28])
+		if uint64(dataOff)+uint64(dataLen) > payloadLen {
+			_ = f.Close()
+			return nil, errors.New("archivejournal: ctip posting range out of bounds")
+		}
+		if i > 0 && bytes.Compare(dirEntries[i-1].addr[:], a[:]) >= 0 {
+			_ = f.Close()
+			return nil, errors.New("archivejournal: ctip dir not strictly sorted")
+		}
 		packed := binary.BigEndian.Uint32(dirRaw[off+28 : off+32])
 		dirEntries[i] = callTraceTipDirEntry{
 			addr:    a,
-			dataOff: binary.BigEndian.Uint32(dirRaw[off+20 : off+24]),
-			dataLen: binary.BigEndian.Uint32(dirRaw[off+24 : off+28]),
+			dataOff: dataOff,
+			dataLen: dataLen,
 			count:   packed >> 8,
 			aggRole: rawdb.CallTraceRole(packed & 0xff),
 		}
 	}
 	_ = f.MarkSealed()
 	chunk := &callTraceTipChunk{
-		fs:        fs,
-		path:      path,
-		file:      f,
-		epoch:     epoch,
-		fromBlock: fromBlock,
-		toBlock:   toBlock,
-		dataBase:  uint64(callTraceTipChunkHeaderSize) + dirLen,
-		dir:       dirEntries,
+		fs:           fs,
+		path:         path,
+		file:         f,
+		epoch:        epoch,
+		fromBlock:    fromBlock,
+		toBlock:      toBlock,
+		seq:          parseTipChunkFileSeq(filepath.Base(path)),
+		chainBindCRC: bindCRC,
+		dataBase:     uint64(callTraceTipChunkHeaderSize) + dirLen,
+		dir:          dirEntries,
 	}
 	chunk.refCount.Store(1)
 	return chunk, nil
@@ -372,14 +424,19 @@ type callTraceTipIndex struct {
 	epochBlocks uint64
 	chunkBlocks uint64
 	maxBytes    int64
+	nextSeq     atomic.Uint64
+	writeErrors atomic.Uint64
 
-	chunks      []*callTraceTipChunk // ascending by fromBlock, non-overlapping
-	hasActive   bool
-	activeEpoch uint64
-	activeFrom  uint64
-	activeTo    uint64
-	activeBytes int64
-	activeHits  map[common.AccountID][]rawdb.CallTraceHit
+	chunks          []*callTraceTipChunk // ascending by fromBlock, non-overlapping
+	hasActive       bool
+	activeGen       uint64
+	activeEpoch     uint64
+	activeFrom      uint64
+	activeTo        uint64
+	activeFirstHash common.Hash
+	activeLastHash  common.Hash
+	activeBytes     int64
+	activeHits      map[common.AccountID][]rawdb.CallTraceHit
 }
 
 func newCallTraceTipIndex(fs journalFS, dir string, epochBlocks, chunkBlocks uint64, maxBytes int64) *callTraceTipIndex {
@@ -389,7 +446,7 @@ func newCallTraceTipIndex(fs journalFS, dir string, epochBlocks, chunkBlocks uin
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
-	return &callTraceTipIndex{
+	idx := &callTraceTipIndex{
 		fs:          fs,
 		dir:         dir,
 		epochBlocks: epochBlocks,
@@ -397,6 +454,42 @@ func newCallTraceTipIndex(fs journalFS, dir string, epochBlocks, chunkBlocks uin
 		maxBytes:    maxBytes,
 		activeHits:  make(map[common.AccountID][]rawdb.CallTraceHit),
 	}
+	idx.nextSeq.Store(1)
+	return idx
+}
+
+func (idx *callTraceTipIndex) WriteErrors() uint64 {
+	if idx == nil {
+		return 0
+	}
+	return idx.writeErrors.Load()
+}
+
+func (idx *callTraceTipIndex) RecordWriteError() {
+	if idx != nil {
+		idx.writeErrors.Add(1)
+		callTraceTipWriteErrorsMeter.Inc(1)
+	}
+}
+
+func (idx *callTraceTipIndex) dropActiveLocked() {
+	idx.hasActive = false
+	idx.activeGen++
+	idx.activeFrom = 0
+	idx.activeTo = 0
+	idx.activeFirstHash = common.Hash{}
+	idx.activeLastHash = common.Hash{}
+	idx.activeBytes = 0
+	idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
+}
+
+func (idx *callTraceTipIndex) DropActive() {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	idx.dropActiveLocked()
+	idx.mu.Unlock()
 }
 
 func (idx *callTraceTipIndex) IndexBlock(hdr CallTraceFrameHeader, rec *rawdb.CallTraceBlockRecord) error {
@@ -415,10 +508,13 @@ func (idx *callTraceTipIndex) IndexBlock(hdr CallTraceFrameHeader, rec *rawdb.Ca
 	}
 	if !idx.hasActive {
 		idx.hasActive = true
+		idx.activeGen++
 		idx.activeEpoch = epoch
 		idx.activeFrom = hdr.BlockNum
+		idx.activeFirstHash = hdr.BlockHash
 	}
 	idx.activeTo = hdr.BlockNum
+	idx.activeLastHash = hdr.BlockHash
 	for _, e := range rec.Entries {
 		idx.activeHits[e.Addr] = append(idx.activeHits[e.Addr], rawdb.CallTraceHit{
 			BlockNum: hdr.BlockNum,
@@ -440,16 +536,16 @@ func (idx *callTraceTipIndex) flushActiveLocked() error {
 	if !idx.hasActive {
 		return nil
 	}
-	chunk, err := writeTipChunkFile(idx.fs, idx.dir, idx.activeEpoch, idx.activeFrom, idx.activeTo, idx.activeHits)
+	seq := idx.nextSeq.Add(1) - 1
+	chunk, err := writeTipChunkFile(idx.fs, idx.dir, idx.activeEpoch, idx.activeFrom, idx.activeTo, seq, idx.activeFirstHash, idx.activeLastHash, idx.activeHits)
+	// Always reset active memory even on transient .ctip write failure so
+	// activeHits never grows past maxBytes; CallTraceView falls back to raw .cjrn.
+	idx.dropActiveLocked()
 	if err != nil {
+		idx.writeErrors.Add(1)
 		return err
 	}
 	idx.chunks = append(idx.chunks, chunk)
-	idx.hasActive = false
-	idx.activeFrom = 0
-	idx.activeTo = 0
-	idx.activeBytes = 0
-	idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
 	return nil
 }
 
@@ -471,11 +567,7 @@ func (idx *callTraceTipIndex) ReclaimUpTo(toBlock uint64) error {
 	}
 	idx.chunks = kept
 	if idx.hasActive && idx.activeTo <= toBlock {
-		idx.hasActive = false
-		idx.activeFrom = 0
-		idx.activeTo = 0
-		idx.activeBytes = 0
-		idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
+		idx.dropActiveLocked()
 	}
 	idx.mu.Unlock()
 
@@ -487,9 +579,9 @@ func (idx *callTraceTipIndex) ReclaimUpTo(toBlock uint64) error {
 }
 
 // TruncateAbove removes any .ctip chunks with toBlock > height and clears active hits.
-func (idx *callTraceTipIndex) TruncateAbove(height uint64) error {
+func (idx *callTraceTipIndex) TruncateAbove(height uint64) (bool, error) {
 	if idx == nil {
-		return nil
+		return false, nil
 	}
 	idx.mu.Lock()
 	var detached []*callTraceTipChunk
@@ -503,43 +595,65 @@ func (idx *callTraceTipIndex) TruncateAbove(height uint64) error {
 		}
 	}
 	idx.chunks = kept
-	idx.hasActive = false
-	idx.activeFrom = 0
-	idx.activeTo = 0
-	idx.activeBytes = 0
-	idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
+	idx.dropActiveLocked()
 	idx.mu.Unlock()
 
 	var err error
 	for _, c := range detached {
 		err = errors.Join(err, c.release())
 	}
-	return err
+	return len(detached) > 0, err
 }
 
-// Reset removes all .ctip chunks and clears active hits.
-func (idx *callTraceTipIndex) Reset() error {
+// Reset removes all .ctip chunks and clears active hits, returning the basenames
+// of any detached .ctip files still held open by pinned CallTraceViews so caller
+// directory sweeps do not prematurely unlink them before their final release.
+func (idx *callTraceTipIndex) Reset() (map[string]struct{}, error) {
 	if idx == nil {
-		return nil
+		return nil, nil
 	}
 	idx.mu.Lock()
 	detached := idx.chunks
 	idx.chunks = nil
-	idx.hasActive = false
-	idx.activeFrom = 0
-	idx.activeTo = 0
-	idx.activeBytes = 0
-	idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
+	idx.dropActiveLocked()
+	var maxSeq uint64
 	for _, c := range detached {
 		c.unlinkOnRelease.Store(true)
+		if c.seq > maxSeq {
+			maxSeq = c.seq
+		}
+	}
+	if cur := idx.nextSeq.Load(); maxSeq+1 > cur {
+		idx.nextSeq.Store(maxSeq + 1)
 	}
 	idx.mu.Unlock()
 
-	var err error
+	var (
+		pinned map[string]struct{}
+		err    error
+	)
 	for _, c := range detached {
 		err = errors.Join(err, c.release())
+		if c.refCount.Load() > 0 && c.path != "" {
+			if pinned == nil {
+				pinned = make(map[string]struct{}, len(detached))
+			}
+			pinned[filepath.Base(c.path)] = struct{}{}
+		}
 	}
-	return err
+	return pinned, err
+}
+
+func (idx *callTraceTipIndex) bumpNextSeqAtLeast(minNext uint64) {
+	if idx == nil {
+		return
+	}
+	for {
+		cur := idx.nextSeq.Load()
+		if cur >= minNext || idx.nextSeq.CompareAndSwap(cur, minNext) {
+			return
+		}
+	}
 }
 
 func (idx *callTraceTipIndex) Close() error {
@@ -550,6 +664,7 @@ func (idx *callTraceTipIndex) Close() error {
 	detached := idx.chunks
 	idx.chunks = nil
 	idx.hasActive = false
+	idx.activeGen++
 	idx.activeHits = nil
 	idx.mu.Unlock()
 
@@ -573,8 +688,8 @@ func (idx *callTraceTipIndex) HighestChunkToBlock() (uint64, bool) {
 }
 
 // RecoverTipChunks loads valid existing .ctip files <= durableHeadNum & > coldCovered,
-// deleting any stale/corrupt/out-of-range .ctip files.
-func (idx *callTraceTipIndex) RecoverTipChunks(durableHeadNum, coldCovered uint64) error {
+// deleting any stale/corrupt/out-of-range/fork-mismatched .ctip files.
+func (idx *callTraceTipIndex) RecoverTipChunks(durableHeadNum, coldCovered uint64, lookupBlockHash func(uint64) (common.Hash, bool)) error {
 	if idx == nil {
 		return nil
 	}
@@ -583,26 +698,46 @@ func (idx *callTraceTipIndex) RecoverTipChunks(durableHeadNum, coldCovered uint6
 	if err != nil {
 		return err
 	}
-	var loaded []*callTraceTipChunk
+	var (
+		loaded  []*callTraceTipChunk
+		maxSeq  uint64
+		removed bool
+	)
 	for _, name := range names {
 		if !isTipChunkFileName(name) {
 			continue
 		}
+		if seq := parseTipChunkFileSeq(name); seq > maxSeq {
+			maxSeq = seq
+		}
 		path := filepath.Join(idx.dir, name)
 		c, err := openTipChunkFile(idx.fs, path)
-		if err != nil || (coldCovered > 0 && c.toBlock <= coldCovered) || c.toBlock > durableHeadNum {
+		validBind := err == nil && !(coldCovered > 0 && c.toBlock <= coldCovered) && c.toBlock <= durableHeadNum
+		if validBind && lookupBlockHash != nil {
+			hFirst, ok1 := lookupBlockHash(c.fromBlock)
+			hLast, ok2 := lookupBlockHash(c.toBlock)
+			if !ok1 || !ok2 || c.chainBindCRC == 0 || c.chainBindCRC != tipChainBindCRC(hFirst, hLast) {
+				validBind = false
+			}
+		}
+		if !validBind {
 			if c != nil {
 				c.unlinkOnRelease.Store(true)
 				_ = c.release()
 			} else {
 				_ = idx.fs.removeFile(path)
 			}
+			removed = true
 			continue
 		}
 		loaded = append(loaded, c)
 	}
+	// Sort by fromBlock ascending, preferring newer seq on identical fromBlock.
 	slices.SortFunc(loaded, func(a, b *callTraceTipChunk) int {
-		return cmp.Compare(a.fromBlock, b.fromBlock)
+		if c := cmp.Compare(a.fromBlock, b.fromBlock); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.seq, a.seq)
 	})
 	// Discard overlapping chunks conservatively (they will be rebuilt from .cjrn).
 	var clean []*callTraceTipChunk
@@ -610,17 +745,20 @@ func (idx *callTraceTipIndex) RecoverTipChunks(durableHeadNum, coldCovered uint6
 		if len(clean) > 0 && c.fromBlock <= clean[len(clean)-1].toBlock {
 			c.unlinkOnRelease.Store(true)
 			_ = c.release()
+			removed = true
 			continue
 		}
 		clean = append(clean, c)
 	}
+	if removed {
+		_ = idx.fs.syncDir(idx.dir)
+	}
 	idx.mu.Lock()
 	idx.chunks = clean
-	idx.hasActive = false
-	idx.activeFrom = 0
-	idx.activeTo = 0
-	idx.activeBytes = 0
-	idx.activeHits = make(map[common.AccountID][]rawdb.CallTraceHit)
+	idx.dropActiveLocked()
+	if cur := idx.nextSeq.Load(); maxSeq+1 > cur {
+		idx.nextSeq.Store(maxSeq + 1)
+	}
 	idx.mu.Unlock()
 	return nil
 }
@@ -629,6 +767,7 @@ type pinnedTipSnapshot struct {
 	idx        *callTraceTipIndex
 	chunks     []*callTraceTipChunk
 	hasActive  bool
+	activeGen  uint64
 	activeFrom uint64
 	activeTo   uint64
 	maxBlock   uint64
@@ -653,6 +792,7 @@ func (idx *callTraceTipIndex) pin(maxBlock uint64) *pinnedTipSnapshot {
 	}
 	if idx.hasActive && idx.activeFrom <= maxBlock {
 		snap.hasActive = true
+		snap.activeGen = idx.activeGen
 		snap.activeFrom = idx.activeFrom
 		snap.activeTo = min(idx.activeTo, maxBlock)
 	}
@@ -679,7 +819,7 @@ func (s *pinnedTipSnapshot) activeHitsForAddr(addr common.AccountID, fromBlock, 
 	}
 	s.idx.mu.RLock()
 	defer s.idx.mu.RUnlock()
-	if !s.idx.hasActive || s.idx.activeFrom > s.activeFrom || s.idx.activeTo < s.activeTo {
+	if !s.idx.hasActive || s.idx.activeGen != s.activeGen || s.idx.activeFrom > s.activeFrom || s.idx.activeTo < s.activeTo {
 		return nil, false
 	}
 	list := s.idx.activeHits[addr]

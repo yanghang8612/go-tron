@@ -894,35 +894,105 @@ func WriteTransactionIndex(db ethdb.KeyValueWriter, txHash []byte, blockNum uint
 	return db.Put(txKey(txHash), num)
 }
 
+// TransactionIndexHashes returns the deduplicated hot `tx-*` lookup hashes for
+// tx: always tx.Hash(), plus CanonicalJavaTransactionHash(tx) when non-zero
+// and distinct from tx.Hash(). All hot `tx-*` writers, reorg/unwind deletions,
+// and frozen lookup pruners MUST enumerate hashes via this helper so canonical
+// Java aliases never outlive their containing block.
+func TransactionIndexHashes(tx *types.Transaction) (out [2]common.Hash, count int) {
+	if tx == nil {
+		return out, 0
+	}
+	h := tx.Hash()
+	out[0] = h
+	count = 1
+	if canon := types.CanonicalJavaTransactionHash(tx); canon != (common.Hash{}) && canon != h {
+		out[1] = canon
+		count = 2
+	}
+	return out, count
+}
+
+// CountTransactionIndexRows returns the exact number of deduplicated hot `tx-*`
+// index keys emitted by WriteTransactionIndices for txs.
+func CountTransactionIndexRows(txs []*types.Transaction) int {
+	if len(txs) == 0 {
+		return 0
+	}
+	var seen map[common.Hash]struct{}
+	total := 0
+	for i, tx := range txs {
+		pair, n := TransactionIndexHashes(tx)
+		if n == 0 {
+			continue
+		}
+		if n == 1 && seen == nil {
+			total++
+			continue
+		}
+		if seen == nil {
+			seen = make(map[common.Hash]struct{}, len(txs)+2)
+			for j := 0; j < i; j++ {
+				if p, pn := TransactionIndexHashes(txs[j]); pn > 0 {
+					seen[p[0]] = struct{}{}
+				}
+			}
+		}
+		for k := 0; k < n; k++ {
+			if _, dup := seen[pair[k]]; !dup {
+				seen[pair[k]] = struct{}{}
+				total++
+			}
+		}
+	}
+	return total
+}
+
 // WriteTransactionIndices stores tx-hash to block-number mappings for every
 // transaction in txs while reusing one physical key buffer and one immutable
-// 8-byte block number across the entire block.
+// 8-byte block number across the entire block. Also indexes CanonicalJavaTransactionHash
+// when distinct from tx.Hash() so --freezer.disable hot tx-* lookups match V4 tx-index.
 func WriteTransactionIndices(db ethdb.KeyValueWriter, txs []*types.Transaction, blockNum uint64) error {
 	if len(txs) == 0 {
 		return nil
+	}
+	hashes := make([]common.Hash, 0, len(txs))
+	var seen map[common.Hash]struct{}
+	for _, tx := range txs {
+		if tx == nil {
+			return errors.New("rawdb: nil transaction during write transaction index")
+		}
+		pair, n := TransactionIndexHashes(tx)
+		if n == 1 && seen == nil {
+			hashes = append(hashes, pair[0])
+			continue
+		}
+		if seen == nil {
+			seen = make(map[common.Hash]struct{}, len(txs)+2)
+			for _, prev := range hashes {
+				seen[prev] = struct{}{}
+			}
+		}
+		for k := 0; k < n; k++ {
+			if _, dup := seen[pair[k]]; !dup {
+				seen[pair[k]] = struct{}{}
+				hashes = append(hashes, pair[k])
+			}
+		}
 	}
 	num := make([]byte, 8)
 	binary.BigEndian.PutUint64(num, blockNum)
 	keyBuf := make([]byte, len(txPrefix)+common.HashLength)
 	copy(keyBuf, txPrefix)
 	if bw, ok := db.(mutationBatchWriter); ok {
-		for _, tx := range txs {
-			if tx == nil {
-				return errors.New("rawdb: nil transaction during write transaction index")
-			}
-		}
-		return bw.ApplyMutationBatch(len(txs), len(txs)*len(keyBuf), len(txs)*len(num), func(i int) ([]byte, []byte, bool) {
-			hash := txs[i].Hash()
+		return bw.ApplyMutationBatch(len(hashes), len(hashes)*len(keyBuf), len(hashes)*len(num), func(i int) ([]byte, []byte, bool) {
+			hash := hashes[i]
 			copy(keyBuf[len(txPrefix):], hash[:])
 			return keyBuf, num, false
 		})
 	}
 	if owned, ok := db.(ownedValueWriter); ok {
-		for _, tx := range txs {
-			if tx == nil {
-				return errors.New("rawdb: nil transaction during write transaction index")
-			}
-			hash := tx.Hash()
+		for _, hash := range hashes {
 			copy(keyBuf[len(txPrefix):], hash[:])
 			if err := owned.PutOwnedValue(keyBuf, num); err != nil {
 				return err
@@ -930,11 +1000,7 @@ func WriteTransactionIndices(db ethdb.KeyValueWriter, txs []*types.Transaction, 
 		}
 		return nil
 	}
-	for _, tx := range txs {
-		if tx == nil {
-			return errors.New("rawdb: nil transaction during write transaction index")
-		}
-		hash := tx.Hash()
+	for _, hash := range hashes {
 		copy(keyBuf[len(txPrefix):], hash[:])
 		if err := db.Put(keyBuf, num); err != nil {
 			return err

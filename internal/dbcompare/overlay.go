@@ -17,6 +17,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -328,6 +329,7 @@ type AsOfOverlayConfig struct {
 	SnapshotManager *snapshots.Manager  // optional cold state-snapshots
 	ChainDB         *rawdb.ChainDB      // block/txinfo reader backed by chaindata + ancient
 	OverlayDB       ethdb.KeyValueStore // writable Pebble for storing the overlay
+	JournalDir      string              // optional <datadir>/gtron/journal for greenfield uncoldified tail
 	TargetHeight    uint64
 	Logf            func(format string, args ...any)
 }
@@ -343,7 +345,19 @@ func isEarlierOrder(txA, seqA, txB, seqB uint64) bool {
 	return txA < txB || (txA == txB && seqA < seqB)
 }
 
-func lookupBlockTxRange(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *snapshots.Manager, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+func lookupBlockTxRange(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *snapshots.Manager, journalDir string, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	var journalIdx *archivejournal.ReadOnlyStateJournalIndex
+	if journalDir != "" {
+		var err error
+		journalIdx, err = archivejournal.OpenReadOnlyStateJournalIndex(journalDir)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return lookupBlockTxRangeWithJournal(chainData, historyDB, snapshotMgr, journalIdx, blockNum)
+}
+
+func lookupBlockTxRangeWithJournal(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *snapshots.Manager, journalIdx *archivejournal.ReadOnlyStateJournalIndex, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
 	if historyDB != nil {
 		if row, ok, err := rawdb.ReadStateTxRange(historyDB, blockNum); err != nil {
 			return nil, false, err
@@ -355,6 +369,13 @@ func lookupBlockTxRange(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *s
 		return nil, false, err
 	} else if ok {
 		return row, true, nil
+	}
+	if journalIdx != nil {
+		if row, ok, err := journalIdx.ReadStateTxRange(blockNum); err != nil {
+			return nil, false, err
+		} else if ok {
+			return row, true, nil
+		}
 	}
 	if snapshotMgr != nil {
 		if row, ok, err := snapshotMgr.StateTxRangeForBlock(blockNum); err != nil {
@@ -442,11 +463,19 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		return nil, fmt.Errorf("as-of overlay: reset incomplete overlay: %w", err)
 	}
 
-	targetRange, ok, err := lookupBlockTxRange(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, cfg.TargetHeight)
+	var journalIdx *archivejournal.ReadOnlyStateJournalIndex
+	if cfg.JournalDir != "" {
+		journalIdx, err = archivejournal.OpenReadOnlyStateJournalIndex(cfg.JournalDir)
+		if err != nil {
+			return nil, fmt.Errorf("as-of overlay: open read-only state journal %q: %w", cfg.JournalDir, err)
+		}
+	}
+
+	targetRange, ok, err := lookupBlockTxRangeWithJournal(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, journalIdx, cfg.TargetHeight)
 	if err != nil || !ok {
 		return nil, fmt.Errorf("as-of overlay: resolve target tx range for block %d (found=%t): %w", cfg.TargetHeight, ok, err)
 	}
-	headRange, ok, err := lookupBlockTxRange(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, baseHeadNum)
+	headRange, ok, err := lookupBlockTxRangeWithJournal(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, journalIdx, baseHeadNum)
 	if err != nil || !ok {
 		return nil, fmt.Errorf("as-of overlay: resolve head tx range for block %d (found=%t): %w", baseHeadNum, ok, err)
 	}
@@ -471,14 +500,29 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		// Find first block whose EndTxNum exceeds coldEndTxNum so we only verify
 		// hot coverage where cold segments stop. Still start hot scan slightly
 		// earlier (at the boundary block) to prevent off-by-one gaps.
-		hotStartBlock = findFirstHotBlockAfterTxNum(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, cfg.TargetHeight+1, baseHeadNum, coldEndTxNum)
+		hotStartBlock = findFirstHotBlockAfterTxNum(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, journalIdx, cfg.TargetHeight+1, baseHeadNum, coldEndTxNum)
 	}
 	if hotStartBlock <= baseHeadNum {
-		// Check earliest needed hot block has a StateTxRange in hotSource.
-		if _, hasHotRange, err := rawdb.ReadStateTxRange(hotSource, hotStartBlock); err != nil {
-			return nil, fmt.Errorf("as-of overlay: check hot tx range at block %d: %w", hotStartBlock, err)
-		} else if !hasHotRange && coldEndTxNum < headTxNum {
-			return nil, fmt.Errorf("as-of overlay: history coverage gap at block %d (coldVisibleTxEnd=%d, headTxNum=%d)", hotStartBlock, coldEndTxNum, headTxNum)
+		// Verify EVERY block in [hotStartBlock, baseHeadNum] is covered without
+		// gaps across Pebble hotSource, ArchiveJournal, or contiguous cold history
+		// (including 0-change blocks) before building/marking overlay Complete.
+		for blk := hotStartBlock; blk <= baseHeadNum; blk++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			_, hasHotRange, rErr := rawdb.ReadStateTxRange(hotSource, blk)
+			if rErr != nil {
+				return nil, fmt.Errorf("as-of overlay: check hot tx range at block %d: %w", blk, rErr)
+			}
+			if hasHotRange || (journalIdx != nil && journalIdx.HasBlock(blk)) {
+				continue
+			}
+			if cfg.SnapshotManager != nil && coldEndTxNum > targetTxNum {
+				if cr, cOK, cErr := cfg.SnapshotManager.StateTxRangeForBlock(blk); cErr == nil && cOK && cr != nil && cr.EndTxNum <= coldEndTxNum {
+					continue
+				}
+			}
+			return nil, fmt.Errorf("as-of overlay: history coverage gap at block %d (coldVisibleTxEnd=%d, headTxNum=%d)", blk, coldEndTxNum, headTxNum)
 		}
 	}
 
@@ -638,7 +682,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		}
 	}
 
-	// 2. Scan hot history changesets for [hotStartBlock, baseHeadNum].
+	// 2. Scan hot history changesets (Pebble and/or greenfield ArchiveJournal) for [hotStartBlock, baseHeadNum].
 	if hotStartBlock <= baseHeadNum {
 		logf("scanning hot changesets blocks=[%d,%d]", hotStartBlock, baseHeadNum)
 		if err := rawdb.IterateStateDomainChangesByBlockRangeContext(ctx, hotSource, hotStartBlock, baseHeadNum, func(c *rawdb.StateDomainChange) (bool, error) {
@@ -653,6 +697,21 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 			return true, nil
 		}); err != nil {
 			return nil, fmt.Errorf("as-of overlay: scan hot changesets: %w", err)
+		}
+		if journalIdx != nil {
+			if err := journalIdx.IterateStateDomainChanges(ctx, hotStartBlock, baseHeadNum, func(c *rawdb.StateDomainChange) (bool, error) {
+				hotChanges++
+				if err := recordChange(c); err != nil {
+					return false, err
+				}
+				if now := time.Now(); now.Sub(lastLog) >= 5*time.Second {
+					lastLog = now
+					logf("as-of overlay journal scan block=%d/%d changes=%d overlay_keys=%d elapsed=%s", c.BlockNum, baseHeadNum, hotChanges, overlayKeyCount, now.Sub(started).Truncate(time.Millisecond))
+				}
+				return true, nil
+			}); err != nil {
+				return nil, fmt.Errorf("as-of overlay: scan archive journal changesets: %w", err)
+			}
 		}
 		if err := flushPending(); err != nil {
 			return nil, fmt.Errorf("as-of overlay: flush after hot scan: %w", err)
@@ -790,12 +849,12 @@ func clearOverlayDB(db ethdb.KeyValueStore) error {
 	return nil
 }
 
-func findFirstHotBlockAfterTxNum(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *snapshots.Manager, lo, hi, coldEndTxNum uint64) uint64 {
+func findFirstHotBlockAfterTxNum(chainData, historyDB ethdb.KeyValueStore, snapshotMgr *snapshots.Manager, journalIdx *archivejournal.ReadOnlyStateJournalIndex, lo, hi, coldEndTxNum uint64) uint64 {
 	// Binary search for the smallest block in [lo, hi] whose EndTxNum > coldEndTxNum.
 	left, right := lo, hi+1
 	for left < right {
 		mid := left + (right-left)/2
-		r, ok, err := lookupBlockTxRange(chainData, historyDB, snapshotMgr, mid)
+		r, ok, err := lookupBlockTxRangeWithJournal(chainData, historyDB, snapshotMgr, journalIdx, mid)
 		if err != nil || !ok {
 			// Conservative: start hot scan at lo if txRange lookup is unavailable.
 			return lo

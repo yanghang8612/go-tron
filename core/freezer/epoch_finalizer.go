@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -361,57 +360,7 @@ func (p *ManifestEventLogPublisher) PublishEventLogEpoch(ctx context.Context, fr
 }
 
 func cleanupUnreferencedEventLogOutputs(dir string, refs ...snapshots.SegmentRef) {
-	if dir == "" || len(refs) == 0 {
-		return
-	}
-	var candidates []string
-	for _, ref := range refs {
-		if ref.Path != "" {
-			candidates = append(candidates, ref.Path)
-		}
-	}
-	if len(candidates) == 0 {
-		return
-	}
-
-	manifest, err := snapshots.LoadProductionManifestReadOnly(dir)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			// Never unlink built files if on-disk manifest state cannot be read.
-			return
-		}
-		manifest = nil
-	}
-	referenced := make(map[string]struct{})
-	if manifest != nil {
-		for _, r := range manifest.Segments {
-			if r.Path != "" {
-				referenced[filepath.Clean(filepath.FromSlash(r.Path))] = struct{}{}
-			}
-		}
-		for _, r := range manifest.Retired {
-			if r.Path != "" {
-				referenced[filepath.Clean(filepath.FromSlash(r.Path))] = struct{}{}
-			}
-		}
-	}
-
-	cleanRoot := filepath.Clean(dir)
-	for _, rawPath := range candidates {
-		rel := filepath.Clean(filepath.FromSlash(rawPath))
-		if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		if _, ok := referenced[rel]; ok {
-			continue
-		}
-		abs := filepath.Join(cleanRoot, rel)
-		checkedRel, relErr := filepath.Rel(cleanRoot, abs)
-		if relErr != nil || checkedRel == "." || checkedRel == ".." || filepath.IsAbs(checkedRel) || strings.HasPrefix(checkedRel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		_ = os.Remove(abs)
-	}
+	snapshots.ReclaimUnreferencedEventLogOutputs(dir, refs...)
 }
 
 func isEventLogDatasetRef(ref snapshots.SegmentRef) bool {
@@ -870,15 +819,35 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 	}
 	result.AllCanonicalHashes = allCanonicalHashes
 
+	// Pre-publish durability barrier: chaindata/ runs with pebble.NoSync, so
+	// force a Pebble WAL fsync strictly BEFORE publishing immutable cold EventLog
+	// V8 or Ancient V2 + tx-index V4 manifests. On power loss, cold/ancient
+	// coverage can therefore never outrun durable chaindata HEAD / StageFinish.
+	if err := syncKVStore(opts.Source.DB()); err != nil {
+		return result, fmt.Errorf("freezer: sync chaindata before publishing epoch [%d,%d): %w", start, end, err)
+	}
+
 	// Phase 2 (Durability Step 1): Finalize and durably publish EventLog V8+V3
-	// via ManifestPublisher STRICTLY BEFORE committing Ancient V2.
+	// via ManifestPublisher STRICTLY BEFORE committing Ancient V2. Keep built
+	// .evl/.evi outputs pinned across Finish -> PublishEventLogEpoch so
+	// background orphan sweeps cannot race before manifest installation.
 	if buildEventLogNow {
-		evRef, idxRef, err := evStream.Finish(ctx)
+		pinCtx := ctx
+		releasePin := func() {}
+		if dirProvider, ok := evStream.(interface{ SnapshotDir() string }); ok && dirProvider.SnapshotDir() != "" {
+			pinCtx, releasePin = snapshots.WithPendingOutputScope(ctx, dirProvider.SnapshotDir())
+		}
+		evRef, idxRef, err := evStream.Finish(pinCtx)
 		if err != nil {
+			releasePin()
 			return result, fmt.Errorf("freezer: finish event-log V8 stream [%d,%d]: %w", eventLogFrom, eventLogTo, err)
 		}
-		manifest, err := opts.EventLogPublisher.PublishEventLogEpoch(ctx, eventLogFrom, eventLogTo, terminalHash, evRef, idxRef)
+		manifest, err := opts.EventLogPublisher.PublishEventLogEpoch(pinCtx, eventLogFrom, eventLogTo, terminalHash, evRef, idxRef)
+		releasePin()
 		if err != nil {
+			if dirProvider, ok := evStream.(interface{ SnapshotDir() string }); ok && dirProvider.SnapshotDir() != "" {
+				cleanupUnreferencedEventLogOutputs(dirProvider.SnapshotDir(), evRef, idxRef)
+			}
 			return result, err
 		}
 		result.EventLogPublished = true

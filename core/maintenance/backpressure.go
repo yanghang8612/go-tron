@@ -510,10 +510,12 @@ func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool)
 	}
 
 	// 3. Chain Epoch Finalizer (complete unfrozen 65,536-block segments).
+	// Unfrozen bytes without at least one complete ready epoch are not yet
+	// drainable by EpochRunner and must never latch foreground backpressure.
 	if c.cfg.Probes.ChainEpochBacklog != nil {
 		was := prevReasons&BackpressureChainEpoch != 0
-		hitHigh := chainEpochs >= c.cfg.ChainEpochHighEpochs || chainBytes >= c.cfg.ChainEpochHighBytes
-		belowLow := chainEpochs <= c.cfg.ChainEpochLowEpochs && chainBytes <= c.cfg.ChainEpochLowBytes
+		hitHigh := chainEpochs > 0 && (chainEpochs >= c.cfg.ChainEpochHighEpochs || chainBytes >= c.cfg.ChainEpochHighBytes)
+		belowLow := chainEpochs == 0 || (chainEpochs <= c.cfg.ChainEpochLowEpochs && chainBytes <= c.cfg.ChainEpochLowBytes)
 		if hitHigh || (was && !belowLow) {
 			nextReasons |= BackpressureChainEpoch
 		}

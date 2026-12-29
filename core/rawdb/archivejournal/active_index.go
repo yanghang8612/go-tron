@@ -29,6 +29,14 @@ const (
 	// budget fall back cleanly to block-bounded sequential frame scan.
 	DefaultMaxSealedIndexBytes = 128 << 20
 
+	// DefaultMaxTotalSealedIndexBytes bounds aggregate retained sealedStateIndex
+	// memory across ALL uncoldified sealed extents in stateStream.
+	DefaultMaxTotalSealedIndexBytes = 256 << 20
+
+	// maxTotalFrameCacheExtents bounds how many sealed/active extents may
+	// simultaneously retain a 2 MiB validatedStateFrameCache (32 * 2 MiB = 64 MiB).
+	maxTotalFrameCacheExtents = 32
+
 	// maxCachedStateFrameBytes bounds the maximum individual frame size stored
 	// in an extent's validated-frame LRU cache. Frames larger than this (e.g.,
 	// multi-MB drax-0 blocks) are verified & extracted via bounded 64 KiB
@@ -110,6 +118,155 @@ func (c *validatedStateFrameCache) clear() {
 	c.byOff = nil
 	c.curBytes = 0
 	c.mu.Unlock()
+}
+
+type sealedIndexLRUEntry struct {
+	ext   *stateExtent
+	bytes int64
+}
+
+// sealedIndexLRU enforces stream-wide global memory caps on retained
+// sealedStateIndex structures and per-extent validatedStateFrameCache instances
+// across all extents in a stateStream so multi-epoch coldification backlog can
+// never accumulate unbounded RPC cache memory.
+type sealedIndexLRU struct {
+	mu          sync.Mutex
+	maxBytes    int64
+	curBytes    int64
+	lru         *list.List // *sealedIndexLRUEntry (front = MRU, back = LRU)
+	byExt       map[*stateExtent]*list.Element
+	frameLRU    *list.List // *stateExtent (front = MRU, back = LRU)
+	frameByExt  map[*stateExtent]*list.Element
+	maxFrameExt int
+}
+
+func newSealedIndexLRU(maxBytes int64) *sealedIndexLRU {
+	return &sealedIndexLRU{
+		maxBytes:    maxBytes,
+		lru:         list.New(),
+		byExt:       make(map[*stateExtent]*list.Element),
+		frameLRU:    list.New(),
+		frameByExt:  make(map[*stateExtent]*list.Element),
+		maxFrameExt: maxTotalFrameCacheExtents,
+	}
+}
+
+func (c *sealedIndexLRU) register(ext *stateExtent, idx *sealedStateIndex) bool {
+	if ext == nil || idx == nil {
+		return false
+	}
+	if c == nil {
+		ext.sealedIdxPtr.Store(idx)
+		return true
+	}
+	sz := idx.approxBytes()
+	if c.maxBytes <= 0 || sz > c.maxBytes {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.byExt[ext]; ok {
+		prev := elem.Value.(*sealedIndexLRUEntry)
+		c.curBytes -= prev.bytes
+		prev.bytes = sz
+		c.curBytes += sz
+		c.lru.MoveToFront(elem)
+	} else {
+		elem := c.lru.PushFront(&sealedIndexLRUEntry{ext: ext, bytes: sz})
+		c.byExt[ext] = elem
+		c.curBytes += sz
+	}
+	ext.sealedIdxPtr.Store(idx)
+	for c.curBytes > c.maxBytes && c.lru.Len() > 1 {
+		tail := c.lru.Back()
+		if tail == nil {
+			break
+		}
+		ev := tail.Value.(*sealedIndexLRUEntry)
+		if ev.ext == ext {
+			break
+		}
+		c.lru.Remove(tail)
+		delete(c.byExt, ev.ext)
+		c.curBytes -= ev.bytes
+		ev.ext.sealedIdxPtr.Store(nil)
+	}
+	return true
+}
+
+func (c *sealedIndexLRU) touch(ext *stateExtent) {
+	if c == nil || ext == nil {
+		return
+	}
+	c.mu.Lock()
+	if elem, ok := c.byExt[ext]; ok {
+		c.lru.MoveToFront(elem)
+	}
+	c.mu.Unlock()
+}
+
+func (c *sealedIndexLRU) touchFrameCache(ext *stateExtent) {
+	if c == nil || ext == nil || c.maxFrameExt <= 0 {
+		return
+	}
+	c.mu.Lock()
+	var evicted []*stateExtent
+	if elem, ok := c.frameByExt[ext]; ok {
+		c.frameLRU.MoveToFront(elem)
+	} else {
+		elem := c.frameLRU.PushFront(ext)
+		c.frameByExt[ext] = elem
+		for c.frameLRU.Len() > c.maxFrameExt {
+			tail := c.frameLRU.Back()
+			if tail == nil {
+				break
+			}
+			victim := tail.Value.(*stateExtent)
+			if victim == ext {
+				break
+			}
+			c.frameLRU.Remove(tail)
+			delete(c.frameByExt, victim)
+			evicted = append(evicted, victim)
+		}
+	}
+	c.mu.Unlock()
+	for _, v := range evicted {
+		v.frameCache.clear()
+	}
+}
+
+func (c *sealedIndexLRU) remove(ext *stateExtent) {
+	if c == nil || ext == nil {
+		return
+	}
+	c.mu.Lock()
+	if elem, ok := c.byExt[ext]; ok {
+		ev := elem.Value.(*sealedIndexLRUEntry)
+		c.lru.Remove(elem)
+		delete(c.byExt, ext)
+		c.curBytes -= ev.bytes
+		if c.curBytes < 0 {
+			c.curBytes = 0
+		}
+	}
+	if fe, ok := c.frameByExt[ext]; ok {
+		c.frameLRU.Remove(fe)
+		delete(c.frameByExt, ext)
+	}
+	c.mu.Unlock()
+	ext.sealedIdxPtr.Store(nil)
+	ext.frameCache.clear()
+}
+
+func (c *sealedIndexLRU) currentBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	b := c.curBytes
+	c.mu.Unlock()
+	return b
 }
 
 // stateRowLoc is a 56-byte pointer-free locator for one StateDomainChange row
@@ -336,6 +493,15 @@ type sealedStateIndex struct {
 	byOwner    []uint32 // indices into byKey, ascending (txNum, blockNum, seq) per owner
 }
 
+const minSealedStateIndexChargeBytes = 64
+
+func (s *sealedStateIndex) approxBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	return minSealedStateIndexChargeBytes + int64(len(s.byKey))*56 + int64(len(s.ownerSpans))*28 + int64(len(s.byOwner))*4
+}
+
 // PromoteToSealed converts an intact activeStateIndex directly into an immutable
 // sealedStateIndex without re-reading the extent file.
 func (idx *activeStateIndex) PromoteToSealed() *sealedStateIndex {
@@ -404,7 +570,7 @@ func buildSealedStateIndexFromRows(rows []stateRowLoc, byOwnerMap map[common.Acc
 // (verifying HeaderCRC32C and PayloadCRC32C for every block) to build its
 // immutable sorted offset index lazily on first RPC read.
 func buildSealedStateIndexFromExtent(file extentFile, blocks []BlockMeta, recordCount uint64, maxBytes int64) (*sealedStateIndex, bool, error) {
-	if maxBytes > 0 && int64(recordCount)*activeRowChargeBytes > maxBytes {
+	if maxBytes <= 0 || int64(recordCount)*activeRowChargeBytes > maxBytes {
 		return nil, false, nil
 	}
 	rows := make([]stateRowLoc, 0, recordCount)
@@ -533,6 +699,9 @@ func (e *stateExtent) getVerifiedFrame(bm BlockMeta) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	e.frameCache.put(bm.FrameOff, frame)
+	if e.cacheTracker != nil {
+		e.cacheTracker.touchFrameCache(e)
+	}
 	return frame, true, nil
 }
 
@@ -685,6 +854,9 @@ func queryExtentFirstByKeys(
 
 	// Fast O(log N) indexed path when sealed or usable active index is available.
 	if sIdx := ext.extent.sealedIdxPtr.Load(); sIdx != nil {
+		if ext.extent.cacheTracker != nil {
+			ext.extent.cacheTracker.touch(ext.extent)
+		}
 		return querySealedIndexFirstByKeys(ctx, ext, sIdx, minBlock, maxBlock, targetTx, headTx, remaining, out)
 	}
 	if ext.sealed {
@@ -825,6 +997,9 @@ func scanBlocksByKeys(
 				return remaining, err
 			}
 			_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+				if !matchesStateBlockMeta(hdr, bm) {
+					return false, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+				}
 				if row.TxNum <= targetTx {
 					return true, nil
 				}
@@ -873,6 +1048,9 @@ func scanBlocksByKeys(
 		var blockMatches []deferredMatch
 		sr := io.NewSectionReader(r, int64(bm.FrameOff), int64(bm.FrameLen))
 		err := ScanStateExtentFrames(sr, bm.FrameOff, bm.FrameOff+uint64(bm.FrameLen), nil, func(hdr StateFrameHeader, txNum, seq uint64, logicalKey []byte, prevExists bool, _ uint64, prevLen uint32, prevReader io.Reader) error {
+			if !matchesStateBlockMeta(hdr, bm) {
+				return fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+			}
 			if txNum <= targetTx || txNum > headTx || unresolved == 0 {
 				return nil
 			}
@@ -999,6 +1177,9 @@ func queryExtentKeyRows(
 	}
 
 	if sIdx := ext.extent.sealedIdxPtr.Load(); sIdx != nil {
+		if ext.extent.cacheTracker != nil {
+			ext.extent.cacheTracker.touch(ext.extent)
+		}
 		return visitSealed(sIdx)
 	}
 	if ext.sealed {
@@ -1071,6 +1252,9 @@ func scanBlocksByKey(
 		}
 		stopped := false
 		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+			if !matchesStateBlockMeta(hdr, bm) {
+				return false, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+			}
 			if row.TxNum <= targetTx {
 				return true, nil
 			}
@@ -1213,6 +1397,9 @@ func queryExtentOwnerRows(
 	}
 
 	if sIdx := ext.extent.sealedIdxPtr.Load(); sIdx != nil {
+		if ext.extent.cacheTracker != nil {
+			ext.extent.cacheTracker.touch(ext.extent)
+		}
 		return visitSealed(sIdx)
 	}
 	if ext.sealed {
@@ -1256,6 +1443,9 @@ func queryExtentOwnerRows(
 		}
 		stopped := false
 		_, err := IterateStateFrameRows(bm.FrameOff, frameBuf, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+			if !matchesStateBlockMeta(hdr, bm) {
+				return false, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+			}
 			if row.TxNum <= targetTx {
 				return true, nil
 			}

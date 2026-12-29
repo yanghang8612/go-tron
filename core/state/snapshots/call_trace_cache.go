@@ -1371,6 +1371,97 @@ func (m *Manager) RewindManifestAbove(maxBlock, maxTxNum uint64, hasMaxTxNum boo
 	return nil
 }
 
+// RetireAllStateHistorySegments retires all txNum-indexed state-history,
+// routing, and latest segments while preserving block-indexed cold datasets
+// (CallTraces, EventLog, Ancient, BalanceTrace). Used when full from-genesis
+// replay recaptures clean ArchiveJournal state history from block #1 because
+// rolling history expiry had previously trimmed the genesis cold prefix
+// (VisibleTxStart > 0), preventing overlapping cold segments from stalling
+// HistoryColdWorker.
+func (m *Manager) RetireAllStateHistorySegments() error {
+	if m == nil || m.dir == "" {
+		return nil
+	}
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
+
+	cur, err := loadProductionManifestReadOnly(m.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	next := *cloneManifest(cur)
+	existingRetired := make(map[SegmentRef]struct{}, len(next.Retired))
+	for _, ref := range next.Retired {
+		existingRetired[ref] = struct{}{}
+	}
+	appendRetired := func(ref SegmentRef) {
+		if _, dup := existingRetired[ref]; dup {
+			return
+		}
+		existingRetired[ref] = struct{}{}
+		next.Retired = append(next.Retired, ref)
+	}
+	isBlockIndexed := func(ref SegmentRef) bool {
+		switch ref.normalizedDataset() {
+		case SegmentDatasetCallTraces,
+			SegmentDatasetBalanceTrace,
+			SegmentDatasetSectionBloom,
+			SegmentDatasetEventLog,
+			SegmentDatasetChainFreezer:
+			return true
+		default:
+			return false
+		}
+	}
+
+	changed := false
+	var kept []SegmentRef
+	for _, seg := range next.Segments {
+		if isBlockIndexed(seg) {
+			kept = append(kept, seg)
+			continue
+		}
+		appendRetired(seg)
+		changed = true
+	}
+	next.Segments = kept
+	if next.VisibleTxStart != 0 || next.VisibleTxEnd != 0 || next.LatestStateTxNum != 0 {
+		next.VisibleTxStart = 0
+		next.VisibleTxEnd = 0
+		next.LatestStateTxNum = 0
+		changed = true
+	}
+	if next.Progress != nil {
+		clamped := clampProgressToManifest(next.Progress, &next)
+		if *clamped != *next.Progress {
+			changed = true
+		}
+		next.Progress = clamped
+	}
+	if !changed {
+		return nil
+	}
+	next.Generation++
+	next.PublishedUnix = time.Now().Unix()
+	guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(m.dir, next.Segments, nil)
+	if err != nil {
+		return err
+	}
+	if err := publishManifestLockedWithGuard(m.dir, &next, guard); err != nil {
+		return err
+	}
+	if cache := m.getColdRangeCache(); cache != nil {
+		cache.Reset()
+	}
+	if _, err := m.currentManifest(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ReclaimRetiredCallTracesResult summarizes one inline reclamation pass of
 // obsolete CallTraces (.cti / .ctr) files from manifest.Retired.
 type ReclaimRetiredCallTracesResult struct {

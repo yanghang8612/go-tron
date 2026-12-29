@@ -61,6 +61,9 @@ func (f *faultInjectFS) ensureDir(dir string) error { return f.inner.ensureDir(d
 func (f *faultInjectFS) listFiles(dir string) ([]string, error) {
 	return f.inner.listFiles(dir)
 }
+func (f *faultInjectFS) renameFile(oldPath, newPath string) error {
+	return f.inner.renameFile(oldPath, newPath)
+}
 func (f *faultInjectFS) removeFile(path string) error { return f.inner.removeFile(path) }
 func (f *faultInjectFS) syncDir(dir string) error     { return f.inner.syncDir(dir) }
 func (f *faultInjectFS) openSealedFDCount() int       { return f.inner.openSealedFDCount() }

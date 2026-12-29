@@ -338,6 +338,12 @@ func readBlockHashRawKV(db ethdb.KeyValueReader, number uint64) (common.Hash, bo
 	return hash, true
 }
 
+// BlockNumberHashStorageKey returns the physical bnh-<slot> key for number so
+// direct base-DB reorg deletions can invalidate baseReadCache entries.
+func BlockNumberHashStorageKey(number uint64) []byte {
+	return blockNumberHashKey(number)
+}
+
 func readBlockRawNoCopy(db ethdb.KeyValueReader, number uint64) ([]byte, error) {
 	key := blockKey(number)
 	if reader, ok := db.(noCopyKeyValueReader); ok {

@@ -3,11 +3,6 @@ Description=gtron mainnet archive node
 After=network-online.target
 Wants=network-online.target
 
-# Bound repeated startup failures instead of continuously reopening a damaged
-# or incompatible database.
-StartLimitInterval=300
-StartLimitBurst=5
-
 [Service]
 Type=simple
 User=java-tron
@@ -77,15 +72,19 @@ SyslogIdentifier=gtron
 
 Restart=on-failure
 RestartSec=15
+# Bound repeated startup failures (placed in [Service] alongside MemoryLimit for CentOS 7 systemd 219 compatibility;
+# on systemd >= 231 / cgroup v2, StartLimitIntervalSec=300 in [Unit] and MemoryMax=40G may be used instead).
+StartLimitInterval=300
+StartLimitBurst=5
 
 # Large snapshot/epoch passes need time to cancel and close stores cleanly.
 TimeoutStopSec=600
 KillSignal=SIGTERM
 
 LimitNOFILE=131072
-# Use MemoryMax on systemd >= 231 (cgroup v2); uncomment MemoryLimit only on legacy CentOS 7 (systemd 219).
+# Keep both MemoryLimit (cgroup v1 / CentOS 7 systemd 219) and MemoryMax (cgroup v2 / systemd >= 231) active.
+MemoryLimit=40G
 MemoryMax=40G
-# MemoryLimit=40G
 NoNewPrivileges=true
 PrivateTmp=true
 

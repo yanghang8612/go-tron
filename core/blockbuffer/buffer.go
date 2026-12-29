@@ -989,9 +989,46 @@ type ReadSnapshot struct {
 var _ ethdb.KeyValueReader = (*ReadSnapshot)(nil)
 var _ ethdb.KeyValueWriter = (*ReadSnapshot)(nil)
 var _ ethdb.Iteratee = (*ReadSnapshot)(nil)
+var _ pointread.KeyValueSnapshot = (*ReadSnapshot)(nil)
+var _ pointread.PinnedKeyValueView = (*ReadSnapshot)(nil)
 var _ pointread.PrefixSeeker = (*ReadSnapshot)(nil)
 var _ pointread.DurablePrefixSeeker = (*ReadSnapshot)(nil)
+var _ pointread.KeyValueSnapshotter = (*Buffer)(nil)
 var _ pointread.PrefixSeeker = (*Buffer)(nil)
+
+// SupportsKeyValueSnapshots reports whether the underlying durable base
+// supports MVCC key-value snapshots without opening a snapshot on hot paths.
+func (b *Buffer) SupportsKeyValueSnapshots() bool {
+	return b != nil && pointread.SupportsKeyValueSnapshots(b.base)
+}
+
+// NewKeyValueSnapshot pins both the overlay topology and the durable base
+// sequence. Callers must observe the same external single-writer capture
+// requirement as NewReadSnapshot and must not hold b.mu or b.flushMu.
+func (b *Buffer) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+	if b == nil || b.base == nil {
+		return nil, errors.Join(ErrReadSnapshotUnsupported, pointread.ErrKeyValueSnapshotUnsupported)
+	}
+	if _, ok := b.base.(pointread.KeyValueSnapshotter); !ok {
+		return nil, errors.Join(ErrReadSnapshotUnsupported, pointread.ErrKeyValueSnapshotUnsupported)
+	}
+	return b.NewReadSnapshot()
+}
+
+// IsPinnedKeyValueView reports whether this ReadSnapshot pins an immutable
+// point-in-time view: it requires zero mutable in-flight write layers AND an
+// underlying base snapshot that explicitly advertises PinnedKeyValueView.
+func (s *ReadSnapshot) IsPinnedKeyValueView() bool {
+	if s == nil || s.base == nil || s.view == nil || len(s.view.inflight) > 0 {
+		return false
+	}
+	if noop, isNoop := s.base.(noopCloseBaseSnapshot); isNoop {
+		marker, ok := noop.baseReaderIteratee.(pointread.PinnedKeyValueView)
+		return ok && marker.IsPinnedKeyValueView()
+	}
+	marker, ok := s.base.(pointread.PinnedKeyValueView)
+	return ok && marker.IsPinnedKeyValueView()
+}
 
 // NewReadSnapshot captures a stable logical read view. flushMu makes the base
 // sequence and layer topology atomic with respect to FlushUpTo's

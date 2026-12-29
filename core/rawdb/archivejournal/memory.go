@@ -44,6 +44,7 @@ type journalFS interface {
 	listFiles(dir string) ([]string, error)
 	createFile(path string) (extentFile, error)
 	openFile(path string, writable bool) (extentFile, error)
+	renameFile(oldPath, newPath string) error
 	removeFile(path string) error
 	syncDir(dir string) error
 	openSealedFDCount() int
@@ -173,6 +174,10 @@ func (d *diskFS) openFile(path string, writable bool) (extentFile, error) {
 		}
 	}
 	return &diskExtentFile{path: path, cache: d.fdCache, rf: rf, wf: wf}, nil
+}
+
+func (d *diskFS) renameFile(oldPath, newPath string) error {
+	return os.Rename(oldPath, newPath)
 }
 
 func (d *diskFS) removeFile(path string) error {
@@ -530,6 +535,20 @@ func (m *memFS) openFile(path string, writable bool) (extentFile, error) {
 		return nil, os.ErrNotExist
 	}
 	return &memExtentFile{data: data, writable: writable}, nil
+}
+
+func (m *memFS) renameFile(oldPath, newPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	oldClean := filepath.Clean(oldPath)
+	newClean := filepath.Clean(newPath)
+	data, ok := m.files[oldClean]
+	if !ok {
+		return os.ErrNotExist
+	}
+	m.files[newClean] = data
+	delete(m.files, oldClean)
+	return nil
 }
 
 func (m *memFS) removeFile(path string) error {

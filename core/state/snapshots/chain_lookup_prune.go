@@ -260,24 +260,27 @@ func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, 
 		}
 		var txKeyBuf [64]byte
 		for _, tx := range block.Transactions() {
-			txHash := tx.Hash()
-			if err := rawdb.DeleteTransactionIndexInto(db, txKeyBuf[:], txHash[:]); err != nil {
-				return err
-			}
-			result.TxIndexesDeleted++
-			if reader, ok := db.(ethdb.KeyValueReader); ok {
-				hasInfo, err := rawdb.HasHotTransactionInfo(reader, txHash[:])
-				if err != nil {
+			hashes, n := rawdb.TransactionIndexHashes(tx)
+			for i := 0; i < n; i++ {
+				txHash := hashes[i]
+				if err := rawdb.DeleteTransactionIndexInto(db, txKeyBuf[:], txHash[:]); err != nil {
 					return err
 				}
-				if !hasInfo {
-					continue
+				result.TxIndexesDeleted++
+				if reader, ok := db.(ethdb.KeyValueReader); ok {
+					hasInfo, err := rawdb.HasHotTransactionInfo(reader, txHash[:])
+					if err != nil {
+						return err
+					}
+					if !hasInfo {
+						continue
+					}
 				}
+				if err := rawdb.DeleteTransactionInfoInto(db, txKeyBuf[:], txHash[:]); err != nil {
+					return err
+				}
+				result.TxInfosDeleted++
 			}
-			if err := rawdb.DeleteTransactionInfoInto(db, txKeyBuf[:], txHash[:]); err != nil {
-				return err
-			}
-			result.TxInfosDeleted++
 		}
 		pruned = true
 		return nil

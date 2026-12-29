@@ -786,7 +786,15 @@ var app = &cli.App{
 		pruneDistanceHistoryFlag,
 		historyEnabledFlag,
 		indexCallTracesFlag,
+		historyBlockDedupFlag,
 		historyCrossBlockDedupFlag,
+		historyCompressionFormatFlag,
+		historyCatchupModeFlag,
+		historyReferenceContainerFlag,
+		historySharedReadWorkersFlag,
+		historySharedChunkCacheFlag,
+		snapshotCompactEventLogsFlag,
+		snapshotEventLogVersionFlag,
 		maintenanceMemoryBudgetMiBFlag,
 		maintenanceCPUWorkersFlag,
 		backpressureJournalHighMiBFlag,
@@ -1363,8 +1371,9 @@ func gtron(ctx *cli.Context) error {
 			genesis,
 			chainConfig,
 			core.BlockChainConfig{
-				Ancient:        ancientReader,
-				ArchiveJournal: journal,
+				Ancient:                ancientReader,
+				DisableUnfrozenTxIndex: ctx.Bool(freezerDisableFlag.Name),
+				ArchiveJournal:         journal,
 			},
 			stateSnapshotManager,
 			wireChainReadersAndConfig,
@@ -1446,10 +1455,11 @@ func gtron(ctx *cli.Context) error {
 
 		// Create blockchain
 		bc, err = core.NewBlockChainWithConfig(db, sdb, chainConfig, core.BlockChainConfig{
-			Ancient:              ancientReader,
-			ArchiveJournal:       journal,
-			ColdStateCovered:     coldStateCovered,
-			ColdCallTraceCovered: coldCTCovered,
+			Ancient:                ancientReader,
+			DisableUnfrozenTxIndex: ctx.Bool(freezerDisableFlag.Name),
+			ArchiveJournal:         journal,
+			ColdStateCovered:       coldStateCovered,
+			ColdCallTraceCovered:   coldCTCovered,
 		})
 		if err != nil {
 			closeStores()

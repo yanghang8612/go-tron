@@ -843,6 +843,28 @@ func ScanStateExtentFrames(
 	return nil
 }
 
+func matchesStateBlockMeta(hdr StateFrameHeader, bm BlockMeta) bool {
+	return hdr.BlockNum == bm.BlockNum &&
+		hdr.BlockHash == bm.BlockHash &&
+		hdr.BeginTxNum == bm.BeginTxNum &&
+		hdr.EndTxNum == bm.EndTxNum &&
+		hdr.RowCount == bm.RowCount &&
+		uint64(StateFrameHeaderSize)+uint64(hdr.PayloadLen) == uint64(bm.FrameLen)
+}
+
+func matchesCallTraceBlockMeta(hdr CallTraceFrameHeader, bm BlockMeta) bool {
+	endTx := hdr.BeginTxNum
+	if hdr.TxCount > 0 {
+		endTx = hdr.BeginTxNum + uint64(hdr.TxCount) - 1
+	}
+	return hdr.BlockNum == bm.BlockNum &&
+		hdr.BlockHash == bm.BlockHash &&
+		hdr.BeginTxNum == bm.BeginTxNum &&
+		endTx == bm.EndTxNum &&
+		hdr.TxCount == bm.RowCount &&
+		uint64(CallTraceFrameHeaderSize)+uint64(hdr.PayloadLen) == uint64(bm.FrameLen)
+}
+
 // VerifyAndReadStateFrame reads the complete state block frame at bm from r
 // and verifies both HeaderCRC32C and PayloadCRC32C, returning ErrCorruptFrame
 // on any mismatch.
@@ -858,7 +880,7 @@ func VerifyAndReadStateFrame(r io.ReaderAt, bm BlockMeta) ([]byte, StateFrameHea
 	if err != nil {
 		return nil, StateFrameHeader{}, err
 	}
-	if hdr.BlockNum != bm.BlockNum || uint64(StateFrameHeaderSize)+uint64(hdr.PayloadLen) != uint64(bm.FrameLen) {
+	if !matchesStateBlockMeta(hdr, bm) {
 		return nil, StateFrameHeader{}, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
 	}
 	if crc32.Checksum(frame[StateFrameHeaderSize:], castagnoliTable) != hdr.PayloadCRC32C {
@@ -888,7 +910,7 @@ func VerifyStateFrameAndExtract(
 	if err != nil {
 		return StateFrameHeader{}, nil, nil, err
 	}
-	if hdr.BlockNum != bm.BlockNum || uint64(StateFrameHeaderSize)+uint64(hdr.PayloadLen) != uint64(bm.FrameLen) {
+	if !matchesStateBlockMeta(hdr, bm) {
 		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
 	}
 	payloadStart := bm.FrameOff + StateFrameHeaderSize

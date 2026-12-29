@@ -871,14 +871,15 @@ func validateTransactionLookupMetadata(hash common.Hash, tx *corepb.Transaction,
 	if txs[index] == nil {
 		return fmt.Errorf("transaction lookup for %s points to nil transaction at block %d index %d", rpcHashHex(hash), block.Number(), index)
 	}
-	if txs[index].Hash() != hash {
+	if txs[index].Hash() != hash && types.CanonicalJavaTransactionHash(txs[index]) != hash {
 		return fmt.Errorf("transaction lookup for %s points to block %d index %d with hash %s", rpcHashHex(hash), block.Number(), index, rpcHashHex(txs[index].Hash()))
 	}
 	if tx == nil {
 		return transactionLookupMetadataError(hash, "transaction")
 	}
 	if tx != txs[index].Proto() {
-		if txHash := types.NewTransactionFromPB(tx).Hash(); txHash != hash {
+		cand := types.NewTransactionFromPB(tx)
+		if txHash := cand.Hash(); txHash != hash && types.CanonicalJavaTransactionHash(cand) != hash {
 			return fmt.Errorf("transaction lookup for %s returned transaction hash %s", rpcHashHex(hash), rpcHashHex(txHash))
 		}
 	}

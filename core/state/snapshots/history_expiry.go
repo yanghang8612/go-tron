@@ -13,6 +13,15 @@ import (
 
 var errNoHistoryToExpire = errors.New("snapshots: no cold state-history segments older than expiry cutoff")
 
+func txSpanOverlapsAny(fromTx, toTx uint64, spans []SegmentRef) bool {
+	for _, s := range spans {
+		if fromTx <= s.ToTxNum && s.FromTxNum <= toTx {
+			return true
+		}
+	}
+	return false
+}
+
 // HistoryExpiryResult summarizes one rolling V7+V13 expiry mutation applied to
 // manifest.json for non-archive modes (full / blocks / minimal).
 type HistoryExpiryResult struct {
@@ -220,7 +229,7 @@ func ApplyRollingHistoryExpiry(
 		if !isHistoryRoutingSegmentKind(ref.Kind) || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue
 		}
-		if ref.FromTxNum < newVisibleStart || segmentOverlapsAnyFamily(ref, expiredHistory) {
+		if ref.FromTxNum < newVisibleStart || txSpanOverlapsAny(ref.FromTxNum, ref.ToTxNum, expiredHistory) {
 			retireSet[makeSegmentRefKey(ref)] = struct{}{}
 			retiredRouting++
 		}
@@ -449,7 +458,7 @@ func ApplyFastDropHistoryThroughTx(next *Manifest, throughTxNum uint64) (*Histor
 		if !isHistoryRoutingSegmentKind(ref.Kind) || ref.normalizedDataset() != SegmentDatasetStateDomainChange {
 			continue
 		}
-		if ref.FromTxNum < newVisibleStart || segmentOverlapsAnyFamily(ref, expiredHistory) {
+		if ref.FromTxNum < newVisibleStart || txSpanOverlapsAny(ref.FromTxNum, ref.ToTxNum, expiredHistory) {
 			retireSet[makeSegmentRefKey(ref)] = struct{}{}
 			retiredRouting++
 		}

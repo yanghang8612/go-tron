@@ -1119,6 +1119,31 @@ func newCachedDiskAvailProbe(paths ...string) func() (uint64, uint64, bool) {
 	return probe.sample
 }
 
+func diskSeverityTier(avail, total uint64) int {
+	if total < 3 {
+		return 0
+	}
+	high := max(uint64(2<<30), total/50)
+	low := max(uint64(4<<30), total/25)
+	if low >= total {
+		high = max(uint64(1), total/50)
+		low = max(high+1, total/25)
+		if low >= total {
+			low = total - 1
+			if high >= low {
+				high = low - 1
+			}
+		}
+	}
+	if avail < high {
+		return 2
+	}
+	if avail < low {
+		return 1
+	}
+	return 0
+}
+
 func (p *cachedDiskAvailProbe) sample() (uint64, uint64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1127,24 +1152,27 @@ func (p *cachedDiskAvailProbe) sample() (uint64, uint64, bool) {
 		return p.avail, p.total, p.ok
 	}
 	var (
-		minAvail uint64
-		minTotal uint64
-		haveAny  bool
+		worstAvail uint64
+		worstTotal uint64
+		worstTier  int
+		haveAny    bool
 	)
 	for _, path := range p.paths {
 		usage, err := p.diskFn(path)
 		if err != nil || usage.TotalBytes == 0 {
 			continue
 		}
-		if !haveAny || usage.AvailBytes < minAvail {
-			minAvail = usage.AvailBytes
-			minTotal = usage.TotalBytes
+		tier := diskSeverityTier(usage.AvailBytes, usage.TotalBytes)
+		if !haveAny || tier > worstTier || (tier == worstTier && usage.AvailBytes < worstAvail) {
+			worstAvail = usage.AvailBytes
+			worstTotal = usage.TotalBytes
+			worstTier = tier
 			haveAny = true
 		}
 	}
 	p.cachedAt = now
-	p.avail = minAvail
-	p.total = minTotal
+	p.avail = worstAvail
+	p.total = worstTotal
 	p.ok = haveAny
 	return p.avail, p.total, p.ok
 }
@@ -1210,6 +1238,37 @@ type greenfieldMaintenanceRuntime struct {
 
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// currentDurableSolidifiedBlock returns the highest block number that is BOTH
+// consensus-solidified at the current canonical head AND durably flushed out of
+// blockbuffer into chaindata Pebble. Unlike a monotonic CAS ratchet, this never
+// inflates during full Buffer.Flush() of unsolidified blocks and automatically
+// rewinds across fork-LCA replay and RestartSyncFromHeight.
+func currentDurableSolidifiedBlock(db ethdb.KeyValueReader, bc *core.BlockChain) uint64 {
+	if db == nil {
+		return 0
+	}
+	rawHead, ok, err := rawdb.ReadDynamicPropertyStrict(db, "latest_block_header_number")
+	if err != nil || !ok || len(rawHead) != 8 {
+		return 0
+	}
+	durableHead := int64(binary.BigEndian.Uint64(rawHead))
+	if durableHead <= 0 {
+		return 0
+	}
+	var solid int64
+	if bc != nil {
+		if dp := bc.DynProps(); dp != nil {
+			solid = dp.LatestSolidifiedBlockNum()
+		}
+	} else if rawSolid, sOK, sErr := rawdb.ReadDynamicPropertyStrict(db, "latest_solidified_block_num"); sErr == nil && sOK && len(rawSolid) == 8 {
+		solid = int64(binary.BigEndian.Uint64(rawSolid))
+	}
+	if solid <= 0 {
+		return 0
+	}
+	return min(uint64(solid), uint64(durableHead))
 }
 
 func makeGreenfieldMaintenanceConfig(
@@ -1403,10 +1462,7 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 			SyncChainData:       syncDB,
 			HistoryWindowBlocks: historyRetentionWindow(cfg.ChainConfig),
 			CurrentSolidifiedBlock: func() uint64 {
-				if s := cfg.BlockChain.DynProps().LatestSolidifiedBlockNum(); s > 0 {
-					return uint64(s)
-				}
-				return 0
+				return currentDurableSolidifiedBlock(cfg.DB, cfg.BlockChain)
 			},
 			OnStageSnapshotBuild: func(toBlock uint64, toBlockHash tcommon.Hash, _ uint64) error {
 				return writeMonotonicVerifiedStageSync(cfg.DB, syncDB, rawdb.StageSnapshotBuild, toBlock, toBlockHash)
@@ -1526,13 +1582,33 @@ func (rt *greenfieldMaintenanceRuntime) AttachHooks(bc *core.BlockChain, syncSer
 		}
 	}
 	if bc != nil {
-		bc.AddOnSolidifiedFlushed(func(flushedUpTo uint64) {
-			if idx := bc.UnfrozenTxIndex(); idx != nil {
-				idx.SealUpTo(flushedUpTo)
+		bc.SetColdWorkersPauser(func() func() {
+			var resumes []func()
+			if rt.HistoryWorker != nil {
+				resumes = append(resumes, rt.HistoryWorker.Pause())
 			}
+			if rt.CallTraceWorker != nil {
+				resumes = append(resumes, rt.CallTraceWorker.Pause())
+			}
+			if rt.MaintenanceWorker != nil {
+				resumes = append(resumes, rt.MaintenanceWorker.Pause())
+			}
+			return func() {
+				for i := len(resumes) - 1; i >= 0; i-- {
+					resumes[i]()
+				}
+			}
+		})
+		bc.AddOnSolidifiedFlushed(func(flushedUpTo uint64) {
 			if rt.EpochRunner != nil {
 				rt.EpochRunner.NotifyStageFinish(flushedUpTo)
-				rt.EpochRunner.NotifySolidified(flushedUpTo)
+				var clampedSolid uint64
+				if dp := bc.DynProps(); dp != nil && dp.LatestSolidifiedBlockNum() > 0 {
+					clampedSolid = min(flushedUpTo, uint64(dp.LatestSolidifiedBlockNum()))
+				}
+				if clampedSolid > 0 {
+					rt.EpochRunner.NotifySolidified(clampedSolid)
+				}
 			}
 			if rt.HistoryWorker != nil {
 				rt.HistoryWorker.NotifyWork()

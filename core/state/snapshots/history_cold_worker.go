@@ -130,6 +130,8 @@ type HistoryColdWorker struct {
 	cfg HistoryColdWorkerConfig
 
 	mu              sync.Mutex
+	stepMu          sync.Mutex
+	stepCancel      context.CancelFunc
 	started         bool
 	cancel          context.CancelFunc
 	doneCh          chan struct{}
@@ -206,6 +208,25 @@ func (w *HistoryColdWorker) NotifyWork() {
 	select {
 	case w.wakeCh <- struct{}{}:
 	default:
+	}
+}
+
+// Pause preempts any in-flight StepOnce pass and prevents new passes from
+// starting until the returned resume closure is invoked.
+func (w *HistoryColdWorker) Pause() func() {
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	cancel := w.stepCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.stepMu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(w.stepMu.Unlock)
 	}
 }
 
@@ -290,8 +311,10 @@ func (w *HistoryColdWorker) loop(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			w.recordError(err)
-			coldSnapshotLog.Warn("HistoryColdWorker step failed; will retry", "err", err)
+			if !errors.Is(err, context.Canceled) {
+				w.recordError(err)
+				coldSnapshotLog.Warn("HistoryColdWorker step failed; will retry", "err", err)
+			}
 		} else {
 			w.recordError(nil)
 			if progressed {
@@ -326,6 +349,22 @@ func (w *HistoryColdWorker) StepOnce(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	w.stepMu.Lock()
+	defer w.stepMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	stepCtx, stepCancel := context.WithCancel(ctx)
+	w.mu.Lock()
+	w.stepCancel = stepCancel
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.stepCancel = nil
+		w.mu.Unlock()
+		stepCancel()
+	}()
+	ctx = stepCtx
 
 	if handle, ok := w.cfg.Journal.NextSealedStateExtent(); ok {
 		if err := w.processSealedStateExtent(ctx, handle); err != nil {
@@ -687,6 +726,11 @@ func (w *HistoryColdWorker) maybeRunRollingExpiry(ctx context.Context, force boo
 		return nil
 	}
 
+	if w.cfg.SyncChainData != nil {
+		if err := w.cfg.SyncChainData(); err != nil {
+			return fmt.Errorf("snapshots: sync chaindata before rolling history expiry: %w", err)
+		}
+	}
 	priority := w.publishPriority()
 	res, err := ExpireHistoryBeforeBlock(ctx, w.cfg.Dir, w.cfg.Publisher, solid-w.cfg.HistoryWindowBlocks, priority)
 	if err != nil {
@@ -828,12 +872,14 @@ type CallTraceColdWorkerStats struct {
 type CallTraceColdWorker struct {
 	cfg CallTraceColdWorkerConfig
 
-	mu      sync.Mutex
-	started bool
-	cancel  context.CancelFunc
-	doneCh  chan struct{}
-	wakeCh  chan struct{}
-	stats   CallTraceColdWorkerStats
+	mu         sync.Mutex
+	stepMu     sync.Mutex
+	stepCancel context.CancelFunc
+	started    bool
+	cancel     context.CancelFunc
+	doneCh     chan struct{}
+	wakeCh     chan struct{}
+	stats      CallTraceColdWorkerStats
 }
 
 // NewCallTraceColdWorker validates cfg and returns an unstarted CallTraceColdWorker.
@@ -906,6 +952,25 @@ func (w *CallTraceColdWorker) NotifyWork() {
 	}
 }
 
+// Pause preempts any in-flight StepOnce pass and prevents new passes from
+// starting until the returned resume closure is invoked.
+func (w *CallTraceColdWorker) Pause() func() {
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	cancel := w.stepCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.stepMu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(w.stepMu.Unlock)
+	}
+}
+
 // Stats returns a point-in-time copy of CallTraceColdWorker statistics.
 func (w *CallTraceColdWorker) Stats() CallTraceColdWorkerStats {
 	if w == nil {
@@ -971,8 +1036,10 @@ func (w *CallTraceColdWorker) loop(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			w.recordError(err)
-			coldSnapshotLog.Warn("CallTraceColdWorker step failed; will retry", "err", err)
+			if !errors.Is(err, context.Canceled) {
+				w.recordError(err)
+				coldSnapshotLog.Warn("CallTraceColdWorker step failed; will retry", "err", err)
+			}
 		} else {
 			w.recordError(nil)
 			if progressed {
@@ -997,6 +1064,22 @@ func (w *CallTraceColdWorker) StepOnce(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	w.stepMu.Lock()
+	defer w.stepMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	stepCtx, stepCancel := context.WithCancel(ctx)
+	w.mu.Lock()
+	w.stepCancel = stepCancel
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.stepCancel = nil
+		w.mu.Unlock()
+		stepCancel()
+	}()
+	ctx = stepCtx
 	epoch, handles, ok := w.cfg.Journal.NextSealedCallTraceEpoch()
 	if !ok {
 		return false, nil

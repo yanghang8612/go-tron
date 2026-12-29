@@ -64,6 +64,8 @@ func (bc *BlockChain) replayStoredBlocksToHeight(height uint64, batchSize uint64
 	if batchSize == 0 {
 		return errors.New("stored replay: zero batch size")
 	}
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
 	current := bc.CurrentBlock()
 	if current == nil {
 		return errors.New("stored replay: current block is nil")
@@ -243,6 +245,10 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 		return errors.New("restart sync: genesis with chain config is required")
 	}
 
+	bc.insertSessionGate.Lock()
+	defer bc.insertSessionGate.Unlock()
+	resumeCold := bc.acquireColdWorkersPause()
+	defer resumeCold()
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 	bc.archiveSnapshotMu.Lock()
@@ -551,6 +557,13 @@ func (bc *BlockChain) replayFromGenesisAndFinalizeLocked(
 	} else if head, ok, err := rawdb.ReadStateCommitmentHead(bc.db); err == nil && ok && head.BlockNum == height {
 		finalTxNum = head.TxNum
 		hasFinalTxNum = true
+	}
+	if bc.archiveJournal != nil && bc.config != nil && bc.config.HistoryEnabled && retainedStateTo == 0 {
+		if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+			if err := snapMgr.RetireAllStateHistorySegments(); err != nil {
+				return fmt.Errorf("restart sync: retire superseded cold state history: %w", err)
+			}
+		}
 	}
 	if err := bc.rewindColdSnapshotsToWithTxNum(height, finalTxNum, hasFinalTxNum); err != nil {
 		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
@@ -1972,7 +1985,7 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 	// 5. Delete flat block-keyed data + changesets for orphan blocks, matching
 	//    cleanupOrphanedMetadataAboveHead so no stale bh-/bnh-/atrace-/hsc-
 	//    rows survive after tib- is removed.
-	batch := bc.db.NewBatch()
+	batch := newCacheInvalidatingBatch(bc.db.NewBatch(), bc.buffer)
 	defer batch.Close()
 	// Delete ALL persisted hot per-account balance-trace rows (atrace-) in the
 	// unwound height range BEFORE deleting btrace-. Walking atrace- directly
@@ -2014,13 +2027,16 @@ func (bc *BlockChain) incrementalUnwindTo(target *types.Block, currentHead uint6
 		// Per-tx tx-info (ti-) and legacy tx-index (tx-) for each transaction
 		var txKeyBuf [64]byte
 		for _, tx := range b.Transactions() {
-			h := tx.Hash()
-			if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], h[:]); err != nil {
-				return fmt.Errorf("delete tx info %x: %w", h, err)
-			}
-			if bc.loadUnfrozenTxIndex() == nil {
-				if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], h[:]); err != nil {
-					return fmt.Errorf("delete tx index %x: %w", h, err)
+			hashes, n := rawdb.TransactionIndexHashes(tx)
+			for i := 0; i < n; i++ {
+				h := hashes[i]
+				if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], h[:]); err != nil {
+					return fmt.Errorf("delete tx info %x: %w", h, err)
+				}
+				if bc.loadUnfrozenTxIndex() == nil {
+					if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], h[:]); err != nil {
+						return fmt.Errorf("delete tx index %x: %w", h, err)
+					}
 				}
 			}
 		}
@@ -2244,6 +2260,9 @@ func solidifiedBlockFromRootedWitnessState(statedb *state.StateDB) int64 {
 }
 
 func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Hash) error {
+	if bc.buffer != nil {
+		bc.buffer.Discard()
+	}
 	genesisWitnesses, _, err := rawdb.ReadGenesisWitnessesStrict(bc.db)
 	if err != nil {
 		return fmt.Errorf("read genesis witnesses on reset: %w", err)

@@ -85,6 +85,8 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	if _, err = preflightRestartSyncBlocks(bc.chaindb, target.Number(), target.Hash()); err != nil {
 		return err
 	}
+	resumeCold := bc.acquireColdWorkersPause()
+	defer resumeCold()
 	// Only the small genesis construction is off-store. The full chain state is
 	// reconstructed in-place using the existing bounded stored-replay batches.
 	scratch := rawdb.NewMemoryDatabase()
@@ -119,6 +121,29 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	oldSuppress := bc.suppressReplayHooks
 	bc.suppressReplayHooks = true
 	defer func() { bc.suppressReplayHooks = oldSuppress }()
+
+	var retainedStateTo, retainedCTTo uint64
+	if bc.archiveJournal != nil {
+		var prefixErr error
+		retainedStateTo, retainedCTTo, prefixErr = bc.authenticatedRetainedColdPrefixLocked(target.Number())
+		if prefixErr != nil {
+			return prefixErr
+		}
+		popBulk := bc.archiveJournal.PushBulkSyncMode()
+		defer popBulk()
+		if err = bc.archiveJournal.Reset(); err != nil {
+			return err
+		}
+		prevState := bc.replaySuppressJournalStateThrough
+		prevCT := bc.replaySuppressJournalCallTraceThrough
+		bc.replaySuppressJournalStateThrough = retainedStateTo
+		bc.replaySuppressJournalCallTraceThrough = retainedCTTo
+		defer func() {
+			bc.replaySuppressJournalStateThrough = prevState
+			bc.replaySuppressJournalCallTraceThrough = prevCT
+		}()
+	}
+
 	bc.buffer.Discard()
 	if err = rawdb.ResetMutableStateKeepingRestoreMarker(bc.db); err != nil {
 		return err
@@ -171,12 +196,29 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	if err = bc.buffer.Flush(bc.db); err != nil {
 		return err
 	}
+	bc.buffer.Discard()
 	h, present, err := rawdb.ReadStateCommitmentHead(bc.db)
 	if err != nil {
 		return err
 	}
 	if !present || h.BlockHash != target.Hash() || h.Root != expectedRoot {
 		return errors.New("NoHistory fork replay target cut mismatch")
+	}
+	if bc.archiveJournal != nil && bc.config != nil && bc.config.HistoryEnabled && retainedStateTo == 0 {
+		if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+			if err = snapMgr.RetireAllStateHistorySegments(); err != nil {
+				return err
+			}
+		}
+	}
+	if err = bc.rewindColdSnapshotsToWithTxNum(target.Number(), h.TxNum, true); err != nil {
+		return err
+	}
+	if err = bc.reconcileColdBuildStagesLocked(target.Number(), target.Hash()); err != nil {
+		return err
+	}
+	if err = bc.resetRuntimeStateLocked(target, expectedRoot); err != nil {
+		return err
 	}
 	if err = syncKeyValueStore(bc.db); err != nil {
 		return err

@@ -178,12 +178,21 @@ func main() {
 				fatal("open as-of overlay database", ovErr)
 			}
 			defer overlayDB.Close()
+			var journalDir string
+			cand := filepath.Join(filepath.Dir(gtronDir), "journal")
+			if info, stErr := os.Stat(cand); stErr == nil && info.IsDir() {
+				journalDir = cand
+				logf("found gtron archive journal path=%s", journalDir)
+			} else {
+				logf("no gtron archive journal directory at path=%s; relying on cold snapshots / hot history", cand)
+			}
 			asOfMeta, err = dbcompare.BuildAsOfOverlay(context.Background(), dbcompare.AsOfOverlayConfig{
 				BaseChainData:   gtronBase,
 				HistoryDB:       historyDB,
 				SnapshotManager: snapMgr,
 				ChainDB:         baseChainDB,
 				OverlayDB:       overlayDB,
+				JournalDir:      journalDir,
 				TargetHeight:    targetHeight,
 				Logf:            logf,
 			})

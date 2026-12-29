@@ -76,7 +76,8 @@ func (bc *BlockChain) BeginInsertSession() *InsertSession {
 // changeset rows remain on the normal canonical path.
 func (bc *BlockChain) BeginSyncInsertSession() *InsertSession {
 	bc.insertSessionGate.RLock()
-	executor := newCanonicalRangeExecutorWithOptions(bc, true, nil, true)
+	deferTxLookup := !(bc.loadUnfrozenTxIndex() == nil && (bc.archiveJournal != nil || bc.disableUnfrozenTxIndex))
+	executor := newCanonicalRangeExecutorWithOptions(bc, true, nil, deferTxLookup)
 	executor.enableStateReadAhead()
 	return &InsertSession{bc: bc, executor: executor, yieldChainLock: true, gateHeld: true}
 }

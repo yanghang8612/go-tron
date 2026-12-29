@@ -205,6 +205,7 @@ var _ state.HotStateHistoryReader = (*blockbuffer.HotHistoryView)(nil)
 // maintenance hooks attached to BlockChain at construction time.
 type BlockChainConfig struct {
 	Ancient                rawdb.AncientReader
+	DisableUnfrozenTxIndex bool
 	ArchiveJournal         *archivejournal.Journal
 	ColdStateCovered       uint64
 	ColdCallTraceCovered   uint64
@@ -393,6 +394,8 @@ type BlockChain struct {
 	flushClosed            bool
 	flushErr               atomic.Pointer[error]
 	flushSolidifiedOnClose atomic.Bool
+	disableUnfrozenTxIndex bool
+	pauseColdWorkers       atomic.Pointer[func() func()]
 	bufferSoftBytes        atomic.Int64
 	bufferHardBytes        atomic.Int64
 
@@ -585,6 +588,75 @@ func (bc *BlockChain) AddPBFTMaintenanceHook(fn func(block *types.Block, newWitn
 	bc.pbftMaintHookMu.Unlock()
 }
 
+// SetColdWorkersPauser wires an optional barrier that pauses background
+// HistoryColdWorker / CallTraceColdWorker / ColdMaintenanceWorker steps across
+// live fork-LCA replay and offline restart-sync rewinds so cold publication or
+// journal reclamation cannot race full-chain state reconstruction.
+func (bc *BlockChain) SetColdWorkersPauser(fn func() func()) {
+	if bc == nil {
+		return
+	}
+	if fn == nil {
+		bc.pauseColdWorkers.Store(nil)
+		return
+	}
+	bc.pauseColdWorkers.Store(&fn)
+}
+
+func (bc *BlockChain) acquireColdWorkersPause() func() {
+	if bc == nil {
+		return func() {}
+	}
+	if fnPtr := bc.pauseColdWorkers.Load(); fnPtr != nil && *fnPtr != nil {
+		if resume := (*fnPtr)(); resume != nil {
+			return resume
+		}
+	}
+	return func() {}
+}
+
+type cacheInvalidatingBatch struct {
+	ethdb.Batch
+	buf  *blockbuffer.Buffer
+	keys [][]byte
+}
+
+func newCacheInvalidatingBatch(inner ethdb.Batch, buf *blockbuffer.Buffer) *cacheInvalidatingBatch {
+	return &cacheInvalidatingBatch{Batch: inner, buf: buf}
+}
+
+func (b *cacheInvalidatingBatch) Put(key, value []byte) error {
+	if b.buf != nil && len(key) > 0 {
+		b.keys = append(b.keys, append([]byte(nil), key...))
+	}
+	return b.Batch.Put(key, value)
+}
+
+func (b *cacheInvalidatingBatch) Delete(key []byte) error {
+	if b.buf != nil && len(key) > 0 {
+		b.keys = append(b.keys, append([]byte(nil), key...))
+	}
+	return b.Batch.Delete(key)
+}
+
+func (b *cacheInvalidatingBatch) Write() error {
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	if b.buf != nil {
+		for _, k := range b.keys {
+			b.buf.InvalidateBaseReadCacheKey(k)
+		}
+		b.keys = b.keys[:0]
+	}
+	return nil
+}
+
+func (b *cacheInvalidatingBatch) Reset() {
+	b.keys = b.keys[:0]
+	b.Batch.Reset()
+}
+
 // SetWitnessSetObserver wires a node-local observer for committed witness
 // membership changes. Configure it before the chain starts accepting blocks.
 func (bc *BlockChain) SetWitnessSetObserver(observe func(previous, current []tcommon.Address)) {
@@ -707,14 +779,15 @@ func NewBlockChainWithConfig(db ethdb.KeyValueStore, stateDB *state.Database, co
 		forkStatsCache:    make(map[int32][]byte, len(forks.KnownVersions)),
 		proposalCache:     newProposalScanCache(),
 		versionPassCache:  forks.NewVersionPassCache(),
-		oldRewardVICache:  state.NewOldRewardVICache(),
-		readAheadCaches:   state.NewReadAheadSharedCaches(),
+		oldRewardVICache:       state.NewOldRewardVICache(),
+		readAheadCaches:        state.NewReadAheadSharedCaches(),
+		disableUnfrozenTxIndex: cfg.DisableUnfrozenTxIndex,
 	}
 	if cfg.OnSolidifiedFlushed != nil {
 		bc.onSolidifiedFlushedHooks = append(bc.onSolidifiedFlushedHooks, cfg.OnSolidifiedFlushed)
 	}
 	buffer.SetOnSolidifiedFlushed(bc.handleSolidifiedFlushed)
-	if hasAttachedAncient(ancient) {
+	if hasAttachedAncient(ancient) && !cfg.DisableUnfrozenTxIndex {
 		bc.unfrozenTxIndex.Store(NewUnfrozenTxIndex(bc.ancientTxIndexCoverage()))
 	}
 	bc.stateForkStatsStore.cache = bc.forkStatsCache
@@ -1358,6 +1431,9 @@ func (bc *BlockChain) insertBlocksLockedWithOptionsPrewarmed(blocks []*types.Blo
 }
 
 func (bc *BlockChain) insertBlocksLockedInternal(blocks []*types.Block, hook StageProgressHook, deferTransactionLookup bool, prewarm *SignaturePrewarmRun, forceSync bool) (err error) {
+	if deferTransactionLookup && bc.loadUnfrozenTxIndex() == nil && (bc.archiveJournal != nil || bc.disableUnfrozenTxIndex) {
+		deferTransactionLookup = false
+	}
 	if deferTransactionLookup && bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil {
 		if err := bc.ensureStateHistoryIndexStageLocked(); err != nil {
 			return err
@@ -1533,17 +1609,21 @@ func (bc *BlockChain) insertBlockLockedWithExecutor(block *types.Block, executor
 		// executor never applied a block in this range (commit == nil) — the common
 		// case where the competing branch was all nothing-to-apply until its
 		// heavier tip, so the per-call path is byte-identical.
-		if bc.asyncCommit && executor != nil && !executor.forceSync && executor.commit != nil {
-			bc.WaitForCommitSettled()
-			if errPtr := bc.commitErr.Load(); errPtr != nil {
-				return fmt.Errorf("async commit failed before fork: %w", *errPtr)
+		if executor != nil && executor.commit != nil {
+			if bc.asyncCommit && !executor.forceSync {
+				bc.WaitForCommitSettled()
+				if errPtr := bc.commitErr.Load(); errPtr != nil {
+					return fmt.Errorf("async commit failed before fork: %w", *errPtr)
+				}
 			}
 			if err := executor.Close(); err != nil {
 				return fmt.Errorf("settle executor scope before fork: %w", err)
 			}
-			if solidified := bc.cachedDynProps().LatestSolidifiedBlockNum(); solidified > 0 {
-				if err := bc.postFlush(solidified); err != nil {
-					return fmt.Errorf("flush before fork: %w", err)
+			if bc.asyncCommit && !executor.forceSync {
+				if solidified := bc.cachedDynProps().LatestSolidifiedBlockNum(); solidified > 0 {
+					if err := bc.postFlush(solidified); err != nil {
+						return fmt.Errorf("flush before fork: %w", err)
+					}
 				}
 			}
 			executor.Reset()
@@ -2834,8 +2914,9 @@ func (bc *BlockChain) writeBlockMetadataBatch(block *types.Block, blockData []by
 			if err := rawdb.WriteTransactionIndices(batch, txs, block.Number()); err != nil {
 				return PersistStats{}, fmt.Errorf("write tx index: %w", err)
 			}
-			stats.MetadataRecords += uint64(len(txs))
-			stats.TransactionLookupRows += uint64(len(txs))
+			rowCount := uint64(rawdb.CountTransactionIndexRows(txs))
+			stats.MetadataRecords += rowCount
+			stats.TransactionLookupRows += rowCount
 		}
 	}
 	if balanceTrace != nil {
@@ -4107,7 +4188,7 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 	if bc == nil || bc.db == nil {
 		return errors.New("blockchain unavailable")
 	}
-	batch := bc.db.NewBatch()
+	batch := newCacheInvalidatingBatch(bc.db.NewBatch(), bc.buffer)
 	defer batch.Close()
 
 	// Delete ALL persisted hot per-account balance-trace rows (atrace-) for the
@@ -4167,14 +4248,17 @@ func (bc *BlockChain) deleteOrphanedBlockMetadataWithExcess(orphaned []orphanedB
 		}
 		var txKeyBuf [64]byte
 		for _, tx := range block.Transactions() {
-			txHash := tx.Hash()
-			// ti- is no longer written for new blocks, but deleting it keeps a
-			// reorg correct for databases created by prior releases.
-			if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
-				return fmt.Errorf("delete transaction info %x: %w", txHash, err)
-			}
-			if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
-				return fmt.Errorf("delete transaction index %x: %w", txHash, err)
+			hashes, n := rawdb.TransactionIndexHashes(tx)
+			for i := 0; i < n; i++ {
+				txHash := hashes[i]
+				// ti- is no longer written for new blocks, but deleting it keeps a
+				// reorg correct for databases created by prior releases.
+				if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
+					return fmt.Errorf("delete transaction info %x: %w", txHash, err)
+				}
+				if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
+					return fmt.Errorf("delete transaction index %x: %w", txHash, err)
+				}
 			}
 		}
 		for owner := range orphan.accountTraceOwners {
@@ -4699,7 +4783,7 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 	if err != nil {
 		return err
 	}
-	batch := bc.db.NewBatch()
+	batch := newCacheInvalidatingBatch(bc.db.NewBatch(), bc.buffer)
 	defer batch.Close()
 	deletedAccountTraces := 0
 	// Delete ALL persisted hot per-account balance-trace rows (atrace-) above
@@ -4790,19 +4874,22 @@ func (bc *BlockChain) cleanupOrphanedMetadataAboveHead(headNum uint64) error {
 			}
 			var txKeyBuf [64]byte
 			for _, tx := range block.Transactions() {
-				txHash := tx.Hash()
-				txNum, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, txHash[:])
-				if err != nil {
-					return fmt.Errorf("read orphaned tx index %x: %w", txHash, err)
-				}
-				if found && txNum > headNum {
-					if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
-						return fmt.Errorf("delete orphaned tx index %x: %w", txHash, err)
+				hashes, n := rawdb.TransactionIndexHashes(tx)
+				for i := 0; i < n; i++ {
+					txHash := hashes[i]
+					txNum, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, txHash[:])
+					if err != nil {
+						return fmt.Errorf("read orphaned tx index %x: %w", txHash, err)
 					}
-					if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
-						return fmt.Errorf("delete orphaned tx info %x: %w", txHash, err)
+					if found && txNum > headNum {
+						if err := rawdb.DeleteTransactionIndexInto(batch, txKeyBuf[:], txHash[:]); err != nil {
+							return fmt.Errorf("delete orphaned tx index %x: %w", txHash, err)
+						}
+						if err := rawdb.DeleteTransactionInfoInto(batch, txKeyBuf[:], txHash[:]); err != nil {
+							return fmt.Errorf("delete orphaned tx info %x: %w", txHash, err)
+						}
+						deletedTxIndexes++
 					}
-					deletedTxIndexes++
 				}
 			}
 		}

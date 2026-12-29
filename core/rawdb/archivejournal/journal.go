@@ -67,9 +67,10 @@ type Config struct {
 	CallTracesEnabled       bool
 	BulkStateLimits         StateSealLimits
 	LiveTipStateLimits      StateSealLimits
-	LiveTipActiveIndexMax   int64
-	MaxSealedIndexBytes     int64
-	MaxOpenSealedFDs        int
+	LiveTipActiveIndexMax    int64
+	MaxSealedIndexBytes      int64
+	MaxTotalSealedIndexBytes int64
+	MaxOpenSealedFDs         int
 	CallTraceEpochBlocks    uint64
 	CallTraceTipChunkBlocks uint64
 	CallTraceTipIndexMax    int64
@@ -89,6 +90,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxSealedIndexBytes == 0 {
 		c.MaxSealedIndexBytes = DefaultMaxSealedIndexBytes
+	}
+	if c.MaxSealedIndexBytes > 0 && c.MaxTotalSealedIndexBytes == 0 {
+		c.MaxTotalSealedIndexBytes = max(2*c.MaxSealedIndexBytes, DefaultMaxTotalSealedIndexBytes)
 	}
 	if c.MaxOpenSealedFDs <= 0 {
 		c.MaxOpenSealedFDs = DefaultMaxOpenSealedFDs
@@ -163,7 +167,7 @@ func (h *ExtentHandle) File() *os.File {
 	}
 	rf, err := h.file.PinReadFD()
 	if err != nil || rf == nil {
-		return h.file.OSFile()
+		return nil
 	}
 	h.pinnedFD = true
 	h.pinnedRF = rf
@@ -285,6 +289,15 @@ func (j *Journal) OpenSealedFDCount() int {
 		return 0
 	}
 	return j.fs.openSealedFDCount()
+}
+
+// TipIndexWriteErrors returns the count of non-fatal live-tip .ctip index
+// flush errors degraded cleanly to raw .cjrn scans during PublishAppended.
+func (j *Journal) TipIndexWriteErrors() uint64 {
+	if j == nil || j.callTrace == nil || j.callTrace.tipIdx == nil {
+		return 0
+	}
+	return j.callTrace.tipIdx.WriteErrors()
 }
 
 // OpenMemory creates a hermetic in-memory Archive Journal running the exact

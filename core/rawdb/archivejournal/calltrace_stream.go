@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,27 @@ func callTraceExtentFileName(epoch, seq uint64) string {
 
 func isCallTraceExtentFileName(name string) bool {
 	return strings.HasPrefix(name, "ct-e") && strings.HasSuffix(name, ".cjrn")
+}
+
+func parseCallTraceExtentFileName(name string) (epoch, seq uint64, ok bool) {
+	if !isCallTraceExtentFileName(name) {
+		return 0, 0, false
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "ct-e"), ".cjrn")
+	parts := strings.Split(stem, "-")
+	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[1]) == 0 {
+		return 0, 0, false
+	}
+	var err error
+	epoch, err = strconv.ParseUint(parts[0], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	seq, err = strconv.ParseUint(parts[1], 10, 64)
+	if err != nil || seq == 0 {
+		return 0, 0, false
+	}
+	return epoch, seq, true
 }
 
 type callTraceExtent struct {
@@ -57,6 +79,7 @@ type callTraceExtent struct {
 	publishedFileBytes     int64
 	blockDir               []BlockMeta
 	detached               bool
+	truncating             bool
 	countedInBacklog       bool
 
 	refCount        atomic.Int64
@@ -116,6 +139,7 @@ type callTraceStream struct {
 	maxExtentBytes int64
 	syncActiveFn   func() bool
 	tipIdx         *callTraceTipIndex
+	truncateSeq    atomic.Uint64
 
 	writeMu              sync.Mutex
 	closed               bool
@@ -124,14 +148,18 @@ type callTraceStream struct {
 	dirtyExtents         []*callTraceExtent
 	pendingSync          bool
 	dirSyncNeeded        bool
-	hasWritten           bool
-	lastBlock            uint64
-	lastEndTx            uint64
-	lastTxCount          uint32
-	publishedHasWritten  bool
-	publishedLastBlock   uint64
-	publishedLastEndTx   uint64
-	publishedLastTxCount uint32
+	hasWritten              bool
+	lastBlock               uint64
+	lastEndTx               uint64
+	lastTxCount             uint32
+	hasBlockAnchor          bool
+	anchorBlock             uint64
+	publishedHasWritten     bool
+	publishedLastBlock      uint64
+	publishedLastEndTx      uint64
+	publishedLastTxCount    uint32
+	publishedHasBlockAnchor bool
+	publishedAnchorBlock    uint64
 
 	mu             sync.RWMutex
 	extents        []*callTraceExtent // ascending by Seq, non-detached
@@ -381,6 +409,8 @@ type callTraceWriteCheckpoint struct {
 	lastBlock                  uint64
 	lastEndTx                  uint64
 	lastTxCount                uint32
+	hasBlockAnchor             bool
+	anchorBlock                uint64
 }
 
 func (s *callTraceStream) snapshotWriteCheckpointLocked() callTraceWriteCheckpoint {
@@ -394,6 +424,8 @@ func (s *callTraceStream) snapshotWriteCheckpointLocked() callTraceWriteCheckpoi
 		lastBlock:       s.lastBlock,
 		lastEndTx:       s.lastEndTx,
 		lastTxCount:     s.lastTxCount,
+		hasBlockAnchor:  s.hasBlockAnchor,
+		anchorBlock:     s.anchorBlock,
 	}
 	if s.active != nil {
 		cp.activeWrittenEndOff = s.active.writtenEndOff
@@ -464,6 +496,8 @@ func (s *callTraceStream) rollbackToCheckpointLocked(cp callTraceWriteCheckpoint
 	s.lastBlock = cp.lastBlock
 	s.lastEndTx = cp.lastEndTx
 	s.lastTxCount = cp.lastTxCount
+	s.hasBlockAnchor = cp.hasBlockAnchor
+	s.anchorBlock = cp.anchorBlock
 	if len(created) > 0 {
 		err = errors.Join(err, s.fs.syncDir(s.dir))
 	}
@@ -551,9 +585,13 @@ func (s *callTraceStream) rollbackUnpublishedLocked() error {
 		s.lastBlock = s.publishedLastBlock
 		s.lastEndTx = s.publishedLastEndTx
 		s.lastTxCount = s.publishedLastTxCount
+		s.hasBlockAnchor = s.publishedHasBlockAnchor
+		s.anchorBlock = s.publishedAnchorBlock
 	} else {
 		lastExt := s.extents[len(s.extents)-1]
 		s.hasWritten = true
+		s.hasBlockAnchor = false
+		s.anchorBlock = 0
 		s.lastBlock = lastExt.publishedToBlock
 		if lastExt.publishedBlocks > 0 {
 			lastBM := lastExt.blockDir[lastExt.publishedBlocks-1]
@@ -650,7 +688,7 @@ func (s *callTraceStream) validateFramesOrIdempotentReplayLocked(frames [][]byte
 	}
 	parsed := make([]parsedCallTraceFrame, len(frames))
 	for i, raw := range frames {
-		hdr, err := DecodeCallTraceFrameHeader(raw)
+		hdr, _, err := DecodeCallTraceBlockFrame(raw, true)
 		if err != nil {
 			return nil, false, err
 		}
@@ -677,6 +715,10 @@ func (s *callTraceStream) validateFramesOrIdempotentReplayLocked(frames [][]byte
 		}
 		if err := checkCallTraceTxMonotonic(s.lastEndTx, s.lastTxCount, parsed[0].hdr.BeginTxNum, parsed[0].hdr.BlockNum); err != nil {
 			return nil, false, err
+		}
+	} else if s.hasBlockAnchor {
+		if parsed[0].hdr.BlockNum != s.anchorBlock+1 {
+			return nil, false, fmt.Errorf("%w: calltrace block %d after cold anchor %d", ErrNonMonotonicBlock, parsed[0].hdr.BlockNum, s.anchorBlock)
 		}
 	}
 	return parsed, false, nil
@@ -747,6 +789,8 @@ func (s *callTraceStream) writeValidatedFramesLocked(parsed []parsedCallTraceFra
 		s.markDirtyLocked(ext)
 		s.pendingSync = true
 		s.hasWritten = true
+		s.hasBlockAnchor = false
+		s.anchorBlock = 0
 		s.lastBlock = pf.hdr.BlockNum
 		s.lastEndTx = endTx
 		s.lastTxCount = pf.hdr.TxCount
@@ -821,7 +865,12 @@ func (s *callTraceStream) PublishAppended() error {
 		return nil
 	}
 
+	// PublishAppended runs AFTER chaindata Pebble batch.Write() has committed, so
+	// ephemeral .ctip live-tip index flushing MUST be best-effort and never fail
+	// in-memory publication (preventing state/callTrace stream split on ENOSPC/EMFILE;
+	// CallTraceView falls back seamlessly to scanning pinned .cjrn frames).
 	if !s.isSyncing() && s.tipIdx != nil {
+	tipLoop:
 		for _, ext := range s.dirtyExtents {
 			for _, pf := range ext.pendingFrames {
 				if len(pf.frame) == 0 {
@@ -829,10 +878,14 @@ func (s *callTraceStream) PublishAppended() error {
 				}
 				hdr, rec, err := DecodeCallTraceBlockFrame(pf.frame, false)
 				if err != nil {
-					return err
+					s.tipIdx.RecordWriteError()
+					s.tipIdx.DropActive()
+					break tipLoop
 				}
 				if err := s.tipIdx.IndexBlock(hdr, rec); err != nil {
-					return err
+					s.tipIdx.RecordWriteError()
+					s.tipIdx.DropActive()
+					break tipLoop
 				}
 			}
 		}
@@ -867,6 +920,8 @@ func (s *callTraceStream) PublishAppended() error {
 	s.publishedLastBlock = s.lastBlock
 	s.publishedLastEndTx = s.lastEndTx
 	s.publishedLastTxCount = s.lastTxCount
+	s.publishedHasBlockAnchor = s.hasBlockAnchor
+	s.publishedAnchorBlock = s.anchorBlock
 	s.mu.Unlock()
 	return nil
 }
@@ -920,7 +975,7 @@ func (s *callTraceStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed u
 	var detached []*callTraceExtent
 	kept := s.extents[:0]
 	for _, ext := range s.extents {
-		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
+		if ext.publishedSealed && !ext.truncating && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
 			s.removeExtentFromBacklogLocked(ext)
@@ -992,6 +1047,7 @@ type CallTraceView struct {
 }
 
 func (s *callTraceStream) PinView(maxBlock uint64) (*CallTraceView, func()) {
+	genBefore := s.truncateSeq.Load()
 	s.mu.RLock()
 	var pinned []pinnedCallTraceExtent
 	for _, ext := range s.extents {
@@ -1017,8 +1073,13 @@ func (s *callTraceStream) PinView(maxBlock uint64) (*CallTraceView, func()) {
 	s.mu.RUnlock()
 
 	var tipSnap *pinnedTipSnapshot
-	if s.tipIdx != nil {
-		tipSnap = s.tipIdx.pin(maxBlock)
+	if s.tipIdx != nil && genBefore&1 == 0 {
+		cand := s.tipIdx.pin(maxBlock)
+		if s.truncateSeq.Load() == genBefore {
+			tipSnap = cand
+		} else if cand != nil {
+			cand.release()
+		}
 	}
 	v := &CallTraceView{maxBlock: maxBlock, extents: pinned, tip: tipSnap}
 	return v, v.Close
@@ -1071,6 +1132,9 @@ func (v *CallTraceView) ReadBlock(blockNum uint64) (CallTraceFrameHeader, *rawdb
 	hdr, rec, err := DecodeCallTraceBlockFrame(frame, true)
 	if err != nil {
 		return CallTraceFrameHeader{}, nil, false, err
+	}
+	if !matchesCallTraceBlockMeta(hdr, bm) {
+		return CallTraceFrameHeader{}, nil, false, fmt.Errorf("%w: calltrace frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
 	}
 	return hdr, rec, true, nil
 }
@@ -1374,6 +1438,9 @@ func (v *CallTraceView) scanRawBlocks(
 		hdr, rec, err := DecodeCallTraceBlockFrame(frameBuf, true)
 		if err != nil {
 			return false, err
+		}
+		if !matchesCallTraceBlockMeta(hdr, bm) {
+			return false, fmt.Errorf("%w: calltrace frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
 		}
 		if rec == nil || len(rec.Entries) == 0 {
 			return true, nil

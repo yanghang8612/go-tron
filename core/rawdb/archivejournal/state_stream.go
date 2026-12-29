@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,27 @@ func stateExtentFileName(seq, fromBlock uint64) string {
 
 func isStateExtentFileName(name string) bool {
 	return strings.HasPrefix(name, "state-") && strings.HasSuffix(name, ".sjrn")
+}
+
+func parseStateExtentFileName(name string) (seq, fromBlock uint64, ok bool) {
+	if !isStateExtentFileName(name) {
+		return 0, 0, false
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "state-"), ".sjrn")
+	parts := strings.Split(stem, "-")
+	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[1]) == 0 {
+		return 0, 0, false
+	}
+	var err error
+	seq, err = strconv.ParseUint(parts[0], 10, 64)
+	if err != nil || seq == 0 {
+		return 0, 0, false
+	}
+	fromBlock, err = strconv.ParseUint(parts[1], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return seq, fromBlock, true
 }
 
 // stateExtent represents one .sjrn file on disk or in memory.
@@ -63,6 +85,7 @@ type stateExtent struct {
 	publishedFileBytes int64
 	blockDir           []BlockMeta // append-only under mu.Lock(); readers slice [:publishedBlocks:publishedBlocks]
 	detached           bool
+	truncating         bool
 	countedInBacklog   bool
 
 	// Active & lazy sealed offset indexes (atomic for race-free concurrent RPC reads):
@@ -71,6 +94,7 @@ type stateExtent struct {
 	sealedIdxPtr   atomic.Pointer[sealedStateIndex]
 	sealedIdxTooLg atomic.Bool
 	maxSealedIdxB  int64
+	cacheTracker   *sealedIndexLRU
 
 	// Bounded LRU of CRC32C-verified block frames for indexed RPC reads.
 	frameCache validatedStateFrameCache
@@ -98,6 +122,9 @@ func (e *stateExtent) release() error {
 	if e.unlinkOnRelease.Load() && e.fs != nil && e.path != "" {
 		rmErr = e.fs.removeFile(e.path)
 	}
+	if e.cacheTracker != nil {
+		e.cacheTracker.remove(e)
+	}
 	e.activeIdxPtr.Store(nil)
 	e.sealedIdxPtr.Store(nil)
 	e.frameCache.clear()
@@ -106,14 +133,20 @@ func (e *stateExtent) release() error {
 
 func (e *stateExtent) ensureSealedIndex(blocks []BlockMeta, recordCount uint64) (*sealedStateIndex, bool, error) {
 	if s := e.sealedIdxPtr.Load(); s != nil {
+		if e.cacheTracker != nil {
+			e.cacheTracker.touch(e)
+		}
 		return s, true, nil
 	}
-	if e.sealedIdxTooLg.Load() {
+	if e.maxSealedIdxB <= 0 || (e.cacheTracker != nil && e.cacheTracker.maxBytes <= 0) || e.sealedIdxTooLg.Load() {
 		return nil, false, nil
 	}
 	e.sealedIdxMu.Lock()
 	defer e.sealedIdxMu.Unlock()
 	if s := e.sealedIdxPtr.Load(); s != nil {
+		if e.cacheTracker != nil {
+			e.cacheTracker.touch(e)
+		}
 		return s, true, nil
 	}
 	if e.sealedIdxTooLg.Load() {
@@ -127,7 +160,14 @@ func (e *stateExtent) ensureSealedIndex(blocks []BlockMeta, recordCount uint64) 
 		e.sealedIdxTooLg.Store(true)
 		return nil, false, nil
 	}
-	e.sealedIdxPtr.Store(built)
+	if e.cacheTracker != nil {
+		if !e.cacheTracker.register(e, built) {
+			e.sealedIdxTooLg.Store(true)
+			return nil, false, nil
+		}
+	} else {
+		e.sealedIdxPtr.Store(built)
+	}
 	return built, true, nil
 }
 
@@ -155,21 +195,26 @@ type stateStream struct {
 	liveTipLimits StateSealLimits
 	activeIdxMax  int64
 	maxSealedIdxB int64
+	cacheTracker  *sealedIndexLRU
 	syncActiveFn  func() bool
 
-	writeMu             sync.Mutex
-	closed              bool
-	nextSeq             uint64
-	active              *stateExtent
-	dirtyExtents        []*stateExtent
-	pendingSync         bool
-	dirSyncNeeded       bool
-	hasWritten          bool
-	lastBlock           uint64
-	lastEndTx           uint64
-	publishedHasWritten bool
-	publishedLastBlock  uint64
-	publishedLastEndTx  uint64
+	writeMu                 sync.Mutex
+	closed                  bool
+	nextSeq                 uint64
+	active                  *stateExtent
+	dirtyExtents            []*stateExtent
+	pendingSync             bool
+	dirSyncNeeded           bool
+	hasWritten              bool
+	lastBlock               uint64
+	lastEndTx               uint64
+	hasBlockAnchor          bool
+	anchorBlock             uint64
+	publishedHasWritten     bool
+	publishedLastBlock      uint64
+	publishedLastEndTx      uint64
+	publishedHasBlockAnchor bool
+	publishedAnchorBlock    uint64
 
 	mu             sync.RWMutex
 	extents        []*stateExtent // ascending by Seq, all non-detached
@@ -189,6 +234,13 @@ func newStateStream(fs journalFS, dir string, cfg Config) (*stateStream, error) 
 	if maxSealed == 0 {
 		maxSealed = DefaultMaxSealedIndexBytes
 	}
+	var totalSealed int64
+	if maxSealed > 0 {
+		totalSealed = cfg.MaxTotalSealedIndexBytes
+		if totalSealed == 0 {
+			totalSealed = max(2*maxSealed, DefaultMaxTotalSealedIndexBytes)
+		}
+	}
 	return &stateStream{
 		fs:            fs,
 		dir:           dir,
@@ -196,6 +248,7 @@ func newStateStream(fs journalFS, dir string, cfg Config) (*stateStream, error) 
 		liveTipLimits: cfg.LiveTipStateLimits,
 		activeIdxMax:  cfg.LiveTipActiveIndexMax,
 		maxSealedIdxB: maxSealed,
+		cacheTracker:  newSealedIndexLRU(totalSealed),
 		syncActiveFn:  cfg.SyncActive,
 		nextSeq:       1,
 	}, nil
@@ -291,6 +344,7 @@ func (s *stateStream) createExtentLocked(fromBlock, fromTxNum uint64) (*stateExt
 		publishedDataEnd: ExtentHeaderSize,
 		dirty:            true,
 		maxSealedIdxB:    s.maxSealedIdxB,
+		cacheTracker:     s.cacheTracker,
 	}
 	if aIdx != nil {
 		ext.activeIdxPtr.Store(aIdx)
@@ -346,6 +400,8 @@ type stateWriteCheckpoint struct {
 	hasWritten               bool
 	lastBlock                uint64
 	lastEndTx                uint64
+	hasBlockAnchor           bool
+	anchorBlock              uint64
 }
 
 func (s *stateStream) snapshotWriteCheckpointLocked() stateWriteCheckpoint {
@@ -358,6 +414,8 @@ func (s *stateStream) snapshotWriteCheckpointLocked() stateWriteCheckpoint {
 		hasWritten:      s.hasWritten,
 		lastBlock:       s.lastBlock,
 		lastEndTx:       s.lastEndTx,
+		hasBlockAnchor:  s.hasBlockAnchor,
+		anchorBlock:     s.anchorBlock,
 	}
 	if s.active != nil {
 		cp.activeWrittenEndOff = s.active.writtenEndOff
@@ -427,6 +485,8 @@ func (s *stateStream) rollbackToCheckpointLocked(cp stateWriteCheckpoint) error 
 	s.hasWritten = cp.hasWritten
 	s.lastBlock = cp.lastBlock
 	s.lastEndTx = cp.lastEndTx
+	s.hasBlockAnchor = cp.hasBlockAnchor
+	s.anchorBlock = cp.anchorBlock
 	if len(created) > 0 {
 		err = errors.Join(err, s.fs.syncDir(s.dir))
 	}
@@ -513,11 +573,15 @@ func (s *stateStream) rollbackUnpublishedLocked() error {
 		s.hasWritten = s.publishedHasWritten
 		s.lastBlock = s.publishedLastBlock
 		s.lastEndTx = s.publishedLastEndTx
+		s.hasBlockAnchor = s.publishedHasBlockAnchor
+		s.anchorBlock = s.publishedAnchorBlock
 	} else {
 		lastExt := s.extents[len(s.extents)-1]
 		s.hasWritten = true
 		s.lastBlock = lastExt.publishedToBlock
 		s.lastEndTx = lastExt.publishedToTxNum
+		s.hasBlockAnchor = false
+		s.anchorBlock = 0
 		if !lastExt.publishedSealed {
 			s.active = lastExt
 		} else {
@@ -616,6 +680,10 @@ func (s *stateStream) validateFramesOrIdempotentReplayLocked(frames [][]byte) ([
 		if parsed[0].hdr.BeginTxNum <= s.lastEndTx {
 			return nil, false, fmt.Errorf("%w: state beginTx %d <= prevEndTx %d at block %d", ErrNonMonotonicBlock, parsed[0].hdr.BeginTxNum, s.lastEndTx, parsed[0].hdr.BlockNum)
 		}
+	} else if s.hasBlockAnchor {
+		if parsed[0].hdr.BlockNum != s.anchorBlock+1 {
+			return nil, false, fmt.Errorf("%w: state block %d after cold anchor %d", ErrNonMonotonicBlock, parsed[0].hdr.BlockNum, s.anchorBlock)
+		}
 	}
 	return parsed, false, nil
 }
@@ -689,6 +757,8 @@ func (s *stateStream) writeValidatedFramesLocked(parsed []parsedStateFrame) erro
 		s.markDirtyLocked(ext)
 		s.pendingSync = true
 		s.hasWritten = true
+		s.hasBlockAnchor = false
+		s.anchorBlock = 0
 		s.lastBlock = pf.hdr.BlockNum
 		s.lastEndTx = pf.hdr.EndTxNum
 
@@ -873,8 +943,16 @@ func (s *stateStream) PublishAppended() error {
 				aIdx.MarkOverflowed()
 				ext.activeIdxPtr.Store(nil)
 			} else if ext.writtenSealed {
-				if promoted := aIdx.PromoteToSealed(); promoted != nil {
-					ext.sealedIdxPtr.Store(promoted)
+				if s.maxSealedIdxB > 0 {
+					if promoted := aIdx.PromoteToSealed(); promoted != nil {
+						if s.cacheTracker != nil {
+							if !s.cacheTracker.register(ext, promoted) {
+								ext.sealedIdxTooLg.Store(true)
+							}
+						} else {
+							ext.sealedIdxPtr.Store(promoted)
+						}
+					}
 				}
 				ext.activeIdxPtr.Store(nil)
 			}
@@ -909,6 +987,8 @@ func (s *stateStream) PublishAppended() error {
 	s.publishedHasWritten = s.hasWritten
 	s.publishedLastBlock = s.lastBlock
 	s.publishedLastEndTx = s.lastEndTx
+	s.publishedHasBlockAnchor = s.hasBlockAnchor
+	s.publishedAnchorBlock = s.anchorBlock
 	s.mu.Unlock()
 	return nil
 }
@@ -949,8 +1029,16 @@ func (s *stateStream) SealActiveIfNonEmpty() (*ExtentHandle, bool, error) {
 	s.pendingSync = false
 
 	if aIdx := ext.activeIdxPtr.Load(); aIdx != nil && !aIdx.isOverflowed() {
-		if promoted := aIdx.PromoteToSealed(); promoted != nil {
-			ext.sealedIdxPtr.Store(promoted)
+		if s.maxSealedIdxB > 0 {
+			if promoted := aIdx.PromoteToSealed(); promoted != nil {
+				if s.cacheTracker != nil {
+					if !s.cacheTracker.register(ext, promoted) {
+						ext.sealedIdxTooLg.Store(true)
+					}
+				} else {
+					ext.sealedIdxPtr.Store(promoted)
+				}
+			}
 		}
 		ext.activeIdxPtr.Store(nil)
 	}
@@ -1020,7 +1108,7 @@ func (s *stateStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed uint6
 	var detached []*stateExtent
 	kept := s.extents[:0]
 	for _, ext := range s.extents {
-		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
+		if ext.publishedSealed && !ext.truncating && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
 			s.removeExtentFromBacklogLocked(ext)
@@ -1196,6 +1284,9 @@ func (v *StateView) IterateBlockChanges(blockNum uint64, fn func(*rawdb.StateDom
 		return err
 	}
 	_, err := IterateStateFrameRows(bm.FrameOff, frame, true, func(hdr StateFrameHeader, row DecodedStateRow) (bool, error) {
+		if !matchesStateBlockMeta(hdr, bm) {
+			return false, fmt.Errorf("%w: state frame metadata mismatch at block %d", ErrCorruptFrame, bm.BlockNum)
+		}
 		ch, err := row.ToStateDomainChange(hdr)
 		if err != nil {
 			return false, err

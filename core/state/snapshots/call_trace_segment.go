@@ -2415,6 +2415,9 @@ func (s *CallTraceSegment) ForEachKey(fn func(addr common.AccountID, aggRole raw
 func CheckCallTraceSegment(dir string, ref SegmentRef) error {
 	abs := filepath.Join(dir, filepath.FromSlash(ref.Path))
 	if ref.Checksum != "" {
+		if hook := testDuringImmutableFileHashHook; hook != nil {
+			hook(abs)
+		}
 		f, err := os.Open(abs)
 		if err != nil {
 			return err

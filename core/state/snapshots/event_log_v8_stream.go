@@ -901,17 +901,27 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 	finalTmp = nil
 
 	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(w.ref.Path, checksum))
-	localScope := newPendingOutputScope(w.cfg.Dir)
+	callerScope := pendingOutputScopeFromContext(ctx)
+	activeScope := callerScope
+	ownsScope := false
+	if activeScope == nil {
+		activeScope = newPendingOutputScope(w.cfg.Dir)
+		ownsScope = true
+	}
 	validated := false
 	defer func() {
 		if validated {
-			localScope.Release()
+			if ownsScope {
+				activeScope.Release()
+			}
 			return
 		}
-		created := localScope.ReleaseForCleanup()
-		reclaimUnreferencedBuiltOutputs(w.cfg.Dir, nil, created...)
+		if ownsScope {
+			created := activeScope.ReleaseForCleanup()
+			reclaimUnreferencedBuiltOutputs(w.cfg.Dir, nil, created...)
+		}
 	}()
-	outcome, err := installImmutableSnapshotFile(w.cfg.Dir, finalRel, finalName, size, checksum, localScope)
+	outcome, err := installImmutableSnapshotFile(w.cfg.Dir, finalRel, finalName, size, checksum, activeScope)
 	if outcome.SrcConsumed {
 		removeFinalTmp = false
 	}
@@ -933,7 +943,7 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 		FromTxNum: w.cfg.FromBlock,
 		ToTxNum:   w.cfg.ToBlock,
 		Path:      EventLogIndexSegmentPath(w.cfg.FromBlock, w.cfg.ToBlock),
-	}, addressKeys, topicKeys, localScope)
+	}, addressKeys, topicKeys, activeScope)
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
@@ -968,4 +978,38 @@ func (w *EventLogV8StreamWriter) cleanupScratch() {
 		w.spool.close()
 		w.spool = nil
 	}
+}
+
+// SnapshotDir returns the target snapshot directory configured for this writer.
+func (w *EventLogV8StreamWriter) SnapshotDir() string {
+	if w == nil {
+		return ""
+	}
+	return w.cfg.Dir
+}
+
+// WithPendingOutputScope pins newly installed immutable snapshot outputs in dir
+// across multi-step build -> publish sequences (such as EventLogV8StreamWriter.Finish
+// followed by ManifestEventLogPublisher.PublishEventLogEpoch) until the returned
+// release callback is invoked.
+func WithPendingOutputScope(ctx context.Context, dir string) (context.Context, func()) {
+	return withPendingOutputScope(ctx, dir)
+}
+
+// ReclaimUnreferencedEventLogOutputs removes newly built EventLog segment files
+// on a failed publish path using snapshots' lock-safe, pin-aware reclamation.
+func ReclaimUnreferencedEventLogOutputs(dir string, refs ...SegmentRef) {
+	if dir == "" || len(refs) == 0 {
+		return
+	}
+	cands := make([]builtOutputCleanupCandidate, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Path != "" {
+			cands = append(cands, builtOutputCleanupCandidate{ref: ref})
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+	reclaimUnreferencedBuiltOutputs(dir, nil, cands...)
 }
