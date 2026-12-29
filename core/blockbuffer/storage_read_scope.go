@@ -155,13 +155,13 @@ func (s *StorageReadScope) get(key []byte) ([]byte, error) {
 		return nil, errStorageReadScope
 	}
 	view := s.snapshot.view
-	hash := layerBloomHashBytes(key)
-	if value, found, deleted := lookupLayersNewest(view.inflight, key, hash); deleted {
+	value, found, deleted, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	if deleted {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
 	}
-	if value, found, deleted := lookupLayersNewest(view.layers, key, hash); deleted {
+	if value, found, deleted, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); deleted {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
@@ -243,6 +243,25 @@ func (s *StorageReadScope) GetNoCopyCachedStateKVLatest(prefix []byte, accountID
 	}
 	var stack [splitReadKeyStackSize]byte
 	key := appendStateKVLatestKey(stack[:0], prefix, accountID, generation, domain, logicalKey)
+	return s.get(key)
+}
+
+// GetNoCopyCachedStateAccountLatest implements rawdb's structured account-latest
+// read path for this execution-confined scope. The returned slice may alias
+// scope-owned scratch storage (for uncached durable hits) or cache/overlay
+// storage and MUST be consumed before the next call on this scope.
+func (s *StorageReadScope) GetNoCopyCachedStateAccountLatest(prefix []byte, accountID common.AccountID) ([]byte, error) {
+	total := len(prefix) + common.AccountIDLength
+	if total > splitReadKeyStackSize {
+		key := make([]byte, 0, total)
+		key = append(key, prefix...)
+		key = append(key, accountID[:]...)
+		return s.get(key)
+	}
+	var stack [splitReadKeyStackSize]byte
+	key := stack[:total]
+	n := copy(key, prefix)
+	copy(key[n:], accountID[:])
 	return s.get(key)
 }
 

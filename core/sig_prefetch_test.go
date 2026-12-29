@@ -2126,3 +2126,187 @@ func TestSignaturePrewarmPinsChainIndexOncePerBatch(t *testing.T) {
 		t.Fatalf("high-height pinned view Close calls = %d, want 1", got)
 	}
 }
+
+func TestSignaturePrewarmPrefixMatchTxDupGenAndCancelRace(t *testing.T) {
+	makeBlock := func(num uint64, txCount int) *types.Block {
+		txs := make([]*corepb.Transaction, txCount)
+		for i := range txs {
+			txs[i] = &corepb.Transaction{
+				RawData:   &corepb.TransactionRaw{Timestamp: int64(num*100 + uint64(i) + 1)},
+				Signature: [][]byte{make([]byte, 65)},
+			}
+		}
+		return types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{Number: int64(num), Timestamp: int64(num * 3000)},
+			},
+			Transactions: txs,
+		})
+	}
+
+	prevMin := ParallelSigVerifyMinTxs
+	ParallelSigVerifyMinTxs = 1
+	defer func() { ParallelSigVerifyMinTxs = prevMin }()
+
+	// 1. Exact & prefix Matches semantics + caller slice immutability.
+	b0, b1, b2, b3, b4 := makeBlock(10, 2), makeBlock(11, 2), makeBlock(12, 2), makeBlock(13, 2), makeBlock(14, 2)
+	origBlocks := []*types.Block{b0, b1, b2, b3}
+	mem := rawdb.NewMemoryDatabase()
+	bc := &BlockChain{chaindb: rawdb.NewChainDB(mem, nil)}
+
+	run := bc.StartSignaturePrewarm(origBlocks)
+	if run == nil {
+		t.Fatal("expected non-nil SignaturePrewarmRun")
+	}
+	run.Wait()
+
+	// Mutating caller's slice backing array must not alter run's recorded blocks.
+	origBlocks[1] = b4
+	if !run.Matches([]*types.Block{b0, b1, b2, b3}) {
+		t.Fatal("exact match rejected")
+	}
+	for _, prefix := range [][]*types.Block{{b0}, {b0, b1}, {b0, b1, b2}} {
+		if !run.Matches(prefix) {
+			t.Fatalf("prefix of len %d rejected", len(prefix))
+		}
+	}
+	for name, bad := range map[string][]*types.Block{
+		"empty":     nil,
+		"nonPrefix": {b1, b2},
+		"interior":  {b0, b2},
+		"divergent": {b0, b4},
+		"longer":    {b0, b1, b2, b3, b4},
+	} {
+		if run.Matches(bad) {
+			t.Fatalf("Matches(%s) = true, want false", name)
+		}
+	}
+
+	// 2. Prefix reuse with matching txDupGen reuses run without launching new jobs
+	// and preserves valid txDupForBlock slots + shared txDupGen.
+	prevHook := sigPrewarmJobHook
+	defer func() { sigPrewarmJobHook = prevHook }()
+	var spawnedJobs atomic.Int64
+	sigPrewarmJobHook = func() { spawnedJobs.Add(1) }
+
+	reusedBefore := blockPreprocessReusedRunsCounter.Snapshot().Count()
+	got := bc.signaturePrewarmForBlocksWithDupPrecheck([]*types.Block{b0, b1}, run, true)
+	if got != run {
+		t.Fatal("matching prefix run with identical txDupGen was not reused")
+	}
+	if blockPreprocessReusedRunsCounter.Snapshot().Count()-reusedBefore != 1 {
+		t.Fatal("expected reused_runs counter increment on prefix reuse")
+	}
+	if spawnedJobs.Load() != 0 {
+		t.Fatalf("prefix reuse spawned %d extra jobs, want 0", spawnedJobs.Load())
+	}
+	cursor := 0
+	slots0, gen0 := got.txDupForBlock(b0, &cursor)
+	slots1, gen1 := got.txDupForBlock(b1, &cursor)
+	if len(slots0) != 2 || len(slots1) != 2 || gen0 != gen1 || gen0 != bc.pendingTxIndex.PruneGeneration() {
+		t.Fatalf("prefix reuse dup slots mismatch: s0=%d s1=%d gen0=%d gen1=%d wantGen=%d",
+			len(slots0), len(slots1), gen0, gen1, bc.pendingTxIndex.PruneGeneration())
+	}
+
+	// 3. txDupGen mismatch MUST reject reuse and replace with fresh run.
+	bc.pendingTxIndex.AddBlock(1, b0.Transactions())
+	bc.pendingTxIndex.PruneUpTo(1) // bumps PruneGeneration
+	mismatchBefore := blockPreprocessMismatchedRunsCounter.Snapshot().Count()
+	replacement := bc.signaturePrewarmForBlocksWithDupPrecheck([]*types.Block{b0, b1}, run, true)
+	if replacement == nil || replacement == run {
+		t.Fatal("stale txDupGen prewarm run was unexpectedly reused")
+	}
+	replacement.Wait()
+	if blockPreprocessMismatchedRunsCounter.Snapshot().Count()-mismatchBefore != 1 {
+		t.Fatal("expected mismatched_runs counter increment on txDupGen mismatch")
+	}
+	if replacement.txDupGen != bc.pendingTxIndex.PruneGeneration() {
+		t.Fatalf("replacement txDupGen = %d, want %d", replacement.txDupGen, bc.pendingTxIndex.PruneGeneration())
+	}
+
+	// 4. A run created WITHOUT dup precheck must not be reused when dup precheck is required.
+	noDupRun := bc.signaturePrewarmForBlocks([]*types.Block{b0, b1}, nil)
+	if noDupRun == nil {
+		t.Fatal("expected non-nil noDupRun")
+	}
+	noDupRun.Wait()
+	dupReplacement := bc.signaturePrewarmForBlocksWithDupPrecheck([]*types.Block{b0, b1}, noDupRun, true)
+	if dupReplacement == nil || dupReplacement == noDupRun {
+		t.Fatal("non-dup prewarm run was unexpectedly reused when dup precheck is enabled")
+	}
+	dupReplacement.Wait()
+
+	// 5. Divergent batch cleanly cancels an in-flight prewarm run under -race,
+	// skipping queued unstarted jobs and joining all workers before returning.
+	prevMaxWorkers := ParallelSigVerifyMaxWorkers
+	ParallelSigVerifyMaxWorkers = 2
+	defer func() { ParallelSigVerifyMaxWorkers = prevMaxWorkers }()
+
+	bigBatch := make([]*types.Block, 16)
+	for i := range bigBatch {
+		bigBatch[i] = makeBlock(uint64(100+i), 4)
+	}
+	var executedBig atomic.Int64
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	var bigPhase atomic.Bool
+	bigPhase.Store(true)
+	sigPrewarmJobHook = func() {
+		if !bigPhase.Load() {
+			return
+		}
+		executedBig.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+
+	inFlight := bc.StartSignaturePrewarm(bigBatch)
+	if inFlight == nil {
+		t.Fatal("expected non-nil inFlight run")
+	}
+	// Wait until workers are blocked inside the first jobs.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		releaseOnce.Do(func() { close(release) })
+		t.Fatal("inFlight workers did not start")
+	}
+
+	// Trigger divergent replacement concurrently while unblocking the in-flight jobs.
+	doneReplace := make(chan *SignaturePrewarmRun, 1)
+	go func() {
+		doneReplace <- bc.signaturePrewarmForBlocksWithDupPrecheck([]*types.Block{b4}, inFlight, true)
+	}()
+	// Wait until Cancel() is observed before releasing the blocked jobs so
+	// remaining queued jobs exit early.
+	deadline := time.Now().Add(2 * time.Second)
+	for !inFlight.canceled.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !inFlight.canceled.Load() {
+		releaseOnce.Do(func() { close(release) })
+		t.Fatal("divergent signaturePrewarmForBlocksWithDupPrecheck did not cancel old run")
+	}
+	bigPhase.Store(false)
+	releaseOnce.Do(func() { close(release) })
+
+	select {
+	case rep := <-doneReplace:
+		if rep == nil || rep == inFlight {
+			t.Fatalf("unexpected divergent replacement: %v", rep)
+		}
+		rep.Wait()
+	case <-time.After(5 * time.Second):
+		t.Fatal("divergent replacement timed out waiting for canceled run")
+	}
+	if inFlight.Matches(bigBatch[:1]) {
+		t.Fatal("canceled prewarm run must not match any batch")
+	}
+	if gotExec, total := executedBig.Load(), int64(inFlight.Jobs()); gotExec >= total {
+		t.Fatalf("cancellation failed to skip queued jobs: executed=%d total=%d", gotExec, total)
+	}
+}

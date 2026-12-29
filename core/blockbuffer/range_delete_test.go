@@ -114,3 +114,104 @@ func TestLayerViewDeleteRangeMasksOlderLayer(t *testing.T) {
 		t.Fatalf("base.Get(a-new) = (%q,%v)", got, err)
 	}
 }
+
+// TestDeleteRangeInvalidatesSiblingLayersInBloomSegment is a regression test
+// for the sibling-layer segment skip bug: if an interior (or boundary) layer in
+// a published 8-layer bloom segment receives a range delete, sibling layers
+// still pointing at that segment (especially segment.last) must immediately
+// observe hasRangeDeletes=true and never skip over the deleted range.
+func TestDeleteRangeInvalidatesSiblingLayersInBloomSegment(t *testing.T) {
+	for _, targetIdx := range []int{0, 3, layerBloomSegmentSize - 1} {
+		t.Run("target_layer_"+string(rune('0'+targetIdx)), func(t *testing.T) {
+			disk, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+
+			targetKey := []byte("kv3-target-masked-by-range-delete-0123456789abcdef")
+			untouchedKey := []byte("zz-untouched-key")
+			if err := disk.Put(targetKey, []byte("base-target")); err != nil {
+				t.Fatal(err)
+			}
+			if err := disk.Put(untouchedKey, []byte("base-untouched")); err != nil {
+				t.Fatal(err)
+			}
+
+			buffer := New(disk)
+			buffer.SetBaseReadCacheSize(1 << 20)
+			// Commit a full 8-layer segment containing only unrelated keys so
+			// segment.bloom rejects targetKey and segment.keyClassMask does not
+			// contain PhysicalKeyFamilyKVLatest.
+			for i := 1; i <= layerBloomSegmentSize; i++ {
+				buffer.BeginBlock(bufHash(byte(i)), uint64(i))
+				unrelated := []byte("b-block-body-" + string(rune('a'+i)))
+				if err := buffer.Put(unrelated, []byte("body")); err != nil {
+					t.Fatal(err)
+				}
+				buffer.CommitBlock()
+			}
+
+			view := buffer.loadReadView()
+			if len(view.layers) != layerBloomSegmentSize {
+				t.Fatalf("committed layers = %d, want %d", len(view.layers), layerBloomSegmentSize)
+			}
+			seg := view.layers[layerBloomSegmentSize-1].segment.Load()
+			if seg == nil || !seg.isReady() {
+				t.Fatal("expected ready 8-layer bloom segment")
+			}
+			if seg.hasRangeDelete() {
+				t.Fatal("fresh segment unexpectedly marked hasRangeDeletes")
+			}
+			if view.layers[targetIdx].segment.Load() != seg {
+				t.Fatalf("layer %d not attached to shared segment", targetIdx)
+			}
+
+			// Warm baseReadCache before the range delete so we also verify
+			// cache invalidation + segment invalidation together.
+			mustGet(t, buffer, targetKey, []byte("base-target"))
+
+			// Issue a range delete directly on targetIdx (e.g. interior layer 3)
+			// while sibling layers (including segment.last) still point to seg.
+			if err := buffer.deleteRangeInto(view.layers[targetIdx], []byte("kv3-"), []byte("kv4-")); err != nil {
+				t.Fatal(err)
+			}
+			if !seg.hasRangeDelete() {
+				t.Fatal("deleteRangeInto failed to mark shared segment hasRangeDeletes=true")
+			}
+
+			// All point-read paths (Buffer.Get, Has, GetNoCopy, ReadSnapshot,
+			// and StorageReadScope) must observe the range delete tombstone.
+			mustNotFound(t, buffer, targetKey)
+			if has, err := buffer.Has(targetKey); err != nil || has {
+				t.Fatalf("buffer.Has(targetKey) = (%v,%v), want (false,nil)", has, err)
+			}
+			if _, err := buffer.GetNoCopy(targetKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("buffer.GetNoCopy(targetKey) err = %v, want ErrNotFound", err)
+			}
+			mustGet(t, buffer, untouchedKey, []byte("base-untouched"))
+
+			snap, err := buffer.NewReadSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snap.Close()
+			if _, err := snap.Get(targetKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("ReadSnapshot.Get(targetKey) err = %v, want ErrNotFound", err)
+			}
+
+			buffer.BeginBlock(bufHash(99), 99)
+			scope, err := buffer.TryStorageReadScope(99)
+			if err != nil || scope == nil {
+				t.Fatalf("TryStorageReadScope = (%v,%v)", scope, err)
+			}
+			defer scope.Close()
+			if _, err := scope.Get(targetKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("StorageReadScope.Get(targetKey) err = %v, want ErrNotFound", err)
+			}
+			if got, err := scope.Get(untouchedKey); err != nil || !bytes.Equal(got, []byte("base-untouched")) {
+				t.Fatalf("StorageReadScope.Get(untouchedKey) = (%q,%v), want base-untouched", got, err)
+			}
+		})
+	}
+}

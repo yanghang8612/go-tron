@@ -3,6 +3,10 @@ package blockbuffer
 import (
 	"hash/maphash"
 	"sync/atomic"
+	"unsafe"
+
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
 const (
@@ -13,7 +17,64 @@ const (
 	// trails the head by about 19 blocks, so eight yields two useful groups plus
 	// a short tail; a 32-layer group never formed in production.
 	layerBloomSegmentSize = 8
+
+	// Compile-time check that every rawdb.PhysicalKeyFamily fits in bits 0..28,
+	// leaving bits 29..31 for segment/layer control flags.
+	_ = uint32(29 - rawdb.PhysicalKeyFamilyCount)
+
+	layerSegmentReady           uint32 = 1 << 29
+	layerSegmentHasRangeDeletes uint32 = 1 << 30
+	// layerKeyClassTracked marks layers created through BeginBlock whose
+	// mutators maintain keyClassMask unconditionally. Hand-built test layers
+	// leave bit 31 zero and are never skipped by keyClassMask.
+	layerKeyClassTracked uint32 = 1 << 31
+	layerKeyClassAll     uint32 = (1 << 29) - 1
 )
+
+var (
+	// Hot physical prefixes sourced exclusively from rawdb.StateCommitmentSourcePrefixes()
+	// and classified via rawdb.ClassifyPhysicalKeyString at init time so blockbuffer
+	// never duplicates schema prefix literals while keeping KVLatest/AccountLatest/
+	// KVGeneration classification inline (~1 ns).
+	fastAccountLatestPrefix string
+	fastAccountLatestBit    uint32
+	fastKVGenerationPrefix  string
+	fastKVGenerationBit     uint32
+	fastKVLatestPrefix      string
+	fastKVLatestBit         uint32
+)
+
+func init() {
+	prefixes := rawdb.StateCommitmentSourcePrefixes()
+	if len(prefixes) >= 3 {
+		fastAccountLatestPrefix = string(prefixes[0])
+		fastAccountLatestBit = uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(fastAccountLatestPrefix+"0"))
+		fastKVGenerationPrefix = string(prefixes[1])
+		fastKVGenerationBit = uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(fastKVGenerationPrefix+"0"))
+		fastKVLatestPrefix = string(prefixes[2])
+		fastKVLatestBit = uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(fastKVLatestPrefix+"0"))
+	}
+}
+
+func layerKeyClassBitString(key string) uint32 {
+	if len(fastKVLatestPrefix) > 0 && len(key) >= len(fastKVLatestPrefix) && len(key) != common.HashLength && key[:len(fastKVLatestPrefix)] == fastKVLatestPrefix {
+		return fastKVLatestBit
+	}
+	if len(fastAccountLatestPrefix) > 0 && len(key) >= len(fastAccountLatestPrefix) && key[:len(fastAccountLatestPrefix)] == fastAccountLatestPrefix {
+		return fastAccountLatestBit
+	}
+	if len(fastKVGenerationPrefix) > 0 && len(key) >= len(fastKVGenerationPrefix) && key[:len(fastKVGenerationPrefix)] == fastKVGenerationPrefix {
+		return fastKVGenerationBit
+	}
+	return uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(key))
+}
+
+func layerKeyClassBitBytes(key []byte) uint32 {
+	if len(key) == 0 {
+		return uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(""))
+	}
+	return layerKeyClassBitString(unsafe.String(unsafe.SliceData(key), len(key)))
+}
 
 // layerBloom is an immutable-size, atomically additive filter for one
 // committed layer. False positives fall through to the authoritative sharded
@@ -29,12 +90,23 @@ type layerBloom struct {
 // removes any member therefore degrades to ordinary per-layer probes instead
 // of risking a false negative.
 type layerBloomSegment struct {
-	first           *layer
-	last            *layer
-	size            int
-	bloom           *layerBloom
-	hasRangeDeletes bool
-	ready           atomic.Bool
+	first *layer
+	last  *layer
+	size  int
+	bloom *layerBloom
+	// keyClassMask packs physical key family bits (0..28), layerSegmentReady
+	// (bit 29), layerSegmentHasRangeDeletes (bit 30), and layerKeyClassTracked
+	// (bit 31) into one atomic word so lookup checks ready, range-delete, and
+	// key-family eligibility with a single atomic load.
+	keyClassMask atomic.Uint32
+}
+
+func (s *layerBloomSegment) isReady() bool {
+	return s != nil && s.keyClassMask.Load()&layerSegmentReady != 0
+}
+
+func (s *layerBloomSegment) hasRangeDelete() bool {
+	return s != nil && s.keyClassMask.Load()&layerSegmentHasRangeDeletes != 0
 }
 
 func newLayerBloom(keys int) *layerBloom {
@@ -131,6 +203,24 @@ func (l *layer) buildBloom() {
 	l.bloom.Store(bloom)
 }
 
+// markKeyClass records one or more physical key family bits on l and on any
+// published bloom segment containing l. It must run unconditionally under the
+// mutator lock before clearEmpty, addBloomString, and any map/range-delete
+// mutation. Bits are monotonically additive and never cleared.
+func (l *layer) markKeyClass(bit uint32) {
+	if l == nil || bit == 0 {
+		return
+	}
+	if l.keyClassMask.Load()&bit != bit {
+		l.keyClassMask.Or(bit)
+	}
+	if seg := l.segment.Load(); seg != nil {
+		if seg.keyClassMask.Load()&bit != bit {
+			seg.keyClassMask.Or(bit)
+		}
+	}
+}
+
 // addBloomString must run while the key's layer shard is write-locked and
 // before its map mutation. In-flight layers have no filter yet; committed
 // layers can receive delayed batch writes after promotion.
@@ -190,31 +280,49 @@ func buildLayerBloomSegment(layers []*layer) {
 		size:  len(layers),
 		bloom: bloom,
 	}
-	for _, l := range layers {
-		if l.hasRangeDeletes() {
-			segment.hasRangeDeletes = true
-			break
-		}
-	}
 	// Publish membership before scanning, but leave ready=false. A delayed
 	// writer mutates its layer under the same shard lock used below: if it wins
-	// before publication/scan, the scan sees the key; if it wins afterwards,
-	// addBloomString updates this segment. Readers cannot skip until ready=true.
+	// before publication/scan, the scan sees the key and classifies it directly
+	// into segMask; if it wins afterwards, markKeyClass and addBloomString
+	// update this segment before mutating maps. Readers cannot skip until
+	// ready=true.
 	for _, l := range layers {
 		l.segment.Store(segment)
 	}
+	var segMask uint32
+	allTracked := true
+	hasRangeDel := false
 	for _, l := range layers {
+		if l.keyClassMask.Load()&layerKeyClassTracked == 0 {
+			allTracked = false
+		}
+		if l.hasRangeDeletes() {
+			hasRangeDel = true
+		}
 		for shard := range l.shards {
 			s := &l.shards[shard]
 			s.mu.RLock()
 			for key := range s.writes {
 				bloom.addHash(layerBloomHashString(key))
+				segMask |= layerKeyClassBitString(key)
 			}
 			for key := range s.deletes {
 				bloom.addHash(layerBloomHashString(key))
+				segMask |= layerKeyClassBitString(key)
 			}
 			s.mu.RUnlock()
 		}
+		if l.hasRangeDeletes() {
+			hasRangeDel = true
+		}
 	}
-	segment.ready.Store(true)
+	if hasRangeDel {
+		segMask |= layerSegmentHasRangeDeletes | layerKeyClassAll
+	}
+	if allTracked {
+		segMask |= layerKeyClassTracked
+	}
+	// Atomically publish segMask together with layerSegmentReady so readers
+	// never observe ready=true with an incomplete keyClassMask.
+	segment.keyClassMask.Or(segMask | layerSegmentReady)
 }

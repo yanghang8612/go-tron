@@ -465,10 +465,9 @@ func (b *Buffer) prefetchBatchWithWorkers(keys [][]byte, maxWorkers int, visit f
 	defer releasePrefetchBatchScratch(scratch)
 	pending := scratch.pending[:0]
 	for i, key := range keys {
-		hash := layerBloomHashBytes(key)
-		value, found, tomb := lookupLayersNewest(view.inflight, key, hash)
+		value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
 		if !found && !tomb {
-			value, found, tomb = lookupLayersNewest(view.layers, key, hash)
+			value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed)
 		}
 		if found || tomb {
 			if err := visit(i, value, !tomb, nil); err != nil {
@@ -816,13 +815,16 @@ func (b *Buffer) ProbeStateKVLatestMemory(prefix []byte, accountID common.Accoun
 	} else {
 		key = appendStateKVLatestKey(make([]byte, 0, total), prefix, accountID, generation, domain, logicalKey)
 	}
-	keyHash := layerBloomHashBytes(key)
+	var classBit uint32
+	var keyHash uint64
+	var hashComputed bool
 	for cur := b; cur != nil; {
 		view := cur.loadReadView()
-		if _, found, tomb := lookupLayersNewest(view.inflight, key, keyHash); found || tomb {
+		var found, tomb bool
+		if _, found, tomb, classBit, keyHash, hashComputed = lookupLayersNewestWithClass(view.inflight, key, classBit, keyHash, hashComputed); found || tomb {
 			return true, true
 		}
-		if _, found, tomb := lookupLayersNewest(view.layers, key, keyHash); found || tomb {
+		if _, found, tomb, classBit, keyHash, hashComputed = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); found || tomb {
 			return true, true
 		}
 		if cache := view.baseReadCache; cache != nil {
@@ -869,11 +871,11 @@ func (s *StorageReadScope) ProbeStateKVLatestMemory(prefix []byte, accountID com
 		key = appendStateKVLatestKey(make([]byte, 0, total), prefix, accountID, generation, domain, logicalKey)
 	}
 	view := s.snapshot.view
-	keyHash := layerBloomHashBytes(key)
-	if _, found, deleted := lookupLayersNewest(view.inflight, key, keyHash); found || deleted {
+	_, found, deleted, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	if found || deleted {
 		return true, true
 	}
-	if _, found, deleted := lookupLayersNewest(view.layers, key, keyHash); found || deleted {
+	if _, found, deleted, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); found || deleted {
 		return true, true
 	}
 	if cache := view.baseReadCache; cache != nil {

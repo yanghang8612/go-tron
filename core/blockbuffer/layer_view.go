@@ -251,12 +251,15 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 	defer returnOwnedValueBatchLinks(linksPtr)
 	links := *linksPtr
 	var heads, tails, counts [layerShardCount]int
+	var shardClassMasks [layerShardCount]uint32
 	offset := 0
 	for i, second := range seconds {
 		start := offset
 		offset += copy(keyArena[offset:], first)
 		offset += copy(keyArena[offset:], second)
-		shard := layerShardIndexBytes(keyArena[start:offset])
+		keySlice := keyArena[start:offset]
+		shard := layerShardIndexBytes(keySlice)
+		shardClassMasks[shard] |= layerKeyClassBitBytes(keySlice)
 		links[i] = ownedValueBatchLink{end: offset}
 		entry := i + 1
 		if tails[shard] == 0 {
@@ -273,6 +276,7 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 		}
 		s := &l.shards[shard]
 		s.mu.Lock()
+		l.markKeyClass(shardClassMasks[shard])
 		l.clearEmpty()
 		s.markFlag(layerShardFlagNonEmpty)
 		// The packed branch writer can introduce many generic keys at once.
@@ -358,6 +362,7 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 
 	var (
 		heads, tails, putCounts, delCounts [layerShardCount]int
+		shardClassMasks                    [layerShardCount]uint32
 		keyOff, valOff                     int
 	)
 	for i := 0; i < count; i++ {
@@ -381,7 +386,9 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 			valOff = vEnd
 		}
 
-		shard := layerShardIndexBytes(keyArena[kStart:kEnd])
+		keySlice := keyArena[kStart:kEnd]
+		shard := layerShardIndexBytes(keySlice)
+		shardClassMasks[shard] |= layerKeyClassBitBytes(keySlice)
 		entries[i] = mutationBatchEntry{
 			keyStart: kStart,
 			keyEnd:   kEnd,
@@ -409,6 +416,7 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 		}
 		s := &l.shards[shard]
 		s.mu.Lock()
+		l.markKeyClass(shardClassMasks[shard])
 		l.clearEmpty()
 		s.markFlag(layerShardFlagNonEmpty)
 		if putCounts[shard] > 0 && s.writes == nil {
@@ -456,6 +464,7 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	l.markKeyClass(layerKeyClassBitString(key))
 	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
@@ -486,6 +495,7 @@ func (b *Buffer) deleteIntoStateKVLatest(l *layer, prefix []byte, accountID comm
 func (b *Buffer) deleteIntoString(l *layer, key string) {
 	s := l.shardForString(key)
 	s.mu.Lock()
+	l.markKeyClass(layerKeyClassBitString(key))
 	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
@@ -529,8 +539,19 @@ func (b *Buffer) deleteRangeInto(l *layer, start, end []byte) error {
 		}
 	}
 	published := append([]layerRangeDelete(nil), merged...)
+	// Mark any shared bloom segment as containing range deletes BEFORE
+	// publishing rangeDeletes (and re-check AFTER storing rangeDeletes to close
+	// the store-buffering race with concurrent buildLayerBloomSegment) so
+	// sibling layers pointing at the same segment can never skip over l.
+	if seg := l.segment.Load(); seg != nil {
+		seg.keyClassMask.Or(layerSegmentHasRangeDeletes | layerKeyClassAll)
+	}
+	l.markKeyClass(layerKeyClassAll)
 	l.clearEmpty()
 	l.rangeDeletes.Store(&published)
+	if seg := l.segment.Load(); seg != nil {
+		seg.keyClassMask.Or(layerSegmentHasRangeDeletes | layerKeyClassAll)
+	}
 	l.segment.Store(nil)
 	for i := range l.shards {
 		s := &l.shards[i]
@@ -699,8 +720,7 @@ func (v *LayerView) Get(key []byte) ([]byte, error) {
 func (v *LayerView) GetWithPresence(key []byte) ([]byte, bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	keyHash := layerBloomHashBytes(key)
-	val, found, tomb := v.l.lookupHash(key, keyHash)
+	val, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
 	if tomb {
 		return nil, false, nil
 	}
@@ -708,7 +728,7 @@ func (v *LayerView) GetWithPresence(key []byte) ([]byte, bool, error) {
 		out := append([]byte(nil), val...)
 		return out, true, nil
 	}
-	if val, found, tomb = lookupLayersNewest(view.layers, key, keyHash); tomb {
+	if val, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), val...), true, nil
@@ -749,15 +769,14 @@ func (v *LayerView) GetNoCopyCached(key []byte) ([]byte, error) {
 func (v *LayerView) getNoCopy(key []byte, cacheBase bool) ([]byte, error) {
 	b := v.b
 	view := b.loadReadView()
-	keyHash := layerBloomHashBytes(key)
-	val, found, tomb := v.l.lookupHash(key, keyHash)
+	val, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
 	if tomb {
 		return nil, ErrNotFound
 	}
 	if found {
 		return val, nil
 	}
-	if val, found, tomb = lookupLayersNewest(view.layers, key, keyHash); tomb {
+	if val, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return val, nil
@@ -842,15 +861,14 @@ func (v *LayerView) ViewNoCopyCachedKeyParts(first, second []byte, fn func(value
 func (v *LayerView) viewNoCopyCachedKey(key []byte, fn func(value []byte, stable bool) error) (bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	keyHash := layerBloomHashBytes(key)
-	value, found, tomb := v.l.lookupHash(key, keyHash)
+	value, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
 	if tomb {
 		return false, nil
 	}
 	if found {
 		return true, fn(value, true)
 	}
-	if value, found, tomb = lookupLayersNewest(view.layers, key, keyHash); tomb {
+	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
 		return false, nil
 	} else if found {
 		return true, fn(value, true)
@@ -893,15 +911,14 @@ func (v *LayerView) GetNoCopyCachedStateKVLatest(prefix []byte, accountID common
 func (v *LayerView) getNoCopyCachedStackKey(key []byte) ([]byte, error) {
 	b := v.b
 	view := b.loadReadView()
-	keyHash := layerBloomHashBytes(key)
-	value, found, tomb := v.l.lookupHash(key, keyHash)
+	value, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
 	if tomb {
 		return nil, ErrNotFound
 	}
 	if found {
 		return value, nil
 	}
-	if value, found, tomb = lookupLayersNewest(view.layers, key, keyHash); tomb {
+	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
@@ -928,13 +945,13 @@ func (v *LayerView) getNoCopyCachedStackKey(key []byte) ([]byte, error) {
 func (v *LayerView) Has(key []byte) (bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	keyHash := layerBloomHashBytes(key)
-	if _, found, tomb := v.l.lookupHash(key, keyHash); tomb {
+	_, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	if tomb {
 		return false, nil
 	} else if found {
 		return true, nil
 	}
-	if _, found, tomb := lookupLayersNewest(view.layers, key, keyHash); tomb {
+	if _, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
 		return false, nil
 	} else if found {
 		return true, nil

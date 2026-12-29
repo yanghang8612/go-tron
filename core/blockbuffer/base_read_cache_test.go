@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
@@ -1903,5 +1904,181 @@ func BenchmarkBaseReadCacheHit(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkBaseReadCacheGetAtVersionHit(b *testing.B) {
+	c := newBaseReadCache(1 << 20)
+	key := bytes.Repeat([]byte{0xa5}, 64)
+	for i := range key {
+		key[i] ^= byte(i * 37)
+	}
+	testBaseReadCacheSet(c, key, []byte("value"))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, ok, _, _ := c.getAtVersion(key, 1); !ok {
+			b.Fatal("getAtVersion hit missed")
+		}
+	}
+}
+
+func BenchmarkBaseReadCacheReferenceCAS(b *testing.B) {
+	b.Run("fused_prefetched", func(b *testing.B) {
+		var e baseReadCacheEntry
+		b.ReportAllocs()
+		for range b.N {
+			e.references.Store(baseReadCachePrefetchedReference)
+			_ = e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground)
+		}
+	})
+	b.Run("split_prefetched_baseline", func(b *testing.B) {
+		var e baseReadCacheEntry
+		b.ReportAllocs()
+		for range b.N {
+			e.references.Store(baseReadCachePrefetchedReference)
+			e.reference(baseReadCacheReferenceForeground)
+			_ = e.recordUsefulPrefetch()
+		}
+	})
+}
+
+// TestBaseReadCacheReferenceAndConsumePrefetchConcurrentRace verifies that the
+// fused referenceAndConsumePrefetch CAS preserves exact credit saturation,
+// diagnostic/source bits, and exactly-once useful-prefetch counting under high
+// goroutine contention, while leaving probeAtVersionForPrefetch non-consuming.
+func TestBaseReadCacheReferenceAndConsumePrefetchConcurrentRace(t *testing.T) {
+	const (
+		rounds     = 128
+		goroutines = 8
+	)
+	const preservedDiagnosticBits = baseReadCacheReferenceFlush | (1 << baseReadCacheDiagnosticDepthShift)
+
+	// 1. Direct entry-level CAS contention test across rounds.
+	for round := 0; round < rounds; round++ {
+		var e baseReadCacheEntry
+		initial := preservedDiagnosticBits | baseReadCachePrefetchedReference | uint32(round%2)
+		e.references.Store(initial)
+
+		beforeCounter := baseReadCachePrefetchUsefulCounter.Snapshot().Count()
+		var consumedCount atomic.Int64
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < goroutines; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				src := baseReadCacheReferenceForeground
+				if id%3 == 0 {
+					src |= baseReadCacheReferencePrefetch
+				}
+				if e.referenceAndConsumePrefetch(src) {
+					consumedCount.Add(1)
+				}
+				// Re-read after saturation to ensure idempotence.
+				if e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground) {
+					consumedCount.Add(1)
+				}
+			}(g)
+		}
+		close(start)
+		wg.Wait()
+
+		if got := consumedCount.Load(); got != 1 {
+			t.Fatalf("round %d: consumedCount = %d, want exactly 1", round, got)
+		}
+		if delta := baseReadCachePrefetchUsefulCounter.Snapshot().Count() - beforeCounter; delta != 1 {
+			t.Fatalf("round %d: baseReadCachePrefetchUsefulCounter delta = %d, want 1", round, delta)
+		}
+		finalState := e.references.Load()
+		if credit := finalState & baseReadCacheReferenceCreditMask; credit != baseReadCacheMaxReferenceCredit {
+			t.Fatalf("round %d: credit = %d, want saturated %d (state=%08x)", round, credit, baseReadCacheMaxReferenceCredit, finalState)
+		}
+		if finalState&baseReadCachePrefetchedReference != 0 {
+			t.Fatalf("round %d: prefetched marker still set after consume (state=%08x)", round, finalState)
+		}
+		wantBits := preservedDiagnosticBits | baseReadCacheReferenceForeground | baseReadCacheReferencePrefetch
+		if finalState&wantBits != wantBits {
+			t.Fatalf("round %d: lost source/diagnostic bits: got=%08x want mask=%08x", round, finalState, wantBits)
+		}
+	}
+
+	// 2. End-to-end cache read paths under contention: probeAtVersionForPrefetch
+	// must NOT consume the prefetched bit, while concurrent getWithEpoch /
+	// getAtVersion / viewWithEpoch / viewAtVersion must consume it exactly once.
+	c := newBaseReadCache(1 << 20)
+	for round := 0; round < 32; round++ {
+		key := fmt.Appendf(nil, "kv3-c62-race-key-%04d", round)
+		val := []byte("prefetched-val")
+		_, _, epoch := c.getForPrefetchWithEpoch(key)
+		if _, ok := c.prefetchIfEpoch(key, val, epoch); !ok {
+			t.Fatalf("round %d: prefetchIfEpoch failed", round)
+		}
+
+		// Prefetch probe must preserve the prefetched bit and not bump useful counter.
+		beforeProbe := baseReadCachePrefetchUsefulCounter.Snapshot().Count()
+		cached, present, _, _ := c.probeAtVersionForPrefetch(key, 1)
+		if !cached || !present {
+			t.Fatalf("round %d: probeAtVersionForPrefetch = (%v,%v), want (true,true)", round, cached, present)
+		}
+		if delta := baseReadCachePrefetchUsefulCounter.Snapshot().Count() - beforeProbe; delta != 0 {
+			t.Fatalf("round %d: probeAtVersionForPrefetch bumped useful counter by %d", round, delta)
+		}
+
+		beforeUseful := baseReadCachePrefetchUsefulCounter.Snapshot().Count()
+		beforeCommitUseful := commitmentParentPrefetchUsefulCounter.Snapshot().Count()
+		var viewUsefulCount atomic.Int64
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < goroutines; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				switch id % 4 {
+				case 0:
+					if got, ok, _ := c.getWithEpoch(key); !ok || !bytes.Equal(got, val) {
+						t.Errorf("getWithEpoch failed")
+					}
+				case 1:
+					if got, ok, _, _ := c.getAtVersion(key, 1); !ok || !bytes.Equal(got, val) {
+						t.Errorf("getAtVersion failed")
+					}
+				case 2:
+					if cached, present, _, err := c.viewWithEpoch(key, func(v []byte, _ bool) error {
+						if !bytes.Equal(v, val) {
+							return fmt.Errorf("mismatch")
+						}
+						return nil
+					}); err != nil || !cached || !present {
+						t.Errorf("viewWithEpoch failed: %v %v %v", cached, present, err)
+					}
+				case 3:
+					cached, present, _, useful, _, _, err := c.viewAtVersion(key, 1, func(v []byte, _ bool) error {
+						if !bytes.Equal(v, val) {
+							return fmt.Errorf("mismatch")
+						}
+						return nil
+					})
+					if err != nil || !cached || !present {
+						t.Errorf("viewAtVersion failed: %v %v %v", cached, present, err)
+					}
+					if useful {
+						viewUsefulCount.Add(1)
+					}
+				}
+			}(g)
+		}
+		close(start)
+		wg.Wait()
+
+		if delta := baseReadCachePrefetchUsefulCounter.Snapshot().Count() - beforeUseful; delta != 1 {
+			t.Fatalf("round %d: useful prefetch counter delta = %d, want 1", round, delta)
+		}
+		commitDelta := commitmentParentPrefetchUsefulCounter.Snapshot().Count() - beforeCommitUseful
+		if commitDelta != viewUsefulCount.Load() || commitDelta > 1 {
+			t.Fatalf("round %d: commitmentParentPrefetchUsefulCounter delta=%d viewUseful=%d", round, commitDelta, viewUsefulCount.Load())
+		}
 	}
 }

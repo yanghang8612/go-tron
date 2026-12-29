@@ -310,6 +310,30 @@ func (e *baseReadCacheEntry) reference(source uint32) {
 	}
 }
 
+// referenceAndConsumePrefetch combines reference(source) and
+// recordUsefulPrefetch() into one atomic CAS on the foreground cache-hit read
+// path, preserving credit saturation, all source/depth bits, and exactly-once
+// useful-prefetch accounting.
+func (e *baseReadCacheEntry) referenceAndConsumePrefetch(source uint32) bool {
+	for {
+		state := e.references.Load()
+		consumedPrefetch := state&baseReadCachePrefetchedReference != 0
+		next := (state | source) &^ baseReadCachePrefetchedReference
+		if state&baseReadCacheReferenceCreditMask < baseReadCacheMaxReferenceCredit {
+			next++
+		}
+		if next == state {
+			return false
+		}
+		if e.references.CompareAndSwap(state, next) {
+			if consumedPrefetch {
+				baseReadCachePrefetchUsefulCounter.Inc(1)
+			}
+			return consumedPrefetch
+		}
+	}
+}
+
 func (e *baseReadCacheEntry) consumeReference() bool {
 	for {
 		state := e.references.Load()
@@ -475,13 +499,10 @@ func (c *baseReadCache) getWithEpochMode(key []byte, recordUseful bool) ([]byte,
 	s.mu.RLock()
 	e, ok := s.entries[string(key)]
 	if ok {
-		source := baseReadCacheReferencePrefetch
 		if recordUseful {
-			source = baseReadCacheReferenceForeground
-		}
-		e.reference(source)
-		if recordUseful {
-			e.recordUsefulPrefetch()
+			e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground)
+		} else {
+			e.reference(baseReadCacheReferencePrefetch)
 		}
 		value := e.value
 		if value != nil && !e.exposed.Load() {
@@ -516,8 +537,7 @@ func (c *baseReadCache) getAtVersion(key []byte, maxVersion uint64) (value []byt
 	e, ok := s.entries[string(key)]
 	if ok {
 		if e.version <= maxVersion {
-			e.reference(baseReadCacheReferenceForeground)
-			e.recordUsefulPrefetch()
+			e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground)
 			value := e.value
 			if value != nil && !e.exposed.Load() {
 				e.exposed.Store(true)
@@ -593,8 +613,7 @@ func (c *baseReadCache) viewWithEpoch(key []byte, fn func(value []byte, stable b
 	s.mu.RLock()
 	e, ok := s.entries[string(key)]
 	if ok {
-		e.reference(baseReadCacheReferenceForeground)
-		e.recordUsefulPrefetch()
+		e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground)
 		if e.value == nil {
 			s.mu.RUnlock()
 			return true, false, baseReadCacheEpoch{}, nil
@@ -632,8 +651,7 @@ func (c *baseReadCache) viewAtVersion(key []byte, maxVersion uint64, fn func(val
 	e, ok := s.entries[string(key)]
 	if ok {
 		if e.version <= maxVersion {
-			e.reference(baseReadCacheReferenceForeground)
-			usefulPrefetch = e.recordUsefulPrefetch()
+			usefulPrefetch = e.referenceAndConsumePrefetch(baseReadCacheReferenceForeground)
 			if usefulPrefetch {
 				commitmentParentPrefetchUsefulCounter.Inc(1)
 			}

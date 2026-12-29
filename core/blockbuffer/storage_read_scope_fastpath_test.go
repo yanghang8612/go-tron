@@ -254,6 +254,92 @@ func TestStorageReadScopeValueScratchAndOwnedGet(t *testing.T) {
 	}
 }
 
+func TestStorageReadScopeAccountLatestMemoryHits(t *testing.T) {
+	for _, prefix := range [][]byte{[]byte("state-account-latest-v1-"), bytes.Repeat([]byte{'p'}, splitReadKeyStackSize)} {
+		for _, source := range []string{"active", "captured", "cache"} {
+			t.Run(fmt.Sprintf("%s/%d", source, len(prefix)), func(t *testing.T) {
+				disk := &storageFastpathMemoryStore{KeyValueStore: memorydb.New()}
+				defer disk.Close()
+				b := New(disk)
+				b.SetBaseReadCacheSize(1 << 20)
+				owner := common.AccountID{19: 0x33}
+				physical := append(append([]byte(nil), prefix...), owner[:]...)
+				b.BeginBlock(bufHash(1), 1)
+				if source == "captured" {
+					if err := b.Put(physical, []byte("captured")); err != nil {
+						t.Fatal(err)
+					}
+					b.CommitBlock()
+					b.BeginBlock(bufHash(2), 2)
+				}
+				number := uint64(1)
+				if source == "captured" {
+					number = 2
+				}
+				s, err := b.TryStorageReadScope(number)
+				if err != nil || s == nil {
+					t.Fatalf("scope %v/%v", s, err)
+				}
+				defer s.Close()
+				cursor := &storageFastpathCursor{Cursor: s.cursor}
+				s.cursor = cursor
+
+				for _, want := range [][]byte{[]byte("acct-val"), {}, nil} {
+					switch source {
+					case "cache":
+						c := s.snapshot.view.baseReadCache
+						_, _, epoch, _ := c.getAtVersion(physical, s.snapshot.cacheVersion)
+						c.setSnapshotEntry(physical, want, want == nil, epoch, s.snapshot.cacheVersion)
+						if _, ok := c.setSnapshotEntry(physical, want, want == nil, epoch, s.snapshot.cacheVersion); !ok {
+							t.Fatal("cache setup rejected")
+						}
+					case "captured":
+						v := &LayerView{b: b, l: s.snapshot.view.layers[0]}
+						if want == nil {
+							err = v.Delete(physical)
+						} else {
+							err = v.Put(physical, want)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+					default:
+						if want == nil {
+							err = b.Delete(physical)
+						} else {
+							err = b.Put(physical, want)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					check := func() {
+						got, err := s.GetNoCopyCachedStateAccountLatest(prefix, owner)
+						if want == nil {
+							if err != ErrNotFound {
+								t.Fatalf("missing: %q/%v", got, err)
+							}
+						} else if err != nil || !bytes.Equal(got, want) {
+							t.Fatalf("present: %q/%v want %q", got, err, want)
+						}
+					}
+					check()
+					if len(prefix) < splitReadKeyStackSize {
+						if allocs := testing.AllocsPerRun(100, check); allocs != 0 {
+							t.Fatalf("account-latest memory-hit allocations: %v", allocs)
+						}
+					}
+					owner[0]++
+					physical = append(append([]byte(nil), prefix...), owner[:]...)
+				}
+				if cursor.calls != 0 {
+					t.Fatalf("memory hits reached durable cursor %d times", cursor.calls)
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkStorageReadScopeDurableRead35B(b *testing.B) {
 	disk, err := rawdb.NewPebbleDB(b.TempDir(), 16, 16)
 	if err != nil {

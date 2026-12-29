@@ -2,6 +2,7 @@ package core
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,14 @@ const (
 	txDupPrecheckMiss    int32 = 1
 	txDupPrecheckHit     int32 = 2
 	txDupPrecheckError   int32 = -1
+)
+
+type txDupPrecheckSource uint8
+
+const (
+	txDupPrecheckSourceNone txDupPrecheckSource = iota
+	txDupPrecheckSourcePending
+	txDupPrecheckSourceUnfrozen
 )
 
 type txDupPrecheckSlot struct {
@@ -163,12 +172,13 @@ type SignaturePrewarmRun struct {
 	wg          sync.WaitGroup
 	remaining   atomic.Int64
 	wallNanos   atomic.Int64
+	canceled    atomic.Bool
 	started     time.Time
 	jobs        int
 	blockCount  int
 	strictEcdsa bool
-	firstBlock  *types.Block
-	lastBlock   *types.Block
+	blocks      []*types.Block
+	txDupSource txDupPrecheckSource
 	txDupGen    uint64
 	txDupBlocks []blockTxDupPrecheck
 }
@@ -214,6 +224,15 @@ func (r *SignaturePrewarmRun) Wait() {
 	}
 }
 
+// Cancel requests cooperative early exit for unstarted jobs in a discarded or
+// diverged prewarm run. Callers must still call Wait before releasing batch
+// ownership so in-flight workers drain and release pinned snapshots/cursors.
+func (r *SignaturePrewarmRun) Cancel() {
+	if r != nil {
+		r.canceled.Store(true)
+	}
+}
+
 // Ready reports whether every preprocessing job has completed. A nil handle is
 // ready by definition: the batch was below the parallel-preprocessing threshold.
 func (r *SignaturePrewarmRun) Ready() bool {
@@ -246,14 +265,21 @@ func (r *SignaturePrewarmRun) WallTime() time.Duration {
 	return time.Since(r.started)
 }
 
-// Matches verifies that a reusable handle belongs to this exact batch. Sync
-// batches are immutable and contiguous; length plus endpoint identity protects
-// accidental cross-batch reuse without retaining a second block slice.
+// Matches verifies that a reusable handle covers blocks as an exact or
+// non-empty prefix match of the original prewarmed batch. Sync batches are
+// immutable and contiguous; checking every block pointer in the requested
+// prefix guards against interior divergence and cross-batch reuse while
+// letting a narrower drain selection reuse a larger in-flight lookahead.
 func (r *SignaturePrewarmRun) Matches(blocks []*types.Block) bool {
-	if r == nil || len(blocks) != r.blockCount || len(blocks) == 0 {
+	if r == nil || r.canceled.Load() || len(blocks) == 0 || len(blocks) > len(r.blocks) {
 		return false
 	}
-	return blocks[0] == r.firstBlock && blocks[len(blocks)-1] == r.lastBlock
+	for i, b := range blocks {
+		if r.blocks[i] != b {
+			return false
+		}
+	}
+	return true
 }
 
 // prewarmBlockSignatures is the historical synchronous wrapper retained for
@@ -348,6 +374,7 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 	// already durable in chaindb before the precheck read, while every newer
 	// unpruned block remains visible in pendingTxIndex.
 	var (
+		txDupSource txDupPrecheckSource
 		txDupGen    uint64
 		allDupSlots []txDupPrecheckSlot
 		txDupBlocks []blockTxDupPrecheck
@@ -355,6 +382,11 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 	)
 	enableDupPrecheck := chaindb != nil && genSrc != nil && (closed == nil || !closed.Load())
 	if enableDupPrecheck {
+		if _, ok := genSrc.(chainTxDupGenReader); ok {
+			txDupSource = txDupPrecheckSourceUnfrozen
+		} else {
+			txDupSource = txDupPrecheckSourcePending
+		}
 		txDupGen = genSrc.txDupGeneration()
 		allDupSlots = make([]txDupPrecheckSlot, totalTx)
 		txDupBlocks = make([]blockTxDupPrecheck, 0, len(blocks))
@@ -440,8 +472,8 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 		jobs:        len(jobs),
 		blockCount:  len(blocks),
 		strictEcdsa: strictEcdsa,
-		firstBlock:  blocks[0],
-		lastBlock:   blocks[len(blocks)-1],
+		blocks:      slices.Clone(blocks),
+		txDupSource: txDupSource,
 		txDupGen:    txDupGen,
 		txDupBlocks: txDupBlocks,
 	}
@@ -477,6 +509,9 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 				}
 			}
 			for {
+				if run.canceled.Load() {
+					return
+				}
 				idx := next.Add(1) - 1
 				if idx >= n {
 					return
@@ -547,14 +582,31 @@ func (bc *BlockChain) signaturePrewarmForBlocks(blocks []*types.Block, reusable 
 	return bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, reusable, false)
 }
 
+func (bc *BlockChain) currentTxDupPrecheckGen(enableDupPrecheck bool) (txDupPrecheckSource, uint64) {
+	if bc == nil || !enableDupPrecheck || bc.chaindb == nil || bc.closed.Load() {
+		return txDupPrecheckSourceNone, 0
+	}
+	if bc.loadUnfrozenTxIndex() != nil {
+		return txDupPrecheckSourceUnfrozen, bc.txIndexGeneration()
+	}
+	if bc.nonDeferredTxLookupMaxBlock.Load() == 0 {
+		return txDupPrecheckSourcePending, bc.pendingTxIndex.PruneGeneration()
+	}
+	return txDupPrecheckSourceNone, 0
+}
+
 func (bc *BlockChain) signaturePrewarmForBlocksWithDupPrecheck(blocks []*types.Block, reusable *SignaturePrewarmRun, enableDupPrecheck bool) *SignaturePrewarmRun {
 	strictEcdsa := bc.strictEcdsaForPrewarm()
+	wantDupSource, wantDupGen := bc.currentTxDupPrecheckGen(enableDupPrecheck)
 	if reusable != nil {
-		if reusable.Matches(blocks) && reusable.strictEcdsa == strictEcdsa {
+		dupCompatible := wantDupSource == txDupPrecheckSourceNone ||
+			(reusable.txDupSource == wantDupSource && reusable.txDupGen == wantDupGen)
+		if reusable.Matches(blocks) && reusable.strictEcdsa == strictEcdsa && dupCompatible {
 			blockPreprocessReusedRunsCounter.Inc(1)
 			return reusable
 		}
 		blockPreprocessMismatchedRunsCounter.Inc(1)
+		reusable.Cancel()
 		reusable.Wait()
 	}
 	return bc.startSignaturePrewarmWithModeAndDupPrecheck(blocks, strictEcdsa, enableDupPrecheck)

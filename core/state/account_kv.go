@@ -2348,6 +2348,9 @@ func (s *StateDB) readStateAccountLatest(owner tcommon.Address) ([]byte, bool, e
 }
 
 func (s *StateDB) readStateAccountLatestForHydration(owner tcommon.Address) ([]byte, bool, error) {
+	if s != nil && s.storageReadScope != nil {
+		return s.readCanonicalStateAccountLatest(owner)
+	}
 	if s != nil && s.flatLatestReader != nil {
 		if reader, ok := s.flatLatestReader.(accountLatestHydrationBorrower); ok {
 			return reader.accountLatestForHydration(owner)
@@ -2359,6 +2362,20 @@ func (s *StateDB) readStateAccountLatestForHydration(owner tcommon.Address) ([]b
 		return reader.ReadAccountLatestNoCopy(owner)
 	}
 	return store.ReadAccountLatest(owner)
+}
+
+func (s *StateDB) readCanonicalStateAccountLatest(owner tcommon.Address) ([]byte, bool, error) {
+	reader, ok := s.flatLatestReader.(*commitScopeLatestReader)
+	if !ok || reader != s.storageReadScopeReader || reader.state != s || reader.writer == nil || reader.atomicScope != nil || reader.writer.index != s.accountKVIndex() {
+		return nil, false, fmt.Errorf("state: canonical storage reader changed within block")
+	}
+	if pending, ok := reader.writer.accountPending[owner.AccountID()]; ok {
+		if pending.deleted {
+			return nil, false, nil
+		}
+		return pending.value, true, nil
+	}
+	return rawdb.ReadStateAccountLatestNoCopy(s.storageReadScope, owner)
 }
 
 func (s *StateDB) readStateKVGeneration(owner tcommon.Address) (uint64, bool, error) {

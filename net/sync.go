@@ -1,6 +1,7 @@
 package net
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -5880,22 +5881,51 @@ func (ss *SyncService) startSignatureLookahead(previous *core.SignaturePrewarmRu
 	return ahead
 }
 
+func sameBufferedBlock(left, right syncdl.BufferedBlock) bool {
+	if left.Num != right.Num || left.Hash != right.Hash || len(left.Raw) != len(right.Raw) {
+		return false
+	}
+	if len(left.Raw) == 0 {
+		return true
+	}
+	// Fast path when both selections alias the same immutable buffered row.
+	// Otherwise compare exact raw bytes because TRON block IDs only hash
+	// raw_data and do not cover witness_signature, transaction bodies, or
+	// unknown protobuf fields.
+	if &left.Raw[0] == &right.Raw[0] {
+		return true
+	}
+	return bytes.Equal(left.Raw, right.Raw)
+}
+
 func sameBufferedBatch(left, right syncdl.BufferedBatch) bool {
-	if len(left.Buffered) != len(right.Buffered) {
+	if len(left.Buffered) == 0 || len(left.Buffered) != len(right.Buffered) {
 		return false
 	}
 	for i := range left.Buffered {
-		l, r := left.Buffered[i], right.Buffered[i]
-		if l.Num != r.Num || l.Hash != r.Hash || len(l.Raw) != len(r.Raw) {
+		if !sameBufferedBlock(left.Buffered[i], right.Buffered[i]) {
 			return false
 		}
 	}
-	return len(left.Buffered) > 0
+	return true
 }
 
-// take returns the lookahead result only when a fresh lock-held drain plan still
-// selects the same immutable buffered rows. A changed/removed batch is joined
-// and discarded; the caller then decodes the fresh selection normally.
+func isBufferedBatchPrefix(prefix, full syncdl.BufferedBatch) bool {
+	if len(prefix.Buffered) == 0 || len(prefix.Buffered) > len(full.Buffered) {
+		return false
+	}
+	for i := range prefix.Buffered {
+		if !sameBufferedBlock(prefix.Buffered[i], full.Buffered[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// take returns the lookahead result when a fresh lock-held drain plan matches
+// either the full lookahead batch or a non-empty prefix of it with byte-identical
+// raw block payloads. A diverged or expanded batch cancels and joins the
+// in-flight prewarm before discarding it so the caller decodes normally.
 func (a *syncSignatureLookahead) take(batch syncdl.BufferedBatch) (syncdl.BufferedBatch, syncdl.BufferedBatchDecodeResult, *core.SignaturePrewarmRun, time.Time, bool) {
 	if a == nil {
 		return syncdl.BufferedBatch{}, syncdl.BufferedBatchDecodeResult{}, nil, time.Time{}, false
@@ -5904,13 +5934,38 @@ func (a *syncSignatureLookahead) take(batch syncdl.BufferedBatch) (syncdl.Buffer
 	if !a.selected {
 		return syncdl.BufferedBatch{}, syncdl.BufferedBatchDecodeResult{}, nil, time.Time{}, false
 	}
-	if !sameBufferedBatch(a.batch, batch) {
+	if !isBufferedBatchPrefix(batch, a.batch) {
+		a.prewarm.Cancel()
 		a.prewarm.Wait()
 		signatureLookaheadMismatchedCounter.Inc(1)
 		return syncdl.BufferedBatch{}, syncdl.BufferedBatchDecodeResult{}, nil, time.Time{}, false
 	}
+	n := len(batch.Buffered)
+	reusedBatch := batch
+	if len(a.batch.Blocks) >= n {
+		if n == len(a.batch.Buffered) {
+			reusedBatch.Blocks = a.batch.Blocks
+			signatureLookaheadReusedCounter.Inc(1)
+			return reusedBatch, a.decode, a.prewarm, a.prewarmStarted, true
+		}
+		// Every block in the requested prefix decoded cleanly; any decode error
+		// in a.decode occurred at index >= n outside this prefix.
+		reusedBatch.Blocks = a.batch.Blocks[:n:n]
+		reusedDecode := syncdl.BufferedBatchDecodeResult{Action: syncdl.BufferedBatchDecodeImport}
+		signatureLookaheadReusedCounter.Inc(1)
+		return reusedBatch, reusedDecode, a.prewarm, a.prewarmStarted, true
+	}
+	// Decode stopped before n: verify the failure boundary matches the prefix
+	// before reusing the decoded prefix and decode error.
+	if a.decode.Err == nil || !sameBufferedBlock(a.decode.Dropped, batch.Buffered[len(a.batch.Blocks)]) {
+		a.prewarm.Cancel()
+		a.prewarm.Wait()
+		signatureLookaheadMismatchedCounter.Inc(1)
+		return syncdl.BufferedBatch{}, syncdl.BufferedBatchDecodeResult{}, nil, time.Time{}, false
+	}
+	reusedBatch.Blocks = a.batch.Blocks
 	signatureLookaheadReusedCounter.Inc(1)
-	return a.batch, a.decode, a.prewarm, a.prewarmStarted, true
+	return reusedBatch, a.decode, a.prewarm, a.prewarmStarted, true
 }
 
 func (a *syncSignatureLookahead) discard() {
@@ -5918,6 +5973,7 @@ func (a *syncSignatureLookahead) discard() {
 		return
 	}
 	<-a.done
+	a.prewarm.Cancel()
 	a.prewarm.Wait()
 	if a.selected {
 		signatureLookaheadDiscardedCounter.Inc(1)
@@ -6918,7 +6974,7 @@ func (ss *SyncService) commitDecodedBufferedBatchGen(batch *syncdl.BufferedBatch
 		if !ok {
 			return fmt.Errorf("sync: buffered block #%d disappeared before decode commit", buffered.Num)
 		}
-		if owned.Hash != buffered.Hash || len(owned.Raw) != len(buffered.Raw) {
+		if !sameBufferedBlock(owned, buffered) {
 			return fmt.Errorf("sync: buffered block #%d changed before decode commit", buffered.Num)
 		}
 		return nil
