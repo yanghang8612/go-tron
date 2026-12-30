@@ -231,7 +231,14 @@ func (t *flatCallTracer) CaptureState(_ uint64, op vm.OpCode, _, _ uint64, scope
 	}
 	var addr, refund tcommon.Address
 	var bal int64
-	if pending != nil {
+	if scope != nil && scope.SelfDestruct != nil {
+		if scope.SelfDestruct.Skipped {
+			return
+		}
+		addr = scope.Contract.Address
+		refund = scope.SelfDestruct.Beneficiary
+		bal = scope.SelfDestruct.Balance
+	} else if pending != nil {
 		addr = pending.address
 		refund = pending.refundAddress
 		bal = pending.balance

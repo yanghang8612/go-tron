@@ -68,10 +68,16 @@ func resetInterpreter(in *Interpreter, tvm *TVM, cfg TVMConfig) {
 // Run executes the contract's bytecode. Returns the result data and any error.
 func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	tracer := in.tvmConfig.Tracer
-	mem := acquireExecutionMemory()
+	var mem *Memory
+	if tracer == nil {
+		mem = acquireExecutionMemory()
+		defer releaseExecutionMemory(mem)
+	} else {
+		// A tracer may retain the Memory or its Data beyond the frame.
+		mem = newMemory()
+	}
 	stack := acquireExecutionStack()
 	pc := &stack.pc
-	defer releaseExecutionMemory(mem)
 	defer releaseExecutionStack(stack)
 	parentFactor, parentRawEnergyUsed, parentRawEnergyUncharged := in.factor, in.rawEnergyUsed, in.rawEnergyUncharged
 	parentOpBaseAccum, parentOpPenaltyCharged := in.opBaseAccum, in.opPenaltyCharged
@@ -188,7 +194,7 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		preSelfDestruct PreSelfDestructTracer
 		scratchStack    Stack
 		scratchScope    ScopeContext
-		smallStackBuf   [8]uint256.Int
+		smallStackBuf   [17]uint256.Int
 		largeStackBuf   []uint256.Int
 	)
 	if tracer != nil {
@@ -313,71 +319,69 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			}
 		}
 
-		// Snapshot the PRE-execute operand stack (or emit phase-1 of a two-phase
-		// nested-frame step) only when the active tracer observes this opcode.
+		// Only the operands can be overwritten. Save at least those words for
+		// CaptureFault even when the tracer filters out CaptureState entirely.
 		var (
-			preStack   *Stack
-			wantStep   bool
-			useTwoStep bool
-			stepSlot   = -1
+			preStack              *Stack
+			saved                 []uint256.Int
+			wantStep, useTwoStep  bool
+			stepSlot              = -1
+			freezeReceiverMissing bool
+			suicide               *SelfDestructTrace
 		)
 		if tracer != nil {
-			if preSStore != nil && !in.readOnly && op == SSTORE && stack.len() >= 2 {
+			wantStep = needsStep && (capTracer == nil || capTracer.NeedsOpStep(op))
+			useTwoStep = wantStep && twoPhaseTracer != nil && isNestedFrameOpcode(op)
+			if preSStore != nil && !in.readOnly && op == SSTORE {
 				slot := tcommon.Hash(stack.back(0).Bytes32())
 				prev := tvmTraceStateReader{tvm: in.tvm}.GetStorageAt(contract.Address, slot)
 				preSStore.CapturePreSStore(contract.Address, slot, prev)
-			} else if preSelfDestruct != nil && !in.readOnly && op == SELFDESTRUCT && stack.len() >= 1 {
+			} else if preSelfDestruct != nil && !in.readOnly && op == SELFDESTRUCT {
 				beneficiary := uint256ToAddress(stack.back(0))
 				preSelfDestruct.CapturePreSelfDestruct(contract.Address, beneficiary)
 				oldSuicide := !in.tvmConfig.SelfdestructRestrict || in.tvm.isNewContract(contract.Address)
-				if oldSuicide && sameSelfDestructAddress(contract.Address, beneficiary, in.tvmConfig.EnergyAdjustment) && in.tvmConfig.TransferTrc10 {
-					if blackhole := in.tvm.blackholeAddress(); blackhole != (tcommon.Address{}) {
-						preSelfDestruct.CapturePreSelfDestruct(contract.Address, blackhole)
+				skipped := !oldSuicide && beneficiary == contract.Address
+				if oldSuicide && sameSelfDestructAddress(contract.Address, beneficiary, in.tvmConfig.EnergyAdjustment) {
+					beneficiary = in.tvm.blackholeAddress()
+					preSelfDestruct.CapturePreSelfDestruct(contract.Address, beneficiary)
+				}
+				suicide = &SelfDestructTrace{Beneficiary: beneficiary, Skipped: skipped, Balance: in.tvm.StateDB.GetBalance(beneficiary)}
+			} else if wantStep && op == FREEZE {
+				freezeReceiverMissing = !in.tvm.StateDB.AccountExists(uint256ToAddress(stack.back(2)))
+			}
+			if capTracer == nil {
+				preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
+			} else {
+				words := 0
+				var wantStack bool
+				if wantStep && !useTwoStep {
+					words = capTracer.PreStackWords(op)
+					wantStack = words != 0
+					if words < 0 || words > stackLen {
+						words = stackLen
 					}
+				}
+				n := max(words, operation.minStack)
+				if n <= len(smallStackBuf) {
+					saved = smallStackBuf[:n]
+					copy(saved, stack.data[stackLen-n:])
+				} else {
+					largeStackBuf = append(largeStackBuf[:0], stack.data[stackLen-n:]...)
+					saved = largeStackBuf
+				}
+				if wantStack {
+					scratchStack.data = saved[n-words:]
+					preStack = &scratchStack
 				}
 			}
-			wantStep = needsStep && (capTracer == nil || capTracer.NeedsOpStep(op))
-			if wantStep {
-				if twoPhaseTracer != nil && isNestedFrameOpcode(op) {
-					useTwoStep = true
-					if capTracer != nil {
-						scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
-						stepSlot = twoPhaseTracer.CaptureStepBegin(pcStart, op, energyBefore, &scratchScope, in.returnData, in.traceDepth())
-					} else {
-						preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
-						stepSlot = twoPhaseTracer.CaptureStepBegin(pcStart, op, energyBefore, in.newScope(mem, preStack, contract), in.returnData, in.traceDepth())
-					}
-				} else if capTracer == nil {
-					preStack = &Stack{data: append([]uint256.Int(nil), stack.data...)}
+			if useTwoStep {
+				scope := &scratchScope
+				if capTracer == nil {
+					scope = in.newScope(mem, preStack, contract)
 				} else {
-					preWords := capTracer.PreStackWords(op)
-					switch {
-					case preWords == 0:
-						preStack = nil
-					case preWords > 0 && preWords <= len(smallStackBuf):
-						n := len(stack.data)
-						if n > preWords {
-							copy(smallStackBuf[:preWords], stack.data[n-preWords:])
-							scratchStack.data = smallStackBuf[:preWords]
-						} else {
-							copy(smallStackBuf[:n], stack.data)
-							scratchStack.data = smallStackBuf[:n]
-						}
-						preStack = &scratchStack
-					case preWords > 0:
-						start := 0
-						if len(stack.data) > preWords {
-							start = len(stack.data) - preWords
-						}
-						largeStackBuf = append(largeStackBuf[:0], stack.data[start:]...)
-						scratchStack.data = largeStackBuf
-						preStack = &scratchStack
-					default:
-						largeStackBuf = append(largeStackBuf[:0], stack.data...)
-						scratchStack.data = largeStackBuf
-						preStack = &scratchStack
-					}
+					scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
 				}
+				stepSlot = twoPhaseTracer.CaptureStepBegin(pcStart, op, energyBefore, scope, in.returnData, in.traceDepth())
 			}
 		}
 
@@ -406,35 +410,35 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		// suppress CaptureFault across ancestor frames while still balancing
 		// CaptureStepEnd for two-phase tracers.
 		isFault := err != nil && !errors.Is(err, ErrTraceTimeout)
-		if wantStep {
+		if wantStep || (tracer != nil && isFault) {
 			cost := energyBefore - contract.Energy
+			depth := in.traceDepth()
+			scope := &scratchScope
+			if capTracer == nil {
+				scope = in.newScope(mem, preStack, contract)
+			} else {
+				scratchScope = ScopeContext{Memory: mem, Stack: preStack, Contract: contract, tvm: in.tvm}
+			}
 			if useTwoStep {
 				twoPhaseTracer.CaptureStepEnd(stepSlot, cost, err)
-				if isFault {
-					depth := in.traceDepth()
-					if capTracer != nil {
-						scratchScope = ScopeContext{Memory: mem, Stack: nil, Contract: contract, tvm: in.tvm}
-						tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, depth, err)
-					} else {
-						tracer.CaptureFault(pcStart, op, energyBefore, cost, in.newScope(mem, preStack, contract), depth, err)
-					}
+			} else if wantStep {
+				scope.FreezeReceiverMissing = freezeReceiverMissing
+				if suicide != nil {
+					suicide.Skipped = suicide.Skipped || reverted || err != nil
+					suicide.Balance = in.tvm.StateDB.GetBalance(suicide.Beneficiary) - suicide.Balance
+					scope.SelfDestruct = suicide
 				}
-			} else if capTracer != nil {
-				scratchScope = ScopeContext{Memory: mem, Stack: preStack, Contract: contract, tvm: in.tvm}
-				depth := in.traceDepth()
-				tracer.CaptureState(pcStart, op, energyBefore, cost, &scratchScope, in.returnData, depth, err)
-				if isFault {
-					tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, depth, err)
-				}
-			} else {
-				in.traceState(tracer, pcStart, op, energyBefore, cost, mem, preStack, contract, err)
+				tracer.CaptureState(pcStart, op, energyBefore, cost, scope, in.returnData, depth, err)
 			}
-		} else if tracer != nil && isFault {
-			// StepTraceCapability skipped CaptureState for this opcode, but
-			// CaptureFault must still fire unconditionally on aborting opcodes.
-			cost := energyBefore - contract.Energy
-			scratchScope = ScopeContext{Memory: mem, Stack: stack, Contract: contract, tvm: in.tvm}
-			tracer.CaptureFault(pcStart, op, energyBefore, cost, &scratchScope, in.traceDepth(), err)
+			if isFault {
+				if capTracer != nil {
+					// The untouched prefix is still in the frame's backing array.
+					prefix := stackLen - len(saved)
+					scratchStack.data = append(append([]uint256.Int(nil), stack.data[:prefix]...), saved...)
+					scope.Stack = &scratchStack
+				}
+				tracer.CaptureFault(pcStart, op, energyBefore, cost, scope, depth, err)
+			}
 		}
 
 		if err != nil {

@@ -17,8 +17,21 @@ type ScopeContext struct {
 	Stack    *Stack
 	Contract *Contract
 
+	// CaptureState runs after execution. Preserve the original receiver's
+	// existence and the settled SELFDESTRUCT transfer for native tracers.
+	FreezeReceiverMissing bool
+	SelfDestruct          *SelfDestructTrace
+
 	tvm     *TVM
 	storage func(tcommon.Hash) tcommon.Hash
+}
+
+// SelfDestructTrace describes the resolved beneficiary and the liquid TRX
+// credited during settlement. A rejected or EIP-6780 self-call has no action.
+type SelfDestructTrace struct {
+	Beneficiary tcommon.Address
+	Balance     int64
+	Skipped     bool
 }
 
 // StorageAt returns the current value of the executing contract's storage slot,
@@ -57,6 +70,12 @@ type Tracer interface {
 	CaptureExit(output []byte, energyUsed uint64, err error)
 	CaptureState(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, rData []byte, depth int, err error)
 	CaptureFault(pc uint64, op OpCode, energy, cost uint64, scope *ScopeContext, depth int, err error)
+}
+
+// TokenCallTracer optionally receives the TRC-10 arguments immediately
+// after CaptureStart or CaptureEnter. A pre-MultiSign zero ID denotes TRX.
+type TokenCallTracer interface {
+	CaptureCallToken(tokenID, tokenValue int64)
 }
 
 // LogTracer is an optional extension interface for tracers that want to
@@ -168,12 +187,33 @@ func (r tvmTraceStateReader) GetStorageAt(addr tcommon.Address, key tcommon.Hash
 	if r.tvm == nil || r.tvm.StateDB == nil {
 		return tcommon.Hash{}
 	}
+	if r.tvm.storage != nil || r.tvm.cfg.StorageAliasCheck || r.tvm.cfg.OptimizeStorage {
+		// readStorage honors V0 ownership. Undo its lazy migration, cache
+		// inserts and ownership claims before execution resumes.
+		tvm := r.tvm
+		snap := tvm.StateDB.Snapshot()
+		defer tvm.StateDB.RevertToSnapshot(snap)
+		if tvm.storage == nil {
+			defer func() { tvm.storage = nil }()
+		}
+		if legacy := tvm.legacyStorage; legacy != nil {
+			// Legacy frames have their own journal. Force a private child
+			// even on forks which normally share a parent's storage cache.
+			share, last := tvm.cfg.ShareLegacyStorage, legacy.lastCache
+			tvm.cfg.ShareLegacyStorage = false
+			mark := tvm.pushLegacyStorageFrame()
+			defer func() {
+				legacy.rollbackTo(mark.journalMark, mark.touchedMark)
+				legacy.depth--
+				legacy.lastCache = last
+				tvm.cfg.ShareLegacyStorage = share
+			}()
+		}
+		value, _, _ := tvm.readStorage(addr, key)
+		return value
+	}
 	if val, exists := r.tvm.lookupLegacyStorage(addr, key); exists {
 		return val
-	}
-	if r.tvm.cfg.OptimizeStorage {
-		value, _ := r.tvm.StateDB.GetStateStrict(addr, key)
-		return value
 	}
 	return r.tvm.StateDB.GetState(addr, key)
 }
@@ -206,10 +246,7 @@ func (in *Interpreter) newScope(mem *Memory, stack *Stack, contract *Contract) *
 	}
 }
 
-// traceState is the CaptureState (+ CaptureFault on err != nil) callsite used
-// by the Run loop for single-phase steps and pre-execute fault returns. Normal
-// REVERT returns err == nil from opRevert and therefore does not fire
-// CaptureFault, matching go-ethereum EVMLogger semantics.
+// traceState dispatches a pre-execution fault to an unfiltered tracer.
 func (in *Interpreter) traceState(tracer Tracer, pc uint64, op OpCode, gas, cost uint64, mem *Memory, stack *Stack, contract *Contract, err error) {
 	scope := in.newScope(mem, stack, contract)
 	depth := in.traceDepth()

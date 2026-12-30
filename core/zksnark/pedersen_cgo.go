@@ -4,7 +4,7 @@ package zksnark
 
 /*
 #cgo CFLAGS: -I${SRCDIR}
-#cgo LDFLAGS: ${SRCDIR}/../../third_party/librustzcash/target/release/librustzcash.a -ldl -lm
+#cgo LDFLAGS: -L${SRCDIR}/../../third_party/librustzcash/target/release -lrustzcash -ldl -lm
 
 #include <stddef.h>
 #include "zksnark_capi.h"

@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: MIT
 //
-// C ABI surface for the Sapling Pedersen primitives that gtron consumes
-// from the Rust `librustzcash` crate (vendored as a git submodule under
-// third_party/librustzcash, branch release_vm_zksnarks_4.0). The original
-// header at third_party/librustzcash/librustzcash/include/librustzcash.h is
-// wrapped in `extern "C" {` without a `__cplusplus` guard — not C-callable
-// as-is — so we re-declare the two symbols we need with proper C linkage.
-//
-// All buffers are 32 bytes, little-endian Jubjub field encoding to match
-// the librustzcash output exactly. `depth` is `size_t` matching the
-// upstream signature; per librustzcash.h it must not exceed 62.
-//
-// See docs/dev/shielded-merkle-audit.md for the build + parity story.
+// C-compatible subset of librustzcash.h for Pedersen tree operations,
+// Sapling parameter initialization, context-based spend/output/binding
+// verification and the stateless TRC20 verification functions (_new).
+// Points, commitments and hashes are 32 bytes, signatures are 64 bytes,
+// and compressed Groth16 proofs are 192 bytes. The _new final check
+// takes concatenated commitment arrays with lengths in bytes.
 
 #ifndef GTRON_ZKSNARK_CAPI_H
 #define GTRON_ZKSNARK_CAPI_H
@@ -38,10 +32,16 @@ void librustzcash_merkle_hash(size_t depth,
 // constant to `result`. The Sapling spec defines this as repr_J(1).
 void librustzcash_tree_uncommitted(unsigned char *result);
 
-void librustzcash_init_zksnark_params(const unsigned char *spend_path,
+// Path lengths count native code units, excluding a terminator.
+#ifdef _WIN32
+typedef uint16_t zksnark_path_unit;
+#else
+typedef unsigned char zksnark_path_unit;
+#endif
+void librustzcash_init_zksnark_params(const zksnark_path_unit *spend_path,
                                       size_t spend_path_len,
                                       const char *spend_hash,
-                                      const unsigned char *output_path,
+                                      const zksnark_path_unit *output_path,
                                       size_t output_path_len,
                                       const char *output_hash);
 

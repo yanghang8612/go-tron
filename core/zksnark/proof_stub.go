@@ -23,3 +23,7 @@ func verifyShieldedTRC20Transfer(_ []ShieldedTRC20Spend, _ []ShieldedTRC20Receiv
 func verifyShieldedTRC20Burn(_ ShieldedTRC20Spend, _, _ []byte, _ int64) error {
 	return ErrProofVerificationUnavailable
 }
+
+func VerifyHistoricalNileTRC20(_ []ShieldedTRC20Spend, _ []ShieldedTRC20Receive, _, _ []byte, _ int64) bool {
+	return false
+}

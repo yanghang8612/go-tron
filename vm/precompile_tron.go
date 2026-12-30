@@ -570,12 +570,10 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 		return falseResult, true, nil
 	}
 
-	acc := tvm.StateDB.GetAccount(ownerAddr)
-	if acc == nil {
-		return falseResult, true, nil
+	perm, err := tvm.signingPermission(ownerAddr, permID)
+	if err != nil {
+		return nil, false, err
 	}
-
-	perm := permissionByID(acc, permID)
 	if perm == nil {
 		return falseResult, true, nil
 	}
@@ -643,25 +641,32 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 	return falseResult, true, nil
 }
 
-// permissionByID returns the permission with the given ID from the account.
-func permissionByID(acc interface {
-	OwnerPermission() *corepb.Permission
-	WitnessPermission() *corepb.Permission
-	ActivePermission() []*corepb.Permission
-}, id int) *corepb.Permission {
+// AccountCapsule.getPermissionById synthesizes the owner permission for
+// existing accounts only. Do not persist it on the account.
+func (tvm *TVM) signingPermission(owner tcommon.Address, id int) (*corepb.Permission, error) {
+	acc := tvm.StateDB.GetAccount(owner)
+	if acc == nil {
+		if err := tvm.StateDB.Error(); err != nil {
+			return nil, WrapFatalStorageError(err)
+		}
+		return nil, nil
+	}
 	switch id {
 	case 0:
-		return acc.OwnerPermission()
+		if perm := acc.OwnerPermission(); perm != nil {
+			return perm, nil
+		}
+		return types.MakeDefaultOwnerPermission(owner), nil
 	case 1:
-		return acc.WitnessPermission()
+		return acc.WitnessPermission(), nil
 	default:
 		for _, p := range acc.ActivePermission() {
 			if int(p.GetId()) == id {
-				return p
+				return p, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // permissionWeight returns the weight of addr in the permission's key list, or 0.
@@ -707,11 +712,14 @@ func (c *verifyMintProof) Run(tvm *TVM, _ tcommon.Address, input []byte, energy 
 	if leafCount >= shieldedTreeWidth {
 		return shieldedFailurePayload(), cost, nil
 	}
-	if err := zksnark.VerifyShieldedTRC20Mint(cm, cv, epk, proof, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+	if err := zksnark.VerifyShieldedTRC20Mint(cm, cv, epk, proof, bindingSig, signHash, value); err != nil {
 		if IsShieldedBackendUnavailableError(err) {
 			return nil, cost, err
 		}
-		return shieldedFailurePayload(), cost, nil
+		receive := zksnark.ShieldedTRC20Receive{NoteCommitment: cm, ValueCommitment: cv, Epk: epk, Proof: proof}
+		if !historicalNileShieldedKeys(tvm) || !zksnark.VerifyHistoricalNileTRC20(nil, []zksnark.ShieldedTRC20Receive{receive}, bindingSig, signHash, -value) {
+			return shieldedFailurePayload(), cost, nil
+		}
 	}
 	var leaf zksnark.PedersenHash
 	copy(leaf[:], cm)
@@ -838,11 +846,13 @@ func (c *verifyTransferProof) Run(tvm *TVM, _ tcommon.Address, input []byte, ene
 	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
 		return shieldedFailurePayload(), cost, nil
 	}
-	if err := zksnark.VerifyShieldedTRC20Transfer(spends, receives, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+	if err := zksnark.VerifyShieldedTRC20Transfer(spends, receives, bindingSig, signHash, value); err != nil {
 		if IsShieldedBackendUnavailableError(err) {
 			return nil, cost, err
 		}
-		return shieldedFailurePayload(), cost, nil
+		if !historicalNileShieldedKeys(tvm) || !zksnark.VerifyHistoricalNileTRC20(spends, receives, bindingSig, signHash, value) {
+			return shieldedFailurePayload(), cost, nil
+		}
 	}
 	if checkDeadline && time.Now().After(tvm.cfg.Deadline) {
 		return shieldedFailurePayload(), cost, nil
@@ -875,11 +885,13 @@ func (c *verifyBurnProof) Run(tvm *TVM, _ tcommon.Address, input []byte, energy 
 	value := shieldedValueBalance(input, 384)
 	bindingSig := input[416:480]
 	signHash := input[480:512]
-	if err := zksnark.VerifyShieldedTRC20Burn(spend, bindingSig, signHash, value); err != nil && !trustedShieldedTRC20Replay(tvm) {
+	if err := zksnark.VerifyShieldedTRC20Burn(spend, bindingSig, signHash, value); err != nil {
 		if IsShieldedBackendUnavailableError(err) {
 			return nil, cost, err
 		}
-		return shieldedFailurePayload(), cost, nil
+		if !historicalNileShieldedKeys(tvm) || !zksnark.VerifyHistoricalNileTRC20([]zksnark.ShieldedTRC20Spend{spend}, nil, bindingSig, signHash, value) {
+			return shieldedFailurePayload(), cost, nil
+		}
 	}
 	return shieldedSuccessPayload(), cost, nil
 }
@@ -982,10 +994,8 @@ func shieldedTransferLayoutWithLegacy(inputLen int, allowLegacy bool) (frontierO
 	}
 }
 
-func trustedShieldedTRC20Replay(tvm *TVM) bool {
+func historicalNileShieldedKeys(tvm *TVM) bool {
 	return tvm != nil &&
-		tvm.TrustTransactionRet &&
-		tvm.ExpectedContractRet == corepb.Transaction_Result_SUCCESS &&
 		tvm.GenesisHash == params.NileGenesisHash &&
 		tvm.BlockNumber >= shieldedTRC20NileActivationBlock &&
 		tvm.BlockNumber < shieldedTRC20NileValueBalanceCutoverBlock

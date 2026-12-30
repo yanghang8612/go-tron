@@ -63,7 +63,10 @@ func (t *prestateTracer) NeedsStepTrace() bool { return true }
 
 func (t *prestateTracer) NeedsOpStep(op vm.OpCode) bool {
 	switch op {
-	case vm.SLOAD, vm.SSTORE, vm.BALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.SELFDESTRUCT:
+	case vm.SLOAD, vm.SSTORE, vm.BALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.SELFDESTRUCT,
+		vm.CALLTOKEN, vm.TOKENBALANCE, vm.ISCONTRACT, vm.FREEZE, vm.UNFREEZE, vm.FREEZEEXPIRETIME,
+		vm.VOTEWITNESS, vm.WITHDRAWREWARD, vm.FREEZEBALANCEV2, vm.UNFREEZEBALANCEV2, vm.CANCELALLUNFREEZEV2,
+		vm.WITHDRAWEXPIREUNFREEZE, vm.DELEGATERESOURCE, vm.UNDELEGATERESOURCE:
 		return true
 	default:
 		return false
@@ -71,6 +74,12 @@ func (t *prestateTracer) NeedsOpStep(op vm.OpCode) bool {
 }
 
 func (t *prestateTracer) PreStackWords(op vm.OpCode) int {
+	switch op {
+	case vm.FREEZE, vm.DELEGATERESOURCE, vm.UNDELEGATERESOURCE:
+		return 3
+	case vm.VOTEWITNESS:
+		return 4
+	}
 	if t.NeedsOpStep(op) {
 		return 2
 	}
@@ -157,7 +166,13 @@ func (t *prestateTracer) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, _
 func (t *prestateTracer) CaptureExit(_ []byte, _ uint64, _ error) {}
 
 func (t *prestateTracer) CaptureState(_ uint64, op vm.OpCode, _, _ uint64, scope *vm.ScopeContext, _ []byte, _ int, err error) {
-	if scope == nil || scope.Stack == nil || scope.Contract == nil {
+	if scope == nil || scope.Contract == nil {
+		return
+	}
+	if op == vm.CALLTOKEN || op == vm.TOKENBALANCE || (op >= vm.ISCONTRACT && op <= vm.UNDELEGATERESOURCE) {
+		t.lookupAccount(scope.Contract.Address)
+	}
+	if scope.Stack == nil {
 		return
 	}
 	stackData := scope.Stack.Data()
@@ -191,13 +206,40 @@ func (t *prestateTracer) CaptureState(_ uint64, op vm.OpCode, _, _ uint64, scope
 				snap.storage[slot] = tcommon.Hash{}
 			}
 		}
-	case vm.BALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH:
-		if stackLen >= 1 {
-			b := stackData[stackLen-1].Bytes32()
-			var addr tcommon.Address
-			addr[0] = tcommon.AddressPrefixMainnet
-			copy(addr[1:], b[32-20:])
+	case vm.BALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.ISCONTRACT,
+		vm.CALLTOKEN, vm.TOKENBALANCE, vm.UNFREEZE, vm.FREEZEEXPIRETIME,
+		vm.FREEZE, vm.DELEGATERESOURCE, vm.UNDELEGATERESOURCE:
+		pos := 1
+		switch op {
+		case vm.CALLTOKEN, vm.TOKENBALANCE, vm.UNFREEZE, vm.FREEZEEXPIRETIME:
+			pos = 2
+		case vm.FREEZE, vm.DELEGATERESOURCE, vm.UNDELEGATERESOURCE:
+			pos = 3
+		}
+		if stackLen >= pos {
+			b := stackData[stackLen-pos].Bytes32()
+			addr := nativeAddress(b[:])
+			// FREEZE may have already created the delegated receiver. Keep
+			// its absent pre-state even when its new balance is zero.
+			if op == vm.FREEZE && scope.FreezeReceiverMissing && t.pre[addr] == nil {
+				t.pre[addr] = &prestateSnapshot{storage: make(map[tcommon.Hash]tcommon.Hash)}
+			}
 			t.lookupAccount(addr)
+		}
+	case vm.VOTEWITNESS:
+		if err == nil && stackLen >= 4 && scope.Memory != nil && stackData[stackLen-3].Eq(&stackData[stackLen-1]) {
+			offset, overflow := stackData[stackLen-4].Uint64WithOverflow()
+			count, tooMany := stackData[stackLen-3].Uint64WithOverflow()
+			mem := scope.Memory.Data()
+			// The witness array begins with its ABI length. The processor
+			// never looks up witness accounts for more than 30 votes.
+			if overflow || tooMany || count > 30 || offset > uint64(len(mem)) || (count+1)*32 > uint64(len(mem))-offset {
+				return
+			}
+			for i := range count {
+				start := offset + 32*(i+1)
+				t.lookupAccount(nativeAddress(mem[start : start+32]))
+			}
 		}
 	case vm.SELFDESTRUCT:
 		if err != nil {
@@ -213,6 +255,12 @@ func (t *prestateTracer) CaptureState(_ uint64, op vm.OpCode, _, _ uint64, scope
 			t.lookupAccount(beneficiary)
 		}
 	}
+}
+
+func nativeAddress(word []byte) (addr tcommon.Address) {
+	addr[0] = tcommon.AddressPrefixMainnet
+	copy(addr[1:], word[12:])
+	return addr
 }
 
 func (t *prestateTracer) CaptureFault(_ uint64, _ vm.OpCode, _, _ uint64, _ *vm.ScopeContext, _ int, _ error) {

@@ -32,15 +32,28 @@ type PrecompileCallEvent struct {
 	Target      tcommon.Address
 	InputLen    int
 	EnergyLimit uint64
-	EnergyUsed  uint64
-	Success     bool
-	Err         error
+	// EnergyUsed is the quoted precompile cost (capped by EnergyLimit).
+	// A failed execution can burn the full EnergyLimit in its call frame.
+	EnergyUsed uint64
+	Success    bool
+	Err        error
+}
+
+// Mark the frame before any transfer checks that can prevent execution.
+func (tvm *TVM) resolveFramePrecompile(addr tcommon.Address, allow bool) PrecompiledContract {
+	if !allow {
+		return nil
+	}
+	p := getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
+	if p != nil {
+		if pt, ok := tvm.cfg.Tracer.(PrecompileTracer); ok {
+			pt.MarkPrecompileFrame()
+		}
+	}
+	return p
 }
 
 func runPrecompile(tvm *TVM, op OpCode, p PrecompiledContract, caller, target tcommon.Address, input []byte, energy uint64) ([]byte, uint64, bool, error) {
-	if pt, ok := tvm.cfg.Tracer.(PrecompileTracer); ok {
-		pt.MarkPrecompileFrame()
-	}
 	var (
 		ret     []byte
 		used    uint64

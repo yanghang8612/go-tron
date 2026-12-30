@@ -86,22 +86,26 @@ func (f *FileLogger) CaptureFault(pc uint64, op vm.OpCode, energy, cost uint64, 
 // truncating it, and clears the buffer. No-op-safe to call once per traced call.
 func (f *FileLogger) Flush(reason string) error {
 	f.mu.Lock()
-	lines := f.lines
-	f.lines = nil
-	f.mu.Unlock()
+	defer f.mu.Unlock()
 
 	file, err := os.OpenFile(f.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	if _, err := fmt.Fprintf(file, "=== TVM trace: %s (%d steps) ===\n", reason, len(lines)); err != nil {
+	_, err = fmt.Fprintf(file, "=== TVM trace: %s (%d steps) ===\n", reason, len(f.lines))
+	for _, line := range f.lines {
+		if err != nil {
+			break
+		}
+		_, err = file.WriteString(line + "\n")
+	}
+	closeErr := file.Close()
+	if err != nil {
 		return err
 	}
-	for _, l := range lines {
-		if _, err := file.WriteString(l + "\n"); err != nil {
-			return err
-		}
+	if closeErr != nil {
+		return closeErr
 	}
+	f.lines = nil
 	return nil
 }

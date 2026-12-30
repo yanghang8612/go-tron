@@ -3,6 +3,7 @@ package vm
 import (
 	"crypto/sha256"
 	"errors"
+	"math"
 	"math/big"
 	"math/bits"
 	"time"
@@ -290,12 +291,13 @@ func (c *bigModExp) calcCost(baseLen, expLen, modLen uint64, expHead *big.Int) u
 		adjExpLen = 1
 	}
 
-	hi, gas := bits.Mul64(multComplexity, adjExpLen)
-	if hi != 0 {
-		return ^uint64(0)
+	// Java divides the full product before clamping to Long.MAX_VALUE.
+	hi, lo := bits.Mul64(multComplexity, adjExpLen)
+	if hi >= 20 {
+		return math.MaxInt64
 	}
-	gas /= 20
-	return gas
+	gas, _ := bits.Div64(hi, lo, 20)
+	return min64(gas, math.MaxInt64)
 }
 
 func (c *bigModExp) calcOsakaCost(baseLen, expLen, modLen uint64, expHead *big.Int) uint64 {
@@ -308,23 +310,23 @@ func (c *bigModExp) calcOsakaCost(baseLen, expLen, modLen uint64, expHead *big.I
 		words := (maxLen + 7) / 8
 		hi, square := bits.Mul64(words, words)
 		if hi != 0 {
-			return ^uint64(0)
+			return math.MaxInt64
 		}
 		hi, multComplexity = bits.Mul64(2, square)
 		if hi != 0 {
-			return ^uint64(0)
+			return math.MaxInt64
 		}
 	}
 
 	iterCount := c.osakaIterationCount(expLen, expHead)
 	hi, cost := bits.Mul64(multComplexity, iterCount)
 	if hi != 0 {
-		return ^uint64(0)
+		return math.MaxInt64
 	}
 	if cost < minEnergy {
 		return minEnergy
 	}
-	return cost
+	return min64(cost, math.MaxInt64)
 }
 
 func (c *bigModExp) osakaIterationCount(expLen uint64, expHead *big.Int) uint64 {
@@ -507,11 +509,15 @@ func (c *bn128Pairing) RunWithStatus(tvm *TVM, _ tcommon.Address, input []byte, 
 	return ret, cost, true, nil
 }
 
-var (
-	errBN128BadPairingInput = errors.New("bad bn128 pairing input size")
-	bn128True32             = func() []byte { b := make([]byte, 32); b[31] = 1; return b }()
-	bn128False32            = make([]byte, 32)
-)
+var errBN128BadPairingInput = errors.New("bad bn128 pairing input size")
+
+func pairingResult(ok bool) []byte {
+	out := make([]byte, 32)
+	if ok {
+		out[31] = 1
+	}
+	return out
+}
 
 const errBN128PairingTimeout = cpuTimeoutError("CPU timeout for 'precompiled contract pair' operation executing")
 
@@ -543,13 +549,10 @@ func runBN128Pairing(input []byte, deadline time.Time) ([]byte, error) {
 	}
 	if deadline.IsZero() {
 		if pairs == 0 {
-			return bn128True32, nil
+			return pairingResult(true), nil
 		}
 		ok, err := bn254.PairingCheck(g1s, g2s)
-		if ok {
-			return bn128True32, err
-		}
-		return bn128False32, err
+		return pairingResult(ok), err
 	}
 
 	// Accumulate individual Miller loops so an expired deadline can stop the
@@ -570,10 +573,7 @@ func runBN128Pairing(input []byte, deadline time.Time) ([]byte, error) {
 	if time.Now().After(deadline) {
 		return nil, errBN128PairingTimeout
 	}
-	if result.IsOne() {
-		return bn128True32, nil
-	}
-	return bn128False32, nil
+	return pairingResult(result.IsOne()), nil
 }
 
 func newBN128G1(blob []byte) (*bn256.G1, error) {

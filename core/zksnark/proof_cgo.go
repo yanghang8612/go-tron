@@ -16,11 +16,16 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -32,6 +37,8 @@ const (
 	saplingSpendParamHash  = "25fd9a0d1c1be0526c14662947ae95b758fe9f3d7fb7f55e9b4437830dcc6215a7ce3ea465914b157715b7a4d681389ea4aa84438190e185d5e4c93574d3a19a"
 	saplingOutputParamHash = "a1cb23b93256adce5bce2cb09cefbc96a1d16572675ceb691e9a3626ec15b5b546926ff1c536cfe3a9df07d796b32fdfc3e5d99d65567257bf286cd2858d71a6"
 
+	saplingSpendSize           = 48_013_340
+	saplingOutputSize          = 3_647_804
 	maxProofVerifyCacheEntries = 4096
 )
 
@@ -253,6 +260,10 @@ func verifyShieldedTRC20Transfer(spends []ShieldedTRC20Spend, receives []Shielde
 		receiveCVs = append(receiveCVs, recv.ValueCommitment...)
 	}
 
+	return checkTRC20Binding(valueBalance, bindingSig, sighash, spendCVs, receiveCVs)
+}
+
+func checkTRC20Binding(valueBalance int64, bindingSig, sighash, spendCVs, receiveCVs []byte) error {
 	ok := C.librustzcash_sapling_final_check_new(
 		C.int64_t(valueBalance),
 		cuchar(bindingSig),
@@ -327,25 +338,66 @@ func ensureProofParams() error {
 	if !ok {
 		return ErrProofParamsUnavailable
 	}
-	spendBytes := []byte(spend)
-	outputBytes := []byte(output)
+	// Rust reopens both paths and panics on malformed parameters. Only
+	// expose private copies of the exact bytes checked above.
+	dir, err := stageProofParams(spend, output)
+	if err != nil {
+		return fmt.Errorf("%w: staging: %v", ErrProofParamsUnavailable, err)
+	}
+	defer os.RemoveAll(dir)
+	spendPath := proofPathUnits(filepath.Join(dir, "sapling-spend.params"))
+	outputPath := proofPathUnits(filepath.Join(dir, "sapling-output.params"))
 	spendHash := C.CString(saplingSpendParamHash)
 	outputHash := C.CString(saplingOutputParamHash)
 	defer C.free(unsafe.Pointer(spendHash))
 	defer C.free(unsafe.Pointer(outputHash))
 	C.librustzcash_init_zksnark_params(
-		cuchar(spendBytes),
-		C.size_t(len(spendBytes)),
-		spendHash,
-		cuchar(outputBytes),
-		C.size_t(len(outputBytes)),
-		outputHash,
+		&spendPath[0], C.size_t(len(spendPath)), spendHash,
+		&outputPath[0], C.size_t(len(outputPath)), outputHash,
 	)
 	initProofParamsDone = true
 	return nil
 }
 
-func findVerifiedProofParams() (string, string, bool) {
+func validProofPath(path string) bool {
+	return path != "" && utf8.ValidString(path) && !strings.ContainsRune(path, 0)
+}
+
+func proofPathUnits(path string) []C.zksnark_path_unit {
+	if runtime.GOOS == "windows" {
+		wide := utf16.Encode([]rune(path))
+		units := make([]C.zksnark_path_unit, len(wide))
+		for i, v := range wide {
+			units[i] = C.zksnark_path_unit(v)
+		}
+		return units
+	}
+	units := make([]C.zksnark_path_unit, len(path))
+	for i := 0; i < len(path); i++ {
+		units[i] = C.zksnark_path_unit(path[i])
+	}
+	return units
+}
+
+func stageProofParams(spend, output []byte) (string, error) {
+	dir, err := os.MkdirTemp("", "gtron-sapling-*")
+	if err != nil {
+		return "", err
+	}
+	if !validProofPath(dir) {
+		os.RemoveAll(dir)
+		return "", errors.New("invalid temporary path")
+	}
+	for name, data := range map[string][]byte{"sapling-spend.params": spend, "sapling-output.params": output} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0400); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+func findVerifiedProofParams() ([]byte, []byte, bool) {
 	dirs := []string{
 		os.Getenv("GTRON_ZKSNARK_PARAMS"),
 		os.Getenv("ZCASH_PARAMS_DIR"),
@@ -362,36 +414,53 @@ func findVerifiedProofParams() (string, string, bool) {
 	)
 
 	for _, dir := range dirs {
-		if dir == "" {
+		if !validProofPath(dir) {
 			continue
 		}
-		spend := filepath.Join(dir, "sapling-spend.params")
-		output := filepath.Join(dir, "sapling-output.params")
-		if verifyParamFileBlake2b(spend, saplingSpendParamHash) && verifyParamFileBlake2b(output, saplingOutputParamHash) {
+		spend := readProofParam(filepath.Join(dir, "sapling-spend.params"), saplingSpendSize, saplingSpendParamHash, 8)
+		if spend == nil {
+			continue
+		}
+		output := readProofParam(filepath.Join(dir, "sapling-output.params"), saplingOutputSize, saplingOutputParamHash, 6)
+		if output != nil {
 			return spend, output, true
 		}
 	}
-	return "", "", false
+	return nil, nil, false
 }
 
-func verifyParamFileBlake2b(path string, expectedHex string) bool {
+func readProofParam(path string, size int, digest string, icCount int) []byte {
+	if !validProofPath(path) {
+		return nil
+	}
+	// Check before opening (in particular, never block on a named pipe),
+	// then recheck the open file and bound the read even if the file grows.
 	st, err := os.Stat(path)
-	if err != nil || st.IsDir() || st.Size() <= 0 {
-		return false
+	if err != nil || !st.Mode().IsRegular() || st.Size() != int64(size) {
+		return nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer f.Close()
-	h, err := blake2b.New512(nil)
-	if err != nil {
-		return false
+	st, err = f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != int64(size) {
+		return nil
 	}
-	if _, err := io.Copy(h, f); err != nil {
-		return false
+	data := make([]byte, size)
+	if _, err = io.ReadFull(f, data); err != nil {
+		return nil
 	}
-	return hex.EncodeToString(h.Sum(nil)) == expectedHex
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
+		return nil
+	}
+	sum := blake2b.Sum512(data)
+	if hex.EncodeToString(sum[:]) != digest || parseSaplingVK(data, icCount) == nil {
+		return nil
+	}
+	return data
 }
 
 func validateShieldedTRC20Spend(spend ShieldedTRC20Spend) error {

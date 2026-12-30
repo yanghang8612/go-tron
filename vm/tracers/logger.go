@@ -1,15 +1,17 @@
 package tracers
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
+	"maps"
 
 	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/vm"
 )
 
-// DefaultMaxStructLogMemoryBytes bounds cumulative per-step EVM memory cloning
+// DefaultMaxStructLogMemoryBytes bounds cumulative per-step payload copies
 // in a single StructLogger trace when MaxMemoryBytes is left unset (0),
 // preventing unauthenticated 40+ GiB OOM amplification under 500M trace caps.
 const DefaultMaxStructLogMemoryBytes = 64 << 20
@@ -24,7 +26,10 @@ type LogConfig struct {
 	DisableStorage   bool
 	EnableReturnData bool
 	Limit            int
-	MaxMemoryBytes   int
+	// MaxMemoryBytes charges memory and stack copies, distinct return
+	// buffers and 64 bytes per changed storage slot. Zero uses the default
+	// and a negative value disables the limit.
+	MaxMemoryBytes int
 }
 
 // StructLog is a single captured opcode step (pre-rendering form).
@@ -42,16 +47,24 @@ type StructLog struct {
 	storageSnap *storageSnapshot
 }
 
-// storageSnapshot is an immutable per-contract storage state shared across all
-// consecutive StructLog steps that do not mutate storage.
+// Each captured change contributes a single immutable delta. The mutable
+// latest index is used only during capture, never by concurrent GetResult.
 type storageSnapshot struct {
-	raw map[tcommon.Hash]tcommon.Hash
+	parent     *storageSnapshot
+	key, value tcommon.Hash
+	size       int
 }
 
-func newEmptyStorageSnapshot() *storageSnapshot {
-	return &storageSnapshot{
-		raw: make(map[tcommon.Hash]tcommon.Hash),
-	}
+var emptyStorageSnapshot storageSnapshot
+
+type storageSlot struct {
+	addr tcommon.Address
+	key  tcommon.Hash
+}
+
+type storageUndo struct {
+	addr     tcommon.Address
+	previous *storageSnapshot // previous version of the affected slot
 }
 
 // StructLogger is the default ("structLogger") tracer: it accumulates an
@@ -61,7 +74,11 @@ type StructLogger struct {
 	cfg              LogConfig
 	logs             []StructLog
 	storage          map[tcommon.Address]*storageSnapshot
-	storageStack     []map[tcommon.Address]*storageSnapshot
+	latest           map[storageSlot]*storageSnapshot
+	storageStack     []int
+	undo             []storageUndo
+	storageTruncated bool
+	lastReturn       []byte
 	memoryBytesSaved int
 	output           []byte
 	err              error
@@ -79,6 +96,7 @@ func NewStructLogger(cfg LogConfig) *StructLogger {
 	return &StructLogger{
 		cfg:     cfg,
 		storage: make(map[tcommon.Address]*storageSnapshot),
+		latest:  make(map[storageSlot]*storageSnapshot),
 	}
 }
 
@@ -112,7 +130,7 @@ func (l *StructLogger) Captured() bool {
 // CaptureEnd records the outermost frame's output, energy used and error.
 func (l *StructLogger) CaptureEnd(output []byte, energyUsed uint64, err error) {
 	l.captured = true
-	l.output = output
+	l.output = bytes.Clone(output)
 	l.usedGas = energyUsed
 	if err != nil {
 		l.err = err
@@ -123,31 +141,54 @@ func (l *StructLogger) CaptureEnter(typ vm.OpCode, from, to tcommon.Address, inp
 	if l.cfg.DisableStorage {
 		return
 	}
-	saved := make(map[tcommon.Address]*storageSnapshot, len(l.storage))
-	for k, v := range l.storage {
-		saved[k] = v
-	}
-	l.storageStack = append(l.storageStack, saved)
+	l.storageStack = append(l.storageStack, len(l.undo))
 }
 
 func (l *StructLogger) CaptureExit(output []byte, energyUsed uint64, err error) {
-	if l.cfg.DisableStorage || len(l.storageStack) == 0 {
+	if len(l.storageStack) == 0 {
 		return
 	}
 	top := len(l.storageStack) - 1
-	saved := l.storageStack[top]
-	l.storageStack[top] = nil
+	mark := l.storageStack[top]
 	l.storageStack = l.storageStack[:top]
 	if err != nil {
-		l.storage = saved
+		for i := len(l.undo) - 1; i >= mark; i-- {
+			change := l.undo[i]
+			head := l.storage[change.addr]
+			slot := storageSlot{change.addr, head.key}
+			if change.previous == nil {
+				delete(l.latest, slot)
+			} else {
+				l.latest[slot] = change.previous
+			}
+			l.storage[change.addr] = head.parent
+		}
+	}
+	if err != nil || top == 0 {
+		clear(l.undo[mark:])
+		l.undo = l.undo[:mark]
 	}
 }
 
+func (l *StructLogger) reserve(n int) bool {
+	maxBytes := l.cfg.MaxMemoryBytes
+	if maxBytes == 0 {
+		maxBytes = DefaultMaxStructLogMemoryBytes
+	}
+	if maxBytes >= 0 && n > maxBytes-l.memoryBytesSaved {
+		return false
+	}
+	l.memoryBytesSaved += n
+	return true
+}
+
 func (l *StructLogger) snapshotStorage(contractAddr tcommon.Address, op vm.OpCode, stack *vm.Stack, scope *vm.ScopeContext, err error) *storageSnapshot {
+	if l.storageTruncated {
+		return nil
+	}
 	snap := l.storage[contractAddr]
 	if snap == nil {
-		snap = newEmptyStorageSnapshot()
-		l.storage[contractAddr] = snap
+		snap = &emptyStorageSnapshot
 	}
 	if stack == nil {
 		return snap
@@ -170,18 +211,29 @@ func (l *StructLogger) snapshotStorage(contractAddr tcommon.Address, op vm.OpCod
 			hasUpdate = true
 		}
 	}
-	if hasUpdate {
-		if existing, exists := snap.raw[key]; !exists || existing != val {
-			next := make(map[tcommon.Hash]tcommon.Hash, len(snap.raw)+1)
-			for k, v := range snap.raw {
-				next[k] = v
-			}
-			next[key] = val
-			snap = &storageSnapshot{raw: next}
-			l.storage[contractAddr] = snap
-		}
+	if !hasUpdate {
+		return snap
 	}
-	return snap
+	slot := storageSlot{contractAddr, key}
+	prev := l.latest[slot]
+	if prev != nil && prev.value == val {
+		return snap
+	}
+	if !l.reserve(len(key) + len(val)) {
+		// A partial snapshot would misreport subsequent reads.
+		l.storageTruncated = true
+		return nil
+	}
+	if len(l.storageStack) > 0 {
+		l.undo = append(l.undo, storageUndo{contractAddr, prev})
+	}
+	next := &storageSnapshot{parent: snap, key: key, value: val, size: snap.size}
+	if prev == nil {
+		next.size++
+	}
+	l.storage[contractAddr] = next
+	l.latest[slot] = next
+	return next
 }
 
 func (l *StructLogger) recordStep(pc uint64, op vm.OpCode, energy, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) int {
@@ -201,27 +253,23 @@ func (l *StructLogger) recordStep(pc uint64, op vm.OpCode, energy, cost uint64, 
 
 	log := StructLog{Pc: pc, Op: op, Gas: energy, GasCost: cost, Depth: depth, Err: err}
 
-	if !l.cfg.DisableStack && stack != nil {
+	if !l.cfg.DisableStack && stack != nil && l.reserve(32*len(stack.Data())) {
 		log.Stack = append([]uint256.Int(nil), stack.Data()...)
 	}
-	if !l.cfg.DisableMemory && mem != nil {
-		data := mem.Data()
-		maxBytes := l.cfg.MaxMemoryBytes
-		if maxBytes == 0 {
-			maxBytes = DefaultMaxStructLogMemoryBytes
-		}
-		if maxBytes < 0 || l.memoryBytesSaved+len(data) <= maxBytes {
-			log.Memory = append([]byte(nil), data...)
-			l.memoryBytesSaved += len(data)
-		}
+	if !l.cfg.DisableMemory && mem != nil && l.reserve(len(mem.Data())) {
+		log.Memory = bytes.Clone(mem.Data())
 	}
-	if l.cfg.EnableReturnData {
-		log.ReturnData = append([]byte(nil), rData...)
+	if l.cfg.EnableReturnData && len(rData) != 0 {
+		// Never trust pointer equality alone: callers can reuse a return buffer.
+		if bytes.Equal(l.lastReturn, rData) {
+			log.ReturnData = l.lastReturn
+		} else if l.reserve(len(rData)) {
+			l.lastReturn = bytes.Clone(rData)
+			log.ReturnData = l.lastReturn
+		}
 	}
 	if !l.cfg.DisableStorage {
-		snap := l.snapshotStorage(contractAddr, op, stack, scope, err)
-		log.Storage = snap.raw
-		log.storageSnap = snap
+		log.storageSnap = l.snapshotStorage(contractAddr, op, stack, scope, err)
 	}
 	slot := len(l.logs)
 	l.logs = append(l.logs, log)
@@ -287,19 +335,25 @@ func (l *StructLogger) GetResult() (interface{}, error) {
 		Gas:         l.usedGas,
 		Failed:      l.err != nil,
 		ReturnValue: fmt.Sprintf("%x", l.output),
-		StructLogs:  formatLogs(l.logs),
+		StructLogs:  formatLogs(l.logs, l.cfg.MaxMemoryBytes),
 	}, nil
 }
 
 // formatLogs renders StructLogs into the JSON shape: stack values as minimal
 // 0x-hex, memory as 32-byte hex chunks, storage as 32-byte hex key→value (all
 // matching geth's eth/tracers/logger formatLogs).
-func formatLogs(logs []StructLog) []StructLogRes {
+func formatLogs(logs []StructLog, maxBytes int) []StructLogRes {
 	out := make([]StructLogRes, len(logs))
-	// Local per-call memoization of immutable storage snapshots: avoids shared
-	// mutable state across concurrent GetResult() calls while formatting each
-	// distinct CoW snapshot at most once.
-	var formattedSnaps map[*storageSnapshot]*map[string]string
+	// Rendering needs complete maps for the public JSON shape. Bound their
+	// expansion separately so a linear trace cannot expand without limit.
+	// The configured limit applies to deltas at capture time. Small
+	// custom limits should still render every captured slot.
+	if maxBytes >= 0 {
+		maxBytes = max(maxBytes, DefaultMaxStructLogMemoryBytes)
+	}
+	formattedSnaps := make(map[*storageSnapshot]*map[string]string)
+	var lastReturn []byte
+	var lastHex string
 	for i, trace := range logs {
 		out[i] = StructLogRes{
 			Pc:      trace.Pc,
@@ -325,18 +379,25 @@ func formatLogs(logs []StructLog) []StructLogRes {
 			}
 			out[i].Memory = &mem
 		}
-		if trace.storageSnap != nil {
-			formatted := formattedSnaps[trace.storageSnap]
-			if formatted == nil {
-				m := make(map[string]string, len(trace.storageSnap.raw))
-				for k, v := range trace.storageSnap.raw {
-					m[hex.EncodeToString(k[:])] = hex.EncodeToString(v[:])
+		if snap := trace.storageSnap; snap != nil {
+			formatted, seen := formattedSnaps[snap]
+			if !seen {
+				if maxBytes < 0 || snap.size <= maxBytes/64 {
+					if maxBytes >= 0 {
+						maxBytes -= 64 * snap.size
+					}
+					m := make(map[string]string, snap.size)
+					// Every parent has already appeared in the log. Reuse encoded
+					// strings and only encode the new key/value pair.
+					if parent := formattedSnaps[snap.parent]; parent != nil {
+						maps.Copy(m, *parent)
+					}
+					if snap.parent != nil {
+						m[hex.EncodeToString(snap.key[:])] = hex.EncodeToString(snap.value[:])
+					}
+					formatted = &m
 				}
-				formatted = &m
-				if formattedSnaps == nil {
-					formattedSnaps = make(map[*storageSnapshot]*map[string]string)
-				}
-				formattedSnaps[trace.storageSnap] = formatted
+				formattedSnaps[snap] = formatted
 			}
 			out[i].Storage = formatted
 		} else if trace.Storage != nil {
@@ -347,7 +408,11 @@ func formatLogs(logs []StructLog) []StructLogRes {
 			out[i].Storage = &storage
 		}
 		if len(trace.ReturnData) > 0 {
-			out[i].ReturnData = "0x" + hex.EncodeToString(trace.ReturnData)
+			if len(lastReturn) != len(trace.ReturnData) || &lastReturn[0] != &trace.ReturnData[0] {
+				lastReturn = trace.ReturnData
+				lastHex = "0x" + hex.EncodeToString(lastReturn)
+			}
+			out[i].ReturnData = lastHex
 		}
 	}
 	return out

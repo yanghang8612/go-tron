@@ -663,7 +663,7 @@ func TestStructLoggerMemoryCapAndRevertedSubframeStorageRollback(t *testing.T) {
 	//   STOP.
 	var code []byte
 	code = append(code,
-		byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x22, byte(vm.JUMPI),
+		byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x2f, byte(vm.JUMPI),
 		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.MSTORE8),
 		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
 		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00,
@@ -675,14 +675,14 @@ func TestStructLoggerMemoryCapAndRevertedSubframeStorageRollback(t *testing.T) {
 		byte(vm.PUSH3), 0x01, 0x86, 0xa0,
 		byte(vm.CALL), byte(vm.POP),
 		byte(vm.STOP),
-		// pc=34 (0x22): child branch
+		// pc=47 (0x2f): child branch
 		byte(vm.JUMPDEST),
 		byte(vm.PUSH1), 0x99, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
 		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT),
 	)
 	sdb.SetCode(target, code)
 
-	logger := tracers.NewStructLogger(tracers.LogConfig{MaxMemoryBytes: 64})
+	logger := tracers.NewStructLogger(tracers.LogConfig{MaxMemoryBytes: 352, DisableStack: true})
 	evm := vm.NewTVM(sdb, nil, owner, 1, 1000, tcommon.Address{}, 1, vm.TVMConfig{Tracer: logger})
 	if _, _, err := evm.Call(owner, target, nil, 1_000_000, 0); err != nil {
 		t.Fatalf("Call err: %v", err)
@@ -703,9 +703,14 @@ func TestStructLoggerMemoryCapAndRevertedSubframeStorageRollback(t *testing.T) {
 	if last.Storage != nil && len(*last.Storage) != 0 {
 		t.Fatalf("reverted child SSTORE leaked into parent STOP storage: %+v", *last.Storage)
 	}
-	// Memory cap of 64 bytes means at most two 32-byte memory snapshots were cloned.
+	// Nine memory snapshots precede the child, reserving the last 64
+	// bytes for its storage delta. The parent cannot clone more on return.
 	memCaptured := 0
+	sawChildWrite := false
 	for _, sl := range res.StructLogs {
+		if sl.Op == "SSTORE" && sl.Depth == 2 && sl.Storage != nil && len(*sl.Storage) == 1 {
+			sawChildWrite = true
+		}
 		if sl.Memory != nil && len(*sl.Memory) > 0 {
 			if len(*sl.Memory) != 1 {
 				t.Fatalf("expected 1 32B memory word after MSTORE8(0,1), got %d", len(*sl.Memory))
@@ -713,7 +718,7 @@ func TestStructLoggerMemoryCapAndRevertedSubframeStorageRollback(t *testing.T) {
 			memCaptured++
 		}
 	}
-	if memCaptured == 0 || memCaptured > 2 {
-		t.Fatalf("memCaptured = %d, want in [1..2] under MaxMemoryBytes=64", memCaptured)
+	if !sawChildWrite || memCaptured != 9 {
+		t.Fatalf("child write %t, memory snapshots %d, want true and 9", sawChildWrite, memCaptured)
 	}
 }

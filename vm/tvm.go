@@ -1418,8 +1418,17 @@ func (tvm *TVM) Call(caller, addr tcommon.Address, input []byte, energy uint64, 
 }
 
 func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, value int64, allowPrecompile bool) (data []byte, leftover uint64, outErr error) {
+	// Before MultiSign, CALLTOKEN with token ID zero takes the TRX path.
+	// Preserve the initiating opcode on all observability hooks.
+	op := CALL
+	if in := tvm.interpreter; in != nil && in.running && in.currentOp == CALLTOKEN {
+		op = CALLTOKEN
+	}
 	if tracer := tvm.cfg.Tracer; tracer != nil {
-		tvm.captureFrameStart(tracer, CALL, caller, addr, false, input, energy, value)
+		tvm.captureFrameStart(tracer, op, caller, addr, false, input, energy, value)
+		if tt, ok := tracer.(TokenCallTracer); ok && op == CALLTOKEN {
+			tt.CaptureCallToken(0, value)
+		}
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
 	var callTracePrecompile bool
@@ -1427,7 +1436,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 		depth := tvm.Depth
 		hook(CallTraceEvent{
 			Kind:  CallTraceFrameEnter,
-			Op:    CALL,
+			Op:    op,
 			Depth: depth,
 			From:  caller,
 			To:    addr,
@@ -1435,7 +1444,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 		defer func() {
 			hook(CallTraceEvent{
 				Kind:         CallTraceFrameExit,
-				Op:           CALL,
+				Op:           op,
 				Depth:        depth,
 				From:         caller,
 				To:           addr,
@@ -1460,10 +1469,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
-	var p PrecompiledContract
-	if allowPrecompile {
-		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
-	}
+	p := tvm.resolveFramePrecompile(addr, allowPrecompile)
 	callTracePrecompile = p != nil
 	if value > 0 {
 		if tvm.StateDB.GetBalance(caller) < value {
@@ -1488,7 +1494,7 @@ func (tvm *TVM) call(caller, addr tcommon.Address, input []byte, energy uint64, 
 
 	// Check for precompiled contract
 	if p != nil {
-		ret, energyUsed, success, err := runPrecompile(tvm, CALL, p, caller, addr, input, energy)
+		ret, energyUsed, success, err := runPrecompile(tvm, op, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)
 			tvm.StateDB.RevertToSnapshot(snap)
@@ -1579,6 +1585,9 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	tokenID := int64(tokenWord.Uint64())
 	if tracer := tvm.cfg.Tracer; tracer != nil {
 		tvm.captureFrameStart(tracer, CALLTOKEN, caller, addr, false, input, energy, value)
+		if tt, ok := tracer.(TokenCallTracer); ok {
+			tt.CaptureCallToken(tokenID, tokenValue)
+		}
 		defer func() { tvm.captureFrameEnd(tracer, data, energy-leftover, outErr) }()
 	}
 	var callTracePrecompile bool
@@ -1619,10 +1628,7 @@ func (tvm *TVM) callToken(caller, addr tcommon.Address, input []byte, energy uin
 	logSnap := tvm.LogSnapshot()
 	internalTxSnap := tvm.InternalTransactionSnapshot()
 
-	var p PrecompiledContract
-	if allowPrecompile {
-		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
-	}
+	p := tvm.resolveFramePrecompile(addr, allowPrecompile)
 	isPrecompile := p != nil
 	callTracePrecompile = isPrecompile
 	if value > 0 {
@@ -1844,10 +1850,7 @@ func (tvm *TVM) staticCall(caller, addr tcommon.Address, input []byte, energy ui
 		}
 	}()
 
-	var p PrecompiledContract
-	if allowPrecompile {
-		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
-	}
+	p := tvm.resolveFramePrecompile(addr, allowPrecompile)
 	if p != nil {
 		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, STATICCALL, p, caller, addr, input, energy)
@@ -1973,6 +1976,8 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	if tvm.atMaxCallDepth() {
 		return nil, energy, ErrDepthExceeded
 	}
+	p := tvm.resolveFramePrecompile(addr, allowPrecompile)
+	callTracePrecompile = p != nil
 	// internalValue is the message endowment: CALLCODE supplies its value,
 	// DELEGATECALL supplies zero. Java checks this against the context balance
 	// before executing ordinary code or a precompile. The inherited call value
@@ -1997,12 +2002,7 @@ func (tvm *TVM) delegateCall(op OpCode, caller, context, addr tcommon.Address, i
 	}
 	logSnap := tvm.LogSnapshot()
 
-	var p PrecompiledContract
-	if allowPrecompile {
-		p = getPrecompile(addr, tvm.cfg, tvm.GenesisHash)
-	}
 	if p != nil {
-		callTracePrecompile = true
 		ret, energyUsed, success, err := runPrecompile(tvm, op, p, caller, addr, input, energy)
 		if err != nil {
 			tvm.RevertLogs(logSnap)

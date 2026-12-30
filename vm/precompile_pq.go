@@ -236,7 +236,20 @@ func (c *validateMultiPQSig) energy(input []byte) uint64 {
 	if !ok1 || !ok2 || int64(ecdsaCount)+int64(pqCount) > pqMultiMaxSize {
 		return pqMultiMaxSize * pqMultiWorstSignEnergy
 	}
-	return uint64(ecdsaCount*pqMultiECDSAEnergy + pqCount*pqBatchEnergyPerSign)
+	cost := uint64(ecdsaCount * pqMultiECDSAEnergy)
+	for i := 0; i < pqCount; i++ {
+		tag, ok := wordIntValueSafe(input, schemeWord+1+i)
+		if !ok {
+			return pqMultiMaxSize * pqMultiWorstSignEnergy
+		}
+		switch corepb.PQScheme(tag) {
+		case corepb.PQScheme_FN_DSA_512, corepb.PQScheme_ML_DSA_44:
+			cost += pqBatchEnergyPerSign
+		default:
+			cost += pqMultiWorstSignEnergy
+		}
+	}
+	return cost
 }
 
 func (c *validateMultiPQSig) Run(tvm *TVM, caller tcommon.Address, input []byte, energy uint64) ([]byte, uint64, error) {
@@ -300,11 +313,10 @@ func (c *validateMultiPQSig) RunWithStatus(tvm *TVM, _ tcommon.Address, input []
 	combined = append(combined, msg...)
 	hash := sha256.Sum256(combined)
 
-	acc := tvm.StateDB.GetAccount(owner)
-	if acc == nil {
-		return pqBoolWord(false), cost, true, nil
+	perm, err := tvm.signingPermission(owner, permID)
+	if err != nil {
+		return nil, cost, false, err
 	}
-	perm := permissionByID(acc, permID)
 	if perm == nil {
 		return pqBoolWord(false), cost, true, nil
 	}

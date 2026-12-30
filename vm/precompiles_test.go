@@ -452,40 +452,46 @@ func TestShieldedFrontierSlotMatchesJavaPattern(t *testing.T) {
 }
 
 func TestShieldedTRC20TrustedNileReplayFallback(t *testing.T) {
-	input := make([]byte, 512)
-	trusted := &TVM{
-		TrustTransactionRet: true,
-		ExpectedContractRet: corepb.Transaction_Result_SUCCESS,
-		GenesisHash:         params.NileGenesisHash,
-		BlockNumber:         shieldedTRC20NileActivationBlock,
-	}
-	out, cost, err := (&verifyBurnProof{}).Run(trusted, zeroCaller, input, 150000)
-	if err != nil {
-		t.Fatalf("trusted burn fallback returned error: %v", err)
-	}
-	if cost != 150000 {
-		t.Fatalf("cost: got %d, want 150000", cost)
-	}
-	if len(out) != 32 || out[31] != 1 {
-		t.Fatalf("trusted fallback output = %x, want true payload", out)
-	}
-
-	untrusted := nullEVM()
-	out, _, err = (&verifyBurnProof{}).Run(untrusted, zeroCaller, input, 150000)
-	if !zksnark.Available() || zksnark.CheckProofParams() != nil {
-		if !IsShieldedBackendUnavailableError(err) {
-			t.Fatalf("untrusted burn without sapling backend/params: got err=%v, want unavailable error", err)
-		}
-	} else {
-		if err != nil {
-			t.Fatalf("untrusted burn returned error: %v", err)
-		}
-		for _, b := range out {
-			if b != 0 {
-				t.Fatalf("untrusted fallback must stay disabled, got %x", out)
+	trusted := &TVM{TrustTransactionRet: true, ExpectedContractRet: corepb.Transaction_Result_SUCCESS, GenesisHash: params.NileGenesisHash, BlockNumber: shieldedTRC20NileActivationBlock}
+	for _, tc := range []struct {
+		p     PrecompiledContract
+		input []byte
+		cost  uint64
+	}{
+		{&verifyMintProof{}, make([]byte, 1504), 150000},
+		{&verifyTransferProof{}, shieldedOneToOneInput(nil, nil), 200000},
+		{&verifyBurnProof{}, make([]byte, 512), 150000},
+	} {
+		for _, machine := range []*TVM{trusted, nullEVM()} {
+			out, cost, err := tc.p.Run(machine, zeroCaller, tc.input, tc.cost)
+			if cost != tc.cost {
+				t.Fatalf("%T cost %d", tc.p, cost)
+			}
+			if backendErr := zksnark.CheckProofParams(); backendErr != nil {
+				if err != backendErr || out != nil {
+					t.Fatalf("%T: got %x, %v, want %v", tc.p, out, err, backendErr)
+				}
+			} else if err != nil || !bytes.Equal(out, make([]byte, 32)) {
+				t.Fatalf("%T invalid proof: %x %v", tc.p, out, err)
 			}
 		}
 	}
+}
+
+// One spend, one authorization and one output in the modern ABI. This
+// isolates the key cutover from the separate legacy ABI dispatch.
+func shieldedOneToOneInput(spend, recv []byte) []byte {
+	input := make([]byte, 2080)
+	for i, offset := range []int{1312, 1664, 1760} {
+		copy(input[32*i:], int64ToBytes32(int64(offset)))
+		input[offset+31] = 1
+	}
+	if len(spend) > 0 {
+		copy(input[1344:], spend[:320])
+		copy(input[1696:], spend[320:])
+	}
+	copy(input[1792:], recv)
+	return input
 }
 
 func TestP256VerifyPrecompileOsakaGateAndValidVector(t *testing.T) {
