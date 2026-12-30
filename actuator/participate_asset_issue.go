@@ -18,12 +18,13 @@ func (a *ParticipateAssetIssueActuator) getContract(ctx *Context) (*contractpb.P
 }
 
 func (a *ParticipateAssetIssueActuator) Validate(ctx *Context) error {
+	a.assetCache.reset()
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err
 	}
-	a.assetCache.reset()
-	resolved, err := a.assetCache.resolve(ctx, c.AssetName)
+	var cache assetResolverCache
+	resolved, err := cache.resolve(ctx, c.AssetName)
 	if err != nil {
 		return err
 	}
@@ -76,19 +77,19 @@ func (a *ParticipateAssetIssueActuator) Validate(ctx *Context) error {
 	if !ctx.State.AccountExists(issuer) {
 		return errors.New("issuer account does not exist")
 	}
-	if ctx.State.GetBalance(issuer) > math.MaxInt64-c.Amount {
-		return errors.New("issuer balance overflows int64")
-	}
 	if ctx.State.GetTRC10BalanceFinal(issuer, c.AssetName, tokenID, ctx.DynProps.AllowSameTokenName()) < tokenAmount {
 		return errors.New("issuer has insufficient token supply")
 	}
-	if ctx.State.GetTRC10BalanceFinal(buyer, c.AssetName, tokenID, ctx.DynProps.AllowSameTokenName()) > math.MaxInt64-tokenAmount {
-		return errors.New("buyer TRC10 balance overflows int64")
+	if err := ctx.State.Error(); err != nil {
+		return err
 	}
+	// Java checks both credits with addExact during execution.
+	a.assetCache = cache
 	return nil
 }
 
 func (a *ParticipateAssetIssueActuator) Execute(ctx *Context) (*Result, error) {
+	defer a.assetCache.reset()
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return nil, err
@@ -99,10 +100,19 @@ func (a *ParticipateAssetIssueActuator) Execute(ctx *Context) (*Result, error) {
 	}
 	tokenID := resolved.TokenID
 	asset := resolved.Asset
-	if int64(asset.Num) > 0 && c.Amount > math.MaxInt64/int64(asset.Num) {
+	if c.Amount <= 0 {
+		return nil, errors.New("amount must be positive")
+	}
+	if asset.TrxNum <= 0 || asset.Num <= 0 {
+		return nil, errors.New("invalid exchange rate in asset")
+	}
+	if c.Amount > math.MaxInt64/int64(asset.Num) {
 		return nil, errors.New("token amount overflows int64")
 	}
-	tokenAmount := c.Amount * int64(asset.Num) / int64(asset.TrxNum) // overflow already checked in Validate
+	tokenAmount := c.Amount * int64(asset.Num) / int64(asset.TrxNum)
+	if tokenAmount <= 0 {
+		return nil, errors.New("token amount rounds to zero")
+	}
 
 	buyer, err := checkedAddress(c.OwnerAddress, "ownerAddress")
 	if err != nil {

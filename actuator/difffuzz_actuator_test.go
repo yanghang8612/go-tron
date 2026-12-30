@@ -648,7 +648,6 @@ func FuzzActuatorConservationAndRollback(f *testing.F) {
 
 			ctx.Tx = tx
 			ctx.transferPlan = transferPlan{}
-			ctx.delegationPlan = delegationPlan{}
 
 			act, err := CreateActuator(tx)
 			if err != nil {

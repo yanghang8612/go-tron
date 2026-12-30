@@ -129,6 +129,9 @@ func issuedAssetRef(ctx *Context, acct *types.Account) (*issuedAssetInfo, error)
 		} else if resolvedID, err := resolveAssetNameOrID(ctx, name); err == nil {
 			tokenID = resolvedID
 		}
+		if tokenID <= 0 {
+			return nil, errors.New("invalid issued asset ID")
+		}
 		return &issuedAssetInfo{Name: name, TokenID: tokenID}, nil
 	}
 	tokenIDBytes := pb.GetAssetIssued_ID()
@@ -136,7 +139,7 @@ func issuedAssetRef(ctx *Context, acct *types.Account) (*issuedAssetInfo, error)
 		return nil, errors.New("owner account has not issued any asset")
 	}
 	tokenID, err := strconv.ParseInt(string(tokenIDBytes), 10, 64)
-	if err != nil {
+	if err != nil || tokenID <= 0 {
 		return nil, errors.New("invalid issued asset ID")
 	}
 	return &issuedAssetInfo{TokenID: tokenID}, nil

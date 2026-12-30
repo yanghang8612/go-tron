@@ -67,7 +67,7 @@ func (a *AssetIssueActuator) Validate(ctx *Context) error {
 	if c.EndTime <= c.StartTime {
 		return errors.New("end_time must be greater than start_time")
 	}
-	if c.StartTime <= ctx.DynProps.LatestBlockHeaderTimestamp() {
+	if c.StartTime <= ctx.HeadBlockTimestamp() {
 		return errors.New("start_time must be greater than latest block header timestamp")
 	}
 	if c.TotalSupply <= 0 {
@@ -139,10 +139,7 @@ func (a *AssetIssueActuator) Validate(ctx *Context) error {
 			return errors.New("token name already exists")
 		}
 	}
-	if _, ok := ctx.State.ReadAssetOwnerIndex(owner[:]); ok {
-		return errors.New("address has already issued a token")
-	}
-	return nil
+	return ctx.State.Error()
 }
 
 func (a *AssetIssueActuator) Execute(ctx *Context) (*Result, error) {
@@ -186,7 +183,7 @@ func (a *AssetIssueActuator) Execute(ctx *Context) (*Result, error) {
 	if err := ctx.State.WriteAssetOwnerIndex(owner[:], tokenID); err != nil {
 		return nil, fmt.Errorf("write owner index: %w", err)
 	}
-	if err := ctx.State.WriteAssetIssueTime(tokenID, ctx.PrevBlockTime); err != nil {
+	if err := ctx.State.WriteAssetIssueTime(tokenID, ctx.HeadBlockTimestamp()); err != nil {
 		return nil, fmt.Errorf("write issue time: %w", err)
 	}
 

@@ -3,7 +3,6 @@ package actuator
 import (
 	"bytes"
 	"fmt"
-	"strconv"
 
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -59,8 +58,8 @@ func exchangeTokenNameToID(ctx *Context, tokenID []byte) ([]byte, error) {
 		}
 		return []byte(asset.Id), nil
 	}
-	if id, ok := ctx.State.ReadAssetNameIndex(tokenID); ok {
-		return []byte(strconv.FormatInt(id, 10)), nil
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
 	}
 	return nil, fmt.Errorf("asset name %q has no token id mapping", string(tokenID))
 }

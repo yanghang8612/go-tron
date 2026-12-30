@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -36,6 +35,9 @@ func (a *ExchangeInjectActuator) Validate(ctx *Context) error {
 	}
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
+	}
+	if ctx.State.GetBalance(ownerAddr) < 0 {
+		return errors.New("insufficient TRX for exchange fee")
 	}
 	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
 	if ex == nil {
@@ -76,7 +78,7 @@ func (a *ExchangeInjectActuator) Validate(ctx *Context) error {
 	}
 
 	anotherBig := new(big.Int).Mul(big.NewInt(otherBalance), big.NewInt(c.Quant))
-	anotherBig.Div(anotherBig, big.NewInt(thisBalance))
+	anotherBig.Quo(anotherBig, big.NewInt(thisBalance))
 	if !anotherBig.IsInt64() {
 		return errors.New("the calculated token quant overflows int64")
 	}
@@ -113,7 +115,7 @@ func (a *ExchangeInjectActuator) Validate(ctx *Context) error {
 
 // Execute injects liquidity into an existing exchange. Mirrors java-tron's
 // ExchangeInjectActuator.execute() — the proportional amount is computed with
-// floor-divide (BigInt.Div for positive operands).
+// truncation toward zero (BigInteger.divide).
 func (a *ExchangeInjectActuator) Execute(ctx *Context) (*Result, error) {
 	c, err := a.getContract(ctx)
 	if err != nil {
@@ -142,12 +144,14 @@ func (a *ExchangeInjectActuator) Execute(ctx *Context) (*Result, error) {
 	// BEFORE dividing, throwing on int64 PRODUCT overflow (an uncaught
 	// ArithmeticException => block rejection) even when the final quotient fits
 	// int64. Reproduce that so a go-tron producer cannot pack a tx java rejects.
-	// Operands are >0 after Validate; the positive-overflow guard suffices.
-	if otherBalance != 0 && (c.Quant > math.MaxInt64/otherBalance || c.Quant < math.MinInt64/otherBalance) {
+	anotherBig := new(big.Int).Mul(big.NewInt(otherBalance), big.NewInt(c.Quant))
+	if !anotherBig.IsInt64() {
 		return nil, errors.New("multiplyExact overflow")
 	}
-	anotherBig := new(big.Int).Mul(big.NewInt(otherBalance), big.NewInt(c.Quant))
-	anotherBig.Div(anotherBig, big.NewInt(thisBalance))
+	if thisBalance == 0 {
+		return nil, errors.New("exchange reserve is zero")
+	}
+	anotherBig.Quo(anotherBig, big.NewInt(thisBalance))
 	if !anotherBig.IsInt64() {
 		return nil, errors.New("the calculated token quant overflows int64")
 	}

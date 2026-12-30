@@ -33,6 +33,7 @@ func TestTransferExecute_StampsCreateTimeFromDynProps(t *testing.T) {
 
 	tx := makeTransferTx(1, 50, 1_000_000)
 	ctx := setupContext(t, statedb, tx)
+	ctx.PrevBlockTime = 0 // exercise the DP fallback
 	ctx.DynProps.SetLatestBlockHeaderTimestamp(m115b_blockTS)
 	// AllowMultiSign deliberately false — create_time must NOT be gated on it.
 
@@ -56,6 +57,7 @@ func TestCreateAccountExecute_StampsCreateTimeFromDynProps(t *testing.T) {
 
 	tx := makeCreateAccountTx(1, 51)
 	ctx := setupContext(t, statedb, tx)
+	ctx.PrevBlockTime = 0 // exercise the DP fallback
 	ctx.DynProps.SetLatestBlockHeaderTimestamp(m115b_blockTS)
 
 	if _, err := (&CreateAccountActuator{}).Execute(ctx); err != nil {
@@ -86,6 +88,7 @@ func TestTransferAssetExecute_StampsCreateTimeFromDynProps(t *testing.T) {
 	tx := makeTransferAssetTx(1, 52, tokenID, 500_000)
 	ctx := setupContext(t, statedb, tx)
 	ctx.DynProps.SetAllowSameTokenName(true)
+	ctx.PrevBlockTime = 0 // exercise the DP fallback
 	ctx.DynProps.SetLatestBlockHeaderTimestamp(m115b_blockTS)
 
 	if _, err := (&TransferAssetActuator{}).Execute(ctx); err != nil {
@@ -109,6 +112,7 @@ func TestShieldedTransferExecute_StampsCreateTimeFromDynProps(t *testing.T) {
 		ToAmount:             300_000,
 	}
 	ctx := setupShieldedCtx(t, c)
+	ctx.PrevBlockTime = 0 // exercise the DP fallback
 	ctx.DynProps.SetLatestBlockHeaderTimestamp(m115b_blockTS)
 	ctx.DynProps.AdjustTotalShieldedPoolValue(2_000_000)
 
@@ -134,7 +138,7 @@ func TestTransferExecute_ZeroDPTimestamp_StampsZero(t *testing.T) {
 
 	tx := makeTransferTx(1, 54, 1_000_000)
 	ctx := setupContext(t, statedb, tx)
-	// LatestBlockHeaderTimestamp left at 0.
+	ctx.PrevBlockTime = 0 // LatestBlockHeaderTimestamp also left at 0.
 
 	if _, err := (&TransferActuator{}).Execute(ctx); err != nil {
 		t.Fatalf("execute failed: %v", err)

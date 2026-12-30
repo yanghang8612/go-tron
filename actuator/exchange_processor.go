@@ -188,16 +188,18 @@ func exchangeAdd(balance, delta int64, harden bool) (int64, error) {
 	return next, nil
 }
 
+var errNegativeExchangeBalance = errors.New("exchange balance must be >=0 after transaction")
+
 func exchangeSub(balance, delta int64, harden bool) (int64, error) {
 	if !harden {
 		return balance - delta, nil
 	}
-	next, ok := checkedAddInt64(balance, -delta)
+	next, ok := checkedSubInt64(balance, delta)
 	if !ok {
 		return 0, errors.New("exchange balance overflows int64")
 	}
 	if next < 0 {
-		return 0, errors.New("exchange balance must be >=0 after transaction")
+		return 0, errNegativeExchangeBalance
 	}
 	return next, nil
 }

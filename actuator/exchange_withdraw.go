@@ -37,6 +37,9 @@ func (a *ExchangeWithdrawActuator) Validate(ctx *Context) error {
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
 	}
+	if ctx.State.GetBalance(ownerAddr) < 0 {
+		return errors.New("insufficient TRX for exchange fee")
+	}
 	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
 	if ex == nil {
 		return errors.New("exchange not found")
@@ -142,10 +145,10 @@ func (a *ExchangeWithdrawActuator) Execute(ctx *Context) (*Result, error) {
 		otherTokenId = ex.FirstTokenId
 	}
 
-	if err := transferToken(ctx, ownerAddr, c.TokenId, c.Quant); err != nil {
+	if err := creditExchangeToken(ctx, ownerAddr, c.TokenId, c.Quant); err != nil {
 		return nil, err
 	}
-	if err := transferToken(ctx, ownerAddr, otherTokenId, otherQuant); err != nil {
+	if err := creditExchangeToken(ctx, ownerAddr, otherTokenId, otherQuant); err != nil {
 		return nil, err
 	}
 

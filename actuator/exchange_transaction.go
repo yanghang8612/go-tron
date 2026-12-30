@@ -91,6 +91,9 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
 	}
+	if ctx.State.GetBalance(ownerAddr) < 0 {
+		return errors.New("insufficient TRX for exchange fee")
+	}
 	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
 	if ex == nil {
 		return errors.New("exchange not found")
@@ -151,8 +154,12 @@ func (a *ExchangeTransactionActuator) Validate(ctx *Context) error {
 		return err
 	}
 	if harden {
-		if _, err := exchangeSub(buyBalance, anotherTokenQuant, true); err != nil {
+		newBuyBalance, err := exchangeSub(buyBalance, anotherTokenQuant, true)
+		if err != nil {
 			return err
+		}
+		if newSellBalance < 0 || newBuyBalance < 0 {
+			return errNegativeExchangeBalance
 		}
 	}
 	if anotherTokenQuant < c.Expected {
@@ -204,6 +211,9 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 		}
 	}
 
+	if c.Quant <= 0 {
+		return nil, errors.New("token quant must greater than zero")
+	}
 	// Always reload live exchange state so snapshot reverts or replacement
 	// writes with equal journal lengths can never consume or overwrite stale reserves.
 	ex := readExchangeForCurrentFork(ctx, c.ExchangeId)
@@ -260,16 +270,6 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if receive < c.Expected {
-			return nil, errors.New("exchange transaction: receive amount below expected")
-		}
-	}
-
-	if err := deductToken(ctx, ownerAddr, c.TokenId, c.Quant); err != nil {
-		return nil, err
-	}
-	if err := transferToken(ctx, ownerAddr, buyTokenID, receive); err != nil {
-		return nil, err
 	}
 
 	if firstIsSell {
@@ -287,8 +287,35 @@ func (a *ExchangeTransactionActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 	}
+	if harden && (ex.FirstTokenBalance < 0 || ex.SecondTokenBalance < 0) {
+		return nil, errNegativeExchangeBalance
+	}
+	if receive < c.Expected {
+		return nil, errors.New("exchange transaction: receive amount below expected")
+	}
+	if err := deductToken(ctx, ownerAddr, c.TokenId, c.Quant); err != nil {
+		return nil, err
+	}
+	if err := creditExchangeToken(ctx, ownerAddr, buyTokenID, receive); err != nil {
+		return nil, err
+	}
+
 	if err := writeExchangeForCurrentFork(ctx, ex); err != nil {
 		return nil, err
 	}
 	return &Result{ExchangeReceivedAmount: receive, ContractRet: 1}, nil
+}
+
+// Only exchange TRX credits are allowed to wrap before exchange hardening.
+func creditExchangeToken(ctx *Context, owner common.Address, token []byte, amount int64) error {
+	if !bytes.Equal(token, []byte("_")) {
+		return transferToken(ctx, owner, token, amount)
+	}
+	balance := ctx.State.GetBalance(owner)
+	next, err := exchangeAdd(balance, amount, ctx.DynProps.AllowHardenExchangeCalculation())
+	if err != nil {
+		return err
+	}
+	ctx.State.AddBalance(owner, next-balance)
+	return ctx.State.Error()
 }

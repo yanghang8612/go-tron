@@ -67,7 +67,9 @@ func (a *UnfreezeBalanceV2Actuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
-	withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr)
+	if err := withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr); err != nil {
+		return nil, err
+	}
 	withdrawnExpired := ctx.State.RemoveExpiredUnfreezeV2(ownerAddr, ctx.PrevBlockTime)
 	// Java's embedded unfreezeExpire helper always assigns balance+wrappingSum;
 	// it does not reuse the standalone withdrawal validator. Preserve malformed

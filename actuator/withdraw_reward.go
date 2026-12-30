@@ -1,6 +1,7 @@
 package actuator
 
 import (
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/reward"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -21,29 +22,34 @@ import (
 //     whichever algorithm applies per cycle.
 //  4. Writes the new cursors and snapshots the current account-vote for
 //     the next withdrawal.
-func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.DynamicProperties, addr common.Address) {
-	if dp == nil || statedb == nil || !dp.ChangeDelegation() {
-		return
+func withdrawReward(_ ethdb.KeyValueReader, statedb *state.StateDB, dp *state.DynamicProperties, addr common.Address) error {
+	if statedb == nil {
+		return nil
+	}
+	if err := statedb.Error(); err != nil {
+		return err
+	}
+	if dp == nil || !dp.ChangeDelegation() {
+		return nil
 	}
 
 	currentCycle := dp.CurrentCycleNumber()
 	beginCycle := statedb.ReadBeginCycle(addr.Bytes())
 	endCycle := statedb.ReadEndCycle(addr.Bytes())
-	if beginCycle > currentCycle || !statedb.Exist(addr) {
-		return
+	if beginCycle > currentCycle || !statedb.Exist(addr) || statedb.Error() != nil {
+		return statedb.Error()
 	}
-
-	// Current-cycle edge: a snapshot exists for beginCycle — voter's vote
-	// was already counted there — skip.
+	// HasCycleAccountVote tests for nonempty votes. Java instead checks
+	// whether an account snapshot exists, including a zero-vote account.
 	if beginCycle == currentCycle {
-		if statedb.HasCycleAccountVote(beginCycle, addr.Bytes()) {
-			return
+		if _, present, err := statedb.ReadCycleAccountVoteStrict(beginCycle, addr.Bytes()); err != nil || present {
+			return err
 		}
 	}
 
 	currentVotes := voteEntriesFromVotes(statedb.GetVotesReadOnly(addr))
 	if statedb.Error() != nil {
-		return
+		return statedb.Error()
 	}
 	// java-tron's accountStore.get returns a detached AccountCapsule. Later
 	// adjustAllowance calls read and write a different capsule, so the
@@ -59,7 +65,7 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 	if len(currentVotes) != 0 {
 		acct := statedb.GetAccount(addr)
 		if acct == nil {
-			return
+			return statedb.Error()
 		}
 		pb := acct.Proto()
 		if pb != nil && len(pb.ProtoReflect().GetUnknown()) == 0 {
@@ -68,7 +74,11 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 			}
 		}
 		if accountVoteNative == nil {
-			accountVoteFallback = marshalAccountVote(acct)
+			var err error
+			accountVoteFallback, err = acct.Marshal()
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -76,9 +86,15 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 	if beginCycle+1 == endCycle && beginCycle < currentCycle {
 		if votes := readSnapshotVotes(statedb, beginCycle, addr); len(votes) > 0 {
 			paid := reward.ComputeVoterReward(statedb, dp, votes, beginCycle, endCycle)
+			if err := statedb.Error(); err != nil {
+				return err
+			}
 			if paid > 0 {
 				statedb.AddAllowance(addr, paid)
 			}
+		}
+		if err := statedb.Error(); err != nil {
+			return err
 		}
 		beginCycle++
 	}
@@ -86,29 +102,37 @@ func withdrawReward(db BufferedKVStore, statedb *state.StateDB, dp *state.Dynami
 	endCycle = currentCycle
 
 	if len(currentVotes) == 0 {
-		_ = statedb.WriteBeginCycle(addr.Bytes(), endCycle+1)
-		return
+		return statedb.WriteBeginCycle(addr.Bytes(), endCycle+1)
 	}
 
 	if beginCycle < endCycle {
 		paid := reward.ComputeVoterReward(statedb, dp, currentVotes, beginCycle, endCycle)
+		if err := statedb.Error(); err != nil {
+			return err
+		}
 		if paid > 0 {
 			statedb.AddAllowance(addr, paid)
 		}
 	}
 
-	_ = statedb.WriteBeginCycle(addr.Bytes(), endCycle)
-	_ = statedb.WriteEndCycle(addr.Bytes(), endCycle+1)
-	if accountVoteNative != nil {
-		_ = statedb.WriteCycleAccountVoteNative(endCycle, addr.Bytes(), accountVoteNative)
-	} else if accountVoteFallback != nil {
-		_ = statedb.WriteCycleAccountVote(endCycle, addr.Bytes(), accountVoteFallback)
+	if err := statedb.Error(); err != nil {
+		return err
 	}
+	if err := statedb.WriteBeginCycle(addr.Bytes(), endCycle); err != nil {
+		return err
+	}
+	if err := statedb.WriteEndCycle(addr.Bytes(), endCycle+1); err != nil {
+		return err
+	}
+	if accountVoteNative != nil {
+		return statedb.WriteCycleAccountVoteNative(endCycle, addr.Bytes(), accountVoteNative)
+	}
+	return statedb.WriteCycleAccountVote(endCycle, addr.Bytes(), accountVoteFallback)
 }
 
 // queryReward returns the pending reward a voter would settle on withdraw,
 // without mutating state. Mirrors MortgageService.queryReward.
-func queryReward(db BufferedKVStore, statedb *state.StateDB, dp *state.DynamicProperties, addr common.Address) int64 {
+func queryReward(_ ethdb.KeyValueReader, statedb *state.StateDB, dp *state.DynamicProperties, addr common.Address) int64 {
 	if dp == nil || statedb == nil || !dp.ChangeDelegation() {
 		return 0
 	}

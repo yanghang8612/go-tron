@@ -40,6 +40,10 @@ func (a *DelegateResourceActuator) getContract(ctx *Context) (*contractpb.Delega
 }
 
 func (a *DelegateResourceActuator) Validate(ctx *Context) error {
+	return a.validate(ctx, &delegationPlan{})
+}
+
+func (a *DelegateResourceActuator) validate(ctx *Context, plan *delegationPlan) error {
 	if !forks.IsActive(forks.AllowDelegateResource, ctx.BlockNumber, ctx.DynProps) {
 		return errors.New("resource delegation not yet enabled")
 	}
@@ -117,13 +121,7 @@ func (a *DelegateResourceActuator) Validate(ctx *Context) error {
 				return fmt.Errorf("the lock period for %s this time cannot be less than the remaining time[%dms] of the last lock period for %s!", c.Resource, remain, c.Resource)
 			}
 		}
-		ctx.delegationPlan = delegationPlan{
-			valid:            true,
-			tx:               ctx.Tx,
-			state:            ctx.State,
-			journalMark:      ctx.State.JournalMark(),
-			ownerAddr:        ownerAddr,
-			receiverAddr:     receiverAddr,
+		*plan = delegationPlan{
 			lockedLoaded:     true,
 			locked:           dr,
 			lockedPrev:       lockPrev,
@@ -131,33 +129,20 @@ func (a *DelegateResourceActuator) Validate(ctx *Context) error {
 			lockedPrevLoaded: lockPrevLoaded,
 		}
 	}
-	return nil
+	plan.ownerAddr, plan.receiverAddr = ownerAddr, receiverAddr
+	return ctx.State.Error()
 }
 
 func (a *DelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
+	var pre delegationPlan
+	if err := a.validate(ctx, &pre); err != nil {
+		return nil, err
+	}
+	ownerAddr, receiverAddr := pre.ownerAddr, pre.receiverAddr
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ownerAddr, err := checkedAddress(c.OwnerAddress, "address")
-	if err != nil {
-		return nil, err
-	}
-	receiverAddr, err := checkedAddress(c.ReceiverAddress, "receiverAddress")
-	if err != nil {
-		return nil, err
-	}
-
-	var pre delegationPlan
-	if p := ctx.delegationPlan; p.valid &&
-		p.tx == ctx.Tx &&
-		p.state == ctx.State &&
-		p.ownerAddr == ownerAddr &&
-		p.receiverAddr == receiverAddr &&
-		p.journalMark == ctx.State.JournalMark() {
-		pre = p
-	}
-	ctx.delegationPlan = delegationPlan{}
 
 	// NOTE: java DelegateResourceActuator.execute does NOT recover/persist the
 	// owner's net/energy usage — updateUsageForDelegated runs only in validate()
@@ -217,17 +202,16 @@ func (a *DelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	// SupportMaxDelegateLockPeriod fork state, contract.LockPeriod is
 	// ignored and forced to the default (86400 blocks).
 	lockPeriodBlocks := getLockPeriod(ctx.DynProps.SupportMaxDelegateLockPeriod(), c.LockPeriod)
-	expireTime := ctx.PrevBlockTime + lockPeriodBlocks*params.BlockProducedInterval
+	var expireTime int64
+	if locked {
+		expireTime = ctx.PrevBlockTime + lockPeriodBlocks*params.BlockProducedInterval
+	}
 	if c.Resource == corepb.ResourceCode_BANDWIDTH {
 		dr.FrozenBalanceForBandwidth += c.Balance
-		if locked {
-			dr.ExpireTimeForBandwidth = expireTime
-		}
+		dr.ExpireTimeForBandwidth = expireTime
 	} else {
 		dr.FrozenBalanceForEnergy += c.Balance
-		if locked {
-			dr.ExpireTimeForEnergy = expireTime
-		}
+		dr.ExpireTimeForEnergy = expireTime
 	}
 	if err := ctx.State.WriteDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, locked, dr, prev, prevExists, prevLoaded); err != nil {
 		return nil, err

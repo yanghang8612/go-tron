@@ -1,6 +1,7 @@
 package actuator
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/crypto"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm"
@@ -33,9 +35,6 @@ const contractNameMaxLen = 32
 const vmMinTokenID = 1_000_000
 const creatorDefaultEnergyLimit = 1000 * 10_000
 
-// TransactionInfo only reads ResMessage while marshaling the receipt. Share
-// java-tron's fixed REVERT text instead of allocating identical bytes for
-// every reverted smart-contract call; callers must keep it immutable.
 var revertRuntimeMessage = []byte("REVERT opcode executed")
 
 var emptyCodeHash = common.Keccak256(nil)
@@ -91,7 +90,7 @@ type VMActuator struct{}
 func (a *VMActuator) Validate(ctx *Context) error {
 	ctx.validatedTriggerOK = false
 	ctx.validatedTriggerState = nil
-	ctx.validatedTriggerContract = state.ContractRuntimeMetadata{}
+	ctx.validatedTriggerTx = nil
 	ct := ctx.Tx.ContractType()
 	if !ctx.DynProps.AllowCreationOfContracts() {
 		return errors.New("vm work is off, need to be opened by the committee")
@@ -129,6 +128,10 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		if percent < 0 || percent > 100 {
 			return errors.New("percent must be >= 0 and <= 100")
 		}
+		contractAddr := generateContractAddress(ctx.Tx, owner)
+		if ctx.State.AccountExists(contractAddr) {
+			return fmt.Errorf("trying to create a contract with existing contract address: %s", crypto.AddressToBase58(contractAddr))
+		}
 		if err := validateVMFeeLimit(ctx); err != nil {
 			return err
 		}
@@ -145,10 +148,6 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		}
 		if err := validateVMTokenValueAndID(ctx, csc.CallTokenValue, csc.TokenId); err != nil {
 			return err
-		}
-		contractAddr := generateContractAddress(ctx.Tx, owner)
-		if ctx.State.AccountExists(contractAddr) {
-			return fmt.Errorf("trying to create a contract with existing contract address: %s", contractAddr.Hex())
 		}
 		// Match java-tron VMActuator.create -> MUtil.transfer / transferToken
 		// -> VMUtils.validateForSmartContract: enforce self-transfer, post-fee
@@ -211,7 +210,7 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		// Mirror java-tron TransactionTrace.checkIsConstant() (TransactionTrace.java:131-151):
 		// before ALLOW_TVM_CONSTANTINOPLE, on-chain TriggerSmartContract calls to ABI
 		// methods marked constant/view/pure are rejected with VMIllegalException.
-		if ctx.DynProps != nil && !ctx.DynProps.AllowTvmConstantinople() && len(tsc.Data) >= 4 {
+		if ctx.DynProps != nil && forks.RetainInlineABI(ctx.DynProps.AllowTvmConstantinople()) && len(tsc.Data) >= 4 {
 			var selector [4]byte
 			copy(selector[:], tsc.Data[:4])
 			if ctx.State.IsContractABIMethodConstant(contractAddr, selector) {
@@ -220,6 +219,9 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		}
 		if err := validateVMFeeLimit(ctx); err != nil {
 			return err
+		}
+		if energyLimitHardForkActive(ctx) && owner != contract.OriginAddress && contractOriginEnergyLimit(contract.OriginEnergyLimit) < 0 {
+			return errors.New("originEnergyLimit can't be < 0")
 		}
 		// Match java-tron VMActuator.call -> MUtil.transfer / transferToken ->
 		// VMUtils.validateForSmartContract: enforce self-transfer, post-fee
@@ -254,8 +256,8 @@ func (a *VMActuator) Validate(ctx *Context) error {
 		ctx.validatedTriggerOK = true
 		ctx.validatedTriggerState = ctx.State
 		ctx.validatedTriggerAddr = contractAddr
-		ctx.validatedTriggerJournalMark = ctx.State.JournalMark()
-		ctx.validatedTriggerContract = contract
+		ctx.validatedTriggerTx = ctx.Tx
+		ctx.validatedTriggerOwner = owner
 		return nil
 
 	default:
@@ -316,7 +318,7 @@ func runtimeMessageFromError(err error) []byte {
 		return nil
 	}
 	if err == vm.ErrExecutionReverted {
-		return revertRuntimeMessage
+		return bytes.Clone(revertRuntimeMessage)
 	}
 	return []byte(err.Error())
 }
@@ -344,12 +346,14 @@ func setReplayOutOfTimeResult(result *Result, energyLimit uint64) {
 func configureTVMExecutionContext(evm *vm.TVM, ctx *Context) {
 	evm.HeadSlot = ctx.HeadSlot
 	evm.HasHeadSlot = ctx.HasHeadSlot
-	evm.GenesisHash = ctx.GenesisHash
+	evm.GenesisHash = ctx.EffectiveGenesisHash()
 	evm.TrustTransactionRet = ctx.TrustTransactionRet
 	if ret, ok := expectedContractRet(ctx); ok {
 		evm.ExpectedContractRet = ret
 	}
-	evm.SetDB(ctx.DB)
+	if ctx.DB != nil {
+		evm.SetDB(&vmChainReader{ctx.DB})
+	}
 	evm.SetRootTransactionID(ctx.Tx.Hash())
 	if !ctx.SkipInternalTransactions || ctx.Tracer != nil {
 		evm.SetInternalTransactionArena(ctx.InternalTransactionArena)
@@ -381,10 +385,8 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 
 	result := ctx.newResult()
 	result.setContractAddress(contractAddr)
-	energyLimit := uint64(accountEnergyLimit(ctx, owner, ctx.Tx.FeeLimit(), callValue, result))
-	// accountEnergyLimit pre-charged the creator's energy_usage into the
-	// VM-visible state; undo it after the VM on every return path (see executeTrigger).
 	defer restoreEnergyPreCharges(ctx, result)
+	energyLimit := uint64(accountEnergyLimit(ctx, owner, ctx.Tx.FeeLimit(), callValue, result))
 	cfg := ctx.buildTVMConfig(true)
 	tokenID := int64(0)
 	tokenValue := int64(0)
@@ -440,8 +442,6 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 		return nil, stErr
 	}
 
-	result.ContractRet = 1 // SUCCESS
-
 	// java-tron RepositoryImpl.commitContractCache creates the dedicated ABI
 	// row alongside ContractStore on first commit. Keep the ABI in its own
 	// state domain as well as in the compatibility contract metadata payload.
@@ -453,66 +453,47 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 		return nil, fmt.Errorf("write contract ABI: %w", err)
 	}
 
+	result.ContractRet = 1 // SUCCESS
 	return result, nil
 }
 
 // executeTrigger runs TriggerSmartContract. See executeCreate for the
 // energy-bill deferral note.
 func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
+	reuse := ctx.validatedTriggerOK && ctx.validatedTriggerTx == ctx.Tx && ctx.validatedTriggerState == ctx.State
+	ctx.validatedTriggerOK = false
+	ctx.validatedTriggerState = nil
+	ctx.validatedTriggerTx = nil
 	tsc, err := a.getTriggerContract(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	owner, err := checkedAddress(tsc.OwnerAddress, "ownerAddress")
-	if err != nil {
-		return nil, err
-	}
-	contractAddr, err := checkedAddress(tsc.ContractAddress, "contractAddress")
-	if err != nil {
-		return nil, err
-	}
-	callValue := tsc.CallValue
-	data := tsc.Data
-	reuseValidated := ctx.validatedTriggerOK &&
-		ctx.validatedTriggerState == ctx.State &&
-		ctx.validatedTriggerAddr == contractAddr &&
-		ctx.validatedTriggerJournalMark == ctx.State.JournalMark()
-	validatedContract := ctx.validatedTriggerContract
-	// Consume the handoff once so reused standalone Contexts can never observe
-	// stale metadata after a commit or journal-length ABA cycle.
-	ctx.validatedTriggerOK = false
-	ctx.validatedTriggerState = nil
-	ctx.validatedTriggerContract = state.ContractRuntimeMetadata{}
-	if !reuseValidated {
-		if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
+	owner, contractAddr := ctx.validatedTriggerOwner, ctx.validatedTriggerAddr
+	if !reuse {
+		owner, err = checkedAddress(tsc.OwnerAddress, "ownerAddress")
+		if err != nil {
+			return nil, err
+		}
+		contractAddr, err = checkedAddress(tsc.ContractAddress, "contractAddress")
+		if err != nil {
 			return nil, err
 		}
 	}
-
+	callValue := tsc.CallValue
+	data := tsc.Data
+	// Always reload runtime code and metadata, even after successful validation.
+	if err := requireTriggerRuntimeCode(ctx.State, contractAddr); err != nil {
+		return nil, err
+	}
 	result := ctx.newResult()
 	result.setContractAddress(contractAddr)
-	var (
-		energyLimitVal int64
-	)
-	if reuseValidated {
-		energyLimitVal, err = triggerEnergyLimitWithContract(ctx, owner, validatedContract, ctx.Tx.FeeLimit(), callValue, result)
-	} else {
-		energyLimitVal, err = triggerEnergyLimit(ctx, owner, contractAddr, ctx.Tx.FeeLimit(), callValue, result)
-	}
+	// Computing the limit itself pre-charges the caller before checking the origin.
+	defer restoreEnergyPreCharges(ctx, result)
+	energyLimitVal, err := triggerEnergyLimit(ctx, owner, contractAddr, ctx.Tx.FeeLimit(), callValue, result)
 	if err != nil {
-		// java getTotalEnergyLimitWithFixRatio throws ContractValidateException
-		// (e.g. origin_energy_limit < 0) before VM.play, which rejects the whole
-		// block. Returning the error makes applyTransaction revert and reject the
-		// block identically. No pre-charge restore is needed: the reject precedes
-		// the origin pre-charge, and applyTransaction reverts the caller pre-charge.
 		return nil, err
 	}
 	energyLimit := uint64(energyLimitVal)
-	// triggerEnergyLimit pre-charged the caller/origin energy_usage into the
-	// VM-visible state; undo it after the VM (java resetAccountUsage on success,
-	// discard on revert) on every return path, before PayEnergyBill settles.
-	defer restoreEnergyPreCharges(ctx, result)
 	cfg := ctx.buildTVMConfig(false)
 	tokenID := int64(0)
 	tokenValue := int64(0)
@@ -644,10 +625,7 @@ func accountEnergyLimitWithFixRatio(ctx *Context, account common.Address, feeLim
 		callValue = 0
 	}
 	energyFromBalance := maxInt64(ctx.State.GetBalance(account)-callValue, 0) / sunPerEnergy
-	availableEnergy, ok := checkedAddInt64(leftFrozenEnergy, energyFromBalance)
-	if !ok {
-		panic(&common.ArithmeticOverflowError{Operation: "availableEnergy addExact"})
-	}
+	availableEnergy := addEnergyExact(leftFrozenEnergy, energyFromBalance)
 	energyFromFeeLimit := feeLimit / sunPerEnergy
 	// java getAccountEnergyLimitWithFixRatio pre-charges the caller's energy_usage
 	// (by min(leftFrozenEnergy, energyFromFeeLimit)) into the VM-visible state
@@ -656,6 +634,16 @@ func accountEnergyLimitWithFixRatio(ctx *Context, account common.Address, feeLim
 	// leftFrozenEnergy/availableEnergy so the returned limit is unaffected.
 	preChargeEnergyUsage(ctx, account, minInt64(leftFrozenEnergy, energyFromFeeLimit), result)
 	return minInt64(availableEnergy, energyFromFeeLimit)
+}
+
+// disableJavaLangMath selects MathWrapper or StrictMathWrapper in Java.
+// Both addExact implementations throw on the same signed overflow.
+func addEnergyExact(x, y int64) int64 {
+	sum, ok := checkedAddInt64(x, y)
+	if !ok {
+		panic(&common.ArithmeticOverflowError{Operation: "availableEnergy addExact"})
+	}
+	return sum
 }
 
 func accountEnergyLimitWithFloatRatio(ctx *Context, account common.Address, feeLimit, callValue int64) int64 {
@@ -679,10 +667,10 @@ func accountEnergyLimitWithFloatRatio(ctx *Context, account common.Address, feeL
 		if leftBalanceForEnergyFreeze >= feeLimit {
 			energyFromFeeLimit = bigMulDivInt64(totalEnergyFromFreeze, feeLimit, totalFrozen)
 		} else {
-			energyFromFeeLimit = leftFrozenEnergy + (feeLimit-leftBalanceForEnergyFreeze)/sunPerEnergy
+			energyFromFeeLimit = addEnergyExact(leftFrozenEnergy, (feeLimit-leftBalanceForEnergyFreeze)/sunPerEnergy)
 		}
 	}
-	return minInt64(leftFrozenEnergy+energyFromBalance, energyFromFeeLimit)
+	return minInt64(addEnergyExact(leftFrozenEnergy, energyFromBalance), energyFromFeeLimit)
 }
 
 func triggerEnergyLimit(ctx *Context, caller, contractAddr common.Address, feeLimit, callValue int64, result *Result) (int64, error) {
@@ -761,7 +749,7 @@ func totalEnergyLimitWithFixRatioLoaded(ctx *Context, origin, caller common.Addr
 		return callerEnergyLimit, nil
 	}
 
-	originEnergyLeft := availableAccountEnergyForBill(ctx.State, ctx.DynProps, origin, ctx.ResourceTime())
+	originEnergyLeft := availableAccountEnergyForVM(ctx.State, ctx.DynProps, origin, ctx.ResourceTime())
 	// Carry the exact VM-start value into billing for the same reason as the
 	// caller value above.
 	if result != nil {
@@ -794,7 +782,7 @@ func totalEnergyLimitWithFloatRatioContract(ctx *Context, origin, caller common.
 	if origin == caller {
 		return callerEnergyLimit
 	}
-	creatorEnergyLimit := availableAccountEnergyForBill(ctx.State, ctx.DynProps, origin, ctx.ResourceTime())
+	creatorEnergyLimit := availableAccountEnergyForVM(ctx.State, ctx.DynProps, origin, ctx.ResourceTime())
 	userPercent := clampPercent(contract.ConsumeUserResourcePercent)
 	originPercent := 100 - userPercent
 	if userPercent > 0 && creatorEnergyLimit*userPercent > originPercent*callerEnergyLimit {

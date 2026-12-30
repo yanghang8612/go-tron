@@ -3,6 +3,7 @@ package actuator
 import (
 	"errors"
 
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
@@ -50,7 +51,12 @@ func (a *CreateAccountActuator) Execute(ctx *Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx.State.CreateAccountWithTime(newAddr, ac.Type, ctx.DynProps.LatestBlockHeaderTimestamp())
+	switch ac.Type {
+	case corepb.AccountType_Normal, corepb.AccountType_AssetIssue, corepb.AccountType_Contract:
+	default:
+		return nil, errors.New("unrecognized account type")
+	}
+	ctx.State.CreateAccountWithTime(newAddr, ac.Type, ctx.HeadBlockTimestamp())
 	if ctx.DynProps.AllowMultiSign() {
 		ctx.State.ApplyDefaultAccountPermissions(newAddr, ctx.DynProps)
 	}

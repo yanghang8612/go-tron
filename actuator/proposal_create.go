@@ -2,6 +2,8 @@ package actuator
 
 import (
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -32,36 +34,32 @@ func extractProposalWireParameterOrder(ctx *Context, params map[int64]int64) []i
 				return nil
 			}
 			raw = raw[m:]
-			var key int64
-			var hasKey bool
+			var key int64 = 0 // Proto3 may omit the default map key.
 			for len(entry) > 0 {
 				enum, etyp, en := protowire.ConsumeTag(entry)
 				if en < 0 {
-					break
+					return nil
 				}
 				entry = entry[en:]
 				if enum == 1 && etyp == protowire.VarintType {
 					v, vn := protowire.ConsumeVarint(entry)
 					if vn < 0 {
-						break
+						return nil
 					}
 					entry = entry[vn:]
 					key = int64(v)
-					hasKey = true
 					continue
 				}
 				vn := protowire.ConsumeFieldValue(enum, etyp, entry)
 				if vn < 0 {
-					break
+					return nil
 				}
 				entry = entry[vn:]
 			}
-			if hasKey {
-				if _, valid := params[key]; valid {
-					if _, seen := indexByKey[key]; !seen {
-						indexByKey[key] = len(order)
-						order = append(order, key)
-					}
+			if _, valid := params[key]; valid {
+				if _, seen := indexByKey[key]; !seen {
+					indexByKey[key] = len(order)
+					order = append(order, key)
 				}
 			}
 			continue
@@ -75,14 +73,8 @@ func extractProposalWireParameterOrder(ctx *Context, params map[int64]int64) []i
 	if len(order) != len(params) {
 		return nil
 	}
-	strictlyAscending := true
-	for i := 1; i < len(order); i++ {
-		if order[i] <= order[i-1] {
-			strictlyAscending = false
-			break
-		}
-	}
-	if strictlyAscending {
+	// The storage codec uses nil for the default ascending key order.
+	if slices.IsSorted(order) {
 		return nil
 	}
 	return order
@@ -110,8 +102,12 @@ func (a *ProposalCreateActuator) Validate(ctx *Context) error {
 	if len(c.Parameters) == 0 {
 		return errors.New("proposal parameters are empty")
 	}
-	for id, value := range c.Parameters {
-		if err := validateProposalParameter(ctx, id, value); err != nil {
+	order := extractProposalWireParameterOrder(ctx, c.Parameters)
+	if order == nil {
+		order = slices.Sorted(maps.Keys(c.Parameters))
+	}
+	for _, id := range order {
+		if err := validateProposalParameter(ctx, id, c.Parameters[id]); err != nil {
 			return err
 		}
 	}
@@ -129,7 +125,6 @@ func (a *ProposalCreateActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	proposalID := ctx.DynProps.LatestProposalNum() + 1
-	ctx.DynProps.SetLatestProposalNum(proposalID)
 
 	// Expiration aligns to the first maintenance boundary strictly after
 	// (prevBlockTime + proposalExpireTime), matching java-tron
@@ -137,23 +132,29 @@ func (a *ProposalCreateActuator) Execute(ctx *Context) (*Result, error) {
 	// here, which during processTransaction still holds the previous
 	// block's timestamp (Manager.applyBlock runs updateDynamicProperties
 	// only *after* processTransaction).
-	now3 := ctx.PrevBlockTime + ctx.DynProps.ProposalExpireTime()
-	nextMaintenance := ctx.DynProps.NextMaintenanceTime()
 	interval := ctx.DynProps.MaintenanceTimeInterval()
-	var expirationTime int64
-	if interval > 0 {
-		round := (now3 - nextMaintenance) / interval
-		expirationTime = nextMaintenance + (round+1)*interval
-	} else {
-		expirationTime = now3
+	if interval <= 0 {
+		return nil, errors.New("maintenance interval must be positive")
 	}
+	expiry := ctx.DynProps.ProposalExpireTime()
+	if expiry <= proposalMinExpireTime || expiry >= proposalMaxExpireTime {
+		// DynamicPropertiesStore falls back to the network configuration.
+		expiry = 259_200_000
+		if ctx.isNile() {
+			expiry = 600_000
+		}
+	}
+	now := ctx.HeadBlockTimestamp()
+	nextMaintenance := ctx.DynProps.NextMaintenanceTime()
+	round := (now + expiry - nextMaintenance) / interval
+	expirationTime := nextMaintenance + (round+1)*interval
 
 	proposal := &rawdb.Proposal{
 		ID:             proposalID,
 		Proposer:       ownerAddr,
 		Parameters:     c.Parameters,
 		ParameterOrder: extractProposalWireParameterOrder(ctx, c.Parameters),
-		CreateTime:     ctx.PrevBlockTime,
+		CreateTime:     now,
 		ExpirationTime: expirationTime,
 		State:          rawdb.ProposalStatePending,
 	}
@@ -169,5 +170,6 @@ func (a *ProposalCreateActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
+	ctx.DynProps.SetLatestProposalNum(proposalID)
 	return &Result{Fee: 0, ContractRet: 1}, nil
 }

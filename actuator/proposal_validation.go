@@ -8,22 +8,20 @@ import (
 )
 
 const (
-	proposalLongValue                    int64  = 100_000_000_000_000_000
-	proposalMaxSupply                    int64  = 100_000_000_000
-	proposalOneYearBlockNumbers          int64  = 10_512_000
-	proposalCreateAccountTxMinSize       int64  = 500
-	proposalCreateAccountTxMaxSize       int64  = 10_000
-	proposalMinExpireTime                int64  = 0
-	proposalMaxExpireTime                int64  = 31_536_003_000
-	proposalDynamicEnergyIncreaseMax     int64  = 10_000
-	proposalDynamicEnergyMaxFactorMax    int64  = 100_000
-	proposalMarketFeeMax                 int64  = 10_000_000_000
-	proposalMemoFeeMax                   int64  = 1_000_000_000
-	proposalTotalNetLimitMax             int64  = 1_000_000_000_000
-	proposalMaintenanceIntervalMinMillis int64  = 3 * 27 * 1000
-	proposalMaintenanceIntervalMaxMillis int64  = 24 * 3600 * 1000
-	proposalNileShieldedActivationBlock  uint64 = 1_628_391
-	proposalNileShieldedTrc20Block       uint64 = 6_360_101
+	proposalLongValue                    int64 = 100_000_000_000_000_000
+	proposalMaxSupply                    int64 = 100_000_000_000
+	proposalOneYearBlockNumbers          int64 = 10_512_000
+	proposalCreateAccountTxMinSize       int64 = 500
+	proposalCreateAccountTxMaxSize       int64 = 10_000
+	proposalMinExpireTime                int64 = 0
+	proposalMaxExpireTime                int64 = 31_536_003_000
+	proposalDynamicEnergyIncreaseMax     int64 = 10_000
+	proposalDynamicEnergyMaxFactorMax    int64 = 100_000
+	proposalMarketFeeMax                 int64 = 10_000_000_000
+	proposalMemoFeeMax                   int64 = 1_000_000_000
+	proposalTotalNetLimitMax             int64 = 1_000_000_000_000
+	proposalMaintenanceIntervalMinMillis int64 = 3 * 27 * 1000
+	proposalMaintenanceIntervalMaxMillis int64 = 24 * 3600 * 1000
 )
 
 func validateProposalParameter(ctx *Context, id, value int64) error {
@@ -313,17 +311,11 @@ func validateProposalParameter(ctx *Context, id, value int64) error {
 }
 
 func isHistoricalNileShieldedActivation(ctx *Context) bool {
-	if ctx == nil || ctx.BlockNumber != proposalNileShieldedActivationBlock {
-		return false
-	}
-	return ctx.isNile()
+	return ctx != nil && forks.HistoricalNileShieldedActivation(ctx.EffectiveGenesisHash(), ctx.BlockNumber)
 }
 
 func isHistoricalNileShieldedTrc20Activation(ctx *Context) bool {
-	if ctx == nil || ctx.BlockNumber != proposalNileShieldedTrc20Block {
-		return false
-	}
-	return ctx.isNile()
+	return ctx != nil && forks.HistoricalNileShieldedTRC20Activation(ctx.EffectiveGenesisHash(), ctx.BlockNumber)
 }
 
 func validateProposalForkGate(ctx *Context, id, value int64) error {
@@ -339,10 +331,13 @@ func validateProposalForkGate(ctx *Context, id, value int64) error {
 		return nil
 	case 44:
 		if ctx.isNile() {
-			if !proposalPassVersion(ctx, 19) || (value == 0 && !proposalPassVersion(ctx, 34)) {
+			if value == 0 && proposalPassVersion(ctx, 34) {
+				return nil
+			}
+			if !proposalPassVersion(ctx, 19) {
 				return fmt.Errorf("bad chain parameter id %d", id)
 			}
-			return nil
+			return validateProposalOne(id, value)
 		}
 		if !proposalPassVersion(ctx, 19) || proposalPassVersion(ctx, 34) {
 			return fmt.Errorf("bad chain parameter id %d", id)

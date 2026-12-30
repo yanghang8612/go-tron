@@ -112,6 +112,9 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 		}
 		amount = tc.Amount
 	}
+	if amount <= 0 {
+		return nil, errors.New("transfer amount must be positive")
+	}
 	// Always validate live mutable preconditions before mutating state:
 	// JournalMark does not advance on coalesced balance updates or DynProps
 	// mutations, so recipient type/existence, contract-transfer policy,
@@ -135,20 +138,12 @@ func (a *TransferActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, errors.New("recipient balance overflows int64")
 	}
 	if !recipientExists {
-		ctx.State.CreateAccountWithTime(toAddr, corepb.AccountType_Normal, ctx.DynProps.LatestBlockHeaderTimestamp())
+		ctx.State.CreateAccountWithTime(toAddr, corepb.AccountType_Normal, ctx.HeadBlockTimestamp())
 		if ctx.DynProps.AllowMultiSign() {
 			ctx.State.ApplyDefaultAccountPermissions(toAddr, ctx.DynProps)
 		}
-		// Actuator-level extra fee (proposal #12, default 0). Burned on top
-		// of whatever bandwidth processor already charged. java-tron does NOT
-		// increment total_create_account_cost here — that counter belongs to
-		// the bandwidth-side `create_account_fee` path
-		// (`core.consumeBandwidthForCreateNewAccount`).
-		if err := burnFee(ctx, ownerAddr, fee); err != nil {
-			return nil, err
-		}
 	}
-	if err := ctx.State.SubBalance(ownerAddr, amount); err != nil {
+	if err := settleOwnerBalance(ctx, ownerAddr, -(amount + fee), fee); err != nil {
 		return nil, err
 	}
 	ctx.State.AddBalance(toAddr, amount)

@@ -108,10 +108,12 @@ func billCallerSide(ctx *Context, result *Result, caller common.Address, usage i
 
 	var stakeLeft int64
 	switch {
+	case result.HasCallerEnergyLeft && vmReceiptEnergyLeftMode(ctx):
+		// Missing-origin Constantinople calls use the fixed-ratio path even
+		// before ENERGY_LIMIT and populate the receipt.
+		stakeLeft = result.CallerEnergyLeft
 	case legacyVMReceiptEnergyLeftMode(ctx):
 		stakeLeft = 0
-	case vmReceiptEnergyLeftMode(ctx) && result.HasCallerEnergyLeft:
-		stakeLeft = result.CallerEnergyLeft
 	default:
 		stakeLeft = availableAccountEnergyForBill(ctx.State, ctx.DynProps, caller, ctx.ResourceTime())
 	}
@@ -422,15 +424,21 @@ func extractOwnerAddress(ctx *Context) common.Address {
 // usage already meets the entitled limit.
 func availableAccountEnergyForBill(s *state.StateDB, dp *state.DynamicProperties, addr common.Address, now int64) int64 {
 	acct, frozen := accountEnergyResourceView(s, dp, addr)
+	return remainingEnergy(s, dp, acct, calcAccountEnergyLimitForProcessor(frozen, dp), addr, now)
+}
+
+func availableAccountEnergyForVM(s *state.StateDB, dp *state.DynamicProperties, addr common.Address, now int64) int64 {
+	acct, frozen := accountEnergyResourceView(s, dp, addr)
 	return availableAccountEnergyFromView(s, dp, acct, frozen, addr, now)
 }
 
 func availableAccountEnergyFromView(s *state.StateDB, dp *state.DynamicProperties, acct *types.Account, frozen int64, addr common.Address, now int64) int64 {
-	if acct == nil {
-		return 0
-	}
-	limit := calcAccountEnergyLimitForProcessor(frozen, dp)
-	if limit <= 0 {
+	// RepositoryImpl omits EnergyProcessor's AllowNewReward zero-weight guard.
+	return remainingEnergy(s, dp, acct, calcAccountEnergyLimitFromFrozen(frozen, dp), addr, now)
+}
+
+func remainingEnergy(s *state.StateDB, dp *state.DynamicProperties, acct *types.Account, limit int64, addr common.Address, now int64) int64 {
+	if acct == nil || limit <= 0 {
 		return 0
 	}
 	recovered := recoveredEnergyUsage(s, dp, acct, addr, now)
@@ -458,28 +466,17 @@ func accountEnergyResourceView(s *state.StateDB, dp *state.DynamicProperties, ad
 	return s.AccountResourceReference(addr), frozen
 }
 
-// recoveredEnergyUsage returns the caller's energy_usage decayed to `now`.
-// In the V2 regime it mirrors java EnergyProcessor.getAccountLeftEnergyFromFreeze
-// -> recovery(), which is the scaled increase over the PER-ACCOUNT window;
-// computeEnergyIncrease with usage==0 reproduces it exactly (the recomputed
-// window is discarded — recovery does not persist it). This keeps limit-time
-// recovery consistent with the settle path. Pre-Stake-2.0 keeps the prior
-// global-window behavior.
+// RepositoryImpl and EnergyProcessor both read the account's energy window
+// for entitlement, including explicit windows stored before Stake 2.0.
 func recoveredEnergyUsage(s *state.StateDB, dp *state.DynamicProperties, acct *types.Account, addr common.Address, now int64) int64 {
 	oldUsage := s.GetEnergyUsage(addr)
 	oldTime := s.GetLatestConsumeTimeForEnergy(addr)
-	if dp == nil || !dp.SupportUnfreezeDelay() {
-		// Pre-Stake-2.0: java getAccountLeftEnergyFromFreeze -> recovery() ->
-		// increase(usage,0,…) over the global 28800-slot window. Must match the
-		// settle's recovery exactly, or limit-time available energy diverges.
-		harden := dp != nil && dp.AllowHardenResourceCalculation()
-		return computeEnergyIncreaseGlobal(oldUsage, 0, oldTime, now, harden)
+	harden := dp != nil && dp.AllowHardenResourceCalculation()
+	window := int64(params.WindowSizeSlots)
+	if acct != nil {
+		window = windowSizeV1View(acct.RawEnergyWindowSize(), acct.EnergyWindowOptimized())
 	}
-	recovered, _, _ := computeEnergyIncrease(
-		acct.RawEnergyWindowSize(), acct.EnergyWindowOptimized(),
-		oldUsage, 0, oldTime, now,
-		dp.AllowHardenResourceCalculation(), dp.SupportCancelAllUnfreezeV2())
-	return recovered
+	return computeEnergyIncreaseInWindow(oldUsage, 0, oldTime, now, window, harden)
 }
 
 // calcAccountEnergyLimit mirrors java-tron's

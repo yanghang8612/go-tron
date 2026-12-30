@@ -19,9 +19,9 @@ import (
 func TestCalcAccountEnergyLimit_VMPathIsV1Truncate(t *testing.T) {
 	sdb := setupStateDB(t)
 	dp := state.NewDynamicProperties()
-	dp.SetTotalEnergyWeight(3_000_000_000)         // 3e9
-	dp.SetTotalEnergyCurrentLimit(90_000_000_000)  // 9e10
-	dp.SetUnfreezeDelayDays(14)                    // Stake 2.0 active: pre-fix took the V2 branch
+	dp.SetTotalEnergyWeight(3_000_000_000)        // 3e9
+	dp.SetTotalEnergyCurrentLimit(90_000_000_000) // 9e10
+	dp.SetUnfreezeDelayDays(14)                   // Stake 2.0 active: pre-fix took the V2 branch
 
 	addr := makeTestAddr(30)
 	seedAccount(sdb, addr, 1)

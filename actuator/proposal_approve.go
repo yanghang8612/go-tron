@@ -88,11 +88,10 @@ func containsAddress(addrs []common.Address, target common.Address) bool {
 }
 
 func removeAddress(addrs []common.Address, target common.Address) []common.Address {
-	result := make([]common.Address, 0, len(addrs))
-	for _, a := range addrs {
-		if a != target {
-			result = append(result, a)
+	for i, a := range addrs {
+		if a == target {
+			return append(addrs[:i], addrs[i+1:]...)
 		}
 	}
-	return result
+	return addrs
 }

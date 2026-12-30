@@ -124,7 +124,9 @@ func (a *VoteWitnessActuator) Execute(ctx *Context) (*Result, error) {
 	// the OLD vote list before the new vote list applies. Without this,
 	// a voter who changes targets would retroactively earn the new
 	// witness's rewards for past cycles.
-	withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr)
+	if err := withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr); err != nil {
+		return nil, err
+	}
 
 	// AllowNewResourceModel: snapshot legacy tron power into old_tron_power on the
 	// first vote after the fork, so subsequent getAllTronPower() calls return a

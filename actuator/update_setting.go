@@ -22,14 +22,17 @@ func (a *UpdateSettingActuator) Validate(ctx *Context) error {
 	if err != nil {
 		return err
 	}
+	if !ctx.State.AccountExists(ownerAddr) {
+		return errors.New("owner account does not exist")
+	}
+	if c.ConsumeUserResourcePercent < 0 || c.ConsumeUserResourcePercent > 100 {
+		return errors.New("consume_user_resource_percent must be in [0, 100]")
+	}
 	contractAddr, err := checkedAddress(c.ContractAddress, "contractAddress")
 	if err != nil {
 		return err
 	}
 
-	if !ctx.State.AccountExists(ownerAddr) {
-		return errors.New("owner account does not exist")
-	}
 	meta := ctx.State.GetContract(contractAddr)
 	if meta == nil {
 		return errors.New("contract does not exist")
@@ -40,9 +43,6 @@ func (a *UpdateSettingActuator) Validate(ctx *Context) error {
 	}
 	if originAddr != ownerAddr {
 		return errors.New("sender is not the contract origin")
-	}
-	if c.ConsumeUserResourcePercent < 0 || c.ConsumeUserResourcePercent > 100 {
-		return errors.New("consume_user_resource_percent must be in [0, 100]")
 	}
 	return nil
 }

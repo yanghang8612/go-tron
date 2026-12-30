@@ -7,6 +7,8 @@ import (
 	"strconv"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
@@ -21,13 +23,12 @@ type resolvedAsset struct {
 	Asset   *contractpb.AssetIssueContract
 }
 
-// transferAssetValidation carries immutable contract/state facts from
-// Validate into Execute. Core runs bandwidth and fee charging between the two
-// calls; those operations may change the owner's TRX balance, but never the
-// recipient's existence or either TRC10 balance. Execute therefore rechecks
-// only the account-creation fee and reuses the remaining validated reads.
+// Only the decoded contract, addresses and asset identity may be reused.
+// refresh reads the mutable fields again before either validation or execution.
 type transferAssetValidation struct {
 	ctx                *Context
+	tx                 *types.Transaction
+	state              *state.StateDB
 	contract           *contractpb.TransferAssetContract
 	from               common.Address
 	to                 common.Address
@@ -42,7 +43,7 @@ type transferAssetValidation struct {
 func (v *transferAssetValidation) reset() { *v = transferAssetValidation{} }
 
 func (v *transferAssetValidation) matches(ctx *Context) bool {
-	return v.ctx == ctx && v.contract != nil && v.allowSameTokenName == ctx.DynProps.AllowSameTokenName()
+	return ctx != nil && v.ctx == ctx && v.tx == ctx.Tx && v.state == ctx.State && v.contract != nil && v.allowSameTokenName == ctx.DynProps.AllowSameTokenName()
 }
 
 // assetResolverCache carries the immutable asset metadata resolved during
@@ -50,27 +51,27 @@ func (v *transferAssetValidation) matches(ctx *Context) bool {
 // TRC10 metadata mutation occurs between those two calls. Matching the wire
 // name and fork mode keeps direct/reused test calls safe as well.
 type assetResolverCache struct {
+	state              *state.StateDB
 	assetName          []byte
 	allowSameTokenName bool
 	resolved           *resolvedAsset
 }
 
 func (c *assetResolverCache) reset() {
-	c.assetName = nil
-	c.allowSameTokenName = false
-	c.resolved = nil
+	*c = assetResolverCache{}
 }
 
 func (c *assetResolverCache) resolve(ctx *Context, assetName []byte) (*resolvedAsset, error) {
 	allowSameTokenName := ctx.DynProps.AllowSameTokenName()
-	if c.resolved != nil && bytes.Equal(c.assetName, assetName) && c.allowSameTokenName == allowSameTokenName {
+	if c.resolved != nil && c.state == ctx.State && bytes.Equal(c.assetName, assetName) && c.allowSameTokenName == allowSameTokenName {
 		return c.resolved, nil
 	}
 	resolved, err := resolveAsset(ctx, assetName)
 	if err != nil {
 		return nil, err
 	}
-	c.assetName = assetName
+	c.state = ctx.State
+	c.assetName = bytes.Clone(assetName)
 	c.allowSameTokenName = allowSameTokenName
 	c.resolved = resolved
 	return resolved, nil
@@ -80,21 +81,19 @@ func (c *assetResolverCache) resolve(ctx *Context, assetName []byte) (*resolvedA
 // AllowSameTokenName, java-tron treats it as the literal asset name and looks
 // in AssetIssueStore; after the fork, it treats it as the numeric token ID and
 // looks in AssetIssueV2Store. Numeric-looking pre-fork names must therefore
-// still resolve through the legacy name index instead of ParseInt.
+// still resolve through the legacy issuance record.
 func resolveAssetNameOrID(ctx *Context, assetName []byte) (int64, error) {
 	if !ctx.DynProps.AllowSameTokenName() {
-		id, exists, err := ctx.State.ReadAssetIssueIDByName(assetName)
+		resolved, err := resolveAsset(ctx, assetName)
 		if err != nil {
-			return 0, errors.New("invalid legacy asset ID")
+			return 0, err
 		}
-		if exists {
-			return id, nil
-		}
-		if id, ok := ctx.State.ReadAssetNameIndex(assetName); ok {
-			return id, nil
-		}
-		return 0, errors.New("invalid asset_name: no name index hit")
+		return resolved.TokenID, nil
 	}
+	return parseAssetID(assetName)
+}
+
+func parseAssetID(assetName []byte) (int64, error) {
 	if !isNumericBytes(assetName) {
 		return 0, errors.New("invalid asset_name: not a numeric ID")
 	}
@@ -106,65 +105,45 @@ func resolveAssetNameOrID(ctx *Context, assetName []byte) (int64, error) {
 
 func resolveAsset(ctx *Context, assetName []byte) (*resolvedAsset, error) {
 	if !ctx.DynProps.AllowSameTokenName() {
-		if asset := ctx.State.ReadAssetIssueByName(assetName); asset != nil {
-			tokenID, err := strconv.ParseInt(asset.Id, 10, 64)
-			if err != nil {
-				return nil, errors.New("invalid legacy asset ID")
-			}
-			return &resolvedAsset{TokenID: tokenID, Asset: asset}, nil
+		asset := ctx.State.ReadAssetIssueByName(assetName)
+		if err := ctx.State.Error(); err != nil {
+			return nil, err
 		}
-		tokenID, ok := ctx.State.ReadAssetNameIndex(assetName)
-		if !ok {
-			return nil, errors.New("invalid asset_name: no name index hit")
-		}
-		asset := ctx.State.ReadAssetIssue(tokenID)
 		if asset == nil {
-			return nil, errors.New("token not found")
+			return nil, errors.New("invalid asset_name: no legacy asset")
+		}
+		tokenID, err := strconv.ParseInt(asset.Id, 10, 64)
+		if err != nil {
+			return nil, errors.New("invalid legacy asset ID")
 		}
 		return &resolvedAsset{TokenID: tokenID, Asset: asset}, nil
 	}
-	tokenID, err := resolveAssetNameOrID(ctx, assetName)
+	tokenID, err := parseAssetID(assetName)
 	if err != nil {
 		return nil, err
 	}
 	asset := ctx.State.ReadAssetIssue(tokenID)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 	if asset == nil {
 		return nil, errors.New("token not found")
 	}
 	return &resolvedAsset{TokenID: tokenID, Asset: asset}, nil
 }
 
-// resolveTransferAssetID is narrower than resolveAsset because a transfer
-// consumes no issuance metadata. Pre-fork it extracts only field 41 from the
-// legacy row; post-fork it mirrors AssetIssueV2Store.has() with an existence
-// probe. ParticipateAssetIssue continues to use resolveAsset above because it
-// needs owner, times and exchange-rate fields.
 func resolveTransferAssetID(ctx *Context, assetName []byte) (int64, error) {
-	if !ctx.DynProps.AllowSameTokenName() {
-		tokenID, exists, err := ctx.State.ReadAssetIssueIDByName(assetName)
-		if err != nil {
-			return 0, errors.New("invalid legacy asset ID")
-		}
-		if exists {
-			return tokenID, nil
-		}
-		tokenID, ok := ctx.State.ReadAssetNameIndex(assetName)
-		if !ok {
-			return 0, errors.New("invalid asset_name: no name index hit")
-		}
-		if !ctx.State.HasAssetIssue(tokenID) {
-			return 0, errors.New("token not found")
-		}
-		return tokenID, nil
-	}
-	tokenID, err := resolveAssetNameOrID(ctx, assetName)
+	id, err := resolveAssetNameOrID(ctx, assetName)
 	if err != nil {
 		return 0, err
 	}
-	if !ctx.State.HasAssetIssue(tokenID) {
+	if ctx.DynProps.AllowSameTokenName() && !ctx.State.HasAssetIssue(id) {
+		if err := ctx.State.Error(); err != nil {
+			return 0, err
+		}
 		return 0, errors.New("token not found")
 	}
-	return tokenID, nil
+	return id, nil
 }
 
 func (a *TransferAssetActuator) getContract(ctx *Context) (*contractpb.TransferAssetContract, error) {
@@ -198,6 +177,20 @@ func (a *TransferAssetActuator) Validate(ctx *Context) error {
 	if from == to {
 		return errors.New("cannot transfer to self")
 	}
+	plan := transferAssetValidation{ctx: ctx, tx: ctx.Tx, state: ctx.State, contract: c,
+		from: from, to: to, tokenID: tokenID, allowSameTokenName: ctx.DynProps.AllowSameTokenName()}
+	if err := plan.refresh(ctx); err != nil {
+		return err
+	}
+	a.validated = plan
+	return nil
+}
+
+func (v *transferAssetValidation) refresh(ctx *Context) error {
+	c, from, to, tokenID := v.contract, v.from, v.to, v.tokenID
+	if c.Amount <= 0 {
+		return errors.New("transfer amount must be positive")
+	}
 	if !ctx.State.AccountExists(from) {
 		return errors.New("owner account does not exist")
 	}
@@ -229,19 +222,9 @@ func (a *TransferAssetActuator) Validate(ctx *Context) error {
 			return errors.New("insufficient balance for create account fee")
 		}
 	}
-	a.validated = transferAssetValidation{
-		ctx:                ctx,
-		contract:           c,
-		from:               from,
-		to:                 to,
-		tokenID:            tokenID,
-		fromAssetBalance:   fromAssetBalance,
-		toAssetBalance:     toAssetBalance,
-		recipientExists:    toExists,
-		fee:                fee,
-		allowSameTokenName: allowSameTokenName,
-	}
-	return nil
+	v.fromAssetBalance, v.toAssetBalance = fromAssetBalance, toAssetBalance
+	v.recipientExists, v.fee = toExists, fee
+	return ctx.State.Error()
 }
 
 func (a *TransferAssetActuator) Execute(ctx *Context) (*Result, error) {
@@ -250,11 +233,8 @@ func (a *TransferAssetActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 	c := plan.contract
-	if plan.fee > 0 && ctx.State.GetBalance(plan.from) < plan.fee {
-		return nil, errors.New("insufficient balance for create account fee")
-	}
 	if !plan.recipientExists {
-		ctx.State.CreateAccountWithTime(plan.to, corepb.AccountType_Normal, ctx.DynProps.LatestBlockHeaderTimestamp())
+		ctx.State.CreateAccountWithTime(plan.to, corepb.AccountType_Normal, ctx.HeadBlockTimestamp())
 		if ctx.DynProps.AllowMultiSign() {
 			ctx.State.ApplyDefaultAccountPermissions(plan.to, ctx.DynProps)
 		}
@@ -279,14 +259,13 @@ func (a *TransferAssetActuator) Execute(ctx *Context) (*Result, error) {
 	return result, nil
 }
 
-// executionPlan returns the successful Validate snapshot on the canonical
-// path. Execute is also public and ApplyTransaction permits validate=false, so
-// a cache miss must run the exact same validation rather than maintaining a
-// weaker second implementation of consensus preconditions.
 func (a *TransferAssetActuator) executionPlan(ctx *Context) (transferAssetValidation, error) {
 	if a.validated.matches(ctx) {
 		plan := a.validated
 		a.validated.reset()
+		if err := plan.refresh(ctx); err != nil {
+			return transferAssetValidation{}, err
+		}
 		return plan, nil
 	}
 	if err := a.Validate(ctx); err != nil {

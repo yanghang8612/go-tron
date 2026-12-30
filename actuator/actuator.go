@@ -16,20 +16,21 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// BufferedKVStore is the read+write capability that actuators need from
-// `Context.DB`. It is satisfied by both the on-disk `ethdb.KeyValueStore`
-// (used by tests and the producer's BuildBlock path) and by
-// `core/blockbuffer.Buffer` (used by `BlockChain.applyBlock` so that
-// rawdb-direct writes inside `act.Execute` are rewindable on switchFork).
-//
-// Slice 3 of the fork-rewind fix widened this from `ethdb.KeyValueStore`
-// to a Reader+Writer interface so the in-memory buffer can be plugged in
-// without changing every actuator's call signature — every rawdb accessor
-// already uses narrow `ethdb.KeyValueReader` / `ethdb.KeyValueWriter`
-// signatures, which `BufferedKVStore` composes.
+// BufferedKVStore retains the public Context and TVM store contract. Actuators
+// only read chain metadata through DB. All state changes go through StateDB.
 type BufferedKVStore interface {
 	ethdb.KeyValueReader
 	ethdb.KeyValueWriter
+}
+
+// The TVM still requires a writer-shaped interface. Do not expose the
+// underlying writer to VM execution, and preserve cold block-hash lookups.
+type vmChainReader struct{ BufferedKVStore }
+
+func (vmChainReader) Put([]byte, []byte) error { return errors.New("read-only VM chain store") }
+func (vmChainReader) Delete([]byte) error      { return errors.New("read-only VM chain store") }
+func (r vmChainReader) BlockHashByNumberStrict(n uint64) (common.Hash, bool, error) {
+	return vm.BlockHashByNumberStrict(r.BufferedKVStore, n)
 }
 
 type Context struct {
@@ -70,7 +71,7 @@ type Context struct {
 	// genesis) from the zero value of older tests.
 	EnergyLimitForkBlockNum    int64
 	HasEnergyLimitForkBlockNum bool
-	DB                         BufferedKVStore  // rawdb access for governance/brokerage; buffer-aware on InsertBlock
+	DB                         BufferedKVStore  // read-only chain metadata, buffer-aware on InsertBlock
 	ActiveWitnesses            []common.Address // active witness set for governance checks
 	// TrustTransactionRet is true only when replaying a signed block. Pending
 	// transactions carry unsigned Ret data, so producers and txpool validation
@@ -127,15 +128,15 @@ type Context struct {
 	BlockTVMConfig      *vm.TVMConfig
 	BlockTVMConfigReady *bool
 
-	// Per-transaction validated trigger-contract handoff from Validate to Execute.
-	// Lives strictly on the per-transaction Context (never on stateless VMActuator)
-	// and is only reused when StateDB and JournalMark match identically.
-	validatedTriggerOK          bool
-	validatedTriggerState       *state.StateDB
-	validatedTriggerAddr        common.Address
-	IsTransactionCreate         bool
-	validatedTriggerJournalMark int
-	validatedTriggerContract    state.ContractRuntimeMetadata
+	IsTransactionCreate bool
+
+	// Only decoded addresses are reusable. Runtime metadata and code can
+	// change across a rollback that restores the very same journal length.
+	validatedTriggerOK    bool
+	validatedTriggerTx    *types.Transaction
+	validatedTriggerState *state.StateDB
+	validatedTriggerAddr  common.Address
+	validatedTriggerOwner common.Address
 
 	// Per-transaction single-use validated handoff for TransferActuator, keeping
 	// TransferActuator zero-sized (0 heap allocs in CreateActuator). Reuses only
@@ -143,30 +144,25 @@ type Context struct {
 	// Execute always re-checks live mutable state (existence, fee, balances).
 	transferPlan transferPlan
 
-	// Per-transaction single-use validated handoff for DelegateResourceActuator
-	// and UnDelegateResourceActuator. Strictly gated on (tx, state, owner,
-	// receiver, journalMark) and cleared immediately on consumption so it can
-	// never leak across transactions or survive intermediate state mutations.
-	delegationPlan delegationPlan
+	// A standalone caller can validate the same transaction more than once
+	// against changing state. Bind any proof row it staged to those inputs.
+	shieldedProof *shieldedProofBinding
 }
 
+// Delegation rows are loaded and checked in the same call that uses them.
+// A journal length alone cannot identify a state revision across a rollback.
 type delegationPlan struct {
-	valid              bool
-	tx                 *types.Transaction
-	state              *state.StateDB
-	journalMark        int
-	ownerAddr          common.Address
-	receiverAddr       common.Address
-	unlockedLoaded     bool
-	unlocked           *rawdb.DelegatedResource
-	unlockedPrev       []byte
-	unlockedPrevExists bool
-	unlockedPrevLoaded bool
-	lockedLoaded       bool
-	locked             *rawdb.DelegatedResource
-	lockedPrev         []byte
-	lockedPrevExists   bool
-	lockedPrevLoaded   bool
+	ownerAddr, receiverAddr common.Address
+	unlockedLoaded          bool
+	unlocked                *rawdb.DelegatedResource
+	unlockedPrev            []byte
+	unlockedPrevExists      bool
+	unlockedPrevLoaded      bool
+	lockedLoaded            bool
+	locked                  *rawdb.DelegatedResource
+	lockedPrev              []byte
+	lockedPrevExists        bool
+	lockedPrevLoaded        bool
 }
 
 type transferPlan struct {
@@ -219,6 +215,17 @@ func (ctx *Context) isNile() bool {
 	return ctx.EffectiveGenesisHash() == params.NileGenesisHash
 }
 
+// HeadBlockTimestamp is the timestamp Java exposes before applying the block.
+func (ctx *Context) HeadBlockTimestamp() int64 {
+	if ctx == nil {
+		return 0
+	}
+	if ctx.PrevBlockTime != 0 || ctx.DynProps == nil {
+		return ctx.PrevBlockTime
+	}
+	return ctx.DynProps.LatestBlockHeaderTimestamp()
+}
+
 func (ctx *Context) ResourceTime() int64 {
 	if ctx != nil && ctx.HasHeadSlot {
 		return ctx.HeadSlot
@@ -241,6 +248,16 @@ func (ctx *Context) EffectiveGenesisHash() common.Hash {
 	}
 	if ctx.DB == nil {
 		return common.Hash{}
+	}
+	// Buffered stores can still resolve genesis after epoch zero is frozen.
+	if reader, ok := ctx.DB.(rawdb.BlockHashReader); ok {
+		if hash, found := reader.BlockHashByNumber(0); found && hash != (common.Hash{}) {
+			return hash
+		}
+	} else if reader, ok := ctx.DB.(rawdb.BlockHashReaderStrict); ok {
+		if hash, found, err := reader.BlockHashByNumberStrict(0); err == nil && found && hash != (common.Hash{}) {
+			return hash
+		}
 	}
 	return rawdb.ReadBlockHashByNumber(ctx.DB, 0)
 }

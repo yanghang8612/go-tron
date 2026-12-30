@@ -539,3 +539,8 @@ func TestProposalCreateParam17UsesEnergyLimitBlockNum(t *testing.T) {
 		t.Fatal("expected proposal 17 to be rejected after VERSION_3_2_2 (version 6)")
 	}
 }
+
+const (
+	proposalNileShieldedActivationBlock uint64 = 1_628_391
+	proposalNileShieldedTrc20Block      uint64 = 6_360_101
+)

@@ -46,7 +46,7 @@ func (a *UnfreezeBalanceActuator) Validate(ctx *Context) error {
 			}
 		case corepb.ResourceCode_ENERGY:
 			amount, expireTime := ctx.State.FrozenV1ResourceInfo(ownerAddr, corepb.ResourceCode_ENERGY)
-			if amount == 0 {
+			if amount <= 0 {
 				return errors.New("no frozen energy")
 			}
 			if expireTime > ctx.PrevBlockTime {
@@ -124,7 +124,9 @@ func (a *UnfreezeBalanceActuator) Execute(ctx *Context) (*Result, error) {
 	ownerAddr := common.BytesToAddress(uc.OwnerAddress)
 	delegated := len(uc.ReceiverAddress) > 0 && ctx.DynProps.AllowDelegateResource()
 
-	withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr)
+	if err := withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr); err != nil {
+		return nil, err
+	}
 
 	// Match java-tron UnfreezeBalanceActuator.java:78-81: snapshot legacy
 	// tron power into old_tron_power before mutating frozen balances so

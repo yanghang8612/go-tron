@@ -16,6 +16,10 @@ func (a *UnDelegateResourceActuator) getContract(ctx *Context) (*contractpb.UnDe
 }
 
 func (a *UnDelegateResourceActuator) Validate(ctx *Context) error {
+	return a.validate(ctx, &delegationPlan{})
+}
+
+func (a *UnDelegateResourceActuator) validate(ctx *Context, plan *delegationPlan) error {
 	if !forks.IsActive(forks.AllowDelegateResource, ctx.BlockNumber, ctx.DynProps) {
 		return errors.New("resource delegation not yet enabled")
 	}
@@ -74,13 +78,7 @@ func (a *UnDelegateResourceActuator) Validate(ctx *Context) error {
 	default:
 		return errors.New("invalid resource type")
 	}
-	ctx.delegationPlan = delegationPlan{
-		valid:              true,
-		tx:                 ctx.Tx,
-		state:              ctx.State,
-		journalMark:        ctx.State.JournalMark(),
-		ownerAddr:          ownerAddr,
-		receiverAddr:       receiverAddr,
+	*plan = delegationPlan{
 		unlockedLoaded:     true,
 		unlocked:           unlockResource,
 		unlockedPrev:       unlockPrev,
@@ -92,33 +90,20 @@ func (a *UnDelegateResourceActuator) Validate(ctx *Context) error {
 		lockedPrevExists:   lockPrevExists,
 		lockedPrevLoaded:   lockPrevLoaded,
 	}
-	return nil
+	plan.ownerAddr, plan.receiverAddr = ownerAddr, receiverAddr
+	return ctx.State.Error()
 }
 
 func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
+	var pre delegationPlan
+	if err := a.validate(ctx, &pre); err != nil {
+		return nil, err
+	}
+	ownerAddr, receiverAddr := pre.ownerAddr, pre.receiverAddr
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ownerAddr, err := checkedAddress(c.OwnerAddress, "address")
-	if err != nil {
-		return nil, err
-	}
-	receiverAddr, err := checkedAddress(c.ReceiverAddress, "receiverAddress")
-	if err != nil {
-		return nil, err
-	}
-
-	var pre delegationPlan
-	if p := ctx.delegationPlan; p.valid &&
-		p.tx == ctx.Tx &&
-		p.state == ctx.State &&
-		p.ownerAddr == ownerAddr &&
-		p.receiverAddr == receiverAddr &&
-		p.journalMark == ctx.State.JournalMark() {
-		pre = p
-	}
-	ctx.delegationPlan = delegationPlan{}
 
 	// Mirrors java-tron UnDelegateResourceActuator.execute:
 	// Before mutating balances, recover the receiver's current usage and
@@ -149,7 +134,7 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	// Update delegation record. None of the account/resource updates above touch
-	// kvdomains.SystemDelegation, so the Validate-captured V2 rows remain exact.
+	// kvdomains.SystemDelegation, so the preloaded V2 rows remain exact.
 	unlockRes, unlockPrev, unlockPrevExists, unlockPrevLoaded, lockRes, unlockLoaded, err := ctx.State.UnlockExpiredDelegatedResourceWithPreloaded(
 		ownerAddr, receiverAddr, ctx.PrevBlockTime,
 		pre.unlocked, pre.unlockedPrev, pre.unlockedPrevExists, pre.unlockedPrevLoaded, pre.unlockedLoaded,
@@ -167,11 +152,13 @@ func (a *UnDelegateResourceActuator) Execute(ctx *Context) (*Result, error) {
 	}
 	if c.Resource == corepb.ResourceCode_BANDWIDTH {
 		dr.FrozenBalanceForBandwidth -= c.Balance
+		dr.ExpireTimeForBandwidth = 0
 	} else {
 		dr.FrozenBalanceForEnergy -= c.Balance
+		dr.ExpireTimeForEnergy = 0
 	}
 
-	if dr.FrozenBalanceForBandwidth <= 0 && dr.FrozenBalanceForEnergy <= 0 {
+	if dr.FrozenBalanceForBandwidth == 0 && dr.FrozenBalanceForEnergy == 0 {
 		if err := ctx.State.DeleteDelegatedResourceV2WithPrev(ownerAddr, receiverAddr, false, unlockPrev, unlockPrevExists, unlockPrevLoaded); err != nil {
 			return nil, err
 		}

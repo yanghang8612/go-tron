@@ -5,6 +5,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/params"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
@@ -48,6 +49,9 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 	// claiming vote rewards (M1.5 new reward path) can also withdraw.
 	if ctx.State.GetAllowance(ownerAddr) <= 0 &&
 		queryReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr) <= 0 {
+		if err := ctx.State.Error(); err != nil {
+			return err
+		}
 		return errors.New("no allowance to withdraw")
 	}
 	if _, ok := checkedAddInt64(ctx.State.GetBalance(ownerAddr), ctx.State.GetAllowance(ownerAddr)); !ok {
@@ -57,17 +61,33 @@ func (a *WithdrawBalanceActuator) Validate(ctx *Context) error {
 }
 
 func isGenesisWitnessStrict(ctx *Context, owner common.Address) (bool, error) {
-	if ctx == nil || ctx.DB == nil {
+	if ctx == nil {
 		return false, nil
 	}
-	ws, ok, err := rawdb.ReadGenesisWitnessesStrict(ctx.DB)
-	if err != nil {
-		return false, err
+	if ctx.DB != nil {
+		ws, present, err := rawdb.ReadGenesisWitnessesStrict(ctx.DB)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			for _, w := range ws {
+				if w.Address == owner {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
 	}
-	if !ok {
+	var g *params.Genesis
+	switch ctx.EffectiveGenesisHash() {
+	case params.MainnetGenesisHash:
+		g = params.DefaultMainnetGenesis()
+	case params.NileGenesisHash:
+		g = params.DefaultNileGenesis()
+	default:
 		return false, nil
 	}
-	for _, w := range ws {
+	for _, w := range g.Witnesses {
 		if w.Address == owner {
 			return true, nil
 		}
@@ -87,7 +107,9 @@ func (a *WithdrawBalanceActuator) Execute(ctx *Context) (*Result, error) {
 
 	// Settle any pending voter reward into allowance first (no-op when
 	// change_delegation is off — voter rewards only apply on the new path).
-	withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr)
+	if err := withdrawReward(ctx.DB, ctx.State, ctx.DynProps, ownerAddr); err != nil {
+		return nil, err
+	}
 
 	allowance := ctx.State.GetAllowance(ownerAddr)
 	ctx.State.AddBalance(ownerAddr, allowance)

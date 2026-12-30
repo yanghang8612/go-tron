@@ -104,11 +104,12 @@ func TestDelegatedEnergyTopUpFloorAsymmetry(t *testing.T) {
 //
 // Scenario chosen so frac(acquired)=0 < frac(removed)=0.5, where old gtron gave
 // tw=1 but java gives tw=2:
-//   A delegates 2.5 TRX energy to contract C  -> tw += floor(2.5)-0          = 2
-//   B delegates 1.5 TRX energy to contract C  -> tw += floor(4.0)-floor(2.5) = 2  (tw=4)
-//   constantinople ON; A unfreezes its 2.5    -> java decrease = -floor(2.5) = -2 (tw=2)
-//                                                old gtron decremented C 4.0->1.5:
-//                                                floor(1.5)-floor(4.0) = -3 (tw=1, the bug)
+//
+//	A delegates 2.5 TRX energy to contract C  -> tw += floor(2.5)-0          = 2
+//	B delegates 1.5 TRX energy to contract C  -> tw += floor(4.0)-floor(2.5) = 2  (tw=4)
+//	constantinople ON; A unfreezes its 2.5    -> java decrease = -floor(2.5) = -2 (tw=2)
+//	                                             old gtron decremented C 4.0->1.5:
+//	                                             floor(1.5)-floor(4.0) = -3 (tw=1, the bug)
 func TestDelegatedEnergyUnfreezeContractReceiverLeak(t *testing.T) {
 	sdb := setupStateDB(t)
 	dp := state.NewDynamicProperties()

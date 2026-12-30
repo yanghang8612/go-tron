@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"sort"
+	"slices"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/forks"
@@ -41,7 +41,11 @@ func (a *MarketSellAssetActuator) Validate(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	if !ctx.State.AccountExists(ownerAddr) {
+	exists := ctx.State.AccountExists(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if !exists {
 		return errors.New("owner account does not exist")
 	}
 	if !validMarketTokenID(c.SellTokenId) {
@@ -63,18 +67,26 @@ func (a *MarketSellAssetActuator) Validate(ctx *Context) error {
 	if c.SellTokenQuantity > quantityLimit || c.BuyTokenQuantity > quantityLimit {
 		return fmt.Errorf("token quantity must less than %d", quantityLimit)
 	}
-	if mao := ctx.State.ReadMarketAccountOrder(c.OwnerAddress); mao != nil && mao.Count >= maxMarketActiveOrderNum {
+	mao := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if mao != nil && mao.Count >= maxMarketActiveOrderNum {
 		return errors.New("maximum number of active market orders exceeded")
 	}
 
 	fee := ctx.DynProps.MarketSellFee()
+	balance := ctx.State.GetBalance(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
 	if bytes.Equal(c.SellTokenId, []byte("_")) {
 		required, ok := checkedAddInt64(c.SellTokenQuantity, fee)
-		if !ok || ctx.State.GetBalance(ownerAddr) < required {
+		if !ok || balance < required {
 			return errors.New("insufficient balance for market sell fee and sell quantity")
 		}
 	} else {
-		if ctx.State.GetBalance(ownerAddr) < fee {
+		if balance < fee {
 			return errors.New("insufficient balance for market sell fee")
 		}
 		if err := checkMarketTokenExists(ctx, c.SellTokenId, "No sellTokenId !"); err != nil {
@@ -89,7 +101,7 @@ func (a *MarketSellAssetActuator) Validate(ctx *Context) error {
 			return err
 		}
 	}
-	return nil
+	return ctx.State.Error()
 }
 
 // Execute performs the market sell asset operation.
@@ -117,25 +129,43 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	fee := ctx.DynProps.MarketSellFee()
-	if err := burnFee(ctx, ownerAddr, fee); err != nil {
+	// Java keeps the taker's TRX balance in a detached capsule until all
+	// maker puts have completed. This also covers partial-fill refunds.
+	balance := ctx.State.GetBalance(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
 		return nil, err
 	}
-
-	// Step 1: Deduct sell tokens from owner (put in escrow)
-	if err := deductToken(ctx, ownerAddr, c.SellTokenId, c.SellTokenQuantity); err != nil {
+	if balance < fee {
+		return nil, errors.New("insufficient balance for market sell fee")
+	}
+	netBalance := balance - fee
+	sellTRX := bytes.Equal(c.SellTokenId, []byte("_"))
+	buyTRX := bytes.Equal(c.BuyTokenId, []byte("_"))
+	if sellTRX {
+		if netBalance < c.SellTokenQuantity {
+			return nil, errors.New("insufficient TRX balance")
+		}
+		netBalance -= c.SellTokenQuantity
+	} else if err := deductToken(ctx, ownerAddr, c.SellTokenId, c.SellTokenQuantity); err != nil {
+		return nil, err
+	}
+	if err := settleMarketFeeBeforeMatches(ctx, ownerAddr, fee); err != nil {
 		return nil, err
 	}
 
 	// Step 2: Generate order ID from current TotalCount (do not hold a stale
 	// mao across matchOrder because self-trade maker removals mutate mao).
 	initMAO := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 	orderID := generateOrderID(c.OwnerAddress, c.SellTokenId, c.BuyTokenId, initMAO.TotalCount)
 
 	// Step 3: Create MarketOrder proto
 	order := &corepb.MarketOrder{
 		OrderId:                 orderID,
 		OwnerAddress:            c.OwnerAddress,
-		CreateTime:              ctx.DynProps.LatestBlockHeaderTimestamp(),
+		CreateTime:              ctx.HeadBlockTimestamp(),
 		SellTokenId:             c.SellTokenId,
 		SellTokenQuantity:       c.SellTokenQuantity,
 		BuyTokenId:              c.BuyTokenId,
@@ -152,7 +182,15 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	}
 
 	// Step 5: Credit incoming owner with what was received during matching
-	if totalBuyReceived != 0 {
+	if sellTRX {
+		netBalance += order.SellTokenQuantityReturn
+	}
+	if buyTRX {
+		// Each intermediate balance was checked by matchOrder.
+		netBalance += totalBuyReceived
+	} else if len(orderDetails) > 0 {
+		// Per-match addAssetAmountV2 materializes the key even if the
+		// truncated fills cancel out to a zero net amount.
 		if err := transferToken(ctx, ownerAddr, c.BuyTokenId, totalBuyReceived); err != nil {
 			return nil, fmt.Errorf("credit buy tokens: %w", err)
 		}
@@ -176,6 +214,9 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 	// Step 8: Reload MarketAccountOrder after matchOrder so any self-trade
 	// maker deactivations are preserved rather than overwritten by a stale copy.
 	mao := ctx.State.ReadMarketAccountOrder(c.OwnerAddress)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 	mao.TotalCount++
 	if order.State == corepb.MarketOrder_ACTIVE {
 		mao.Orders = append(mao.Orders, orderID)
@@ -185,6 +226,9 @@ func (a *MarketSellAssetActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
+	if err := putSettledOwnerBalance(ctx, ownerAddr, netBalance); err != nil {
+		return nil, err
+	}
 	return &Result{Fee: fee, OrderID: orderID, OrderDetails: orderDetails, ContractRet: 1}, nil
 }
 
@@ -212,28 +256,25 @@ func validMarketTokenID(tokenID []byte) bool {
 
 func tokenBalanceOf(ctx *Context, ownerAddr tcommon.Address, tokenID []byte) (int64, error) {
 	if bytes.Equal(tokenID, []byte("_")) {
-		return ctx.State.GetBalance(ownerAddr), nil
+		return ctx.State.GetBalance(ownerAddr), ctx.State.Error()
 	}
 	tid, err := resolveAssetNameOrID(ctx, tokenID)
 	if err != nil {
-		return 0, errors.New("invalid TRC10 token ID")
+		return 0, err
 	}
-	return ctx.State.GetTRC10BalanceFinal(ownerAddr, tokenID, tid, ctx.DynProps.AllowSameTokenName()), nil
+	return ctx.State.GetTRC10BalanceFinalStrict(ownerAddr, tokenID, tid, ctx.DynProps.AllowSameTokenName())
 }
 
 // checkTokenBalance verifies the owner has at least `amount` of the given tokenID.
 func checkTokenBalance(ctx *Context, ownerAddr tcommon.Address, tokenID []byte, amount int64) error {
-	if bytes.Equal(tokenID, []byte("_")) {
-		if ctx.State.GetBalance(ownerAddr) < amount {
+	balance, err := tokenBalanceOf(ctx, ownerAddr, tokenID)
+	if err != nil {
+		return err
+	}
+	if balance < amount {
+		if bytes.Equal(tokenID, []byte("_")) {
 			return errors.New("insufficient TRX balance")
 		}
-		return nil
-	}
-	tid, err := resolveAssetNameOrID(ctx, tokenID)
-	if err != nil {
-		return errors.New("invalid TRC10 token ID")
-	}
-	if ctx.State.GetTRC10BalanceFinal(ownerAddr, tokenID, tid, ctx.DynProps.AllowSameTokenName()) < amount {
 		return errors.New("insufficient TRC10 balance")
 	}
 	return nil
@@ -241,6 +282,9 @@ func checkTokenBalance(ctx *Context, ownerAddr tcommon.Address, tokenID []byte, 
 
 func checkMarketTokenExists(ctx *Context, tokenID []byte, msg string) error {
 	if _, err := resolveAsset(ctx, tokenID); err != nil {
+		if ctx.State.Error() != nil {
+			return ctx.State.Error()
+		}
 		return errors.New(msg)
 	}
 	return nil
@@ -249,22 +293,30 @@ func checkMarketTokenExists(ctx *Context, tokenID []byte, msg string) error {
 // transferToken credits amount of tokenID to addr (mirrors java-tron addExact).
 func transferToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount int64) error {
 	if bytes.Equal(tokenID, []byte("_")) {
-		if _, ok := checkedAddInt64(ctx.State.GetBalance(addr), amount); !ok {
+		balance := ctx.State.GetBalance(addr)
+		if err := ctx.State.Error(); err != nil {
+			return err
+		}
+		if _, ok := checkedAddInt64(balance, amount); !ok {
 			return errors.New("TRX balance overflows int64")
 		}
 		ctx.State.AddBalance(addr, amount)
-		return nil
+		return ctx.State.Error()
 	}
 	tid, err := resolveAssetNameOrID(ctx, tokenID)
 	if err != nil {
-		return errors.New("invalid TRC10 token ID")
+		return err
 	}
-	curBal := ctx.State.GetTRC10BalanceFinal(addr, tokenID, tid, ctx.DynProps.AllowSameTokenName())
-	if _, ok := checkedAddInt64(curBal, amount); !ok {
+	same := ctx.DynProps.AllowSameTokenName()
+	curBal, err := ctx.State.GetTRC10BalanceFinalStrict(addr, tokenID, tid, same)
+	if err != nil {
+		return err
+	}
+	next, ok := checkedAddInt64(curBal, amount)
+	if !ok {
 		return errors.New("TRC10 balance overflows int64")
 	}
-	ctx.State.AddTRC10BalanceFinal(addr, tokenID, tid, amount, ctx.DynProps.AllowSameTokenName())
-	return nil
+	return ctx.State.SetTRC10BalanceFinalStrict(addr, tokenID, tid, next, same)
 }
 
 // javaMarketMultiplyAndDivide mirrors java-tron MarketUtils.multiplyAndDivide(long, long, long):
@@ -272,10 +324,7 @@ func transferToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount in
 func javaMarketMultiplyAndDivide(a, b, c int64) int64 {
 	q := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
 	q.Quo(q, big.NewInt(c))
-	if q.Sign() < 0 {
-		q.Abs(q)
-		return int64(-q.Uint64())
-	}
+	q.And(q, new(big.Int).SetUint64(^uint64(0)))
 	return int64(q.Uint64())
 }
 
@@ -286,9 +335,13 @@ func deductToken(ctx *Context, addr tcommon.Address, tokenID []byte, amount int6
 	}
 	tid, err := resolveAssetNameOrID(ctx, tokenID)
 	if err != nil {
-		return errors.New("invalid TRC10 token ID")
+		return err
 	}
-	return ctx.State.SubTRC10BalanceFinal(addr, tokenID, tid, amount, ctx.DynProps.AllowSameTokenName())
+	err = ctx.State.SubTRC10BalanceFinal(addr, tokenID, tid, amount, ctx.DynProps.AllowSameTokenName())
+	if ctx.State.Error() != nil {
+		return ctx.State.Error()
+	}
+	return err
 }
 
 // matchOrder runs the matching engine for the incoming order.
@@ -298,66 +351,25 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 	// Get opposite price list: what's selling what we want to buy, for what we're selling
 	// Opposite: sellTokenId = incoming.BuyTokenId, buyTokenId = incoming.SellTokenId
 	oppPL := ctx.State.ReadMarketPriceList(incoming.BuyTokenId, incoming.SellTokenId)
+	if err := ctx.State.Error(); err != nil {
+		return 0, nil, err
+	}
 	if oppPL == nil || len(oppPL.Prices) == 0 {
 		return 0, nil, nil
 	}
-
-	// Filter compatible prices.
-	// incoming wants: sell SellToken, get BuyToken at ratio BuyTokenQuantity/SellTokenQuantity
-	// existing (opp) order: sells BuyToken (our incoming buy), gets SellToken (our incoming sell)
-	//   at ratio SellTokenQuantity/BuyTokenQuantity
-	// Compatible means: oppSell * inSell >= inBuy * oppBuy (using big.Int to avoid overflow)
-	// where:
-	//   oppSell = opp.SellTokenQuantity (they sell the token we want)
-	//   oppBuy  = opp.BuyTokenQuantity  (they want the token we're selling)
-	//   inSell  = incoming.SellTokenQuantity
-	//   inBuy   = incoming.BuyTokenQuantity
-	inSell := big.NewInt(incoming.SellTokenQuantity)
-	inBuy := big.NewInt(incoming.BuyTokenQuantity)
-
-	type compatPrice struct {
-		price    *corepb.MarketPrice
-		ratioNum *big.Int // oppSell
-		ratioDen *big.Int // oppBuy
+	// Older lists may be in insertion order.
+	if err := normalizeMarketPrices(oppPL); err != nil {
+		return 0, nil, err
 	}
-	var compatible []compatPrice
-
-	for _, p := range oppPL.Prices {
-		oppSell := big.NewInt(p.SellTokenQuantity)
-		oppBuy := big.NewInt(p.BuyTokenQuantity)
-		// oppSell * inSell >= inBuy * oppBuy
-		lhs := new(big.Int).Mul(oppSell, inSell)
-		rhs := new(big.Int).Mul(inBuy, oppBuy)
-		if lhs.Cmp(rhs) >= 0 {
-			compatible = append(compatible, compatPrice{
-				price:    p,
-				ratioNum: oppSell,
-				ratioDen: oppBuy,
-			})
-		}
-	}
-
-	if len(compatible) == 0 {
-		return 0, nil, nil
-	}
-
-	// Sort compatible prices descending by oppSell/oppBuy ratio (best price for us first)
-	sort.Slice(compatible, func(i, j int) bool {
-		// i > j means i's ratio is larger
-		// oppSell_i / oppBuy_i > oppSell_j / oppBuy_j
-		// => oppSell_i * oppBuy_j > oppSell_j * oppBuy_i
-		lhs := new(big.Int).Mul(compatible[i].ratioNum, compatible[j].ratioDen)
-		rhs := new(big.Int).Mul(compatible[j].ratioNum, compatible[i].ratioDen)
-		return lhs.Cmp(rhs) > 0
-	})
+	limit := &corepb.MarketPrice{SellTokenQuantity: incoming.BuyTokenQuantity, BuyTokenQuantity: incoming.SellTokenQuantity}
 
 	var totalBuyReceived int64
 	// Track java-tron's in-memory taker buy-balance (for per-match addExact) and
 	// the DB-side self-trade maker balance (which java reads before final taker
 	// accountStore.put overwrites it).
-	takerCurBuyBal, err := tokenBalanceOf(ctx, takerAddr, incoming.BuyTokenId)
-	if err != nil {
-		return 0, nil, err
+	takerCurBuyBal := preTakerBuyBal
+	if bytes.Equal(incoming.BuyTokenId, []byte("_")) {
+		takerCurBuyBal -= ctx.DynProps.MarketSellFee()
 	}
 	selfMakerSellBal := preTakerSellBal
 	selfMakerBuyBal := preTakerBuyBal
@@ -365,39 +377,56 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 	// Track which prices were exhausted so we can remove them from the price list
 	exhaustedPrices := make(map[[16]byte]bool)
 	matchOrderCount := 0
+	// Java enforces the bound after processing and unlinking each maker,
+	// including matches that only return rounding dust.
+	countMatch := func() error {
+		matchOrderCount++
+		if matchOrderCount > maxMarketMatchNum {
+			return fmt.Errorf("Too many matches. MAX_MATCH_NUM = %d", maxMarketMatchNum)
+		}
+		return nil
+	}
 
-	for _, cp := range compatible {
+	for _, price := range oppPL.Prices {
+		if compareMarketPrices(price, limit) > 0 {
+			break
+		}
 		if incoming.SellTokenQuantityRemain <= 0 {
 			break
 		}
 
-		pk := rawdb.PriceKey(cp.price.SellTokenQuantity, cp.price.BuyTokenQuantity)
+		pk := rawdb.PriceKey(price.SellTokenQuantity, price.BuyTokenQuantity)
 		ob := ctx.State.ReadMarketOrderBook(incoming.BuyTokenId, incoming.SellTokenId, pk)
-		if ob == nil || len(ob.Head) == 0 {
-			// Price entry with no orders — mark exhausted
+		if err := ctx.State.Error(); err != nil {
+			return 0, nil, err
+		}
+		if ob == nil {
+			ob = &corepb.MarketOrderIdList{}
+		}
+		if len(ob.Head) == 0 {
 			exhaustedPrices[pk] = true
-			continue
 		}
 
 		// Walk linked list at this price
 		currentID := bytes.Clone(ob.Head)
 		for len(currentID) > 0 && incoming.SellTokenQuantityRemain > 0 {
 			existing := ctx.State.ReadMarketOrder(currentID)
+			if err := ctx.State.Error(); err != nil {
+				return 0, nil, err
+			}
 			if existing == nil {
-				break
+				return 0, nil, errors.New("missing market order at book head")
 			}
-
+			if existing.SellTokenQuantity <= 0 || existing.BuyTokenQuantity <= 0 {
+				return 0, nil, errors.New("invalid market order price")
+			}
 			nextID := bytes.Clone(existing.Next)
-			matchOrderCount++
-			if matchOrderCount > maxMarketMatchNum {
-				return 0, nil, fmt.Errorf("Too many matches. MAX_MATCH_NUM = %d", maxMarketMatchNum)
-			}
 
 			// Determine fill amounts
 			// existing.SellTokenQuantity is their sell (= our buy token)
 			// incoming.SellTokenQuantity is our sell (= their buy token)
 			// Price ratio: they get BuyTokenQuantity (our sell token) per SellTokenQuantity (our buy token) of theirs
-			// i.e., fillSell (we give) = fillBuy * cp.price.BuyTokenQuantity / cp.price.SellTokenQuantity
+			// i.e., fillSell (we give) = fillBuy * price.BuyTokenQuantity / price.SellTokenQuantity
 
 			var fillBuy, fillSell int64 // fillBuy: how much of existing's sell token we get; fillSell: how much we give
 			var nextMakerRemain, nextTakerRemain int64
@@ -410,10 +439,16 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 				existing.BuyTokenQuantity,
 			)
 			if takerBuyRemain == 0 {
-				if err := returnOrderSellRemain(ctx, incoming); err != nil {
+				if bytes.Equal(incoming.SellTokenId, []byte("_")) {
+					incoming.SellTokenQuantityReturn = incoming.SellTokenQuantityRemain
+					incoming.SellTokenQuantityRemain = 0
+				} else if err := returnOrderSellRemain(ctx, incoming); err != nil {
 					return 0, nil, err
 				}
 				incoming.State = corepb.MarketOrder_INACTIVE
+				if err := countMatch(); err != nil {
+					return 0, nil, err
+				}
 				break
 			}
 
@@ -448,7 +483,7 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 				)
 				if fillSell == 0 {
 					existingOwner := tcommon.BytesToAddress(existing.OwnerAddress)
-					if existingOwner == takerAddr {
+					if existingOwner == takerAddr && !bytes.Equal(existing.SellTokenId, []byte("_")) {
 						remain := existing.SellTokenQuantityRemain
 						if remain > 0 {
 							nextBal, ok := checkedAddInt64(selfMakerBuyBal, remain)
@@ -467,6 +502,9 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 						return 0, nil, err
 					}
 					if err := ctx.State.WriteMarketOrder(currentID, existing); err != nil {
+						return 0, nil, err
+					}
+					if err := countMatch(); err != nil {
 						return 0, nil, err
 					}
 					currentID = nextID
@@ -501,7 +539,7 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 			if ctx.MarketMakerHook != nil {
 				ctx.MarketMakerHook(existingOwner)
 			}
-			if existingOwner == takerAddr {
+			if existingOwner == takerAddr && !bytes.Equal(incoming.SellTokenId, []byte("_")) {
 				nextMakerSellBal, ok := checkedAddInt64(selfMakerSellBal, fillSell)
 				if !ok {
 					return 0, nil, errors.New("market maker sell balance overflows int64")
@@ -533,6 +571,9 @@ func matchOrder(ctx *Context, incoming *corepb.MarketOrder, takerAddr tcommon.Ad
 				return 0, nil, err
 			}
 
+			if err := countMatch(); err != nil {
+				return 0, nil, err
+			}
 			currentID = nextID
 		}
 
@@ -594,11 +635,15 @@ func deactivateMarketOrderHead(ctx *Context, order *corepb.MarketOrder, ob *core
 
 	if len(nextID) > 0 {
 		nextOrder := ctx.State.ReadMarketOrder(nextID)
-		if nextOrder != nil {
-			nextOrder.Prev = nil
-			if err := ctx.State.WriteMarketOrder(nextID, nextOrder); err != nil {
-				return err
-			}
+		if err := ctx.State.Error(); err != nil {
+			return err
+		}
+		if nextOrder == nil {
+			return errors.New("missing next market order")
+		}
+		nextOrder.Prev = nil
+		if err := ctx.State.WriteMarketOrder(nextID, nextOrder); err != nil {
+			return err
 		}
 		ob.Head = nextID
 	} else {
@@ -611,6 +656,9 @@ func deactivateMarketOrderHead(ctx *Context, order *corepb.MarketOrder, ob *core
 
 func removeMarketAccountOrder(ctx *Context, owner []byte, orderID []byte) error {
 	mao := ctx.State.ReadMarketAccountOrder(owner)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
 	for i, id := range mao.Orders {
 		if bytes.Equal(id, orderID) {
 			mao.Orders = append(mao.Orders[:i], mao.Orders[i+1:]...)
@@ -627,27 +675,47 @@ func decrementMarketPairPriceCount(ctx *Context, sellTokenID, buyTokenID []byte)
 	return ctx.State.DecrementMarketPairPriceCount(sellTokenID, buyTokenID)
 }
 
+// MarketComparator orders prices by ascending buy/sell, with exact products.
+func compareMarketPrices(a, b *corepb.MarketPrice) int {
+	lhs := new(big.Int).Mul(big.NewInt(a.BuyTokenQuantity), big.NewInt(b.SellTokenQuantity))
+	rhs := new(big.Int).Mul(big.NewInt(b.BuyTokenQuantity), big.NewInt(a.SellTokenQuantity))
+	return lhs.Cmp(rhs)
+}
+
+func normalizeMarketPrices(pl *corepb.MarketPriceList) error {
+	for _, p := range pl.Prices {
+		if p.GetSellTokenQuantity() <= 0 || p.GetBuyTokenQuantity() <= 0 {
+			return errors.New("invalid market price")
+		}
+		pk := rawdb.PriceKey(p.SellTokenQuantity, p.BuyTokenQuantity)
+		p.SellTokenQuantity = int64(binary.BigEndian.Uint64(pk[:8]))
+		p.BuyTokenQuantity = int64(binary.BigEndian.Uint64(pk[8:]))
+	}
+	slices.SortFunc(pl.Prices, compareMarketPrices)
+	pl.Prices = slices.CompactFunc(pl.Prices, func(a, b *corepb.MarketPrice) bool { return compareMarketPrices(a, b) == 0 })
+	return nil
+}
+
 // addOrderToBook adds an order to the price list and linked list in the order book.
 func addOrderToBook(ctx *Context, order *corepb.MarketOrder) error {
+	if order.SellTokenQuantity <= 0 || order.BuyTokenQuantity <= 0 {
+		return errors.New("invalid market price")
+	}
 	pk := rawdb.PriceKey(order.SellTokenQuantity, order.BuyTokenQuantity)
 
-	// Update price list: add this price if not present
 	pl := ctx.State.ReadMarketPriceList(order.SellTokenId, order.BuyTokenId)
-	found := false
-	for _, p := range pl.Prices {
-		if rawdb.PriceKey(p.SellTokenQuantity, p.BuyTokenQuantity) == pk {
-			found = true
-			break
-		}
+	if err := ctx.State.Error(); err != nil {
+		return err
 	}
-	if !found {
-		pl.Prices = append(pl.Prices, &corepb.MarketPrice{
-			SellTokenQuantity: order.SellTokenQuantity,
-			BuyTokenQuantity:  order.BuyTokenQuantity,
-		})
-		if err := ctx.State.WriteMarketPriceList(order.SellTokenId, order.BuyTokenId, pl); err != nil {
-			return err
-		}
+	previous := len(pl.Prices)
+	pl.Prices = append(pl.Prices, &corepb.MarketPrice{SellTokenQuantity: order.SellTokenQuantity, BuyTokenQuantity: order.BuyTokenQuantity})
+	if err := normalizeMarketPrices(pl); err != nil {
+		return err
+	}
+	if err := ctx.State.WriteMarketPriceList(order.SellTokenId, order.BuyTokenId, pl); err != nil {
+		return err
+	}
+	if len(pl.Prices) > previous {
 		if err := ctx.State.IncrMarketPairPriceCount(order.SellTokenId, order.BuyTokenId, 1); err != nil {
 			return err
 		}
@@ -655,7 +723,10 @@ func addOrderToBook(ctx *Context, order *corepb.MarketOrder) error {
 
 	// Update linked list at this price key
 	ob := ctx.State.ReadMarketOrderBook(order.SellTokenId, order.BuyTokenId, pk)
-	if ob == nil {
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if ob == nil || len(ob.Head) == 0 {
 		// First order at this price
 		ob = &corepb.MarketOrderIdList{
 			Head: order.OrderId,
@@ -666,14 +737,16 @@ func addOrderToBook(ctx *Context, order *corepb.MarketOrder) error {
 	} else {
 		// Append as new tail
 		prevTailID := bytes.Clone(ob.Tail)
-		if len(prevTailID) > 0 {
-			prevTail := ctx.State.ReadMarketOrder(prevTailID)
-			if prevTail != nil {
-				prevTail.Next = order.OrderId
-				if err := ctx.State.WriteMarketOrder(prevTailID, prevTail); err != nil {
-					return err
-				}
-			}
+		prevTail := ctx.State.ReadMarketOrder(prevTailID)
+		if err := ctx.State.Error(); err != nil {
+			return err
+		}
+		if prevTail == nil {
+			return errors.New("missing market order book tail")
+		}
+		prevTail.Next = order.OrderId
+		if err := ctx.State.WriteMarketOrder(prevTailID, prevTail); err != nil {
+			return err
 		}
 		order.Prev = prevTailID
 		order.Next = nil

@@ -38,7 +38,7 @@ func (a *UnfreezeAssetActuator) Validate(ctx *Context) error {
 	} else if len(acct.Proto().GetAssetIssuedName()) == 0 {
 		return errors.New("owner account has not issued any asset")
 	}
-	now := ctx.DynProps.LatestBlockHeaderTimestamp()
+	now := ctx.HeadBlockTimestamp()
 	for _, frozen := range acct.Proto().GetFrozenSupply() {
 		if frozen.GetExpireTime() <= now {
 			return nil
@@ -69,9 +69,20 @@ func (a *UnfreezeAssetActuator) Execute(ctx *Context) (*Result, error) {
 	if ctx.DynProps.AllowSameTokenName() {
 		name = []byte(acct.Proto().GetAssetIssued_ID())
 	}
-	amount := ctx.State.RemoveExpiredFrozenSupply(owner, ctx.DynProps.LatestBlockHeaderTimestamp())
-	if amount <= 0 {
+	now := ctx.HeadBlockTimestamp()
+	expired := false
+	for _, frozen := range acct.Proto().GetFrozenSupply() {
+		if frozen.GetExpireTime() <= now {
+			expired = true
+			break
+		}
+	}
+	if !expired {
 		return nil, errors.New("no frozen supply is currently available to unfreeze")
+	}
+	amount := ctx.State.RemoveExpiredFrozenSupply(owner, now)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
 	}
 	if ctx.State.GetTRC10BalanceFinal(owner, name, tokenID, ctx.DynProps.AllowSameTokenName()) > math.MaxInt64-amount {
 		return nil, errors.New("TRC10 balance overflows int64")

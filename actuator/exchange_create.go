@@ -17,6 +17,15 @@ func (a *ExchangeCreateActuator) getContract(ctx *Context) (*contractpb.Exchange
 	return decodedContract[*contractpb.ExchangeCreateContract](ctx, "ExchangeCreateContract")
 }
 
+type exchangeDeposit struct {
+	id     []byte
+	amount int64
+}
+
+func exchangeDeposits(c *contractpb.ExchangeCreateContract) [2]exchangeDeposit {
+	return [2]exchangeDeposit{{c.FirstTokenId, c.FirstTokenBalance}, {c.SecondTokenId, c.SecondTokenBalance}}
+}
+
 // Validate checks all preconditions for an ExchangeCreate transaction.
 func (a *ExchangeCreateActuator) Validate(ctx *Context) error {
 	if ctx.DynProps != nil {
@@ -34,6 +43,11 @@ func (a *ExchangeCreateActuator) Validate(ctx *Context) error {
 	}
 	if !ctx.State.AccountExists(ownerAddr) {
 		return errors.New("owner account does not exist")
+	}
+	fee := ctx.DynProps.ExchangeCreateFee()
+	balance := ctx.State.GetBalance(ownerAddr)
+	if balance < fee {
+		return errors.New("insufficient TRX for exchange create fee")
 	}
 	// Cannot pair a token with itself (java line 188-190).
 	if bytes.Equal(c.FirstTokenId, c.SecondTokenId) {
@@ -54,32 +68,18 @@ func (a *ExchangeCreateActuator) Validate(ctx *Context) error {
 		return fmt.Errorf("token balance must less than %d", balanceLimit)
 	}
 
-	if err := checkTokenBalance(ctx, ownerAddr, c.FirstTokenId, c.FirstTokenBalance); err != nil {
-		return err
-	}
-	if err := checkTokenBalance(ctx, ownerAddr, c.SecondTokenId, c.SecondTokenBalance); err != nil {
-		return err
-	}
-	// Owner must have enough TRX for fee, plus any TRX they are committing to the pool.
-	fee := ctx.DynProps.ExchangeCreateFee()
-	harden := ctx.DynProps.AllowHardenExchangeCalculation()
-	trxNeeded := fee
-	if bytes.Equal(c.FirstTokenId, []byte("_")) {
-		var err error
-		trxNeeded, err = exchangeAdd(trxNeeded, c.FirstTokenBalance, harden)
-		if err != nil {
+	for _, token := range exchangeDeposits(c) {
+		if bytes.Equal(token.id, []byte("_")) {
+			needed, err := exchangeAdd(token.amount, fee, ctx.DynProps.AllowHardenExchangeCalculation())
+			if err != nil {
+				return err
+			}
+			if balance < needed {
+				return errors.New("insufficient TRX for fee and token deposit")
+			}
+		} else if err := checkTokenBalance(ctx, ownerAddr, token.id, token.amount); err != nil {
 			return err
 		}
-	}
-	if bytes.Equal(c.SecondTokenId, []byte("_")) {
-		var err error
-		trxNeeded, err = exchangeAdd(trxNeeded, c.SecondTokenBalance, harden)
-		if err != nil {
-			return err
-		}
-	}
-	if ctx.State.GetBalance(ownerAddr) < trxNeeded {
-		return errors.New("insufficient TRX for fee and token deposit")
 	}
 	return nil
 }
@@ -96,23 +96,34 @@ func (a *ExchangeCreateActuator) Execute(ctx *Context) (*Result, error) {
 	}
 	fee := ctx.DynProps.ExchangeCreateFee()
 
-	if err := burnFee(ctx, ownerAddr, fee); err != nil {
+	harden := ctx.DynProps.AllowHardenExchangeCalculation()
+	balance := ctx.State.GetBalance(ownerAddr)
+	next, err := exchangeSub(balance, fee, harden)
+	if err != nil {
 		return nil, err
 	}
-	if err := deductToken(ctx, ownerAddr, c.FirstTokenId, c.FirstTokenBalance); err != nil {
+	exchangeID, err := exchangeAdd(ctx.DynProps.LatestExchangeNum(), 1, harden)
+	if err != nil {
 		return nil, err
 	}
-	if err := deductToken(ctx, ownerAddr, c.SecondTokenId, c.SecondTokenBalance); err != nil {
+	for _, token := range exchangeDeposits(c) {
+		if bytes.Equal(token.id, []byte("_")) {
+			next, err = exchangeSub(next, token.amount, harden)
+		} else {
+			err = deductToken(ctx, ownerAddr, token.id, token.amount)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := settleOwnerBalance(ctx, ownerAddr, next-balance, fee); err != nil {
 		return nil, err
 	}
-
-	exchangeID := ctx.DynProps.LatestExchangeNum() + 1
-	ctx.DynProps.SetLatestExchangeNum(exchangeID)
 
 	ex := &corepb.Exchange{
 		ExchangeId:         exchangeID,
 		CreatorAddress:     c.OwnerAddress,
-		CreateTime:         ctx.DynProps.LatestBlockHeaderTimestamp(),
+		CreateTime:         ctx.HeadBlockTimestamp(),
 		FirstTokenId:       c.FirstTokenId,
 		FirstTokenBalance:  c.FirstTokenBalance,
 		SecondTokenId:      c.SecondTokenId,
@@ -121,6 +132,7 @@ func (a *ExchangeCreateActuator) Execute(ctx *Context) (*Result, error) {
 	if err := writeExchangeForCurrentFork(ctx, ex); err != nil {
 		return nil, err
 	}
+	ctx.DynProps.SetLatestExchangeNum(exchangeID)
 	return &Result{Fee: fee, ExchangeID: exchangeID, ContractRet: 1}, nil
 }
 

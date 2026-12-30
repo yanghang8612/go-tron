@@ -361,7 +361,7 @@ func TestConsumeMemoFee_shielded_transparent_from(t *testing.T) {
 
 // TestConsumeFee_shielded_empty_transparent_from locks the parity boundary: a
 // fully-shielded transfer (empty transparent_from_address) has no owner — java's
-// getOwner returns new byte[0], so neither multi-sign nor memo fee is charged.
+// getOwner returns new byte[0], so both fees appear in the receipt without a debit.
 func TestConsumeFee_shielded_empty_transparent_from(t *testing.T) {
 	statedb := setupStateDB(t)
 
@@ -377,8 +377,8 @@ func TestConsumeFee_shielded_empty_transparent_from(t *testing.T) {
 	if err != nil {
 		t.Fatalf("multi-sign fee: unexpected error: %v", err)
 	}
-	if charged != 0 {
-		t.Errorf("empty transparent_from must not be charged multi-sign fee: got %d", charged)
+	if charged != 1_000_000 {
+		t.Errorf("fully-shielded multi-sign receipt = %d, want 1000000", charged)
 	}
 
 	ctx.Tx = memoTx

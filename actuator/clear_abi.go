@@ -15,25 +15,25 @@ func (a *ClearABIActuator) getContract(ctx *Context) (*contractpb.ClearABIContra
 }
 
 func (a *ClearABIActuator) Validate(ctx *Context) error {
+	if !ctx.DynProps.AllowTvmConstantinople() {
+		return errors.New("contract type error,unexpected type [ClearABIContract]")
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err
 	}
-	if !ctx.DynProps.AllowTvmConstantinople() {
-		return errors.New("contract type error,unexpected type [ClearABIContract]")
-	}
 	ownerAddr, err := checkedAddress(c.OwnerAddress, "address")
 	if err != nil {
 		return err
+	}
+	if !ctx.State.AccountExists(ownerAddr) {
+		return errors.New("owner account does not exist")
 	}
 	contractAddr, err := checkedAddress(c.ContractAddress, "contract address")
 	if err != nil {
 		return err
 	}
 
-	if !ctx.State.AccountExists(ownerAddr) {
-		return errors.New("owner account does not exist")
-	}
 	meta := ctx.State.GetContract(contractAddr)
 	if meta == nil {
 		return errors.New("contract does not exist")

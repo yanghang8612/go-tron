@@ -104,8 +104,12 @@ func computeEnergyIncrease(rawWindow int64, optimized bool, lastUsage, usage, la
 // The recomputed window is discarded — the global window is never persisted
 // per-account before Stake 2.0.
 func computeEnergyIncreaseGlobal(lastUsage, usage, lastTime, now int64, harden bool) int64 {
+	return computeEnergyIncreaseInWindow(lastUsage, usage, lastTime, now, params.WindowSizeSlots, harden)
+}
+
+// Recovery reads the account window without recomputing a merged window.
+func computeEnergyIncreaseInWindow(lastUsage, usage, lastTime, now, windowSize int64, harden bool) int64 {
 	const precision = resourcePrecisionForEnergy
-	windowSize := int64(params.WindowSizeSlots)
 	var averageLastUsage, averageUsage int64
 	if harden {
 		averageLastUsage = mulDivCeilInt64Exact(lastUsage, precision, windowSize)
@@ -181,9 +185,12 @@ func energyGetUsage2(oldUsage, oldWindowSize, newUsage, newWindowSize int64, har
 
 // mulDivInt64Exact computes exact trunc((a*b)/c) with zero heap allocations on
 // the common non-negative 128-bit fast path, falling back to big.Int +
-// common.BigInt64Exact on any edge case (negative operands, zero divisor,
+// common.BigInt64Exact on any edge case (negative operands,
 // overflow) so panic and arithmetic behavior match Java BigInteger bit-for-bit.
 func mulDivInt64Exact(a, b, c int64, op string) int64 {
+	if c == 0 {
+		panic(&common.ArithmeticOverflowError{Operation: op + " division by zero"})
+	}
 	if a >= 0 && b >= 0 && c > 0 {
 		hi, lo := bits.Mul64(uint64(a), uint64(b))
 		if hi < uint64(c) {

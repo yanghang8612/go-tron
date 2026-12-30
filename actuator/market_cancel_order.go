@@ -34,7 +34,11 @@ func (a *MarketCancelOrderActuator) Validate(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	if !ctx.State.AccountExists(ownerAddr) {
+	exists := ctx.State.AccountExists(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if !exists {
 		return errors.New("owner account does not exist")
 	}
 
@@ -45,6 +49,9 @@ func (a *MarketCancelOrderActuator) Validate(ctx *Context) error {
 
 	// 3. Order exists in DB
 	order := ctx.State.ReadMarketOrder(c.OrderId)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
 	if order == nil {
 		return errors.New("order does not exist")
 	}
@@ -61,7 +68,11 @@ func (a *MarketCancelOrderActuator) Validate(ctx *Context) error {
 
 	// 6. Sufficient balance for cancel fee (may be zero, but still checked)
 	fee := ctx.DynProps.MarketCancelFee()
-	if ctx.State.GetBalance(ownerAddr) < fee {
+	balance := ctx.State.GetBalance(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if balance < fee {
 		return errors.New("insufficient balance for market cancel fee")
 	}
 
@@ -80,26 +91,46 @@ func (a *MarketCancelOrderActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 	fee := ctx.DynProps.MarketCancelFee()
-	if err := burnFee(ctx, ownerAddr, fee); err != nil {
+	balance := ctx.State.GetBalance(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
 		return nil, err
+	}
+	if balance < fee {
+		return nil, errors.New("insufficient balance for market cancel fee")
 	}
 
 	// Step 1: Read order from DB
 	order := ctx.State.ReadMarketOrder(c.OrderId)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 	if order == nil {
 		return nil, errors.New("order does not exist")
 	}
 
 	// Step 2: Return remaining sell tokens to owner
+	targetBalance := balance - fee
 	if order.SellTokenQuantityRemain > 0 {
-		if err := transferToken(ctx, ownerAddr, order.SellTokenId, order.SellTokenQuantityRemain); err != nil {
+		if bytes.Equal(order.SellTokenId, []byte("_")) {
+			var ok bool
+			targetBalance, ok = checkedAddInt64(targetBalance, order.SellTokenQuantityRemain)
+			if !ok {
+				return nil, errors.New("TRX balance overflows int64")
+			}
+		} else if err := transferToken(ctx, ownerAddr, order.SellTokenId, order.SellTokenQuantityRemain); err != nil {
 			return nil, fmt.Errorf("return sell tokens: %w", err)
 		}
 	}
 
 	// Step 3: Remove from order book
+	if order.SellTokenQuantity <= 0 || order.BuyTokenQuantity <= 0 {
+		return nil, errors.New("invalid market price")
+	}
 	pk := rawdb.PriceKey(order.SellTokenQuantity, order.BuyTokenQuantity)
 	if err := removeOrderFromBook(ctx.State, order, pk); err != nil {
+		return nil, err
+	}
+	if err := settleMarketFeeBeforeMatches(ctx, ownerAddr, fee); err != nil {
 		return nil, err
 	}
 
@@ -120,6 +151,9 @@ func (a *MarketCancelOrderActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, err
 	}
 
+	if err := putSettledOwnerBalance(ctx, ownerAddr, targetBalance); err != nil {
+		return nil, err
+	}
 	return &Result{Fee: fee, ContractRet: 1}, nil
 }
 
@@ -129,9 +163,11 @@ func (a *MarketCancelOrderActuator) Execute(ctx *Context) (*Result, error) {
 // and writes go through the rooted StateDB.
 func removeOrderFromBook(st *state.StateDB, order *corepb.MarketOrder, pk [16]byte) error {
 	ob := st.ReadMarketOrderBook(order.SellTokenId, order.BuyTokenId, pk)
-	if ob == nil {
-		// Already absent — nothing to do
-		return nil
+	if err := st.Error(); err != nil {
+		return err
+	}
+	if ob == nil || len(ob.Head) == 0 {
+		return errors.New("missing market order book")
 	}
 
 	prevID := bytes.Clone(order.Prev)
@@ -140,22 +176,30 @@ func removeOrderFromBook(st *state.StateDB, order *corepb.MarketOrder, pk [16]by
 	// Update prev's Next pointer
 	if len(prevID) > 0 {
 		prev := st.ReadMarketOrder(prevID)
-		if prev != nil {
-			prev.Next = nextID
-			if err := st.WriteMarketOrder(prevID, prev); err != nil {
-				return err
-			}
+		if err := st.Error(); err != nil {
+			return err
+		}
+		if prev == nil {
+			return errors.New("missing prev market order")
+		}
+		prev.Next = nextID
+		if err := st.WriteMarketOrder(prevID, prev); err != nil {
+			return err
 		}
 	}
 
 	// Update next's Prev pointer
 	if len(nextID) > 0 {
 		next := st.ReadMarketOrder(nextID)
-		if next != nil {
-			next.Prev = prevID
-			if err := st.WriteMarketOrder(nextID, next); err != nil {
-				return err
-			}
+		if err := st.Error(); err != nil {
+			return err
+		}
+		if next == nil {
+			return errors.New("missing next market order")
+		}
+		next.Prev = prevID
+		if err := st.WriteMarketOrder(nextID, next); err != nil {
+			return err
 		}
 	}
 
@@ -179,6 +223,12 @@ func removeOrderFromBook(st *state.StateDB, order *corepb.MarketOrder, pk [16]by
 
 		// Remove price from price list
 		pl := st.ReadMarketPriceList(order.SellTokenId, order.BuyTokenId)
+		if err := st.Error(); err != nil {
+			return err
+		}
+		if err := normalizeMarketPrices(pl); err != nil {
+			return err
+		}
 		var remaining []*corepb.MarketPrice
 		for _, p := range pl.Prices {
 			if rawdb.PriceKey(p.SellTokenQuantity, p.BuyTokenQuantity) != pk {

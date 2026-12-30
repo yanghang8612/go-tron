@@ -20,7 +20,7 @@ func makeAssetIssueContract(ownerByte byte, name string, totalSupply int64) *con
 		TotalSupply:  totalSupply,
 		TrxNum:       1,
 		Num:          1,
-		StartTime:    1000,
+		StartTime:    1001,
 		EndTime:      2000,
 		Precision:    0,
 		Url:          []byte("https://token.example"),
@@ -65,10 +65,7 @@ func TestAssetIssueValidate_AlreadyIssued(t *testing.T) {
 	ctx := newTestContext(t, corepb.Transaction_Contract_AssetIssueContract, c, 0)
 	ctx.State.CreateAccount(owner, corepb.AccountType_Normal)
 	ctx.State.AddBalance(owner, ctx.DynProps.AssetIssueFee()*2)
-	if err := ctx.State.WriteAssetOwnerIndex(owner[:], 999_999); err != nil {
-		t.Fatal(err)
-	}
-
+	ctx.State.SetAssetIssued(owner, []byte("OLDTOKEN"), "999999")
 	act := &AssetIssueActuator{}
 	if err := act.Validate(ctx); err == nil {
 		t.Fatal("expected error for already issued token")
@@ -222,8 +219,8 @@ func TestAssetIssueExecute_WithFrozenSupply(t *testing.T) {
 	if fs[0].FrozenBalance != 200_000 {
 		t.Fatalf("frozen_supply[0] balance: want 200000, got %d", fs[0].FrozenBalance)
 	}
-	// expireTime = StartTime(1000) + FrozenDays(30) * FrozenPeriod
-	wantExpire := int64(1000) + 30*params.FrozenPeriod
+	// expireTime = StartTime(1001) + FrozenDays(30) * FrozenPeriod
+	wantExpire := c.StartTime + 30*params.FrozenPeriod
 	if fs[0].ExpireTime != wantExpire {
 		t.Fatalf("frozen_supply[0] expire_time: want %d, got %d", wantExpire, fs[0].ExpireTime)
 	}
@@ -413,7 +410,7 @@ func TestAssetIssueValidate_FrozenSupplyOverflow_PostFork(t *testing.T) {
 // startTime + max-allowed FrozenDays adds well under MaxInt64.
 func TestAssetIssueValidate_FrozenSupplyOverflow_PostForkNormalValues(t *testing.T) {
 	c := makeAssetIssueContract(1, "GOODTOKEN", 1_000_000)
-	c.StartTime = 1_700_000_000_000          // April 2026, ms epoch
+	c.StartTime = 1_700_000_000_001          // just after the fork fixture head
 	c.EndTime = c.StartTime + 365*86_400_000 // 1y after start
 	c.FrozenSupply = []*contractpb.AssetIssueContract_FrozenSupply{
 		{FrozenAmount: 100, FrozenDays: 3652}, // ~10 years

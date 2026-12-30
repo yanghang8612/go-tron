@@ -43,7 +43,17 @@ func (a *CancelAllUnfreezeV2Actuator) Execute(ctx *Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	acc := ctx.State.GetAccount(ownerAddr)
+	exists := ctx.State.AccountExists(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, errors.New("owner account does not exist")
+	}
+	entries := ctx.State.GetUnfrozenV2(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 
 	cancelled := map[string]int64{
 		"BANDWIDTH":  0,
@@ -57,7 +67,7 @@ func (a *CancelAllUnfreezeV2Actuator) Execute(ctx *Context) (*Result, error) {
 		newWeight := frozenV2WithDelegatedWeight(ctx.State, ownerAddr, resource)
 		addResourceWeight(ctx.DynProps, resource, newWeight-oldWeight)
 	}
-	for _, u := range acc.UnfrozenV2() {
+	for _, u := range entries {
 		if u.UnfreezeExpireTime <= ctx.PrevBlockTime {
 			withdrawnExpired += u.UnfreezeAmount
 			continue
@@ -80,6 +90,9 @@ func (a *CancelAllUnfreezeV2Actuator) Execute(ctx *Context) (*Result, error) {
 
 	// Clear unfreeze queue
 	ctx.State.ClearUnfrozenV2(ownerAddr)
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
 
 	return &Result{
 		Fee:                    0,

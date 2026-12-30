@@ -2,6 +2,7 @@ package actuator
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/forks"
 	"github.com/tronprotocol/go-tron/core/zksnark"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -27,20 +29,6 @@ const (
 	zcProofSize         = 192
 	zcSignatureSize     = 64
 
-	// Nile's first Sapling-era shielded transfers were produced while
-	// java-tron was still changing proof/sign-hash handling. Until the full
-	// historical verifier is ported, trust java-tron's successful contractRet
-	// from the first observed shielded block forward for proof/anchor validation.
-	// Execution must still persist nullifiers, note commitments, and the Merkle
-	// tree: those are java-tron consensus state even when verification is
-	// bypassed during historical replay.
-	historicalNileShieldedProofCompatStartBlock = 1_685_186
-
-	// These first observed Nile shielded transfers predate java-tron's
-	// ShieldedTransactionCreateAccountFee logic. Even transparent-out transfers
-	// that created an account charged the single shielded_transaction_fee.
-	historicalNileShieldedSingleFeeEndBlock = 1_685_975
-
 	maxLocalZKProofCacheEntries = 8192
 )
 
@@ -52,30 +40,45 @@ var (
 	localZKProofCacheFull bool
 )
 
-func readLocalZKProofResult(txHash common.Hash) (bool, bool) {
+type shieldedProofBinding struct {
+	txHash common.Hash
+	key    common.Hash
+}
+
+// The transaction ID alone does not bind the state-dependent creation fee
+// or the configured ZEN token used to build the signing hash.
+func localZKProofKey(txHash common.Hash, valueBalance int64, signHash []byte) common.Hash {
+	var input [32 + 8 + 32]byte
+	copy(input[:32], txHash[:])
+	binary.BigEndian.PutUint64(input[32:40], uint64(valueBalance))
+	copy(input[40:], signHash)
+	return sha256.Sum256(input[:])
+}
+
+func readLocalZKProofResult(key common.Hash) (bool, bool) {
 	localZKProofCacheMu.RLock()
-	val, ok := localZKProofCache[txHash]
+	val, ok := localZKProofCache[key]
 	localZKProofCacheMu.RUnlock()
 	return val, ok
 }
 
-func writeLocalZKProofResult(txHash common.Hash, val bool) {
-	if txHash == (common.Hash{}) {
+func writeLocalZKProofResult(key common.Hash, val bool) {
+	if key == (common.Hash{}) {
 		return
 	}
 	localZKProofCacheMu.Lock()
-	if _, exists := localZKProofCache[txHash]; !exists {
+	if _, exists := localZKProofCache[key]; !exists {
 		if localZKProofCacheFull {
 			delete(localZKProofCache, localZKProofCacheRing[localZKProofCacheHead])
 		}
-		localZKProofCacheRing[localZKProofCacheHead] = txHash
+		localZKProofCacheRing[localZKProofCacheHead] = key
 		localZKProofCacheHead++
 		if localZKProofCacheHead >= maxLocalZKProofCacheEntries {
 			localZKProofCacheHead = 0
 			localZKProofCacheFull = true
 		}
 	}
-	localZKProofCache[txHash] = val
+	localZKProofCache[key] = val
 	localZKProofCacheMu.Unlock()
 }
 
@@ -254,72 +257,73 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 	txHash := ctx.Tx.Hash()
 	txID := txHash.Bytes()
 
-	// Match java-tron ShieldedTransferActuator.java:275-285: consult the
-	// ZKProofResult cache before pool arithmetic so a cached positive result
-	// does not overwrite the cache with false on a transient pool-underflow
-	// rejection (Execute still enforces TotalShieldedPoolValue >= 0).
-	skipProofVerification := proofCompatReplay
-	cached, ok := ctx.State.ReadZKProofResult(txID)
-	if !ok {
-		cached, ok = readLocalZKProofResult(txHash)
-	}
+	valueBalance, ok := checkedSubInt64(c.ToAmount, c.FromAmount)
 	if ok {
-		if cached {
-			return ctx.State.WriteZKProofResult(txID, true)
-		}
-		if proofCompatReplay || isHistoricalShieldedProofCompatAllowed(ctx, txHash) {
-			skipProofVerification = true
-		} else {
-			return errors.New("record is fail, skip proof")
-		}
+		valueBalance, ok = checkedAddInt64(valueBalance, fee)
 	}
+	if !ok {
+		_ = ctx.State.WriteZKProofResult(txID, false)
+		return errors.New("shielded pool value overflow")
+	}
+	signHash, err := shieldedTransactionSignHash(ctx, c)
+	if err != nil {
+		return err
+	}
+	key := localZKProofKey(txHash, valueBalance, signHash)
+	previous := ctx.shieldedProof
+	ctx.shieldedProof = &shieldedProofBinding{txHash: txHash, key: key}
 
 	recordProofFail := func(cacheLocally bool) {
 		if cacheLocally {
-			writeLocalZKProofResult(txHash, false)
+			writeLocalZKProofResult(key, false)
 		}
 		_ = ctx.State.WriteZKProofResult(txID, false)
 	}
 	recordProofPass := func(cacheLocally bool) error {
 		if cacheLocally {
-			writeLocalZKProofResult(txHash, true)
+			writeLocalZKProofResult(key, true)
 		}
 		return ctx.State.WriteZKProofResult(txID, true)
 	}
 
-	valueBalance, ok := checkedAddInt64(c.ToAmount, -c.FromAmount)
-	if !ok {
-		recordProofFail(false)
-		return errors.New("shielded pool value overflow")
-	}
-	valueBalance, ok = checkedAddInt64(valueBalance, fee)
-	if !ok {
-		recordProofFail(false)
-		return errors.New("shielded pool value overflow")
-	}
+	// Even a verified proof cannot authorize an insolvent pool.
 	newPool, ok := checkedAddInt64(ctx.DynProps.TotalShieldedPoolValue(), -valueBalance)
-	if !ok || newPool < 0 {
-		// Note: TotalShieldedPoolValue is dynamic state, so pool underflow is NOT
-		// cached into the immutable txHash->bool local proof cache (only rooted
-		// per-attempt StateDB cache, matching java-tron).
-		recordProofFail(false)
+	if valueBalance == math.MinInt64 || !ok || newPool < 0 {
+		recordProofFail(true)
 		return errors.New("total shielded pool value can not below 0")
 	}
-	if !skipProofVerification {
-		if err := validateShieldedProofShape(c); err != nil {
-			recordProofFail(true)
-			return err
+	// Java's rooted row retains its wire-compatible transaction ID. A row
+	// staged by a previous attempt is stale when its verification inputs changed.
+	skipProofVerification := proofCompatReplay
+	cached, found, err := ctx.State.ReadZKProofResultStrict(txID)
+	if err != nil {
+		return err
+	}
+	if previous != nil && previous.txHash == txHash && previous.key != key {
+		found = false
+	}
+	if !found {
+		cached, found = readLocalZKProofResult(key)
+		if found && !cached {
+			recordProofFail(false)
 		}
 	}
-
+	if found {
+		if cached {
+			return recordProofPass(false)
+		}
+		if !proofCompatReplay && !isHistoricalShieldedProofCompatAllowed(ctx, txHash) {
+			return errors.New("record is fail, skip proof")
+		}
+		skipProofVerification = true
+	}
 	if skipProofVerification {
-		// Do not cache historical ContractRet-gated bypasses in the txHash-only
+		// Do not cache historical ContractRet-gated bypasses in the process-wide
 		// local cache so mismatched-Ret validations still run real proof checks.
 		return recordProofPass(false)
 	}
 
-	signHash, err := shieldedTransactionSignHash(ctx, c)
-	if err != nil {
+	if err := validateShieldedProofShape(c); err != nil {
 		recordProofFail(true)
 		return err
 	}
@@ -339,22 +343,14 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 }
 
 func isHistoricalNileShieldedProofCompatReplay(ctx *Context) bool {
-	if ctx == nil ||
-		ctx.BlockNumber < historicalNileShieldedProofCompatStartBlock ||
-		ctx.BlockNumber > historicalNileShieldedSingleFeeEndBlock {
+	if ctx == nil || !forks.HistoricalNileShieldedTransfer(ctx.EffectiveGenesisHash(), ctx.BlockNumber) {
 		return false
 	}
 	ret, ok := expectedContractRet(ctx)
-	if !ok || ret != corepb.Transaction_Result_SUCCESS {
-		return false
-	}
-	return ctx.EffectiveGenesisHash() == params.NileGenesisHash
+	return ok && ret == corepb.Transaction_Result_SUCCESS
 }
 
 func usesHistoricalNileShieldedSingleFee(ctx *Context) bool {
-	if ctx == nil || ctx.BlockNumber > historicalNileShieldedSingleFeeEndBlock {
-		return false
-	}
 	return isHistoricalNileShieldedProofCompatReplay(ctx)
 }
 
@@ -439,7 +435,11 @@ func shieldedTransactionSignHash(ctx *Context, c *contractpb.ShieldedTransferCon
 	if err != nil {
 		return nil, err
 	}
-	tokenHash := sha256.Sum256([]byte(strconv.FormatInt(ctx.DynProps.ZenTokenID(), 10)))
+	zen, ok := ctx.DynProps.GetString("zen_token_id")
+	if !ok {
+		zen = strconv.FormatInt(ctx.DynProps.ZenTokenID(), 10)
+	}
+	tokenHash := sha256.Sum256([]byte(zen))
 	merged := make([]byte, 0, len(tokenHash)+len(rawBytes))
 	merged = append(merged, tokenHash[:]...)
 	merged = append(merged, rawBytes...)
@@ -456,6 +456,14 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 	zenID := ctx.DynProps.ZenTokenID()
 	fee := a.calcFee(ctx, c)
 
+	blackhole := ctx.State.BlackholeAddress()
+	if _, ok := checkedAddInt64(ctx.State.GetTRC10Balance(blackhole, zenID), fee); !ok {
+		return nil, &common.ArithmeticOverflowError{Operation: "blackhole ZEN balance overflow"}
+	}
+	if err := ctx.State.Error(); err != nil {
+		return nil, err
+	}
+
 	// Deduct ZEN from transparent sender. The shielded fee is credited to
 	// Blackhole and removed from the pool adjustment, matching java-tron.
 	if len(c.TransparentFromAddress) > 0 {
@@ -467,7 +475,14 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 	}
-	ctx.State.AddTRC10Balance(ctx.State.BlackholeAddress(), zenID, fee)
+	if fee > 0 {
+		ctx.State.AddTRC10Balance(blackhole, zenID, fee)
+	} else if fee == 0 {
+		// Commons.adjustAssetBalanceV2 still puts the account, without a map entry.
+		ctx.State.MarkJavaAccountStorePut(blackhole)
+	} else if err := ctx.State.SubTRC10Balance(blackhole, zenID, -fee); err != nil {
+		return nil, err
+	}
 
 	// Record spend nullifiers to prevent double-spend. Enforce HasNullifier
 	// unconditionally in Execute (matching java-tron ShieldedTransferActuator.executeShielded).
@@ -512,7 +527,7 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 			return nil, err
 		}
 		if !ctx.State.AccountExists(to) {
-			ctx.State.CreateAccountWithTime(to, corepb.AccountType_Normal, ctx.DynProps.LatestBlockHeaderTimestamp())
+			ctx.State.CreateAccountWithTime(to, corepb.AccountType_Normal, ctx.HeadBlockTimestamp())
 			if ctx.DynProps.AllowMultiSign() {
 				ctx.State.ApplyDefaultAccountPermissions(to, ctx.DynProps)
 			}
@@ -522,7 +537,7 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 
 	// Adjust and verify shielded pool total matching java-tron
 	// Commons.adjustTotalShieldedPoolValue(addExact(subtractExact(toAmount, fromAmount), fee)).
-	valueBalance, ok := checkedAddInt64(c.ToAmount, -c.FromAmount)
+	valueBalance, ok := checkedSubInt64(c.ToAmount, c.FromAmount)
 	if !ok {
 		return nil, errors.New("shielded pool value overflow")
 	}
@@ -531,7 +546,7 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 		return nil, errors.New("shielded pool value overflow")
 	}
 	newPool, ok := checkedAddInt64(ctx.DynProps.TotalShieldedPoolValue(), -valueBalance)
-	if !ok || newPool < 0 {
+	if valueBalance == math.MinInt64 || !ok || newPool < 0 {
 		return nil, errors.New("total shielded pool value can not below 0")
 	}
 	ctx.DynProps.AdjustTotalShieldedPoolValue(-valueBalance)

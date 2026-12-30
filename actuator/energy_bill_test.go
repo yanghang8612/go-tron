@@ -564,9 +564,8 @@ func TestPayEnergyBill_OriginSplit_HappyPath(t *testing.T) {
 	}
 }
 
-// TestPayEnergyBill_OriginSplit_OriginCappedByLimit: user percent=80 leaves
-// 20% for origin, and origin_energy_limit caps that share; the
-// uncapped portion spills back to the caller's bill.
+// The 50% split would bill 5,000 to the origin. Its 2,000 cap moves 3,000
+// back to the caller, who must pay 8,000.
 func TestPayEnergyBill_OriginSplit_OriginCappedByLimit(t *testing.T) {
 	caller := tcommon.Address{0x41, 0xAA, 0x02}
 	origin := tcommon.Address{0x41, 0xBB, 0x02}
@@ -578,7 +577,7 @@ func TestPayEnergyBill_OriginSplit_OriginCappedByLimit(t *testing.T) {
 	const totalEnergy = int64(10_000)
 	const originLimit = int64(2_000) // forces origin to absorb at most 2_000
 
-	installOriginContract(t, ctx, contractAddr, origin, 80, originLimit)
+	installOriginContract(t, ctx, contractAddr, origin, 50, originLimit)
 	// Plenty of stake on both, but the limit is the tighter constraint.
 	stakeForEnergyBill(t, ctx, caller, totalEnergy)
 	stakeForEnergyBill(t, ctx, origin, totalEnergy)

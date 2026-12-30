@@ -5,6 +5,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/forks"
+	"github.com/tronprotocol/go-tron/core/state"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/proto"
@@ -19,19 +20,81 @@ func burnFee(ctx *Context, owner common.Address, fee int64) error {
 	if fee <= 0 {
 		return nil
 	}
-	if err := ctx.State.SubBalance(owner, fee); err != nil {
+	if ctx.State.GetBalance(owner) < fee {
+		return state.ErrInsufficientBalance
+	}
+	return settleOwnerBalance(ctx, owner, -fee, fee)
+}
+
+// settleOwnerBalance mirrors one AccountStore.put followed by fee disposal.
+// The caller computes the net delta, including the fee and any TRX movement.
+func settleOwnerBalance(ctx *Context, owner common.Address, delta, fee int64) error {
+	var blackhole common.Address
+	burn := fee > 0 && forks.IsActive(forks.AllowBlackholeOptimization, ctx.BlockNumber, ctx.DynProps)
+	if fee > 0 && !burn {
+		blackhole = ctx.State.BlackholeAddress()
+		balance := ctx.State.GetBalance(blackhole)
+		if owner == blackhole {
+			balance += delta
+		}
+		if _, ok := checkedAddInt64(balance, fee); !ok {
+			return &common.ArithmeticOverflowError{Operation: "blackhole balance overflow"}
+		}
+	}
+	if err := ctx.State.Error(); err != nil {
 		return err
+	}
+	if delta != 0 {
+		ctx.State.AddBalance(owner, delta)
+	} else {
+		ctx.State.MarkJavaAccountStorePut(owner)
+	}
+	if burn {
+		ctx.DynProps.AddBurnTrx(fee)
+	} else if fee > 0 {
+		ctx.State.AddSettlementBalance(blackhole, fee)
+	}
+	return ctx.State.Error()
+}
+
+// settleMarketFeeBeforeMatches mirrors MarketSellAssetActuator.java:125-131 and
+// MarketCancelOrderActuator.java:96-102, which dispose of the market fee (burning
+// or crediting Blackhole via adjustBalance) before matching maker orders and
+// before the final accountStore.put(owner).
+func settleMarketFeeBeforeMatches(ctx *Context, owner common.Address, fee int64) error {
+	if fee <= 0 {
+		return ctx.State.Error()
 	}
 	if forks.IsActive(forks.AllowBlackholeOptimization, ctx.BlockNumber, ctx.DynProps) {
 		ctx.DynProps.AddBurnTrx(fee)
-	} else {
-		blackhole := ctx.State.BlackholeAddress()
-		if _, ok := checkedAddInt64(ctx.State.GetBalance(blackhole), fee); !ok {
-			return &common.ArithmeticOverflowError{Operation: "blackhole balance overflow"}
-		}
-		ctx.State.AddSettlementBalance(blackhole, fee)
+		return ctx.State.Error()
 	}
-	return nil
+	blackhole := ctx.State.BlackholeAddress()
+	balance := ctx.State.GetBalance(blackhole)
+	if owner == blackhole {
+		balance -= fee
+	}
+	if _, ok := checkedAddInt64(balance, fee); !ok {
+		return &common.ArithmeticOverflowError{Operation: "blackhole balance overflow"}
+	}
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	ctx.State.AddSettlementBalance(blackhole, fee)
+	return ctx.State.Error()
+}
+
+func putSettledOwnerBalance(ctx *Context, owner common.Address, targetBalance int64) error {
+	delta := targetBalance - ctx.State.GetBalance(owner)
+	if err := ctx.State.Error(); err != nil {
+		return err
+	}
+	if delta != 0 {
+		ctx.State.AddBalance(owner, delta)
+	} else {
+		ctx.State.MarkJavaAccountStorePut(owner)
+	}
+	return ctx.State.Error()
 }
 
 // ownerOfContract returns the owner address embedded in a contract parameter,
@@ -96,13 +159,19 @@ func ConsumeMultiSignFee(ctx *Context) (int64, error) {
 			decoded, _ = ctx.Tx.DecodedContract()
 		}
 		owner := ownerOfContract(c, decoded)
-		if owner == (common.Address{}) {
+		if owner == (common.Address{}) || !ctx.State.AccountExists(owner) {
+			if err := ctx.State.Error(); err != nil {
+				return charged, err
+			}
 			continue
 		}
 		if err := burnFee(ctx, owner, fee); err != nil {
 			return charged, fmt.Errorf("multi-sign fee for %s: %w", owner.Hex(), err)
 		}
 		charged += fee
+	}
+	if charged == 0 {
+		return fee, nil
 	}
 	return charged, nil
 }

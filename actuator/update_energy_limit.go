@@ -16,25 +16,28 @@ func (a *UpdateEnergyLimitActuator) getContract(ctx *Context) (*contractpb.Updat
 }
 
 func (a *UpdateEnergyLimitActuator) Validate(ctx *Context) error {
+	if !energyLimitHardForkActive(ctx) {
+		return errors.New("energy limit update not yet enabled")
+	}
 	c, err := a.getContract(ctx)
 	if err != nil {
 		return err
 	}
-	if !energyLimitHardForkActive(ctx) {
-		return errors.New("energy limit update not yet enabled")
-	}
 	ownerAddr, err := checkedAddress(c.OwnerAddress, "ownerAddress")
 	if err != nil {
 		return err
+	}
+	if !ctx.State.AccountExists(ownerAddr) {
+		return errors.New("owner account does not exist")
+	}
+	if c.OriginEnergyLimit <= 0 {
+		return errors.New("origin_energy_limit must be positive")
 	}
 	contractAddr, err := checkedAddress(c.ContractAddress, "contractAddress")
 	if err != nil {
 		return err
 	}
 
-	if !ctx.State.AccountExists(ownerAddr) {
-		return errors.New("owner account does not exist")
-	}
 	meta := ctx.State.GetContract(contractAddr)
 	if meta == nil {
 		return errors.New("contract does not exist")
@@ -45,9 +48,6 @@ func (a *UpdateEnergyLimitActuator) Validate(ctx *Context) error {
 	}
 	if originAddr != ownerAddr {
 		return errors.New("sender is not the contract origin")
-	}
-	if c.OriginEnergyLimit <= 0 {
-		return errors.New("origin_energy_limit must be positive")
 	}
 	return nil
 }
