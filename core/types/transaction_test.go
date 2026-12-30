@@ -2,6 +2,7 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"strconv"
@@ -15,6 +16,8 @@ import (
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -437,7 +440,7 @@ func FuzzUnmarshalTransferContractOwnedEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: owned=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(&decoded.contract, &want) {
+		if gotErr == nil && !equalDecodedProto(&decoded.contract, &want) {
 			t.Fatalf("decode mismatch: owned=%v generated=%v, wire=%x", &decoded.contract, &want, data)
 		}
 	})
@@ -467,7 +470,7 @@ func FuzzUnmarshalTransferAssetContractOwnedEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: owned=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(&decoded.contract, &want) {
+		if gotErr == nil && !equalDecodedProto(&decoded.contract, &want) {
 			t.Fatalf("decode mismatch: owned=%v generated=%v, wire=%x", &decoded.contract, &want, data)
 		}
 	})
@@ -498,7 +501,7 @@ func FuzzUnmarshalExchangeTransactionContractOwnedEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: owned=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(&decoded.contract, &want) {
+		if gotErr == nil && !equalDecodedProto(&decoded.contract, &want) {
 			t.Fatalf("decode mismatch: owned=%v generated=%v, wire=%x", &decoded.contract, &want, data)
 		}
 	})
@@ -530,7 +533,7 @@ func FuzzUnmarshalTriggerContractInlineEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: inline=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(&tx.triggerContract, &want) {
+		if gotErr == nil && !equalDecodedProto(&tx.triggerContract, &want) {
 			t.Fatalf("decode mismatch: inline=%v generated=%v, wire=%x", &tx.triggerContract, &want, data)
 		}
 	})
@@ -1102,5 +1105,186 @@ func TestTransactionMarshalRoundTrip(t *testing.T) {
 	}
 	if !proto.Equal(tx.Proto(), tx2.Proto()) {
 		t.Fatal("round trip failed")
+	}
+}
+
+func TestCanonicalTransactionHashSizesAndSigners(t *testing.T) {
+	raw, _ := hex.DecodeString("7002f80101f201810041f0018200f30188028200f401")
+	canon, _ := hex.DecodeString("7002f00102f2010141f301880202f401f80101")
+	want := sha256.Sum256(canon)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := crypto.Sign(want[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txWire := append(hashWireBytes(1, raw), hashWireBytes(2, sig)...)
+	canonical := append(hashWireBytes(1, canon), hashWireBytes(2, sig)...)
+	wire := hashWireBytes(1, txWire)
+	b, err := UnmarshalBlock(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pb corepb.Transaction
+	if err := proto.Unmarshal(txWire, &pb); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range []*Transaction{NewTransactionFromPB(&pb), b.Transactions()[0]} {
+		if tx.Hash() != want || !tx.HasUnknownWireFields() {
+			t.Fatalf("unexpected hash %x", tx.Hash())
+		}
+		if sizes := tx.SerializedSizes(); sizes.Full != len(canonical) || sizes.WithoutRet != len(canonical) {
+			t.Fatalf("sizes %+v", sizes)
+		}
+		for _, strict := range []bool{false, true} {
+			addrs, err := tx.RecoverSignersWithMode(strict)
+			if err != nil || len(addrs) != 1 || addrs[0] != crypto.PubkeyToAddress(&key.PublicKey) {
+				t.Fatalf("signer %v %v", addrs, err)
+			}
+		}
+	}
+	assertBlockTransactionHashOracles(t, wire)
+	if NewTransactionFromPB(&corepb.Transaction{}).Hash() != sha256.Sum256(nil) {
+		t.Fatal("missing raw_data digest")
+	}
+}
+
+func TestTransactionUnknownWireFilter(t *testing.T) {
+	pb := benchmarkTransactionPB(t)
+	unk := hashWireVarint(99, 1)
+	if NewTransactionFromPB(pb).HasUnknownWireFields() {
+		t.Fatal("clean rejected")
+	}
+	for _, mutate := range []func(*corepb.Transaction){
+		func(m *corepb.Transaction) { m.ProtoReflect().SetUnknown(unk) },
+		func(m *corepb.Transaction) { m.RawData.ProtoReflect().SetUnknown(unk) },
+		func(m *corepb.Transaction) { m.RawData.Contract[0].ProtoReflect().SetUnknown(unk) },
+		func(m *corepb.Transaction) { m.RawData.Contract[0].Parameter.ProtoReflect().SetUnknown(unk) },
+		func(m *corepb.Transaction) { p := m.RawData.Contract[0].Parameter; p.Value = append(p.Value, unk...) },
+		func(m *corepb.Transaction) {
+			p := m.RawData.Contract[0].Parameter
+			p.Value = append(p.Value, p.Value...)
+		},
+		func(m *corepb.Transaction) {
+			m.Ret = []*corepb.Transaction_Result{{}}
+			m.Ret[0].ProtoReflect().SetUnknown(unk)
+		},
+	} {
+		m := proto.Clone(pb).(*corepb.Transaction)
+		mutate(m)
+		if !NewTransactionFromPB(m).HasUnknownWireFields() {
+			t.Fatalf("accepted %v", m)
+		}
+	}
+	raw := hashWireBytes(1, []byte{0x70, 0x81, 0})
+	tx, err := UnmarshalTransaction(raw)
+	if err != nil || !tx.HasUnknownWireFields() {
+		t.Fatalf("nonminimal timestamp escaped filter: %v", err)
+	}
+	b, err := UnmarshalBlock(hashWireBytes(1, raw))
+	if err != nil || !b.Transactions()[0].HasUnknownWireFields() {
+		t.Fatalf("block nonminimal timestamp escaped filter: %v", err)
+	}
+}
+
+func TestTransactionParameterTypeBinding(t *testing.T) {
+	checked := 0
+	for n, name := range corepb.Transaction_Contract_ContractType_name {
+		typ := corepb.Transaction_Contract_ContractType(n)
+		switch typ {
+		case corepb.Transaction_Contract_VoteAssetContract, corepb.Transaction_Contract_GetContract, corepb.Transaction_Contract_CustomContract:
+			continue
+		}
+		mt, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName("protocol." + name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := anypb.New(mt.New().Interface())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &corepb.Transaction_Contract{Type: typ, Parameter: p}
+		pb := &corepb.Transaction{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{c}}}
+		if _, err := NewTransactionFromPB(pb).DecodedContract(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, wrong := range []string{"TransferContract", "TriggerSmartContract"} {
+			if wrong == name {
+				continue
+			}
+			p.TypeUrl = "type.googleapis.com/protocol." + wrong
+			if _, err := NewTransactionFromPB(pb).DecodedContract(); err == nil {
+				t.Fatalf("%s accepted %s", name, wrong)
+			}
+		}
+		checked++
+	}
+	if checked != 38 {
+		t.Fatalf("tested %d contracts", checked)
+	}
+}
+
+func TestTransactionLegacyFieldAndSanitize(t *testing.T) {
+	wire := append(hashWireBytes(1, hashWireVarint(99, 2)), hashWireBytes(6, []byte{0xff})...)
+	tx, err := UnmarshalTransaction(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tx.Marshal()
+	if err != nil || !bytes.Equal(out, wire) || len(tx.pb.PqAuthSig) != 0 {
+		t.Fatalf("legacy round trip %x, %v", out, err)
+	}
+	clean := tx.CloneWithoutRet()
+	if !tx.Sanitize() || tx.Sanitize() || !proto.Equal(clean.pb, tx.pb) || !clean.HasUnknownWireFields() {
+		t.Fatal("outer-only sanitization failed")
+	}
+	if _, err := UnmarshalTransaction(append(wire, 0x80)); err == nil {
+		t.Fatal("accepted truncated transaction")
+	}
+}
+
+func TestTransactionResetCachesAndNilAccess(t *testing.T) {
+	for _, tx := range []*Transaction{nil, {}, {pb: &corepb.Transaction{}}, {pb: &corepb.Transaction{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{nil}}}}} {
+		if tx.ContractType() != ContractTypeNone || tx.Contract() != nil || tx.Timestamp() != 0 || tx.Expiration() != 0 || tx.FeeLimit() != 0 || tx.Signatures() != nil {
+			t.Fatal("nil envelope")
+		}
+		if _, err := tx.DecodedContract(); err == nil {
+			t.Fatal("missing contract")
+		}
+		tx.ResetCaches()
+	}
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, _ := makeSignedTestTransferPB(t, 1, key)
+	tx := NewTransactionFromPB(pb)
+	oldHash, oldSize := tx.Hash(), tx.SerializedSizes()
+	if _, err := tx.DecodedContract(); err != nil {
+		t.Fatal(err)
+	}
+	tx.RecoverSigners()
+	tx.RecoverSignersStrict()
+	tx.SetValidatedPermToken(9)
+	tx.Proto().RawData.Timestamp = 1 << 40
+	tx.Contract().Parameter.TypeUrl = "invalid"
+	tx.ResetCaches()
+	if oldHash == tx.Hash() || oldSize == tx.SerializedSizes() || tx.HasCachedSigners(false) || tx.HasCachedSigners(true) || tx.ValidatedPermToken() != 0 {
+		t.Fatal("stale cache")
+	}
+	if _, err := tx.DecodedContract(); err == nil {
+		t.Fatal("stale decoded contract")
+	}
+}
+
+// Keep the wrapper outside the loop to isolate the cold digest's allocation cost.
+func BenchmarkCanonicalTransactionHash(b *testing.B) {
+	tx := NewTransactionFromPB(benchmarkTransactionPB(b))
+	b.ReportAllocs()
+	for b.Loop() {
+		tx.ResetCaches()
+		transactionHashBenchmarkSink = tx.Hash()
 	}
 }

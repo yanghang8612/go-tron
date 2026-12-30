@@ -1,12 +1,14 @@
 package types
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
@@ -141,7 +143,8 @@ type Block struct {
 	// replay and staged sync import. Only allocation-sensitive byte fields alias
 	// it, always with capacity clamped to length; ordinary decoders leave this
 	// nil and retain an independently-owned protobuf graph.
-	wireBacking []byte
+	wireBacking    []byte
+	nonCanonicalTx map[int]bool
 
 	// marshalScratch is an exclusively-owned wire buffer transferred by the
 	// sync pipeline after decode. Commit marshals the protobuf back into this
@@ -295,6 +298,7 @@ func (b *Block) Transactions() []*Transaction {
 		txs := make([]*Transaction, len(b.pb.Transactions))
 		for i, pb := range b.pb.Transactions {
 			storage[i].pb = pb
+			storage[i].nonCanonicalWire = b.nonCanonicalTx[i]
 			storage[i].borrowTriggerData = true
 			storage[i].immutableBlockMember = true
 			txs[i] = &storage[i]
@@ -317,7 +321,7 @@ func (b *Block) Hash() common.Hash {
 	defer b.hashMu.Unlock()
 	if !b.hashDone {
 		if b.pb != nil && b.pb.BlockHeader != nil && b.pb.BlockHeader.RawData != nil {
-			data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(b.pb.BlockHeader.RawData)
+			data, err := CanonicalJavaBlockHeaderRawBytes(b.pb.BlockHeader.RawData)
 			if err != nil {
 				panic(fmt.Sprintf("block header marshal failed: %v", err))
 			}
@@ -444,7 +448,7 @@ func (b *Block) Sanitize() bool {
 }
 
 func (b *Block) Marshal() ([]byte, error) {
-	return (proto.MarshalOptions{Deterministic: true}).Marshal(b.pb)
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(blockForWire(b.pb))
 }
 
 // MarshalReusable is Marshal with a one-shot, exclusively-owned destination
@@ -455,7 +459,7 @@ func (b *Block) Marshal() ([]byte, error) {
 func (b *Block) MarshalReusable() ([]byte, error) {
 	scratch := b.marshalScratch
 	b.marshalScratch = nil
-	return (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], b.pb)
+	return (proto.MarshalOptions{Deterministic: true}).MarshalAppend(scratch[:0], blockForWire(b.pb))
 }
 
 // AdoptMarshalScratch transfers an immutable wire buffer's capacity to b for
@@ -463,7 +467,7 @@ func (b *Block) MarshalReusable() ([]byte, error) {
 // afterward. It is public only for the network sync package's ownership
 // handoff; ordinary callers should use Marshal.
 func (b *Block) AdoptMarshalScratch(data []byte) {
-	if data == nil {
+	if len(data) == 0 || overlapsWire(data, b.wireBacking) {
 		b.marshalScratch = nil
 		return
 	}
@@ -471,6 +475,37 @@ func (b *Block) AdoptMarshalScratch(data []byte) {
 	// a subslice of a larger frame allocation, MarshalAppend must never overwrite
 	// adjacent frame storage through spare capacity.
 	b.marshalScratch = data[:len(data):len(data)]
+}
+
+// Compare the address ranges actually writable after capacity clamping.
+func overlapsWire(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return uintptr(unsafe.Pointer(&a[0])) <= uintptr(unsafe.Pointer(&b[len(b)-1])) &&
+		uintptr(unsafe.Pointer(&b[0])) <= uintptr(unsafe.Pointer(&a[len(a)-1]))
+}
+
+func (b *Block) captureTransactionWire(i int, tx *corepb.Transaction, data []byte) {
+	captureResultOrders(tx, data)
+	if nonCanonicalTransactionWire(tx, data) {
+		if b.nonCanonicalTx == nil {
+			b.nonCanonicalTx = make(map[int]bool)
+		}
+		b.nonCanonicalTx[i] = true
+	}
+}
+
+// Generated and pre-PQ fallback decoders do not see the individual wire
+// transactions while building their protobuf graph.
+func decodedBlockFromPB(pb *corepb.Block, data []byte) *Block {
+	b := NewBlockFromPB(pb)
+	i := 0
+	for raw := range wireMessages(data, 1) {
+		b.captureTransactionWire(i, pb.Transactions[i], raw)
+		i++
+	}
+	return b
 }
 
 func UnmarshalBlock(data []byte) (*Block, error) {
@@ -483,7 +518,7 @@ func UnmarshalBlock(data []byte) (*Block, error) {
 		pb := &corepb.Block{}
 		err = (proto.UnmarshalOptions{RecursionLimit: 100}).Unmarshal(data, pb)
 		if err == nil {
-			return NewBlockFromPB(pb), nil
+			return decodedBlockFromPB(pb, data), nil
 		}
 		// VERSION_4_8_2_PQ1 assigned protobuf fields that older nodes had
 		// treated as unknown. Historical mainnet blocks can therefore contain
@@ -496,7 +531,7 @@ func UnmarshalBlock(data []byte) (*Block, error) {
 		if !ok {
 			return nil, err
 		}
-		return NewBlockFromPB(legacyPB), nil
+		return decodedBlockFromPB(legacyPB, data), nil
 	}
 	return block, nil
 }
@@ -519,7 +554,7 @@ func unmarshalBlockReservedMode(data []byte, ownByteValues bool) (*Block, error)
 		if err := proto.Unmarshal(data, pb); err != nil {
 			return nil, err
 		}
-		return NewBlockFromPB(pb), nil
+		return decodedBlockFromPB(pb, data), nil
 	}
 	txCount, ok := countBlockTransactionFields(data)
 	if !ok {
@@ -559,6 +594,7 @@ func unmarshalBlockReservedMode(data []byte, ownByteValues bool) (*Block, error)
 			if err != nil {
 				return nil, err
 			}
+			decoded.block.captureTransactionWire(transactionIndex, tx, value)
 			transactionIndex++
 			decoded.pb.Transactions = append(decoded.pb.Transactions, tx)
 			if ownByteValues {
@@ -975,10 +1011,11 @@ func varintFieldValue(fieldData []byte) (uint64, bool) {
 	return value, valueLen >= 0 && tagLen+valueLen == len(fieldData)
 }
 
-func appendCanonicalUnknown(dst, fieldData []byte, field protowire.Number, wireType protowire.Type) []byte {
-	_, _, tagLen := protowire.ConsumeTag(fieldData)
-	dst = protowire.AppendTag(dst, field, wireType)
-	return append(dst, fieldData[tagLen:]...)
+func appendCanonicalUnknown(dst, fieldData []byte, _ protowire.Number, _ protowire.Type) []byte {
+	// Normalize the entire value, including length prefixes and nested groups.
+	// Ordering across segments is handled once on the complete message.
+	canonical, _ := canonicalizeUnknownBytes(fieldData)
+	return append(dst, canonical...)
 }
 
 // firstPQBlockVersion is VERSION_4_8_2_PQ1. Blocks below this version were
@@ -991,16 +1028,10 @@ const firstPQBlockVersion int64 = 37
 // storage. It returns ok=false unless the block is pre-PQ, contains at least
 // one such collision, and is otherwise a valid core.Block protobuf.
 func unmarshalPrePQBlock(data []byte) (*corepb.Block, bool) {
-	header, ok, err := protobufBytesField(data, 2)
-	if err != nil || !ok {
-		return nil, false
-	}
-	rawHeader, ok, err := protobufBytesField(header, 1)
-	if err != nil || !ok {
-		return nil, false
-	}
-	version, err := protobufInt64Field(rawHeader, 10)
-	if err != nil || version >= firstPQBlockVersion {
+	// Check the merged version even when raw_data and a legacy collision
+	// occur in separate BlockHeader fields.
+	header, err := unmarshalBlockHeaderProto(data)
+	if err != nil || int64(header.RawData.Version) >= firstPQBlockVersion {
 		return nil, false
 	}
 
@@ -1040,10 +1071,14 @@ func unmarshalPrePQBlock(data []byte) (*corepb.Block, bool) {
 		if err != nil {
 			return nil, false
 		}
+		// Untouched fields survive the intermediate decode.
+		if !fieldChanged {
+			unknown = nil
+		}
 		if field == 1 {
 			txUnknown = append(txUnknown, unknown)
 		} else {
-			headerUnknown = unknown
+			headerUnknown = append(headerUnknown, unknown...)
 		}
 		if !fieldChanged {
 			cleanBlock = append(cleanBlock, rawField...)
@@ -1158,7 +1193,7 @@ func UnmarshalBlockBorrowed(data []byte) (*Block, error) {
 }
 
 // BlockIDFromRaw decodes only the block header fields needed for a BlockID.
-// Unlike BlockHashFromRaw, this accepts arbitrary valid protobuf field order
+// This accepts arbitrary valid protobuf field order
 // and duplicate singular message fields with the same merge semantics as the
 // generated decoder. Transaction bodies are skipped without constructing their
 // pointer-rich protobuf graph, which makes this suitable for sync admission:
@@ -1184,23 +1219,60 @@ func UnmarshalBlockHeader(data []byte) (*Block, error) {
 // BlockHeaderSummaryFromRaw decodes only the block header fields needed for
 // BlockID and ParentHash validation without unmarshaling transaction bodies.
 func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
-	header, err := unmarshalBlockHeaderProto(data)
-	if err != nil {
-		return BlockID{}, common.Hash{}, err
-	}
-	encoded, err := proto.Marshal(header.RawData)
-	if err != nil {
-		return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
+	var number uint64
+	var parent, encoded []byte
+	if raw, ok := canonicalHeaderRaw(data); ok {
+		// Schema validation proved both fields are correctly typed and unique.
+		num, _ := protobufInt64Field(raw, 7)
+		number = uint64(num)
+		parent, _, _ = protobufBytesField(raw, 3)
+		encoded = raw
+	} else {
+		header, err := unmarshalBlockHeaderProto(data)
+		if err != nil {
+			return BlockID{}, common.Hash{}, err
+		}
+		number, parent = uint64(header.RawData.Number), header.RawData.ParentHash
+		encoded, err = CanonicalJavaBlockHeaderRawBytes(header.RawData)
+		if err != nil {
+			return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
+		}
 	}
 	hash := sha256.Sum256(encoded)
-	number := uint64(header.RawData.Number)
 	binary.BigEndian.PutUint64(hash[:8], number)
-	return BlockID{Hash: hash, Num: number}, common.BytesToHash(header.RawData.ParentHash), nil
+	return BlockID{Hash: hash, Num: number}, common.BytesToHash(parent), nil
+}
+
+// canonicalHeaderRaw recognizes only a single canonical header. Unknown fields,
+// duplicate occurrences and nonminimal encodings need the Java fallback.
+func canonicalHeaderRaw(data []byte) ([]byte, bool) {
+	var header []byte
+	for len(data) > 0 {
+		num, wt, n := protowire.ConsumeField(data)
+		if n < 0 || !num.IsValid() || (num == 1 || num == 2) && wt != protowire.BytesType {
+			return nil, false
+		}
+		if num == 2 {
+			if header != nil {
+				return nil, false
+			}
+			header, _ = bytesFieldValue(data[:n])
+		}
+		data = data[n:]
+	}
+	if len(header) == 0 || header[0] != byte(protowire.EncodeTag(1, protowire.BytesType)) || transactionHashBlockWire == nil {
+		return nil, false
+	}
+	if ok, _ := transactionHashBlockWire.fields[2].message.canonical(context.Background(), header, 1); !ok {
+		return nil, false
+	}
+	raw, _ := protowire.ConsumeBytes(header[1:])
+	return raw, true
 }
 
 func unmarshalBlockHeaderProto(data []byte) (*corepb.BlockHeader, error) {
-	var header corepb.BlockHeader
-	var foundHeader bool
+	var header *corepb.BlockHeader
+	var legacyErr error
 	for len(data) != 0 {
 		fieldData := data
 		field, wireType, n := protowire.ConsumeField(fieldData)
@@ -1224,55 +1296,39 @@ func unmarshalBlockHeaderProto(data []byte) (*corepb.BlockHeader, error) {
 		if !ok {
 			return nil, errors.New("malformed block header bytes field")
 		}
-		if err := blockMergeUnmarshal.Unmarshal(value, &header); err != nil {
-			if rawHeader, okRaw, errRaw := protobufBytesField(value, 1); okRaw && errRaw == nil {
-				if version, errVer := protobufInt64Field(rawHeader, 10); errVer == nil && version < firstPQBlockVersion {
-					if cleanValue, _, changed, stripErr := stripMalformedPQFields(value, 3, &corepb.BlockHeader{}); stripErr == nil && changed {
-						if retryErr := blockMergeUnmarshal.Unmarshal(cleanValue, &header); retryErr == nil {
-							foundHeader = true
-							continue
-						}
-					}
-				}
+		var one corepb.BlockHeader
+		if err := blockMergeUnmarshal.Unmarshal(value, &one); err != nil {
+			// A failed nested PQ decode may have populated part of one.
+			// Retry from scratch and merge this occurrence exactly once.
+			clean, unknown, changed, stripErr := stripMalformedPQFields(value, 3, &one)
+			one.Reset()
+			if stripErr != nil || !changed || blockMergeUnmarshal.Unmarshal(clean, &one) != nil {
+				return nil, fmt.Errorf("block header: %w", err)
 			}
-			return nil, fmt.Errorf("block header: %w", err)
+			appendProtoUnknown(&one, unknown)
+			legacyErr = err
 		}
-		foundHeader = true
+		if header == nil {
+			header = &one
+		} else {
+			proto.Merge(header, &one)
+		}
 	}
-	if !foundHeader || header.RawData == nil {
+	if header == nil || header.RawData == nil {
 		return nil, errors.New("block raw header: missing raw_data")
 	}
-	return &header, nil
+	if legacyErr != nil && int64(header.RawData.Version) >= firstPQBlockVersion {
+		return nil, fmt.Errorf("block header: %w", legacyErr)
+	}
+	return header, nil
 }
 
-// BlockHashFromRaw derives the canonical BlockID directly from bytes produced
-// by Block.Marshal. It scans past transaction fields without decoding them,
-// extracts BlockHeader.RawData, hashes those exact canonical protobuf bytes and
-// reads only the header's number varint for the BlockID prefix. Freezer uses
-// this after it has already loaded blockRaw, avoiding a second DB read and a
-// full transaction-tree unmarshal.
+// BlockHashFromRaw skips transaction bodies. A single canonical header can
+// be hashed directly without allocating. Merged headers and unknown fields
+// need the same decode and Java serialization as Block.Hash.
 func BlockHashFromRaw(data []byte) (common.Hash, error) {
-	header, ok, err := protobufBytesField(data, 2)
-	if err != nil {
-		return common.Hash{}, fmt.Errorf("block raw header: %w", err)
-	}
-	if !ok {
-		return common.Hash{}, errors.New("block raw header: missing block_header")
-	}
-	rawData, ok, err := protobufBytesField(header, 1)
-	if err != nil {
-		return common.Hash{}, fmt.Errorf("block raw header data: %w", err)
-	}
-	if !ok {
-		return common.Hash{}, errors.New("block raw header data: missing raw_data")
-	}
-	number, err := protobufInt64Field(rawData, 7)
-	if err != nil {
-		return common.Hash{}, fmt.Errorf("block raw number: %w", err)
-	}
-	hash := sha256.Sum256(rawData)
-	binary.BigEndian.PutUint64(hash[:8], uint64(number))
-	return hash, nil
+	id, err := BlockIDFromRaw(data)
+	return id.Hash, err
 }
 
 // protobufBytesField returns the last occurrence of a bytes/message field.

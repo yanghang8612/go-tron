@@ -59,7 +59,7 @@ func TransferUsageFromReceiver(statedb *state.StateDB, dp *state.DynamicProperti
 		return 0, 0, false
 	}
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 
 	usage, lastTime, rawWindow, optimized := resState(statedb, acct, receiver, resource)
 	var totalLimit, totalWeight, totalFrozen, acquiredV2 int64
@@ -117,7 +117,7 @@ func FoldUsageIntoOwner(statedb *state.StateDB, dp *state.DynamicProperties, own
 		return
 	}
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 
 	usage, lastTime, ownerRaw, ownerOpt := resState(statedb, acct, owner, resource)
 	ownerRecovered, ownerNewRaw, ownerNewOpt := computeResourceIncrease(ownerRaw, ownerOpt, usage, 0, lastTime, now, harden, cancelAllV2)
@@ -148,7 +148,7 @@ func MergeUsageToInheritor(statedb *state.StateDB, dp *state.DynamicProperties, 
 		return
 	}
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 
 	usage, lastTime, rawWindow, optimized := resState(statedb, acct, owner, resource)
 	recovered, newRaw, newOpt := computeResourceIncrease(rawWindow, optimized, usage, 0, lastTime, now, harden, cancelAllV2)
@@ -182,7 +182,7 @@ func AvailableFrozenV2ForDelegation(statedb *state.StateDB, dp *state.DynamicPro
 	}
 
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 	usageRaw, lastTime, rawWindow, optimized := resState(statedb, acct, owner, resource)
 	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
 
@@ -223,8 +223,7 @@ const delegateCostBaseSize = 275
 // estimates the bandwidth bytes consumed by a DelegateResourceContract transaction
 // for delegating balance, which Wallet.calcCanDelegatedBandWidthMaxSize adds to the
 // account's recovered bandwidth usage before converting to frozen balance.
-// On Nile PQ1, when a supported post-quantum signature scheme is specified, replaces
-// the 67B ECDSA signature wire overhead with the PQ scheme's wire upper bound.
+// Nile adds the entire PQ wire bound whenever a registered scheme is requested.
 func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64, pqScheme ...corepb.PQScheme) int64 {
 	c1 := &contractpb.DelegateResourceContract{
 		Lock:    true,
@@ -242,10 +241,9 @@ func EstimateConsumeBandWidthSize(dp *state.DynamicProperties, balance int64, pq
 		addSize = 0
 	}
 	baseSize := int64(delegateCostBaseSize)
-	if len(pqScheme) > 0 && pqScheme[0] != 0 && dp != nil && dp.AllowPQSignatures() {
+	if len(pqScheme) > 0 && pqScheme[0] != 0 {
 		if wireSize, ok := pq.AuthSigWireSizeUpperBound(pqScheme[0]); ok {
-			// Replace the 67-byte ECDSA signature field (tag + len(65) + 65B) with PQ wire size.
-			baseSize = baseSize - 67 + int64(wireSize)
+			return baseSize + addSize + int64(wireSize)
 		}
 	}
 	return baseSize + addSize
@@ -268,7 +266,7 @@ func CalcCanDelegatedMaxSize(statedb *state.StateDB, dp *state.DynamicProperties
 	}
 
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 	usageRaw, lastTime, rawWindow, optimized := resState(statedb, acct, owner, resource)
 	usage, _, _ := computeResourceIncrease(rawWindow, optimized, usageRaw, 0, lastTime, now, harden, cancelAllV2)
 
@@ -318,7 +316,7 @@ func CalcCanDelegatedMaxSizeFromAccount(acct *types.Account, dp *state.DynamicPr
 	}
 
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 	var usageRaw, lastTime, rawWindow int64
 	var optimized bool
 	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
@@ -379,7 +377,7 @@ func AvailableFrozenV2ForDelegationFromAccount(acct *types.Account, dp *state.Dy
 	}
 
 	harden := dp.AllowHardenResourceCalculation()
-	cancelAllV2 := dp.AllowCancelAllUnfreezeV2()
+	cancelAllV2 := dp.SupportCancelAllUnfreezeV2()
 	var usageRaw, lastTime, rawWindow int64
 	var optimized bool
 	var v1OwnFrozen, v1AcquiredFrozen, v2AcquiredFrozen, totalLimit, totalWeight int64
@@ -427,7 +425,7 @@ func AvailableFrozenV2ForDelegationFromAccount(acct *types.Account, dp *state.Dy
 // / totalLimit)) — a plain double cast on BOTH the actuator and VM paths,
 // UNGATED. AllowHardenResourceCalculation only switches the recovery averaging in
 // ResourceProcessor.increase (mirrored by computeResourceIncrease); java never
-// applies big.Int / harden to this product, so neither must go.
+// applies big.Int here. The first product wraps as a Java long before promotion.
 func resourceUsageToFrozenBalance(usage, totalLimit, totalWeight int64) int64 {
-	return tcommon.JavaDoubleToInt64(float64(usage) * float64(params.TRXPrecision) * (float64(totalWeight) / float64(totalLimit)))
+	return tcommon.JavaDoubleToInt64(float64(usage*int64(params.TRXPrecision)) * (float64(totalWeight) / float64(totalLimit)))
 }

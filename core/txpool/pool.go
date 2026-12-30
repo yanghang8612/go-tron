@@ -12,11 +12,12 @@ import (
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
 	defaultMaxPoolSize            = 10000
+	maxPendingShielded            = 10
+	maxPendingPQ                  = 1000
 	defaultMaxPoolBytes           = 64 * 1024 * 1024 // 64 MiB aggregate live protobuf cap
 	defaultPendingTimeout         = 60 * time.Second // matches java-tron NodeConfig.pendingTransactionTimeout (60000ms)
 	poolFullLogSummaryInterval    = 30 * time.Minute
@@ -45,6 +46,7 @@ type poolEntry struct {
 	seq              uint64
 	addedAt          time.Time
 	sizeBytes        int
+	shielded, pq     bool
 	admittedHeadGen  uint64
 	admittedHeadTime int64
 }
@@ -97,8 +99,12 @@ type TxPool struct {
 	mu                  sync.RWMutex
 	pending             map[tcommon.Hash]poolEntry
 	nextSeq             uint64
-	recentMinedA        map[tcommon.Hash]struct{}
-	recentMinedB        map[tcommon.Hash]struct{}
+	recentMinedA        map[tcommon.Hash]uint64
+	recentMinedB        map[tcommon.Hash]uint64
+	minedSeq            uint64
+	activeReorgs        int
+	pendingShielded     int
+	pendingPQ           int
 	maxSize             int
 	maxBytes            int64
 	totalBytes          int64
@@ -144,7 +150,7 @@ func NewWithExchangePolicy(allowExchange func() bool, opts ...Option) *TxPool {
 	return pool
 }
 
-// stripTransactionRet returns a Transaction with field-5 Ret cleared without
+// stripTransactionRet clears field-5 Ret and outer unknown fields without
 // mutating tx or value-copying protobuf v2's DoNotCopy MessageState/sizeCache
 // (java-tron #7050), while preserving verified ECDSA signer memos.
 func stripTransactionRet(tx *types.Transaction) *types.Transaction {
@@ -160,7 +166,11 @@ func (pool *TxPool) now() time.Time {
 
 // Add validates and adds a transaction to the pool.
 func (pool *TxPool) Add(tx *types.Transaction) error {
-	if tx == nil || tx.Proto() == nil || tx.Proto().RawData == nil || len(tx.Proto().RawData.Contract) == 0 {
+	return pool.admit(stripTransactionRet(tx), nil, nil)
+}
+
+func (pool *TxPool) checkEnvelope(tx *types.Transaction) error {
+	if tx.Contract() == nil {
 		return ErrNoContract
 	}
 	if len(tx.Proto().RawData.Contract) != 1 {
@@ -173,46 +183,53 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 		(pool.allowExchange == nil || !pool.allowExchange()) {
 		return ErrExchangeRejected
 	}
-	if len(tx.Proto().Ret) > 0 {
-		tx = stripTransactionRet(tx)
-	}
+	return nil
+}
 
+// admit runs policy callbacks outside the mutex. For a dropped transaction
+// the generation check, unmarking and insertion form one critical section.
+func (pool *TxPool) admit(tx *types.Transaction, reorgSeq *uint64, validationErr error) error {
+	if validationErr == nil {
+		validationErr = pool.checkEnvelope(tx)
+	}
+	if validationErr != nil && (reorgSeq == nil || isDuplicateValidationErr(validationErr)) {
+		return validationErr
+	}
 	hash := tx.Hash()
-	txSize := proto.Size(tx.Proto())
-	if txSize < 0 {
-		txSize = 0
-	}
 	now := pool.now()
-
+	entry := poolEntry{
+		tx:        tx,
+		addedAt:   now,
+		sizeBytes: tx.Size(),
+		shielded:  tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract,
+		pq:        len(tx.Proto().GetPqAuthSig()) > 0,
+	}
 	pool.mu.Lock()
-	if existing, exists := pool.pending[hash]; exists {
-		existingTx := existing.tx
-		pool.mu.Unlock()
-		if existingTx != nil {
-			existingTx.CopySignerCacheFrom(tx)
+	if reorgSeq != nil {
+		if pool.recentMinedA[hash] > *reorgSeq || pool.recentMinedB[hash] > *reorgSeq {
+			pool.mu.Unlock()
+			return ErrAlreadyKnown
 		}
+		delete(pool.recentMinedA, hash)
+		delete(pool.recentMinedB, hash)
+		if validationErr != nil {
+			pool.mu.Unlock()
+			return validationErr
+		}
+	}
+	if existing, exists := pool.pending[hash]; exists {
+		pool.mu.Unlock()
+		existing.tx.CopySignerCacheFrom(tx)
 		return ErrAlreadyKnown
 	}
 	if pool.isRecentlyMinedLocked(hash) {
 		pool.mu.Unlock()
 		return ErrAlreadyKnown
 	}
-	evicted := 0
-	if pool.isFullForLocked(int64(txSize)) && (pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
-		cutoff, liveBounded := pool.effectiveHeadTimeLocked(0)
-		evicted = pool.evictExpiredLocked(cutoff, liveBounded, now)
-	}
-	if pool.isFullForLocked(int64(txSize)) {
-		pendingCount := len(pool.pending)
-		capacity := pool.maxSize
-		var dec gtronlog.DegradationDecision
-		if pool.fullTracker != nil {
-			// Observe state transition while holding pool.mu (strict lock order:
-			// pool.mu -> fullTracker.mu) so concurrent Remove cannot reorder
-			// recovery ahead of this rejection; emit log I/O after unlocking.
-			dec = pool.fullTracker.ObserveDegraded(now)
-		}
-		pool.mu.Unlock()
+	dec, err := pool.addLocked(hash, entry)
+	pendingCount, capacity := len(pool.pending), pool.maxSize
+	pool.mu.Unlock()
+	if err != nil {
 		pool.rejectedFull.Add(1)
 		switch dec.Event {
 		case gtronlog.DegradationEntered:
@@ -227,29 +244,53 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 				"suppressed", dec.Suppressed,
 				"stalledFor", gtronlog.Duration(dec.Duration))
 		}
-		return ErrPoolFull
+		return err
 	}
-
-	pool.nextSeq++
-	pool.pending[hash] = poolEntry{
-		tx:               tx,
-		seq:              pool.nextSeq,
-		addedAt:          now,
-		sizeBytes:        txSize,
-		admittedHeadGen:  pool.headGen,
-		admittedHeadTime: pool.lastHeadTimeMs,
-	}
-	pool.totalBytes += int64(txSize)
-	pendingCount := len(pool.pending)
-	pool.pendingCount.Store(int64(pendingCount))
-	capacity := pool.maxSize
-	var recovered gtronlog.DegradationDecision
-	if evicted > 0 && pool.fullTracker != nil && pool.isHealthyLocked() {
-		recovered = pool.fullTracker.ObserveHealthy(now)
-	}
-	pool.mu.Unlock()
-	logPoolRecovered(recovered, pendingCount, capacity)
+	logPoolRecovered(dec, pendingCount, capacity)
 	return nil
+}
+
+func (pool *TxPool) subPoolFullLocked(entry poolEntry) bool {
+	return entry.shielded && pool.pendingShielded >= maxPendingShielded ||
+		entry.pq && pool.pendingPQ >= maxPendingPQ
+}
+
+// addLocked owns all successful admissions, including reorg re-pushes.
+// deletePendingLocked is its inverse for every removal and eviction path.
+func (pool *TxPool) addLocked(hash tcommon.Hash, entry poolEntry) (gtronlog.DegradationDecision, error) {
+	var dec gtronlog.DegradationDecision
+	now := entry.addedAt
+	size := int64(entry.sizeBytes)
+	evicted := 0
+	if (pool.isFullForLocked(size) || pool.subPoolFullLocked(entry)) &&
+		(pool.lastSweepAt.IsZero() || now.Sub(pool.lastSweepAt) >= poolFullOnDemandSweepInterval) {
+		cutoff, liveBounded := pool.effectiveHeadTimeLocked(0)
+		evicted = pool.evictExpiredLocked(cutoff, liveBounded, now)
+	}
+	if pool.isFullForLocked(size) {
+		if pool.fullTracker != nil {
+			dec = pool.fullTracker.ObserveDegraded(now)
+		}
+		return dec, ErrPoolFull
+	}
+	if pool.subPoolFullLocked(entry) {
+		return dec, ErrPoolFull
+	}
+	pool.nextSeq++
+	entry.seq, entry.admittedHeadGen, entry.admittedHeadTime = pool.nextSeq, pool.headGen, pool.lastHeadTimeMs
+	pool.pending[hash] = entry
+	if entry.shielded {
+		pool.pendingShielded++
+	}
+	if entry.pq {
+		pool.pendingPQ++
+	}
+	pool.totalBytes += size
+	pool.pendingCount.Store(int64(len(pool.pending)))
+	if evicted > 0 && pool.fullTracker != nil && pool.isHealthyLocked() {
+		dec = pool.fullTracker.ObserveHealthy(now)
+	}
+	return dec, nil
 }
 
 func (pool *TxPool) isFullForLocked(extraBytes int64) bool {
@@ -278,6 +319,12 @@ func (pool *TxPool) deletePendingLocked(hash tcommon.Hash) bool {
 		return false
 	}
 	delete(pool.pending, hash)
+	if entry.shielded {
+		pool.pendingShielded--
+	}
+	if entry.pq {
+		pool.pendingPQ--
+	}
 	pool.pendingCount.Store(int64(len(pool.pending)))
 	pool.totalBytes -= int64(entry.sizeBytes)
 	if pool.totalBytes < 0 {
@@ -454,7 +501,7 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 		// head identity and timestamp so later reorgs and periodic PruneExpired
 		// never see stale or uninitialized head state.
 		pool.mu.Lock()
-		if len(pool.pending) == 0 {
+		if len(pool.pending) == 0 && pool.activeReorgs == 0 {
 			pool.recordCanonicalHeadLocked(blockNum, blockHash, parentHash, blockTimeMs)
 			pool.mu.Unlock()
 			return
@@ -477,7 +524,7 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 	pool.recordCanonicalHeadLocked(blockNum, blockHash, parentHash, blockTimeMs)
 	for _, h := range hashes {
 		pool.deletePendingLocked(h)
-		if !historicalBlock {
+		if !historicalBlock || pool.activeReorgs != 0 {
 			pool.recordRecentMinedLocked(h)
 		}
 	}
@@ -501,6 +548,17 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	if pool == nil || len(dropped) == 0 {
 		return 0
 	}
+	// One snapshot protects later candidates as well as the one currently
+	// being validated. Even historical OnBlock calls must record these races.
+	pool.mu.Lock()
+	reorgSeq := pool.minedSeq
+	pool.activeReorgs++
+	pool.mu.Unlock()
+	defer func() {
+		pool.mu.Lock()
+		pool.activeReorgs--
+		pool.mu.Unlock()
+	}()
 	// Reset canonical head timestamp to the replacement branch tip even when no
 	// dropped-only candidates exist, so missed-slot timestamps on the discarded
 	// branch never cause false expirations on the new canonical branch.
@@ -610,26 +668,11 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 	reAdded := 0
 	for _, tx := range candidates {
 		clean := stripTransactionRet(tx)
-		h := tx.Hash()
+		var err error
 		if validateFn != nil {
-			if err := validateFn(clean); err != nil {
-				// Keep recentMined intact when validateFn confirms the candidate
-				// was already re-mined on the canonical chain; otherwise clear
-				// recentMined so future P2P/RPC re-broadcasts are accepted.
-				if !isDuplicateValidationErr(err) {
-					pool.mu.Lock()
-					delete(pool.recentMinedA, h)
-					delete(pool.recentMinedB, h)
-					pool.mu.Unlock()
-				}
-				continue
-			}
+			err = validateFn(clean)
 		}
-		pool.mu.Lock()
-		delete(pool.recentMinedA, h)
-		delete(pool.recentMinedB, h)
-		pool.mu.Unlock()
-		if err := pool.Add(clean); err == nil {
+		if pool.admit(clean, &reorgSeq, err) == nil {
 			reAdded++
 		}
 	}
@@ -645,6 +688,7 @@ func isDuplicateValidationErr(err error) bool {
 }
 
 func (pool *TxPool) recordCanonicalHeadLocked(blockNum uint64, blockHash, parentHash tcommon.Hash, blockTimeMs int64) {
+	pool.minedSeq++
 	isForkStep := blockNum > 0 && pool.lastHeadNum > 0 &&
 		(blockNum <= pool.lastHeadNum ||
 			(parentHash != (tcommon.Hash{}) && pool.lastHeadHash != (tcommon.Hash{}) && parentHash != pool.lastHeadHash))
@@ -767,18 +811,12 @@ func (pool *TxPool) evictExpiredLocked(headBlockTimeMs int64, liveBounded bool, 
 }
 
 func (pool *TxPool) recordRecentMinedLocked(hash tcommon.Hash) {
-	if pool.recentMinedA == nil {
-		pool.recentMinedA = make(map[tcommon.Hash]struct{})
-		pool.recentMinedB = make(map[tcommon.Hash]struct{})
-	}
-	if _, ok := pool.recentMinedA[hash]; ok {
-		return
-	}
-	if len(pool.recentMinedA) >= recentMinedGenSize {
+	if pool.recentMinedA == nil || len(pool.recentMinedA) >= recentMinedGenSize && pool.recentMinedA[hash] == 0 {
 		pool.recentMinedB = pool.recentMinedA
-		pool.recentMinedA = make(map[tcommon.Hash]struct{})
+		pool.recentMinedA = make(map[tcommon.Hash]uint64)
 	}
-	pool.recentMinedA[hash] = struct{}{}
+	// Refresh even an existing mark when a replacement branch mines it again.
+	pool.recentMinedA[hash] = pool.minedSeq
 }
 
 func (pool *TxPool) isRecentlyMinedLocked(hash tcommon.Hash) bool {

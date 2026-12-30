@@ -262,7 +262,7 @@ func TestCopySignerCacheFrom_RejectsAllMutationsAndUnverifiedSources(t *testing.
 	}
 }
 
-func TestCloneWithoutRet_PreservesVerifiedMemosUnknownFieldsAndPermToken(t *testing.T) {
+func TestCloneWithoutRet_StripsUnknownPreservesVerifiedMemosAndPermToken(t *testing.T) {
 	k1, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -287,8 +287,8 @@ func TestCloneWithoutRet_PreservesVerifiedMemosUnknownFieldsAndPermToken(t *test
 	if len(tx.Proto().GetRet()) != 1 {
 		t.Fatal("CloneWithoutRet mutated original transaction's Ret")
 	}
-	if got := clean.Proto().ProtoReflect().GetUnknown(); string(got) != "\x78\x2a" {
-		t.Fatalf("clean unknown fields = %x, want 782a", got)
+	if got := clean.Proto().ProtoReflect().GetUnknown(); len(got) != 0 || string(pb.ProtoReflect().GetUnknown()) != "\x78\x2a" {
+		t.Fatalf("clean unknown fields = %x, want empty and original unchanged", got)
 	}
 	if clean.ValidatedPermToken() != 42 {
 		t.Fatalf("clean ValidatedPermToken = %d, want 42", clean.ValidatedPermToken())

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"math/rand"
 	"sync"
@@ -254,9 +255,7 @@ func referenceMerkleRoot(leaves []common.Hash) common.Hash {
 }
 
 func TestTransactionMerkleRoot_DeterministicStringMapOrder(t *testing.T) {
-	// Regression for CC-01: Transaction.Result.cancel_unfreezeV2_amount is map<string,int64>;
-	// protobuf-java serializes String map keys in ascending UTF-8 order, whereas Go map
-	// iteration is randomized unless Deterministic: true is set.
+	// A Go-built map has no wire order. Use sorted keys for reproducible output.
 	tx := &corepb.Transaction{
 		RawData: &corepb.TransactionRaw{Timestamp: 42},
 		Ret: []*corepb.Transaction_Result{{
@@ -296,6 +295,85 @@ func TestTransactionMerkleRoot_DeterministicStringMapOrder(t *testing.T) {
 		}
 		if string(wire1) != string(wire2) {
 			t.Fatalf("iter %d: Marshal and MarshalReusable diverged on map serialization", i)
+		}
+	}
+}
+
+func TestTransactionMerkleRootWireMapOrder(t *testing.T) {
+	// Java MapEntry encodes key (1), value (2), then emits entries in
+	// insertion order under Transaction.Result.cancel_unfreezeV2_amount (28).
+	z := hashWireBytes(28, []byte{10, 1, 'z', 16, 1})
+	a := hashWireBytes(28, []byte{10, 1, 'a', 16, 2})
+	for _, tc := range []struct {
+		name          string
+		first, second []byte
+	}{
+		{"za", z, a}, {"az", a, z},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := bytes.Join([][]byte{hashWireVarint(1, 7), tc.first, tc.second}, nil)
+			txWire := bytes.Join([][]byte{hashWireBytes(1, hashWireVarint(14, 2)), hashWireBytes(5, nil), hashWireBytes(5, result)}, nil)
+			root := sha256.Sum256(txWire)
+			blockWire := append(hashWireBytes(1, txWire), hashWireBytes(2, hashWireBytes(1, hashWireBytes(2, root[:])))...)
+			check := func(tx *Transaction) {
+				t.Helper()
+				r := tx.Proto().Ret[1]
+				if r.CancelUnfreezeV2Amount["z"] != 1 || r.CancelUnfreezeV2Amount["a"] != 2 || tx.HasUnknownWireFields() {
+					t.Fatal("invalid decoded result")
+				}
+				got, err := tx.Marshal()
+				if err != nil || !bytes.Equal(got, txWire) {
+					t.Fatalf("tx %x, want %x (%v)", got, txWire, err)
+				}
+				leaf, err := TransactionMerkleRoot([]*corepb.Transaction{tx.Proto()})
+				if err != nil || leaf != root {
+					t.Fatalf("leaf %x, want %x (%v)", leaf, root, err)
+				}
+			}
+			tx, err := UnmarshalTransaction(bytes.Clone(txWire))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(tx)
+			for _, decode := range []func([]byte) (*Block, error){UnmarshalBlock, UnmarshalBlockOwned, UnmarshalBlockBorrowed} {
+				b, err := decode(bytes.Clone(blockWire))
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(b.Transactions()[0])
+				if err := b.ValidateTransactionMerkleRoot(); err != nil {
+					t.Fatal(err)
+				}
+				for _, marshal := range []func() ([]byte, error){b.Marshal, b.MarshalReusable} {
+					if got, err := marshal(); err != nil || !bytes.Equal(got, blockWire) {
+						t.Fatalf("block %x, want %x (%v)", got, blockWire, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResultMapDuplicateKeysAndLegacyRetry(t *testing.T) {
+	// A second "z" updates its value in place. An opaque malformed PQ field
+	// forces both fallback decoders to recover order from the original bytes.
+	z1 := hashWireBytes(28, []byte{10, 1, 'z', 16, 1})
+	a := hashWireBytes(28, []byte{10, 1, 'a', 16, 2})
+	z0 := hashWireBytes(28, []byte{10, 1, 'z', 16, 0})
+	pq := hashWireBytes(6, []byte{0xff})
+	input := append(hashWireBytes(5, bytes.Join([][]byte{z1, a, z0}, nil)), pq...)
+	want := append(hashWireBytes(5, append(z0, a...)), pq...)
+	tx, err := UnmarshalTransaction(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := UnmarshalBlock(rawBlockWithTransaction(t, input, 123, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []*Transaction{tx, b.Transactions()[0]} {
+		if got, err := candidate.Marshal(); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("got %x, want %x, %v", got, want, err)
 		}
 	}
 }

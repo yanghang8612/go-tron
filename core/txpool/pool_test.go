@@ -329,8 +329,8 @@ func TestTxPool_OnBlockHistoricalFastPathSkipsRecentMined(t *testing.T) {
 
 // TestTxPool_StripRetNoStaleSizeCacheAndRaceFree verifies CHAIN-08:
 // stripping Ret in Add and ReorgRePush never value-copies protoimpl.MessageState,
-// produces exact proto.Size == len(proto.Marshal), preserves Signature/PqAuthSig/
-// unknown fields, leaves orig.Ret untouched, and is race-free with concurrent
+// produces exact proto.Size == len(proto.Marshal), preserves Signature/PqAuthSig,
+// strips outer unknown fields, leaves orig.Ret untouched, and is race-free with concurrent
 // proto.Size/proto.Marshal on orig.
 func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 	tx := makeTx(7, 777)
@@ -341,7 +341,7 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 		Fee:         12345,
 		ContractRet: corepb.Transaction_Result_SUCCESS,
 	}}
-	// Attach an unknown protobuf field (field 99, varint 42) to verify preservation.
+	// Attach an unknown protobuf field (field 99, varint 42) to verify outer sanitization.
 	var unk []byte
 	unk = protowire.AppendTag(unk, 99, protowire.VarintType)
 	unk = protowire.AppendVarint(unk, 42)
@@ -399,10 +399,10 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 		wg.Wait()
 		t.Fatalf("stored Ret not cleared: len=%d", len(stored.Proto().Ret))
 	}
-	if len(stored.Proto().Signature) != 1 || len(stored.Proto().PqAuthSig) != 1 || !bytes.Equal(stored.Proto().ProtoReflect().GetUnknown(), unk) {
+	if len(stored.Proto().Signature) != 1 || len(stored.Proto().PqAuthSig) != 1 || len(stored.Proto().ProtoReflect().GetUnknown()) != 0 || !bytes.Equal(pb.ProtoReflect().GetUnknown(), unk) {
 		close(stop)
 		wg.Wait()
-		t.Fatal("stripped tx lost Signature, PqAuthSig, or unknown fields")
+		t.Fatal("wrong signature or outer unknown fields after stripping")
 	}
 	if len(pb.Ret) != 1 {
 		close(stop)
@@ -438,8 +438,8 @@ func TestTxPool_StripRetNoStaleSizeCacheAndRaceFree(t *testing.T) {
 			validateErr = fmt.Errorf("validateFn saw corrupted PqAuthSig")
 			return validateErr
 		}
-		if !bytes.Equal(cpb.ProtoReflect().GetUnknown(), unk) {
-			validateErr = fmt.Errorf("validateFn saw corrupted unknown fields")
+		if len(cpb.ProtoReflect().GetUnknown()) != 0 {
+			validateErr = fmt.Errorf("validateFn saw outer unknown fields")
 			return validateErr
 		}
 		candBytes, merr := proto.Marshal(cpb)
@@ -1670,5 +1670,116 @@ func TestTxPool_MaxBytesEnforcementAndAccounting(t *testing.T) {
 	}
 	if got, want := pool.TotalBytes(), int64(proto.Size(tx6.Proto())); got != want {
 		t.Fatalf("TotalBytes after eviction+readmit = %d, want %d", got, want)
+	}
+}
+
+func TestPendingSubCapsLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		shielded bool
+	}{
+		{"shielded", 10, true}, {"pq", 1000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_800_000_000, 0)
+			pool := New(WithNowFunc(func() time.Time { return now }))
+			makeCandidate := func(n int) *types.Transaction {
+				tx := makeTx(1, int64(n))
+				if tc.shielded {
+					tx.Contract().Type = corepb.Transaction_Contract_ShieldedTransferContract
+					tx.Contract().Parameter, _ = anypb.New(&contractpb.ShieldedTransferContract{})
+				} else {
+					tx.Proto().PqAuthSig = []*corepb.PQAuthSig{{Scheme: corepb.PQScheme_FN_DSA_512}}
+				}
+				return tx
+			}
+			for i := range tc.limit {
+				if err := pool.Add(makeCandidate(i)); err != nil {
+					t.Fatalf("entry %d: %v", i, err)
+				}
+			}
+			if pool.Add(makeCandidate(1)) != ErrAlreadyKnown || pool.Add(makeCandidate(tc.limit)) != ErrPoolFull {
+				t.Fatal("duplicate or overflow accepted")
+			}
+			if err := pool.Add(makeTx(7, 99)); err != nil {
+				t.Fatal("unrelated transaction rejected", err)
+			}
+			pool.Remove(makeCandidate(0).Hash())
+			if err := pool.Add(makeCandidate(tc.limit)); err != nil {
+				t.Fatal(err)
+			}
+			block := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}}, Transactions: []*corepb.Transaction{makeCandidate(1).Proto()}})
+			pool.OnBlock(block)
+			if err := pool.Add(makeCandidate(tc.limit + 1)); err != nil {
+				t.Fatal(err)
+			}
+			if n := pool.ReorgRePush([]*types.Block{block}, nil, nil); n != 0 {
+				t.Fatal("reorg bypassed sub-cap")
+			}
+			pool.RemoveBatch([]tcommon.Hash{makeCandidate(2).Hash()})
+			if n := pool.ReorgRePush([]*types.Block{block}, nil, nil); n != 1 {
+				t.Fatal("vacated slot unavailable")
+			}
+			now = now.Add(2 * time.Minute)
+			pool.PruneExpired(0)
+			if pool.pendingShielded != 0 || pool.pendingPQ != 0 || pool.Count() != 0 || pool.TotalBytes() != 0 {
+				t.Fatal("counters survived eviction")
+			}
+		})
+	}
+}
+
+func TestPoolCanonicalHashAndOuterSanitization(t *testing.T) {
+	tx := makeTx(1, 10)
+	tx.Proto().ProtoReflect().SetUnknown([]byte{0x78, 10})
+	tx.Proto().RawData.ProtoReflect().SetUnknown([]byte{0xf8, 1, 1, 0xf0, 1, 0x82, 0})
+	other := makeTx(1, 10)
+	other.Proto().RawData.ProtoReflect().SetUnknown([]byte{0xf0, 1, 2, 0xf8, 1, 1})
+	pool := New()
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+	h := other.Hash()
+	stored := pool.Get(h)
+	if stored == nil || len(stored.Proto().ProtoReflect().GetUnknown()) != 0 || !stored.HasUnknownWireFields() || pool.Add(other) != ErrAlreadyKnown {
+		t.Fatal("canonical ID or sanitization mismatch")
+	}
+	block := types.NewBlockFromPB(&corepb.Block{Transactions: []*corepb.Transaction{other.Proto()}})
+	pool.OnBlock(block)
+	if pool.Count() != 0 || !pool.IsKnown(h) {
+		t.Fatal("canonical ID not mined")
+	}
+	dropped := types.NewBlockFromPB(&corepb.Block{Transactions: []*corepb.Transaction{tx.Proto()}})
+	if pool.ReorgRePush([]*types.Block{dropped}, nil, nil) != 1 || pool.Get(h) == nil {
+		t.Fatal("canonical re-push failed")
+	}
+}
+
+func TestReorgRePushConcurrentOnBlock(t *testing.T) {
+	for _, validationErr := range []error{nil, fmt.Errorf("expired")} {
+		for _, stamp := range []int64{1000, 1_600_000_000_000} {
+			tx := makeTx(4, 777)
+			block := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10, Timestamp: stamp}},
+				Transactions: []*corepb.Transaction{tx.Proto()},
+			})
+			pool := New()
+			pool.OnBlock(block)
+			started, resume, done := make(chan struct{}), make(chan struct{}), make(chan int)
+			go func() {
+				done <- pool.ReorgRePush([]*types.Block{block}, nil, func(*types.Transaction) error {
+					close(started)
+					<-resume
+					return validationErr
+				})
+			}()
+			<-started
+			pool.OnBlock(block)
+			close(resume)
+			if n := <-done; n != 0 || pool.Get(tx.Hash()) != nil || !pool.IsKnown(tx.Hash()) || pool.Add(tx) != ErrAlreadyKnown {
+				t.Fatalf("re-mined transaction re-admitted, n=%d validation=%v timestamp=%d", n, validationErr, stamp)
+			}
+		}
 	}
 }

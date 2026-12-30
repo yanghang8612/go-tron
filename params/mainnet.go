@@ -111,7 +111,7 @@ func DefaultMainnetGenesis() *Genesis {
 		Accounts: []GenesisAccount{
 			{Address: hexToAddress("4171b0af54e0a1182a5e0947d6a64f3b22740ef318"), Balance: 99_000_000_000_000_000, AccountName: "Zion"},
 			{Address: hexToAddress("41ef1bd15b5b657f69611b053a6f4fcd7268a50858"), Balance: 0, AccountName: "Sun"},
-			{Address: hexToAddress("4177944d19c052b73ee2286823aa83f8138cb7032f"), Balance: -9223372036854775808, AccountName: "Blackhole"},
+			{Address: BlackholeAddress, Balance: -9223372036854775808, AccountName: "Blackhole"},
 		},
 		Witnesses: mainnetWitnesses(),
 		// Empty but non-nil: mainnet genesis DP is exactly defaultProps,

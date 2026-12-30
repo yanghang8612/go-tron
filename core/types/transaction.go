@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -76,6 +77,7 @@ type Transaction struct {
 	// transactions keep recomputing sizes because builders and tests may mutate
 	// their protobuf before admission.
 	immutableBlockMember bool
+	nonCanonicalWire     bool
 	// Wire transactions are bounded far below 4 GiB (consensus accepts at most
 	// 500 KiB). uint32 keeps these three facts to 12 bytes per block member.
 	serializedSizeOnce   sync.Once
@@ -163,7 +165,24 @@ func NewTransactionFromPB(pb *corepb.Transaction) *Transaction {
 	return &Transaction{pb: pb}
 }
 
-func (tx *Transaction) Proto() *corepb.Transaction { return tx.pb }
+// Proto returns the shared protobuf. Treat it as read-only after publication.
+// Standalone builders must call ResetCaches after edits and before any reads.
+// A block member and its protobuf graph must remain immutable.
+func (tx *Transaction) Proto() *corepb.Transaction {
+	if tx == nil {
+		return nil
+	}
+	return tx.pb
+}
+
+// ResetCaches discards all derived data, including signer and permission
+// validation. It requires exclusive access, just like editing Proto itself.
+func (tx *Transaction) ResetCaches() {
+	if tx == nil {
+		return
+	}
+	*tx = Transaction{pb: tx.pb, immutableBlockMember: tx.immutableBlockMember, borrowTriggerData: tx.borrowTriggerData}
+}
 
 func (tx *Transaction) SetValidatedPermToken(token uint64) {
 	if tx != nil {
@@ -183,10 +202,15 @@ func (tx *Transaction) Hash() common.Hash {
 		return common.Hash{}
 	}
 	tx.hashOnce.Do(func() {
-		if tx.pb == nil || tx.pb.RawData == nil {
+		if tx.pb == nil {
 			return
 		}
-		hash, err := hashProtoMessage(tx.pb.RawData)
+		if tx.pb.RawData == nil {
+			tx.hash = emptySHA256Hash
+			tx.memoFlags.Or(txMemoFlagHashReady)
+			return
+		}
+		hash, err := hashProtoMessage(canonicalTransactionRaw(tx.pb.RawData))
 		if err != nil {
 			panic(fmt.Sprintf("transaction raw marshal failed: %v", err))
 		}
@@ -197,23 +221,44 @@ func (tx *Transaction) Hash() common.Hash {
 }
 
 func (tx *Transaction) ContractType() corepb.Transaction_Contract_ContractType {
-	if tx.pb.RawData == nil || len(tx.pb.RawData.Contract) == 0 {
-		return ContractTypeNone
+	if c := tx.Contract(); c != nil {
+		return c.Type
 	}
-	return tx.pb.RawData.Contract[0].Type
+	return ContractTypeNone
 }
 
 func (tx *Transaction) Contract() *corepb.Transaction_Contract {
-	if tx.pb.RawData == nil || len(tx.pb.RawData.Contract) == 0 {
+	contracts := tx.Proto().GetRawData().GetContract()
+	if len(contracts) == 0 {
 		return nil
 	}
-	return tx.pb.RawData.Contract[0]
+	return contracts[0]
+}
+
+// The 38 executable contract enum names exactly match their protocol message
+// names. Java Any.unpack checks the full name after the last URL slash.
+func matchesContractParameter(c *corepb.Transaction_Contract) bool {
+	if c == nil || c.Parameter == nil {
+		return false
+	}
+	switch c.Type {
+	case corepb.Transaction_Contract_CustomContract, corepb.Transaction_Contract_GetContract, corepb.Transaction_Contract_VoteAssetContract:
+		return false
+	}
+	name, ok := corepb.Transaction_Contract_ContractType_name[int32(c.Type)]
+	url := c.Parameter.TypeUrl
+	slash := strings.LastIndexByte(url, '/')
+	message, protocol := strings.CutPrefix(url[slash+1:], "protocol.")
+	return ok && slash >= 0 && protocol && message == name
 }
 
 // DecodedContract returns the first contract parameter decoded as its concrete
 // protobuf message. The returned message is owned by tx and must be treated as
 // read-only. Both a successful result and an error are memoized.
 func (tx *Transaction) DecodedContract() (proto.Message, error) {
+	if tx == nil {
+		return nil, errors.New("transaction has no contract")
+	}
 	tx.contractMessageOnce.Do(func() {
 		contract := tx.Contract()
 		if contract == nil {
@@ -224,7 +269,11 @@ func (tx *Transaction) DecodedContract() (proto.Message, error) {
 			tx.contractMessageErr = errors.New("contract has no parameter")
 			return
 		}
-		if contract.Parameter.MessageIs(&tx.triggerContract) {
+		if !matchesContractParameter(contract) {
+			tx.contractMessageErr = fmt.Errorf("contract %v does not match parameter %q", contract.Type, contract.Parameter.TypeUrl)
+			return
+		}
+		if contract.Type == corepb.Transaction_Contract_TriggerSmartContract {
 			tx.contractMessage = &tx.triggerContract
 			if triggerDecodeReserveLayoutOK {
 				tx.contractMessageErr = tx.unmarshalTriggerContractInline(contract.Parameter.Value)
@@ -240,51 +289,45 @@ func (tx *Transaction) DecodedContract() (proto.Message, error) {
 		}
 		if contract.Type == corepb.Transaction_Contract_TransferContract {
 			decoded := new(decodedTransferContract)
-			if contract.Parameter.MessageIs(&decoded.contract) {
-				tx.contractMessage = &decoded.contract
-				if transferDecodeReserveLayoutOK {
-					tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
-					if tx.contractMessageErr == nil {
-						return
-					}
+			tx.contractMessage = &decoded.contract
+			if transferDecodeReserveLayoutOK {
+				tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
+				if tx.contractMessageErr == nil {
+					return
 				}
-				// Preserve generated decoding errors for malformed data and act as
-				// the schema-regeneration fallback.
-				tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
-				return
 			}
+			// Preserve generated decoding errors for malformed data and act as
+			// the schema-regeneration fallback.
+			tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
+			return
 		}
 		if contract.Type == corepb.Transaction_Contract_TransferAssetContract {
 			decoded := new(decodedTransferAssetContract)
-			if contract.Parameter.MessageIs(&decoded.contract) {
-				tx.contractMessage = &decoded.contract
-				if transferAssetDecodeReserveLayoutOK {
-					tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
-					if tx.contractMessageErr == nil {
-						return
-					}
+			tx.contractMessage = &decoded.contract
+			if transferAssetDecodeReserveLayoutOK {
+				tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
+				if tx.contractMessageErr == nil {
+					return
 				}
-				// Preserve generated decoding errors for malformed data and act as
-				// the schema-regeneration fallback.
-				tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
-				return
 			}
+			// Preserve generated decoding errors for malformed data and act as
+			// the schema-regeneration fallback.
+			tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
+			return
 		}
 		if contract.Type == corepb.Transaction_Contract_ExchangeTransactionContract {
 			decoded := new(decodedExchangeTransactionContract)
-			if contract.Parameter.MessageIs(&decoded.contract) {
-				tx.contractMessage = &decoded.contract
-				if exchangeTxDecodeReserveLayoutOK {
-					tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
-					if tx.contractMessageErr == nil {
-						return
-					}
+			tx.contractMessage = &decoded.contract
+			if exchangeTxDecodeReserveLayoutOK {
+				tx.contractMessageErr = decoded.unmarshal(contract.Parameter.Value)
+				if tx.contractMessageErr == nil {
+					return
 				}
-				// Preserve generated decoding errors for malformed data and act as
-				// the schema-regeneration fallback.
-				tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
-				return
 			}
+			// Preserve generated decoding errors for malformed data and act as
+			// the schema-regeneration fallback.
+			tx.contractMessageErr = contract.Parameter.UnmarshalTo(tx.contractMessage)
+			return
 		}
 		tx.contractMessage, tx.contractMessageErr = contract.Parameter.UnmarshalNew()
 	})
@@ -343,6 +386,7 @@ func measureTransactionSerializedSizes(pb *corepb.Transaction) TransactionSerial
 	if pb == nil {
 		return TransactionSerializedSizes{}
 	}
+	pb = NormalizeJavaTransactionProtoCopy(pb)
 	sizes := TransactionSerializedSizes{Full: proto.Size(pb)}
 	sizes.WithoutRet = sizes.Full
 	const retFieldNumber = protowire.Number(5)
@@ -580,28 +624,19 @@ func copyBytesInto(value, storage []byte) []byte {
 }
 
 func (tx *Transaction) Timestamp() int64 {
-	if tx.pb.RawData == nil {
-		return 0
-	}
-	return tx.pb.RawData.Timestamp
+	return tx.Proto().GetRawData().GetTimestamp()
 }
 
 func (tx *Transaction) Expiration() int64 {
-	if tx.pb.RawData == nil {
-		return 0
-	}
-	return tx.pb.RawData.Expiration
+	return tx.Proto().GetRawData().GetExpiration()
 }
 
 func (tx *Transaction) FeeLimit() int64 {
-	if tx.pb.RawData == nil {
-		return 0
-	}
-	return tx.pb.RawData.FeeLimit
+	return tx.Proto().GetRawData().GetFeeLimit()
 }
 
 func (tx *Transaction) Signatures() [][]byte {
-	return tx.pb.Signature
+	return tx.Proto().GetSignature()
 }
 
 // ErrBadSignatureLength means a tx signature element was shorter than the
@@ -688,6 +723,9 @@ func CanonicalSignatureKey(sig []byte) (string, error) {
 // Match the parity rule: require len(sig) >= 65, normalize v like java-tron,
 // then pass a geth-compatible recovery id to crypto.SigToPub.
 func (tx *Transaction) RecoverSigners() ([]common.Address, error) {
+	if tx == nil || tx.pb == nil {
+		return nil, nil
+	}
 	tx.signersOnce.Do(func() {
 		tx.signers, tx.signersErr = tx.recoverSignersWithMode(false)
 		tx.signersChecksum.Store(computeSignaturesChecksum(tx.Signatures()))
@@ -700,6 +738,9 @@ func (tx *Transaction) RecoverSigners() ([]common.Address, error) {
 // (65..68-byte signature length, r,s in [1,N), Q != infinity). Memoized
 // independently of legacy RecoverSigners.
 func (tx *Transaction) RecoverSignersStrict() ([]common.Address, error) {
+	if tx == nil || tx.pb == nil {
+		return nil, nil
+	}
 	tx.strictSignersOnce.Do(func() {
 		tx.strictSigners, tx.strictSignersErr = tx.recoverSignersWithMode(true)
 		tx.strictSignersChecksum.Store(computeSignaturesChecksum(tx.Signatures()))
@@ -852,12 +893,12 @@ func (dst *Transaction) CopySignerCacheFrom(src *Transaction) bool {
 	return applied
 }
 
-// CloneWithoutRet returns a Transaction with field-5 Ret cleared without
+// CloneWithoutRet clears field-5 Ret and outer unknown fields without
 // mutating tx or value-copying protobuf v2's DoNotCopy MessageState/sizeCache
 // (java-tron #7050), while preserving verified ECDSA signer memos and
 // ValidatedPermToken when RawData and Signature are unchanged.
 func (tx *Transaction) CloneWithoutRet() *Transaction {
-	if tx == nil || tx.pb == nil || len(tx.pb.Ret) == 0 {
+	if tx == nil || tx.pb == nil || (len(tx.pb.Ret) == 0 && len(tx.pb.ProtoReflect().GetUnknown()) == 0) {
 		return tx
 	}
 	orig := tx.pb
@@ -866,10 +907,8 @@ func (tx *Transaction) CloneWithoutRet() *Transaction {
 		Signature: orig.Signature,
 		PqAuthSig: orig.PqAuthSig,
 	}
-	if unk := orig.ProtoReflect().GetUnknown(); len(unk) > 0 {
-		cp.ProtoReflect().SetUnknown(append([]byte(nil), unk...))
-	}
 	clean := NewTransactionFromPB(cp)
+	clean.nonCanonicalWire = tx.nonCanonicalWire
 	clean.CopySignerCacheFrom(tx)
 	if tok := tx.ValidatedPermToken(); tok != 0 {
 		clean.SetValidatedPermToken(tok)
@@ -926,7 +965,7 @@ func equalCanonicalRawDataAndHash(dstRaw, srcRaw *corepb.TransactionRaw, expecte
 	}
 	dstBufPtr := protoHashBufferPool.Get().(*[]byte)
 	dstScratch := (*dstBufPtr)[:0]
-	dstEncoded, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(dstScratch, dstRaw)
+	dstEncoded, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(dstScratch, canonicalTransactionRaw(dstRaw))
 	if err != nil {
 		if cap(dstScratch) <= maxPooledProtoHashBuffer {
 			*dstBufPtr = dstScratch[:0]
@@ -944,7 +983,7 @@ func equalCanonicalRawDataAndHash(dstRaw, srcRaw *corepb.TransactionRaw, expecte
 	if dstRaw != srcRaw {
 		srcBufPtr := protoHashBufferPool.Get().(*[]byte)
 		srcScratch := (*srcBufPtr)[:0]
-		srcEncoded, srcErr := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(srcScratch, srcRaw)
+		srcEncoded, srcErr := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(srcScratch, canonicalTransactionRaw(srcRaw))
 		if srcErr != nil {
 			if cap(srcScratch) <= maxPooledProtoHashBuffer {
 				*srcBufPtr = srcScratch[:0]
@@ -1021,18 +1060,64 @@ func (tx *Transaction) recoverSignersWithMode(strict bool) ([]common.Address, er
 	return addrs, nil
 }
 
+// Sanitize mirrors TransactionCapsule.sanitize. Only call on an exclusively
+// owned standalone transaction. Admission uses CloneWithoutRet for shared input.
+func (tx *Transaction) Sanitize() bool {
+	if tx.Proto() == nil || tx.immutableBlockMember || len(tx.pb.ProtoReflect().GetUnknown()) == 0 {
+		return false
+	}
+	tx.pb.ProtoReflect().SetUnknown(nil)
+	return true
+}
+
 func (tx *Transaction) Size() int {
-	return proto.Size(tx.pb)
+	return proto.Size(NormalizeJavaTransactionProtoCopy(tx.Proto()))
 }
 
 func (tx *Transaction) Marshal() ([]byte, error) {
-	return proto.Marshal(tx.pb)
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(transactionForWire(tx.Proto()))
 }
 
 func UnmarshalTransaction(data []byte) (*Transaction, error) {
 	pb := &corepb.Transaction{}
 	if err := proto.Unmarshal(data, pb); err != nil {
-		return nil, err
+		clean, unknown, changed, stripErr := stripMalformedPQFields(data, 6, pb)
+		if stripErr != nil || !changed || proto.Unmarshal(clean, pb) != nil {
+			return nil, err
+		}
+		appendProtoUnknown(pb, unknown)
 	}
-	return NewTransactionFromPB(pb), nil
+	captureResultOrders(pb, data)
+	NormalizeJavaTransactionProto(pb)
+	tx := NewTransactionFromPB(pb)
+	tx.nonCanonicalWire = nonCanonicalTransactionWire(pb, data)
+	return tx, nil
+}
+
+// HasUnknownWireFields checks the envelope and the Any payloads, which are
+// opaque during transaction decoding. A malformed or non-canonical encoding
+// also fails the admission filter. Unknown payloads never change the txid.
+func (tx *Transaction) HasUnknownWireFields() bool {
+	if tx.Proto() == nil {
+		return false
+	}
+	if tx.nonCanonicalWire || transactionHasUnknownFields(tx.pb) {
+		return true
+	}
+	for i, c := range tx.pb.GetRawData().GetContract() {
+		if !matchesContractParameter(c) {
+			return true
+		}
+		var m proto.Message
+		var err error
+		if i == 0 {
+			m, err = tx.DecodedContract()
+		} else {
+			m, err = c.Parameter.UnmarshalNew()
+		}
+		if err != nil || ProtoHasUnknownFields(m.ProtoReflect()) || !matchesWire(m, c.Parameter.Value) {
+			return true
+		}
+	}
+	return false
 }

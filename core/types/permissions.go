@@ -28,7 +28,7 @@ func PermissionByID(account *Account, id int32) *corepb.Permission {
 		return account.WitnessPermission()
 	}
 	for _, p := range account.ActivePermission() {
-		if p.Id == id {
+		if p != nil && p.Id == id {
 			return p
 		}
 	}
@@ -44,7 +44,7 @@ func KeyWeight(perm *corepb.Permission, addr common.Address) int64 {
 		return 0
 	}
 	for _, k := range perm.Keys {
-		if len(k.Address) == len(addr) {
+		if k != nil && len(k.Address) == len(addr) {
 			if common.BytesToAddress(k.Address) == addr {
 				return k.Weight
 			}
@@ -66,17 +66,24 @@ func KeyWeight(perm *corepb.Permission, addr common.Address) int64 {
 // to contract type (8*b + i), matching java-tron's
 // Commons.getPermission/setPermission convention.
 func OperationAllowed(perm *corepb.Permission, contractType corepb.Transaction_Contract_ContractType) bool {
+	return OperationAllowedForID(perm, perm.GetId(), contractType)
+}
+
+// OperationAllowedForID checks the permission selected by the transaction.
+// The requested ID determines which permission type is legal, even when a
+// malformed account stores a different type in that slot.
+func OperationAllowedForID(perm *corepb.Permission, permID int32, contractType corepb.Transaction_Contract_ContractType) bool {
 	if perm == nil {
 		return false
 	}
-	switch perm.Type {
-	case corepb.Permission_Owner:
-		return true
-	case corepb.Permission_Witness:
+	if permID == 0 {
+		return perm.Type == corepb.Permission_Owner
+	}
+	if perm.Type != corepb.Permission_Active || len(perm.Operations) != 32 {
 		return false
 	}
 	ct := int(contractType)
-	if ct < 0 || ct >= 8*len(perm.Operations) {
+	if ct < 0 || ct >= 256 {
 		return false
 	}
 	return perm.Operations[ct/8]&(1<<uint(ct%8)) != 0

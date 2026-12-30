@@ -73,15 +73,11 @@ func assertBlockTransactionHashOracles(t *testing.T, wire []byte) {
 	}
 	var generatedHashes []common.Hash
 	for _, tx := range generated.Transactions {
-		var hash common.Hash
-		if tx.RawData != nil {
-			encoded, err := proto.Marshal(tx.RawData)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hash = sha256.Sum256(encoded)
+		encoded, err := CanonicalJavaTransactionRawBytes(tx.RawData)
+		if err != nil {
+			t.Fatal(err)
 		}
-		generatedHashes = append(generatedHashes, hash)
+		generatedHashes = append(generatedHashes, sha256.Sum256(encoded))
 	}
 	if !reflect.DeepEqual(got, generatedHashes) {
 		t.Fatalf("generated hashes differ: got=%x want=%x wire=%x", got, generatedHashes, wire)

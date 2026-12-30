@@ -191,7 +191,11 @@ func (c *VersionPassCache) Pass(store ForkStatsReader, version int32, latestBloc
 	if pendingEp != nil && pendingEp.has(version) {
 		return false
 	}
-	passed := PassVersionFromStore(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
+	passed, err := passVersionChecked(store, version, latestBlockTime, maintenanceIntervalMs, nile...)
+	if err != nil {
+		// A failed read is neither a vote nor a block-scoped pending result.
+		return false
+	}
 	if passed {
 		ep.set(version)
 	} else if pendingEp != nil {

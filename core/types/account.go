@@ -105,12 +105,13 @@ func (a *Account) ReduceFreezeV2(resourceType corepb.ResourceCode, amount int64)
 
 // GetFrozenV2Amount returns the frozen amount for the given resource type.
 func (a *Account) GetFrozenV2Amount(resourceType corepb.ResourceCode) int64 {
+	var total int64
 	for _, f := range a.pb.FrozenV2 {
-		if f.Type == resourceType {
-			return f.Amount
+		if f != nil && f.Type == resourceType {
+			total += f.Amount
 		}
 	}
-	return 0
+	return total
 }
 
 // TotalFrozenV2 returns the sum of all frozen amounts.
@@ -171,12 +172,7 @@ func (a *Account) ClearV1TronPower() int64 {
 
 // V2TronPowerFrozen returns the V2 TRON_POWER-resource-typed frozen balance.
 func (a *Account) V2TronPowerFrozen() int64 {
-	for _, f := range a.pb.FrozenV2 {
-		if f.Type == corepb.ResourceCode_TRON_POWER {
-			return f.Amount
-		}
-	}
-	return 0
+	return a.GetFrozenV2Amount(corepb.ResourceCode_TRON_POWER)
 }
 
 // LegacyTronPower returns voting power using the pre-AllowNewResourceModel model:
@@ -522,7 +518,7 @@ func (a *Account) SetActivePermission(perms []*corepb.Permission) { a.pb.ActiveP
 // signing to a separate key.
 func (a *Account) WitnessPermissionAddress() common.Address {
 	wp := a.pb.WitnessPermission
-	if wp == nil || len(wp.Keys) == 0 {
+	if wp == nil || len(wp.Keys) == 0 || wp.Keys[0] == nil || len(wp.Keys[0].Address) != common.AddressLength {
 		return a.Address()
 	}
 	return common.BytesToAddress(wp.Keys[0].Address)

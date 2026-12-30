@@ -537,8 +537,8 @@ func NormalizeJavaTransaction(tx *Transaction) *Transaction {
 	if tx == nil || tx.Proto() == nil || !transactionHasUnknownFields(tx.Proto()) {
 		return tx
 	}
-	cloned := proto.Clone(tx.Proto()).(*corepb.Transaction)
-	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
+	cloned := NormalizeJavaTransactionProtoCopy(tx.pb)
+	if cloned == tx.pb {
 		return tx
 	}
 	return NewTransactionFromPB(cloned)
@@ -588,12 +588,16 @@ func CanonicalJavaTransactionRawBytes(raw *corepb.TransactionRaw) ([]byte, error
 	if raw == nil {
 		return nil, nil
 	}
-	target := raw
-	if transactionRawHasUnknownFields(raw) {
-		target = proto.Clone(raw).(*corepb.TransactionRaw)
-		canonicalizeProtoUnknownFields(target.ProtoReflect())
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(canonicalTransactionRaw(raw))
+}
+
+func canonicalTransactionRaw(raw *corepb.TransactionRaw) *corepb.TransactionRaw {
+	if !transactionRawHasUnknownFields(raw) {
+		return raw
 	}
-	return (proto.MarshalOptions{Deterministic: true}).Marshal(target)
+	target := proto.Clone(raw).(*corepb.TransactionRaw)
+	canonicalizeProtoUnknownFields(target.ProtoReflect())
+	return target
 }
 
 var emptySHA256Hash = common.Hash(sha256.Sum256(nil))
@@ -609,6 +613,7 @@ func NormalizeJavaTransactionProtoCopy(pbTx *corepb.Transaction) *corepb.Transac
 	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
 		return pbTx
 	}
+	copyResultOrders(cloned, pbTx)
 	return cloned
 }
 
@@ -636,51 +641,23 @@ func NormalizeJavaBlockProto(blk *corepb.Block) *corepb.Block {
 	if !canonicalizeProtoUnknownFields(cloned.ProtoReflect()) {
 		return blk
 	}
+	for i, tx := range blk.Transactions {
+		copyResultOrders(cloned.Transactions[i], tx)
+	}
 	return cloned
 }
 
-// CanonicalJavaTransactionHash returns the Java-compatible SHA-256 hash of tx's
-// raw_data, matching protobuf-java UnknownFieldSet canonical ordering on non-canonical
-// transactions and SHA-256("") when raw_data is absent, while reusing tx.Hash() with
-// zero overhead on standard transactions.
+// CanonicalJavaTransactionHash returns the memoized Java raw_data digest.
 func CanonicalJavaTransactionHash(tx *Transaction) common.Hash {
-	if tx == nil {
-		return common.Hash{}
-	}
-	raw := tx.Proto().GetRawData()
-	if raw == nil {
-		return emptySHA256Hash
-	}
-	if !transactionRawHasUnknownFields(raw) {
-		return tx.Hash()
-	}
-	rawBytes, err := CanonicalJavaTransactionRawBytes(raw)
-	if err != nil {
-		return tx.Hash()
-	}
-	sum := sha256.Sum256(rawBytes)
-	return common.BytesToHash(sum[:])
+	return tx.Hash()
 }
 
-// CanonicalJavaBlockHash returns the Java-compatible TRON BlockID hash of block,
-// canonicalizing unknown protobuf fields in BlockHeader.raw_data if present.
+// CanonicalJavaBlockHash returns the memoized Java BlockID.
 func CanonicalJavaBlockHash(block *Block) common.Hash {
 	if block == nil {
 		return common.Hash{}
 	}
-	hdrRaw := block.Proto().GetBlockHeader().GetRawData()
-	if hdrRaw == nil || !blockHeaderRawHasUnknownFields(hdrRaw) {
-		return block.Hash()
-	}
-	cloned := proto.Clone(hdrRaw).(*corepb.BlockHeaderRaw)
-	canonicalizeProtoUnknownFields(cloned.ProtoReflect())
-	rawBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(cloned)
-	if err != nil {
-		return block.Hash()
-	}
-	sum := sha256.Sum256(rawBytes)
-	binary.BigEndian.PutUint64(sum[:8], uint64(cloned.GetNumber()))
-	return common.BytesToHash(sum[:])
+	return block.Hash()
 }
 
 func canonicalBlockWire(ctx context.Context, data []byte) (context.Context, bool, error) {

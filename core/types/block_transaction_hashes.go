@@ -218,10 +218,8 @@ func IterateBlockTransactionHashes(ctx context.Context, data []byte, yield func(
 		if number != 1 {
 			continue
 		}
-		var hash common.Hash
-		// The complete canonical check above guarantees raw_data, if present,
-		// is the first field and occurs once. Absent raw_data has a zero ID;
-		// an explicitly present empty raw_data hashes the empty byte string.
+		// Java hashes the default instance for absent raw_data as well.
+		hash := emptySHA256Hash
 		if len(transaction) != 0 && transaction[0] == byte(protowire.EncodeTag(1, protowire.BytesType)) {
 			raw, _ := protowire.ConsumeBytes(transaction[1:])
 			hash = sha256.Sum256(raw)

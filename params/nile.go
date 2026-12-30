@@ -44,7 +44,7 @@ func DefaultNileGenesis() *Genesis {
 		Accounts: []GenesisAccount{
 			{Address: hexToAddress("417e95e45f5a60cc45f2d0afe37ee9f77fb8ce9fff"), Balance: 99_000_000_000_000_000, AccountName: "Zion"},
 			{Address: hexToAddress("4184292b9ee2e685591a926b82f2ed4dbcac06e3c1"), Balance: 99_000_000_000_000_000, AccountName: "Sun"},
-			{Address: hexToAddress("412576ed42ef309f840211bae07c859ef1f2c2dabd"), Balance: -9223372036854775808, AccountName: "Blackhole"},
+			{Address: NileBlackholeAddress, Balance: -9223372036854775808, AccountName: "Blackhole"},
 		},
 		Witnesses: nileWitnesses(),
 		// Only genuinely chain-specific genesis values belong here. Every

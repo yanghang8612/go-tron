@@ -1,6 +1,10 @@
 package forks
 
-import "github.com/tronprotocol/go-tron/core/state"
+import (
+	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/params"
+)
 
 // AllowFlag identifies a feature that can be toggled via governance proposal.
 type AllowFlag int
@@ -51,7 +55,7 @@ var dynKey = map[AllowFlag]string{
 	AllowTvmShieldedToken:           "allow_shielded_trc20_transaction", // alias: proposal #39 gates the VM shielded token precompiles
 	AllowTvmVote:                    "allow_tvm_vote",
 	AllowPbft:                       "allow_pbft",
-	AllowStakingV2:                  "allow_new_resource_model", // alias: V2 staking rides the same proposal #51 as the state-layer V2 gate
+	AllowStakingV2:                  "unfreeze_delay_days", // Proposal #70
 	AllowTvmLondon:                  "allow_tvm_london",
 	AllowTvmCompatibleEvm:           "allow_tvm_compatible_evm",
 	AllowDynamicEnergy:              "allow_dynamic_energy",
@@ -72,6 +76,9 @@ func IsActive(flag AllowFlag, blockNum uint64, dp *state.DynamicProperties) bool
 	if dp == nil {
 		return false
 	}
+	if flag == AllowStakingV2 {
+		return stakingV2Enabled(dp)
+	}
 	key, ok := dynKey[flag]
 	if !ok {
 		return false
@@ -79,6 +86,43 @@ func IsActive(flag AllowFlag, blockNum uint64, dp *state.DynamicProperties) bool
 	v, _ := dp.Get(key)
 	return v != 0
 }
+
+// Proposal #70 enables staking V2 only for a positive delay. Keep the
+// optional accessors out of the base chain-parameter reader interface.
+func stakingV2Enabled(dp interface{ Get(string) (int64, bool) }) bool {
+	switch reader := dp.(type) {
+	case interface{ SupportUnfreezeDelay() bool }:
+		return reader.SupportUnfreezeDelay()
+	case interface{ UnfreezeDelayDays() int64 }:
+		return reader.UnfreezeDelayDays() > 0
+	default:
+		days, ok := dp.Get(dynKey[AllowStakingV2])
+		return ok && days > 0
+	}
+}
+
+// HistoricalNileShieldedActivation identifies the one Nile block accepting
+// the retired ALLOW_SHIELDED_TRANSACTION proposal (#27).
+func HistoricalNileShieldedActivation(genesis common.Hash, height uint64) bool {
+	return genesis == params.NileGenesisHash && height == 1_628_391
+}
+
+// HistoricalNileShieldedTRC20Activation identifies Nile's early proposal #39,
+// which predates the ordinary VERSION_4_0_1 gate.
+func HistoricalNileShieldedTRC20Activation(genesis common.Hash, height uint64) bool {
+	return genesis == params.NileGenesisHash && height == 6_360_101
+}
+
+// HistoricalNileShieldedTransfer identifies the early single-fee Sapling
+// replay window. Callers must additionally require a trusted SUCCESS result
+// before applying historical proof compatibility. Never use for admission.
+func HistoricalNileShieldedTransfer(genesis common.Hash, height uint64) bool {
+	return genesis == params.NileGenesisHash && height >= 1_685_186 && height <= 1_685_975
+}
+
+// RetainInlineABI preserves the metadata used to check constant selectors
+// during pre-Constantinople replay. Dedicated ABI storage is independent.
+func RetainInlineABI(constantinople bool) bool { return !constantinople }
 
 // ProposalParamKey maps a governance proposal parameter ID to its
 // DynamicProperties key. Returns "" for unknown IDs.

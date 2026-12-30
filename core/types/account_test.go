@@ -603,3 +603,54 @@ func TestWitnessPermissionAddress(t *testing.T) {
 		t.Fatalf("delegated witness permission: want %x, got %x", deleg, got)
 	}
 }
+
+func TestFrozenV2AmountSumsMatchingEntries(t *testing.T) {
+	a := makeTestAccount()
+	a.Proto().FrozenV2 = []*corepb.Account_FreezeV2{
+		{Amount: 2}, {Type: corepb.ResourceCode_TRON_POWER, Amount: 4},
+		nil, {Amount: 3}, {Type: corepb.ResourceCode_TRON_POWER, Amount: 5},
+	}
+	if a.GetFrozenV2Amount(corepb.ResourceCode_BANDWIDTH) != 5 || a.V2TronPowerFrozen() != 9 {
+		t.Fatal("duplicate freeze entries not summed by resource")
+	}
+}
+
+func TestMalformedWitnessKeysAndNilCopy(t *testing.T) {
+	a := makeTestAccount()
+	for _, key := range []*corepb.Key{nil, {Address: []byte{1}}, {Address: make([]byte, common.AddressLength+1)}} {
+		p := &corepb.Permission{Keys: []*corepb.Key{key, {Address: a.Address().Bytes(), Weight: 7}}}
+		a.SetWitnessPermission(p)
+		if a.WitnessPermissionAddress() != a.Address() || KeyWeight(p, a.Address()) != 7 {
+			t.Fatal("bad key handling")
+		}
+	}
+	if (*Witness)(nil).Copy() != nil || new(Witness).Copy() != nil {
+		t.Fatal("empty witness copy")
+	}
+}
+
+func TestOperationAllowedForID(t *testing.T) {
+	const transfer = corepb.Transaction_Contract_TransferContract
+	owner := &corepb.Permission{}
+	active := &corepb.Permission{Id: 2, Type: corepb.Permission_Active, Operations: make([]byte, 32)}
+	active.Operations[0] = 2
+	if !OperationAllowed(owner, transfer) || !OperationAllowed(active, transfer) ||
+		OperationAllowedForID(owner, 2, transfer) || OperationAllowedForID(active, 0, transfer) ||
+		OperationAllowed(active, 0) || OperationAllowed(active, -1) || OperationAllowed(active, 256) || OperationAllowed(nil, transfer) {
+		t.Fatal("permission type, ID or operation mismatch")
+	}
+	for _, typ := range []corepb.Permission_PermissionType{corepb.Permission_Witness, corepb.Permission_Owner, 99} {
+		active.Type = typ
+		if OperationAllowed(active, transfer) {
+			t.Fatalf("allowed non-active %v", typ)
+		}
+	}
+	active.Type = corepb.Permission_Active
+	for _, n := range []int{1, 31, 33} {
+		active.Operations = make([]byte, n)
+		active.Operations[0] = 2
+		if OperationAllowed(active, transfer) {
+			t.Fatalf("allowed %d-byte mask", n)
+		}
+	}
+}

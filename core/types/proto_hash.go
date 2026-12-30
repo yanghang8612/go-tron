@@ -1,10 +1,13 @@
 package types
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"sync"
 
 	"github.com/tronprotocol/go-tron/common"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -38,4 +41,26 @@ func hashProtoMessage(message proto.Message) (common.Hash, error) {
 		protoHashBufferPool.Put(bufPtr)
 	}
 	return hash, nil
+}
+
+// For ordinary transactions the schema recognizer avoids a second marshal.
+// A conservative miss (for example a Result map) needs a byte comparison.
+func nonCanonicalTransactionWire(tx *corepb.Transaction, data []byte) bool {
+	if transactionHashBlockWire != nil {
+		if ok, _ := transactionHashBlockWire.fields[1].message.canonical(context.Background(), data, 1); ok {
+			return false
+		}
+	}
+	return !transactionHasUnknownFields(tx) && !matchesWire(transactionForWire(tx), data)
+}
+
+func matchesWire(m proto.Message, data []byte) bool {
+	buf := protoHashBufferPool.Get().(*[]byte)
+	encoded, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend((*buf)[:0], m)
+	ok := err == nil && bytes.Equal(encoded, data)
+	if cap(encoded) <= maxPooledProtoHashBuffer {
+		*buf = encoded[:0]
+		protoHashBufferPool.Put(buf)
+	}
+	return ok
 }

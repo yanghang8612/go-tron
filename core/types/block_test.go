@@ -233,6 +233,17 @@ func TestCanonicalAnyTypeURLRegistry(t *testing.T) {
 	}
 }
 
+// Reserved decoders minimize unknown wire segments on input. Compare the
+// generated decoder at the same Java boundary, including every nested field.
+func equalDecodedProto(got, want proto.Message) bool {
+	if proto.Equal(got, want) {
+		return true
+	}
+	canonicalizeProtoUnknownFields(got.ProtoReflect())
+	canonicalizeProtoUnknownFields(want.ProtoReflect())
+	return proto.Equal(got, want)
+}
+
 func FuzzUnmarshalTransactionContractReservedEquivalent(f *testing.F) {
 	canonical, err := proto.Marshal(&corepb.Transaction_Contract{
 		Type: corepb.Transaction_Contract_TriggerSmartContract,
@@ -267,6 +278,7 @@ func FuzzUnmarshalTransactionContractReservedEquivalent(f *testing.F) {
 	f.Add(duplicate)
 	f.Add(unknown)
 	f.Add(invalidTypeURL)
+	f.Add([]byte{0xf0, 1, 0x82, 0})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var got corepb.Transaction_Contract
 		var inline anypb.Any
@@ -276,7 +288,7 @@ func FuzzUnmarshalTransactionContractReservedEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: reserved=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(&got, &want) {
+		if gotErr == nil && !equalDecodedProto(&got, &want) {
 			t.Fatalf("decode mismatch: reserved=%v generated=%v, wire=%x", &got, &want, data)
 		}
 	})
@@ -628,6 +640,7 @@ func FuzzUnmarshalBlockReservedEquivalent(f *testing.F) {
 	}
 	f.Add([]byte(nil))
 	f.Add(canonical)
+	f.Add(hashWireBlock([]byte{0xf0, 1, 0x82, 0}))
 	f.Add(append(bytes.Clone(canonical), protowire.AppendTag(nil, 100, protowire.Fixed32Type)...))
 	// A field number above protowire.MaxValidNumber. ConsumeField accepts it,
 	// while protobuf's generated decoder correctly rejects it.
@@ -639,7 +652,7 @@ func FuzzUnmarshalBlockReservedEquivalent(f *testing.F) {
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("error mismatch: reserved=%v generated=%v, wire=%x", gotErr, wantErr, data)
 		}
-		if gotErr == nil && !proto.Equal(got.Proto(), &want) {
+		if gotErr == nil && !equalDecodedProto(got.Proto(), &want) {
 			t.Fatalf("decode mismatch: reserved=%v generated=%v, wire=%x", got.Proto(), &want, data)
 		}
 	})
@@ -1124,5 +1137,109 @@ func TestBlock_CachedRecoveredWitness(t *testing.T) {
 	block.ResetHash()
 	if _, _ = block.CachedRecoveredWitness(rec); calls != 3 {
 		t.Fatalf("recover called %d times after ResetHash, want 3", calls)
+	}
+}
+
+func TestBlockHeaderUnknownJavaIdentity(t *testing.T) {
+	header, _ := hex.DecodeString("0a093805f80101f0018200")
+	wire := hashWireBytes(2, header)
+	wantBytes, _ := hex.DecodeString("0000000000000005767e6585c9f4bc432c5e33fcf4e454cb385bbc3dc4da25b3")
+	want := common.BytesToHash(wantBytes)
+	b, err := UnmarshalBlock(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, e1 := BlockIDFromRaw(wire)
+	summary, _, e2 := BlockHeaderSummaryFromRaw(wire)
+	h, e3 := BlockHashFromRaw(wire)
+	if e1 != nil || e2 != nil || e3 != nil || b.Hash() != want || h != want || id.Hash != want || summary != id {
+		t.Fatalf("block %x raw %x id %+v summary %+v errors %v %v %v", b.Hash(), h, id, summary, e1, e2, e3)
+	}
+}
+
+func TestBlockHeaderPrePQCleanRetry(t *testing.T) {
+	first := hashWireBytes(2, hashWireBytes(1, hashWireVarint(7, 42)))
+	rawUnknown := hashWireVarint(99, 4)
+	legacy := hashWireBytes(3, []byte{0x08, 1, 0xff})
+	second := append(hashWireBytes(1, append(hashWireVarint(10, 8), rawUnknown...)), legacy...)
+	wire := append(first, hashWireBytes(2, second)...)
+	h, err := unmarshalBlockHeaderProto(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.PqAuthSig != nil || h.RawData.Number != 42 || !bytes.Equal(h.ProtoReflect().GetUnknown(), legacy) || !bytes.Equal(h.RawData.ProtoReflect().GetUnknown(), rawUnknown) {
+		t.Fatalf("partial or duplicate fields after retry: %v", h)
+	}
+	full, err := UnmarshalBlock(wire)
+	if err != nil || !proto.Equal(full.Proto().BlockHeader, h) {
+		t.Fatalf("full decode differs: %v, %v", full, err)
+	}
+}
+
+func TestBorrowedBlockRejectsOverlappingScratch(t *testing.T) {
+	data, err := blockDecodeReserveTestBlock(2).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	arena := make([]byte, len(data)+8)
+	copy(arena[4:], data)
+	wire := arena[4 : 4+len(data)]
+	b, err := UnmarshalBlockBorrowed(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, buf := range [][]byte{wire, arena, arena[:len(data)], arena[6:]} {
+		b.AdoptMarshalScratch(buf)
+		if b.marshalScratch != nil {
+			t.Fatal("accepted overlapping buffer")
+		}
+		out, err := b.MarshalReusable()
+		if err != nil || !bytes.Equal(out, data) || !bytes.Equal(wire, data) {
+			t.Fatalf("wire corrupted: %v", err)
+		}
+	}
+	b.AdoptMarshalScratch(arena[:4])
+	if len(b.marshalScratch) != 4 {
+		t.Fatal("disjoint slice discarded")
+	}
+}
+
+func TestPrePQRetryChecksMergedHeaderVersion(t *testing.T) {
+	legacy := hashWireBytes(3, []byte{0xff})
+	for _, version := range []uint64{8, 37} {
+		header := hashWireBytes(1, hashWireVarint(10, version))
+		for _, wire := range [][]byte{
+			append(hashWireBytes(2, header), hashWireBytes(2, legacy)...),
+			append(hashWireBytes(2, legacy), hashWireBytes(2, header)...),
+		} {
+			for _, decode := range []func([]byte) (*Block, error){UnmarshalBlockHeader, UnmarshalBlock} {
+				b, err := decode(wire)
+				if version == 37 {
+					if err == nil {
+						t.Fatal("accepted malformed PQ field after activation")
+					}
+				} else if err != nil || !bytes.Equal(b.Proto().BlockHeader.ProtoReflect().GetUnknown(), legacy) {
+					t.Fatalf("lost pre-PQ header bytes: %v", err)
+				}
+			}
+		}
+	}
+}
+
+func TestCanonicalHeaderNoAllocations(t *testing.T) {
+	b := blockHashRawTestBlock(1, 64)
+	b.Proto().BlockHeader.RawData.ProtoReflect().SetUnknown(nil)
+	wire, err := b.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := b.ID()
+	if got := testing.AllocsPerRun(100, func() {
+		id, parent, err := BlockHeaderSummaryFromRaw(wire)
+		if err != nil || id != want || parent != b.ParentHash() {
+			t.Fatal("header summary mismatch")
+		}
+	}); got != 0 {
+		t.Fatalf("canonical header summary used %v allocations", got)
 	}
 }

@@ -48,11 +48,17 @@ func TestIsActive_AllFlags(t *testing.T) {
 		{forks.AllowTvmShieldedToken, dp.SetAllowTvmShieldedToken},
 		{forks.AllowTvmVote, dp.SetAllowTvmVote},
 		{forks.AllowPbft, dp.SetAllowPbft},
-		{forks.AllowStakingV2, dp.SetAllowStakingV2},
+		{forks.AllowStakingV2, func(enabled bool) {
+			if enabled {
+				dp.SetUnfreezeDelayDays(1)
+			} else {
+				dp.SetUnfreezeDelayDays(0)
+			}
+		}},
 		{forks.AllowTvmLondon, dp.SetAllowTvmLondon},
 		{forks.AllowTvmCompatibleEvm, dp.SetAllowTvmCompatibleEvm},
 		{forks.AllowDynamicEnergy, dp.SetAllowDynamicEnergy},
-		// AllowNewResourceModel skipped — no setter on DynamicProperties
+		{forks.AllowNewResourceModel, dp.SetAllowNewResourceModel},
 		{forks.AllowEnergyAdjustment, dp.SetAllowEnergyAdjustment},
 		{forks.AllowTvmBlob, dp.SetAllowTvmBlob},
 		{forks.AllowTvmCancun, dp.SetAllowTvmCancun},
