@@ -455,3 +455,76 @@ func newBalanceTraceBackfillSource(t *testing.T) (ethdb.Database, *BlockChain, *
 	}
 	return sourceDB, sourceChain, genesis, block1
 }
+
+func TestR2Batch2BackfillGenesisResumeAndOverwrite(t *testing.T) {
+	source, chain, g, block := newBalanceTraceBackfillSource(t)
+	target, replay := ethrawdb.NewMemoryDatabase(), ethrawdb.NewMemoryDatabase()
+	defer target.Close()
+	defer replay.Close()
+	run := func(opts BalanceTraceReplayBackfillOptions) *BalanceTraceReplayBackfillResult {
+		t.Helper()
+		opts.ETL = etl.Options{TempDir: t.TempDir(), BufferLimit: 1}
+		result, err := BackfillBalanceTracesByReplay(chain.ChainDB(), target, replay, g, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	result := run(BalanceTraceReplayBackfillOptions{})
+	if result.BlocksReplayed != 0 || result.BlocksBackfilled != 1 || result.AccountTraceRows != 2 {
+		t.Fatalf("genesis counters %+v", result)
+	}
+	genesis := rawdb.ReadBlock(chain.ChainDB(), 0)
+	trace := rawdb.ReadBlockBalanceTrace(target, 0)
+	if len(trace.GetTransactionBalanceTrace()) != 2 || !bytes.Equal(trace.GetBlockIdentifier().Hash, genesis.Hash().Bytes()) {
+		t.Fatalf("genesis trace %v", trace)
+	}
+	for i, tx := range genesis.Transactions() {
+		row := trace.TransactionBalanceTrace[i]
+		acc := g.Accounts[i]
+		if !bytes.Equal(row.TransactionIdentifier, types.CanonicalJavaTransactionHash(tx).Bytes()) || row.Status != "SUCCESS" || row.Type != "TransferContract" || len(row.Operation) != 1 || !bytes.Equal(row.Operation[0].Address, acc.Address.Bytes()) || row.Operation[0].Amount != acc.Balance {
+			t.Fatalf("allocation %d: %v", i, row)
+		}
+		if bal, ok := rawdb.ReadAccountTrace(target, acc.Address.Bytes(), 0); !ok || bal != acc.Balance {
+			t.Fatalf("genesis balance %d = %d/%v", i, bal, ok)
+		}
+	}
+	if rawdb.HasBlockBalanceTrace(source, 0) {
+		t.Fatal("source modified")
+	}
+	orphan := testInsertAddr(99).Bytes()
+	for _, db := range []ethdb.Database{target, replay} {
+		if err := rawdb.WriteAccountTrace(db, orphan, 1, 123); err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteAccountTrace(db, orphan, 2, 123); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawdb.WriteBlockBalanceTrace(replay, 2, &contractpb.BlockBalanceTrace{Timestamp: 123}); err != nil {
+		t.Fatal(err)
+	}
+	result = run(BalanceTraceReplayBackfillOptions{FromBlock: 1, ToBlock: 1, Overwrite: true})
+	if result.BlocksReplayed != 1 || !bytes.Equal(rawdb.ReadBlockBalanceTrace(target, 1).GetBlockIdentifier().GetHash(), block.Hash().Bytes()) {
+		t.Fatalf("resume %+v", result)
+	}
+	for _, db := range []ethdb.Database{target, replay} {
+		if _, ok := rawdb.ReadAccountTrace(db, orphan, 1); ok {
+			t.Fatal("stale account trace survived")
+		}
+	}
+	if _, ok := rawdb.ReadAccountTrace(target, orphan, 2); !ok {
+		t.Fatal("overwrite crossed range")
+	}
+	if _, ok := rawdb.ReadAccountTrace(replay, orphan, 2); ok || rawdb.HasBlockBalanceTrace(replay, 2) {
+		t.Fatal("orphaned suffix survived")
+	}
+	// A zero balance can be a delete without a corresponding operation.
+	if err := rawdb.WriteAccountTrace(replay, orphan, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	run(BalanceTraceReplayBackfillOptions{ToBlock: 1})
+	if bal, ok := rawdb.ReadAccountTrace(target, orphan, 1); !ok || bal != 0 {
+		t.Fatalf("zero touch %d/%v", bal, ok)
+	}
+}

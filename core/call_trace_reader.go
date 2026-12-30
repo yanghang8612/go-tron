@@ -81,7 +81,7 @@ type resolvedCallTraceBounds struct {
 // BEFORE inspecting cold coverage so ManifestPublisher.Publish -> ReclaimCallTraceUpTo
 // never opens a visibility gap.
 func (b *TronBackend) pinCallTraceJournalSnapshot() (*blockbuffer.CallTraceBufferSnapshot, uint64, bool, func()) {
-	if b == nil || b.chain == nil || b.chain.ArchiveJournal() == nil || b.chain.buffer == nil {
+	if b == nil || b.chain == nil || b.chain.ArchiveJournal() == nil || b.chain.buffer == nil || !b.chain.CallTracesEnabled() {
 		return nil, 0, false, func() {}
 	}
 	b.chain.archiveSnapshotMu.RLock()
@@ -93,6 +93,12 @@ func (b *TronBackend) pinCallTraceJournalSnapshot() (*blockbuffer.CallTraceBuffe
 	}
 	snap, release := b.chain.buffer.PinCallTraceSnapshot(head)
 	b.chain.archiveSnapshotMu.RUnlock()
+	// State-only journals have no call-trace stream. An empty pinned
+	// view must not hide previously indexed Pebble rows.
+	if _, _, ok := snap.Bounds(); !ok {
+		release()
+		return nil, head, true, func() {}
+	}
 	return snap, head, true, release
 }
 
@@ -154,7 +160,7 @@ func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.Cal
 	out.enabled = b.chain.CallTracesEnabled()
 	if hasPinnedHead {
 		out.head = pinnedHead
-	} else if cur := b.chain.CurrentBlock(); cur != nil {
+	} else if cur := b.CurrentBlock(); cur != nil {
 		out.head = cur.Number()
 	}
 
@@ -193,19 +199,32 @@ func (b *TronBackend) resolveCallTraceBoundsWithSnapshot(ctSnap *blockbuffer.Cal
 			out.hotFrom = hotMeta.FromBlock
 		}
 
-		if stageRow, ok, err := rawdb.ReadStageProgressRow(b.chain.buffer, rawdb.StageCallTraceIndex); err == nil && ok {
+		if stageRow, ok, err := rawdb.ReadStageProgressRow(b.chain.buffer, rawdb.StageCallTraceIndex); err != nil {
+			return out, fmt.Errorf("calltrace: read index progress: %w", err)
+		} else if ok {
 			out.indexedHotTo = stageRow.BlockNum
 		}
 	}
 
 	hotEnd := out.head
 	if out.hasHotTo {
-		hotEnd = out.hotTo
+		hotEnd = min(out.head, out.hotTo)
+	} else if !out.enabled {
+		// The persisted FromBlock marker says nothing about the uncaptured
+		// tail after capture stops. Only the index watermark proves coverage.
+		hotEnd = min(out.head, out.indexedHotTo)
 	}
+	if out.hasHot && hotEnd < out.hotFrom {
+		if !out.hasCold {
+			return out, nil
+		}
+		out.hasHot = false
+	}
+	out.hotTo = hotEnd
 
 	switch {
 	case out.hasCold && out.hasHot:
-		if out.hotFrom > out.coldTo+1 {
+		if (out.hotFrom > out.coldTo && out.hotFrom-out.coldTo > 1) || (out.coldFrom > hotEnd && out.coldFrom-hotEnd > 1) {
 			out.hasGap = true
 		}
 		out.availFrom = out.coldFrom
@@ -294,19 +313,14 @@ func (b *TronBackend) validateCallTraceQueryRangeWithSnapshot(ctSnap *blockbuffe
 			HasCoverage:   true,
 		}
 	}
-	// If both cold and hot exist with an unindexed gap (coldTo, hotFrom), fail
-	// closed whenever the requested range overlaps the gap.
+	// Either tier can come first. Accept requests wholly inside one island.
 	if bounds.hasGap {
-		gapStart := bounds.coldTo + 1
-		gapEnd := bounds.hotFrom - 1
-		if fromBlock <= gapEnd && toBlock >= gapStart {
-			return bounds, &CallTraceCoverageIncompleteError{
-				RequestedFrom: fromBlock,
-				RequestedTo:   toBlock,
-				AvailableFrom: bounds.hotFrom,
-				AvailableTo:   bounds.availTo,
-				HasCoverage:   true,
-			}
+		leftEnd, rightStart := bounds.coldTo, bounds.hotFrom
+		if bounds.coldFrom > bounds.hotTo {
+			leftEnd, rightStart = bounds.hotTo, bounds.coldFrom
+		}
+		if fromBlock < rightStart && toBlock > leftEnd {
+			return bounds, &CallTraceCoverageIncompleteError{RequestedFrom: fromBlock, RequestedTo: toBlock, AvailableFrom: rightStart, AvailableTo: bounds.availTo, HasCoverage: true}
 		}
 	}
 	return bounds, nil
@@ -554,6 +568,20 @@ func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.Acc
 	if !bounds.hasAvail || bounds.hasGap || (bounds.availFrom > 1) {
 		return rawdb.CallTraceHit{}, false, false, nil
 	}
+	scanHot := func(from, to uint64) (rawdb.CallTraceHit, bool, error) {
+		var hit rawdb.CallTraceHit
+		found := false
+		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, ctSnap, coldReader, addr, from, to, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
+			hit, found = h, true
+			return false, nil
+		})
+		return hit, found, err
+	}
+	if bounds.hasCold && bounds.availFrom < bounds.coldFrom {
+		if hit, found, err := scanHot(bounds.availFrom, bounds.coldFrom-1); err != nil || found {
+			return hit, found, found || bounds.availTo >= bounds.head, err
+		}
+	}
 	// Fast path: cold .ctr routing + .cti RoleCreate lookup on pinned read view.
 	if bounds.hasCold && coldReader != nil {
 		hit, found, err := coldReader.FindColdContractCreation(ctx, addr)
@@ -570,18 +598,8 @@ func (b *TronBackend) FindContractCreation(ctx context.Context, addr tcommon.Acc
 		hotStart = bounds.coldTo + 1
 	}
 	if hotStart <= bounds.availTo {
-		var hit rawdb.CallTraceHit
-		found := false
-		err := b.iterateAddressCallTracesUnchecked(ctx, bounds, ctSnap, coldReader, addr, hotStart, bounds.availTo, rawdb.CallTraceRoleCreate, false, 0, false, func(h rawdb.CallTraceHit) (bool, error) {
-			hit = h
-			found = true
-			return false, nil
-		})
-		if err != nil {
-			return rawdb.CallTraceHit{}, false, bounds.availTo >= bounds.head, err
-		}
-		if found {
-			return hit, true, true, nil
+		if hit, found, err := scanHot(hotStart, bounds.availTo); err != nil || found {
+			return hit, found, found || bounds.availTo >= bounds.head, err
 		}
 	}
 	return rawdb.CallTraceHit{}, false, bounds.availTo >= bounds.head, nil

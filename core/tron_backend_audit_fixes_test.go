@@ -2805,15 +2805,28 @@ func TestTronBackend_Round3EstimateEnergyHistoricalLazyDPAndTimeoutRetries(t *te
 			sdb.CreateAccount(stopAddr, corepb.AccountType_Contract)
 			sdb.SetContract(stopAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: stopAddr[:]})
 			sdb.SetCode(stopAddr, []byte{byte(vm.STOP)})
-			// Corrupt max_fee_limit to 7 bytes (non-8-byte int64 encoding) at genesis.
-			if err := sdb.SystemKVPut(kvdomains.SystemDynamicProperty, []byte("max_fee_limit"), []byte{1, 2, 3, 4, 5, 6, 7}); err != nil {
-				t.Fatalf("SystemKVPut corrupt max_fee_limit: %v", err)
-			}
 		})
-		// Insert block 1 (still has corrupt max_fee_limit in historical snapshot 0/1).
+		// Keep the committed head valid. Model a block-1 repair by recording
+		// the corrupt seven-byte preimage only in the historical changeset.
 		blk1 := makeSignedBlockForAuditTest(t, 1, 3000, b.chain.CurrentBlock().Hash(), witness)
 		if err := b.chain.InsertBlock(blk1); err != nil {
 			t.Fatalf("InsertBlock(1): %v", err)
+		}
+		tr, ok, err := rawdb.ReadStateTxRange(b.chain.buffer, 1)
+		if err != nil || !ok {
+			t.Fatalf("block 1 tx range: %v %v", ok, err)
+		}
+		gen, _, err := rawdb.ReadStateKVGeneration(b.chain.buffer, tcommon.SystemAccountAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rawdb.WriteStateDomainChange(b.chain.db, &rawdb.StateDomainChange{
+			BlockNum: 1, BlockHash: blk1.Hash(), TxNum: tr.BeginTxNum, Seq: 100000,
+			FlatDomain: rawdb.StateFlatDomainKVLatest, Owner: tcommon.SystemAccountAddress, Generation: gen,
+			Domain: kvdomains.SystemDynamicProperty, Key: []byte("max_fee_limit"),
+			PrevExists: true, Prev: []byte{1, 2, 3, 4, 5, 6, 7},
+		}); err != nil {
+			t.Fatal(err)
 		}
 		if _, err := b.EstimateEnergyAt(owner, stopAddr, nil, 0); err == nil || !strings.Contains(err.Error(), "max_fee_limit") {
 			t.Fatalf("EstimateEnergyAt(0) with corrupt 7-byte historical max_fee_limit err = %v, want corrupt max_fee_limit error", err)
@@ -4820,12 +4833,21 @@ func TestTronBackend_Round6CorruptDPAndUnexportedVMErrorEndToEnd(t *testing.T) {
 			sdb.CreateAccount(targetAddr, corepb.AccountType_Contract)
 			sdb.SetContract(targetAddr, &contractpb.SmartContract{OriginAddress: owner[:], ContractAddress: targetAddr[:]})
 			sdb.SetCode(targetAddr, []byte{byte(vm.STOP)})
-			// Corrupt rooted max_fee_limit to 7 bytes (invalid int64 length).
-			if err := sdb.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte("max_fee_limit"), []byte{1, 2, 3, 4, 5, 6, 7}); err != nil {
-				t.Fatalf("SetAccountKV corrupt max_fee_limit: %v", err)
-			}
 		})
-		// Clear head DP cache so constant-call / estimate-energy loads the corrupt rooted DP directly.
+		// Corrupt rooted max_fee_limit to 7 bytes (invalid int64 length) post-startup
+		// (CHAIN-09 rejects corrupt head DPs during NewBlockChain) and clear caches so
+		// constant-call / estimate-energy loads the corrupt rooted DP directly.
+		gen, _, err := rawdb.ReadStateKVGeneration(b.chain.buffer, tcommon.SystemAccountAddress)
+		if err != nil {
+			t.Fatalf("ReadStateKVGeneration: %v", err)
+		}
+		corruptBatch := newCacheInvalidatingBatch(b.chain.db.NewBatch(), b.chain.buffer)
+		if err := rawdb.WriteStateKVLatest(corruptBatch, tcommon.SystemAccountAddress, gen, kvdomains.SystemDynamicProperty, []byte("max_fee_limit"), []byte{1, 2, 3, 4, 5, 6, 7}); err != nil {
+			t.Fatalf("WriteStateKVLatest corrupt max_fee_limit: %v", err)
+		}
+		if err := corruptBatch.Write(); err != nil {
+			t.Fatalf("corruptBatch.Write: %v", err)
+		}
 		b.headDPCache.Store(nil)
 		var ie *tronapi.ContractInfraError
 		if _, err := b.TriggerConstantContractWithOptions(owner, targetAddr, nil, tronapi.ContractCallOptions{}); !errors.As(err, &ie) {

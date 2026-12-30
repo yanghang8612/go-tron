@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/ethereum/go-ethereum/ethdb"
-	tcommon "github.com/tronprotocol/go-tron/common"
+
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -66,8 +67,8 @@ func BackfillBalanceTracesByReplay(source *rawdb.ChainDB, target ethdb.KeyValueS
 	if opts.ToBlock < opts.FromBlock {
 		return nil, fmt.Errorf("core: inverted balance trace backfill range [%d,%d]", opts.FromBlock, opts.ToBlock)
 	}
-	if opts.FromBlock == 0 {
-		return nil, errors.New("core: balance trace replay backfill starts at block 1; genesis has no BlockBalanceTrace replay path")
+	if opts.ToBlock > math.MaxInt64 {
+		return nil, errors.New("core: balance trace height exceeds int64")
 	}
 	result := &BalanceTraceReplayBackfillResult{
 		FromBlock: opts.FromBlock,
@@ -123,6 +124,35 @@ func BackfillBalanceTracesByReplay(source *rawdb.ChainDB, target ethdb.KeyValueS
 
 	replayReader := rawdb.NewChainDB(replayDB, rawdb.NoopAncient{})
 
+	// Traces can reach disk before the corresponding head marker. Remove
+	// orphaned rows before replay, including accounts absent on the new branch.
+	if start := int64(result.ReplayStartBlock); start > 0 {
+		if err := rawdb.DeleteBlockBalanceTraceRange(replayDB, start, math.MaxInt64); err != nil {
+			return nil, err
+		}
+		if err := deleteStaleAccountTraces(replayDB, nil, start, math.MaxInt64); err != nil {
+			return nil, err
+		}
+	}
+	if opts.FromBlock == 0 {
+		data, err := genesisBalanceTrace(sourceGenesis)
+		if err != nil {
+			return nil, err
+		}
+		batch := replayDB.NewBatch()
+		if err := rawdb.WriteBlockBalanceTrace(batch, 0, data.trace); err != nil {
+			return nil, err
+		}
+		for addr, bal := range data.accountBalances {
+			if err := rawdb.WriteAccountTrace(batch, addr.Bytes(), 0, bal); err != nil {
+				return nil, err
+			}
+		}
+		if err := batch.Write(); err != nil {
+			return nil, err
+		}
+	}
+
 	copyEnd := min(opts.ToBlock, replayHead.Number())
 	for blockNum := opts.FromBlock; blockNum <= copyEnd; blockNum++ {
 		block, err := readBalanceTraceBackfillSourceBlock(source, blockNum, "balance trace replay backfill copy")
@@ -132,7 +162,7 @@ func BackfillBalanceTracesByReplay(source *rawdb.ChainDB, target ethdb.KeyValueS
 		if opts.Progress != nil {
 			opts.Progress(BalanceTraceReplayBackfillProgress{Phase: "copy", Block: blockNum, Target: opts.ToBlock})
 		}
-		if err := collectReplayedBalanceTraceRows(target, targetTraceReader, replayReader, blockNum, block.Hash(), opts.Overwrite, collector, result); err != nil {
+		if err := collectReplayedBalanceTraceRows(targetTraceReader, replayReader, block, opts.Overwrite, collector, result); err != nil {
 			return nil, err
 		}
 		result.BlocksBackfilled++
@@ -153,10 +183,21 @@ func BackfillBalanceTracesByReplay(source *rawdb.ChainDB, target ethdb.KeyValueS
 		if blockNum < opts.FromBlock {
 			continue
 		}
-		if err := collectReplayedBalanceTraceRows(target, targetTraceReader, replayReader, blockNum, block.Hash(), opts.Overwrite, collector, result); err != nil {
+		if err := collectReplayedBalanceTraceRows(targetTraceReader, replayReader, block, opts.Overwrite, collector, result); err != nil {
 			return nil, err
 		}
 		result.BlocksBackfilled++
+	}
+	// Account rows are ordered by owner, not height. Scan the table once,
+	// including zero-balance deletes with no corresponding trace operation.
+	from, to := int64(opts.FromBlock), int64(opts.ToBlock)
+	if err := collectReplayedAccounts(targetTraceReader, replayReader, from, to, opts.Overwrite, collector, result); err != nil {
+		return nil, err
+	}
+	if opts.Overwrite {
+		if err := deleteStaleAccountTraces(target, replayReader, from, to); err != nil {
+			return nil, err
+		}
 	}
 	stats, err := collector.Load(target)
 	if err != nil {
@@ -184,8 +225,9 @@ func cloneBalanceTraceBackfillGenesis(genesis *params.Genesis) *params.Genesis {
 	return &out
 }
 
-func collectReplayedBalanceTraceRows(target ethdb.KeyValueStore, targetTraceReader ethdb.KeyValueReader, replay ethdb.KeyValueStore, blockNum uint64, blockHash tcommon.Hash, overwrite bool, collector *rawdb.DerivedIndexCollector, result *BalanceTraceReplayBackfillResult) error {
-	trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(rawdb.NewChainDB(replay, rawdb.NoopAncient{}), int64(blockNum))
+func collectReplayedBalanceTraceRows(targetTraceReader ethdb.KeyValueReader, replay *rawdb.ChainDB, block *types.Block, overwrite bool, collector *rawdb.DerivedIndexCollector, result *BalanceTraceReplayBackfillResult) error {
+	blockNum, blockHash := block.Number(), block.Hash()
+	trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(replay, int64(blockNum))
 	if err != nil {
 		return fmt.Errorf("core: replay BlockBalanceTrace at block %d is corrupt: %w", blockNum, err)
 	}
@@ -200,6 +242,7 @@ func collectReplayedBalanceTraceRows(target ethdb.KeyValueStore, targetTraceRead
 		return fmt.Errorf("core: replay BlockBalanceTrace payload hash %x does not match canonical block %d hash %x", id.GetHash(), blockNum, blockHash)
 	}
 
+	trace = normalizeBalanceTraceIDs(trace, block)
 	existing, exists, err := rawdb.ReadBlockBalanceTraceStrict(targetTraceReader, int64(blockNum))
 	if err != nil {
 		return fmt.Errorf("core: target BlockBalanceTrace at block %d is corrupt: %w", blockNum, err)
@@ -218,7 +261,36 @@ func collectReplayedBalanceTraceRows(target ethdb.KeyValueStore, targetTraceRead
 		result.BlockTraceRows++
 	}
 
-	if err := rawdb.IterateAccountTraceRows(replay, int64(blockNum), int64(blockNum), func(owner []byte, traceBlock int64, balance int64) (bool, error) {
+	return nil
+}
+
+func deleteStaleAccountTraces(db ethdb.KeyValueStore, keep ethdb.KeyValueReader, from, to int64) error {
+	batch := db.NewBatch()
+	err := rawdb.IterateAccountTraceRows(db, from, to, func(owner []byte, height, balance int64) (bool, error) {
+		if keep != nil {
+			if _, exists, err := rawdb.ReadAccountTraceStrict(keep, owner, height); err != nil || exists {
+				return true, err
+			}
+		}
+		if err := rawdb.DeleteAccountTrace(batch, owner, height); err != nil {
+			return false, err
+		}
+		if batch.ValueSize() >= ethdb.IdealBatchSize {
+			if err := batch.Write(); err != nil {
+				return false, err
+			}
+			batch.Reset()
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	return batch.Write()
+}
+
+func collectReplayedAccounts(targetTraceReader ethdb.KeyValueReader, replay ethdb.Iteratee, from, to int64, overwrite bool, collector *rawdb.DerivedIndexCollector, result *BalanceTraceReplayBackfillResult) error {
+	if err := rawdb.IterateAccountTraceRows(replay, from, to, func(owner []byte, traceBlock int64, balance int64) (bool, error) {
 		existingBalance, ok, err := rawdb.ReadAccountTraceStrict(targetTraceReader, owner, traceBlock)
 		if err != nil {
 			return false, fmt.Errorf("core: target AccountTrace at block %d owner %x is corrupt: %w", traceBlock, owner, err)
