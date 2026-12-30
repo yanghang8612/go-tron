@@ -139,7 +139,8 @@ func TestStateDBCopyTopLevelFieldPolicy(t *testing.T) {
 		"journalLatestArena": "reset-owned-copy-values",
 		"journal":            "fresh", "snapshots": "reset", "balanceTrace": "fresh",
 		"balanceTraceSnapshots": "reset", "accountJournalPos": "reset",
-		"transientStorage": "deep-copy", "selfDestructMarks": "deep-copy",
+		"transientStorage": "deep-copy", "selfDestructMarks": "deep-copy", "newContractMarks": "deep-copy",
+		"explicitBlackholeAddr": "copy", "hasExplicitBlackholeAddr": "copy",
 		"domainChangeNoJournalAccounts":        "reset-temporal-capture",
 		"domainChangeNoJournalKVs":             "reset-temporal-capture",
 		"domainStageRetainedNoJournalAccounts": "reset-temporal-capture",
@@ -233,6 +234,57 @@ func TestStateDBCopiesPreservePrivateTVMSelfDestructMarks(t *testing.T) {
 	}
 	source.FinalizeTransaction()
 	if source.HasTVMSelfDestructMark(first) {
+		t.Fatal("marker crossed into the next transaction")
+	}
+}
+
+func TestStateDBCopiesPreservePrivateTVMNewContractMarks(t *testing.T) {
+	source := newTestStateDB(t)
+	first, second := testAddr(0x41), testAddr(0x42)
+	source.MarkTVMNewContract(first)
+	for _, copyState := range []struct {
+		name string
+		copy func() (*StateDB, error)
+	}{
+		{"Copy", source.Copy},
+		{"CopyBlockExecutionBase", source.CopyBlockExecutionBase},
+	} {
+		t.Run(copyState.name, func(t *testing.T) {
+			copied, err := copyState.copy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !copied.HasTVMNewContractMark(first) {
+				t.Fatal("copy lost the existing transaction marker")
+			}
+			frame := copied.Snapshot()
+			copied.MarkTVMNewContract(first)
+			copied.MarkTVMNewContract(second)
+			if source.HasTVMNewContractMark(second) {
+				t.Fatal("copy marker leaked into source")
+			}
+			copied.RevertToSnapshot(frame)
+			if !copied.HasTVMNewContractMark(first) || copied.HasTVMNewContractMark(second) {
+				t.Fatal("revert must retain the earlier mark and discard the new mark")
+			}
+			copied.FinalizeTransaction()
+			if copied.HasTVMNewContractMark(first) || !source.HasTVMNewContractMark(first) {
+				t.Fatal("finalization must clear only the copy's transaction markers")
+			}
+		})
+	}
+	source.SetBlackholeAddress(second)
+	source.PrepareForNextBlock()
+	if source.HasTVMNewContractMark(first) || source.BlackholeAddress() != second {
+		t.Fatal("incorrect next block state")
+	}
+	source.MarkTVMNewContract(first)
+	if err := source.Reset(); err != nil || source.HasTVMNewContractMark(first) || source.BlackholeAddress() != second {
+		t.Fatal("incorrect reset", err)
+	}
+	source.MarkTVMNewContract(first)
+	source.FinalizeTransaction()
+	if source.HasTVMNewContractMark(first) {
 		t.Fatal("marker crossed into the next transaction")
 	}
 }

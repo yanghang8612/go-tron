@@ -23,7 +23,9 @@ func TestDynamicPropertiesCopyFieldPolicy(t *testing.T) {
 		"slotSynced":            "copy",
 		"journal":               "reset-history",
 		"snapshots":             "reset-history",
-		"lazyLoader":            "reset-lazy",
+		"lazyLoader":            "detach",
+		"detachedLoader":        "clone-lazy",
+		"flushErr":              "copy",
 	}
 	typ := reflect.TypeOf(DynamicProperties{})
 	if len(policies) != typ.NumField() {

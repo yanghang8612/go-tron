@@ -24,6 +24,22 @@ func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir stri
 	if err := snapshots.VerifyOfflineHistoryBlockRangesContext(ctx, dir, manifest.Segments, plan.rows); err != nil {
 		return 0, err
 	}
+	return compareOfflineHistoryRows(ctx, db, plan, func(workCtx context.Context, emit func(*rawdb.StateDomainChange) (bool, error)) error {
+		for _, ref := range offlineHistoryRefs(manifest) {
+			if ref.ToTxNum < plan.FromTxNum || ref.FromTxNum > plan.ToTxNum {
+				continue
+			}
+			if err := snapshots.IterateStateDomainHistoryRangeWithOptionsContext(workCtx, dir, manifest, ref, plan.FromTxNum, plan.ToTxNum, etlOpts, emit); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type offlineHistoryProducer func(context.Context, func(*rawdb.StateDomainChange) (bool, error)) error
+
+func compareOfflineHistoryRows(ctx context.Context, db ethdb.Iteratee, plan OfflineHistoryPlan, produce offlineHistoryProducer) (compared uint64, retErr error) {
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rows := make(chan *rawdb.StateDomainChange)
@@ -34,31 +50,29 @@ func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir stri
 		return 0, errors.New("pruning: offline comparison requires streaming hot and cold history readers")
 	}
 	go func() {
-		var runErr error
-		defer func() { close(rows); done <- runErr }()
-		for _, ref := range offlineHistoryRefs(manifest) {
-			if ref.ToTxNum < plan.FromTxNum || ref.FromTxNum > plan.ToTxNum {
-				continue
+		runErr := produce(workCtx, func(row *rawdb.StateDomainChange) (bool, error) {
+			select {
+			case <-workCtx.Done():
+				return false, workCtx.Err()
+			case rows <- row:
 			}
-			runErr = snapshots.IterateStateDomainHistoryRangeWithOptionsContext(workCtx, dir, manifest, ref, plan.FromTxNum, plan.ToTxNum, etlOpts, func(row *rawdb.StateDomainChange) (bool, error) {
-				select {
-				case <-workCtx.Done():
-					return false, workCtx.Err()
-				case rows <- row:
-				}
-				select {
-				case <-workCtx.Done():
-					return false, workCtx.Err()
-				case <-consumed:
-					return true, nil
-				}
-			})
-			if runErr != nil {
-				return
+			select {
+			case <-workCtx.Done():
+				return false, workCtx.Err()
+			case <-consumed:
+				return true, nil
 			}
+		})
+		close(rows)
+		done <- runErr
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil && (retErr == nil || !errors.Is(err, context.Canceled)) {
+			retErr = errors.Join(retErr, err)
 		}
 	}()
-	defer func() { cancel(); <-done }()
+	endOfRows := errors.New("pruning: cold history ended before a remaining hot previous image")
 	var current *rawdb.StateDomainChange
 	advance := func() error {
 		if current != nil {
@@ -74,15 +88,15 @@ func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir stri
 			return workCtx.Err()
 		case row, ok := <-rows:
 			if !ok {
-				return errors.New("pruning: cold history ended before a remaining hot previous image")
+				return endOfRows
 			}
 			current = row
 			return nil
 		}
 	}
-	var compared uint64
+
 	matched := false
-	err := cfg.IterateHotHistoryBlockTxBorrowed(db, plan.FromBlock, plan.ToBlock, plan.FromTxNum, plan.ToTxNum, func(hot *rawdb.StateDomainChange) (bool, error) {
+	visit := func(hot *rawdb.StateDomainChange) (bool, error) {
 		if err := workCtx.Err(); err != nil {
 			return false, err
 		}
@@ -108,6 +122,23 @@ func compareOfflineHistoryToHot(ctx context.Context, db ethdb.Iteratee, dir stri
 		compared++
 		matched = true
 		return true, nil
-	})
-	return compared, err
+	}
+	var err error
+	if plan.JournalSource {
+		err = plan.journal.IterateStateDomainChanges(workCtx, plan.FromBlock, plan.ToBlock, visit)
+	} else {
+		err = cfg.IterateHotHistoryBlockTxBorrowed(db, plan.FromBlock, plan.ToBlock, plan.FromTxNum, plan.ToTxNum, visit)
+	}
+	if err != nil {
+		return compared, err
+	}
+	// Even a fully deleted hot range must authenticate the entire cold tail.
+	for {
+		if err := advance(); err != nil {
+			if err == endOfRows {
+				return compared, ctx.Err()
+			}
+			return compared, err
+		}
+	}
 }

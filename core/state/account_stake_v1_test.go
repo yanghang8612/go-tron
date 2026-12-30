@@ -365,7 +365,7 @@ func TestAccountStakeV1TypedMutationSemantics(t *testing.T) {
 	}
 }
 
-func TestAccountStakeV1PartialUnfreezePreservesSparsePhysicalRow(t *testing.T) {
+func TestAccountStakeV1PartialUnfreezeCompactsPhysicalRow(t *testing.T) {
 	sdb := newTestStateDB(t)
 	addr := testAddr(0xae)
 	sdb.CreateAccount(addr, corepb.AccountType_Normal)
@@ -389,11 +389,11 @@ func TestAccountStakeV1PartialUnfreezePreservesSparsePhysicalRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].index != 1 || !proto.Equal(rows[0].entry, live) {
-		t.Fatalf("surviving sparse rows = %+v, want live row at index 1", rows)
+	if len(rows) != 1 || rows[0].index != 0 || !proto.Equal(rows[0].entry, live) {
+		t.Fatalf("surviving rows = %+v, want live row at index 0", rows)
 	}
-	if _, exists, err := rawdb.ReadStateKVLatest(sdb.db.DiskDB(), addr, 0, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(1)); err != nil || !exists {
-		t.Fatalf("live index 1 was lost: exists=%v err=%v", exists, err)
+	if _, exists, err := rawdb.ReadStateKVLatest(sdb.db.DiskDB(), addr, 0, kvdomains.AccountFrozenBandwidthAux, accountFrozenBandwidthKey(1)); err != nil || exists {
+		t.Fatalf("old index 1 survived: exists=%v err=%v", exists, err)
 	}
 }
 
@@ -488,8 +488,13 @@ func TestAccountStakeV1HistoryUsesOnlyChangedRows(t *testing.T) {
 			tronPowerChanges = append(tronPowerChanges, change)
 		}
 	}
-	if len(bandwidthChanges) != 1 || !bytes.Equal(bandwidthChanges[0].Key, accountFrozenBandwidthKey(0)) || bandwidthChanges[0].NextExists {
-		t.Fatalf("frozen-bandwidth history changes = %+v, want one index-0 delete", bandwidthChanges)
+	if len(bandwidthChanges) != 2 {
+		t.Fatalf("expected compacted row and tail delete, got %v", bandwidthChanges)
+	}
+	for _, c := range bandwidthChanges {
+		if !c.PrevExists || c.NextExists {
+			t.Fatalf("incorrect compacted row history: %+v", c)
+		}
 	}
 	if len(tronPowerChanges) != 1 || !bytes.Equal(tronPowerChanges[0].Key, accountTronPowerKey) || !tronPowerChanges[0].PrevExists || tronPowerChanges[0].NextExists {
 		t.Fatalf("tron-power history changes = %+v, want one update", tronPowerChanges)

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
+	"sort"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 // Market (DEX) order state is rooted into the reserved system account's
@@ -547,4 +550,96 @@ func (s *StateDB) updatedMarketPairIndex(sellTokenID, buyTokenID []byte, active 
 		return list, false, nil
 	}
 	return list, true, nil
+}
+
+// MarketCountLimitMax is Wallet.MARKET_COUNT_LIMIT_MAX.
+const MarketCountLimitMax = 1000
+
+// ProjectJavaMarketPriceList builds the Wallet view without changing the
+// insertion-ordered price list used by market actuators.
+func ProjectJavaMarketPriceList(pl *corepb.MarketPriceList, limit int) *corepb.MarketPriceList {
+	if pl == nil {
+		return nil
+	}
+	out := proto.Clone(pl).(*corepb.MarketPriceList)
+	levels := out.Prices[:0]
+	seen := make(map[[2]int64]bool, len(out.Prices))
+	for _, p := range out.Prices {
+		if p == nil {
+			continue
+		}
+		sell, buy := p.SellTokenQuantity, p.BuyTokenQuantity
+		if sell < 0 || buy < 0 {
+			continue
+		}
+		var key [2]int64
+		// MarketComparator puts all zero-sided keys in one class before prices.
+		if sell != 0 && buy != 0 {
+			a, b := sell, buy
+			for b != 0 {
+				a, b = b, a%b
+			}
+			p.SellTokenQuantity, p.BuyTokenQuantity = sell/a, buy/a
+			key = [2]int64{sell / a, buy / a}
+		}
+		if !seen[key] {
+			seen[key] = true
+			levels = append(levels, p)
+		}
+	}
+	sort.Slice(levels, func(i, j int) bool {
+		a, b := levels[i], levels[j]
+		az, bz := a.SellTokenQuantity == 0 || a.BuyTokenQuantity == 0, b.SellTokenQuantity == 0 || b.BuyTokenQuantity == 0
+		if az || bz {
+			return az && !bz
+		}
+		ah, al := bits.Mul64(uint64(a.BuyTokenQuantity), uint64(b.SellTokenQuantity))
+		bh, bl := bits.Mul64(uint64(b.BuyTokenQuantity), uint64(a.SellTokenQuantity))
+		return ah < bh || (ah == bh && al < bl)
+	})
+	n := min(len(levels), max(0, limit), MarketCountLimitMax)
+	clear(out.Prices[n:])
+	out.Prices = levels[:n:n]
+	return out
+}
+
+func (s *StateDB) ReadJavaMarketPriceListStrict(sellTokenID, buyTokenID []byte) (*corepb.MarketPriceList, bool, error) {
+	pl, ok, err := s.ReadMarketPriceListStrict(sellTokenID, buyTokenID)
+	return ProjectJavaMarketPriceList(pl, MarketCountLimitMax), ok, err
+}
+func (r *PersistentHistoryReader) JavaMarketPriceListAt(sellTokenID, buyTokenID []byte, blockNum uint64) (*corepb.MarketPriceList, error) {
+	pl, err := r.MarketPriceListAt(sellTokenID, buyTokenID, blockNum)
+	return ProjectJavaMarketPriceList(pl, MarketCountLimitMax), err
+}
+
+// MarketUtils.createPairKey copies into zero-initialized Java byte arrays.
+func javaPairKey(p *corepb.MarketOrderPair) (key [38]byte) {
+	copy(key[:19], p.GetSellTokenId())
+	copy(key[19:], p.GetBuyTokenId())
+	return key
+}
+
+func ProjectJavaMarketPairList(list *corepb.MarketOrderPairList, limit int) *corepb.MarketOrderPairList {
+	if list == nil {
+		return nil
+	}
+	out := proto.Clone(list).(*corepb.MarketOrderPairList)
+	pairs := out.OrderPair
+	sort.SliceStable(pairs, func(i, j int) bool {
+		a, b := javaPairKey(pairs[i]), javaPairKey(pairs[j])
+		return bytes.Compare(a[:], b[:]) < 0
+	})
+	// Wallet breaks only after count exceeds the limit.
+	n := min(len(pairs), max(0, limit), MarketCountLimitMax+1)
+	clear(pairs[n:])
+	out.OrderPair = pairs[:n:n]
+	return out
+}
+func (s *StateDB) ReadJavaMarketPairListStrict() (*corepb.MarketOrderPairList, bool, error) {
+	list, ok, err := s.ReadMarketPairListStrict()
+	return ProjectJavaMarketPairList(list, MarketCountLimitMax+1), ok, err
+}
+func (r *PersistentHistoryReader) JavaMarketPairListAt(blockNum uint64) (*corepb.MarketOrderPairList, error) {
+	list, err := r.MarketPairListAt(blockNum)
+	return ProjectJavaMarketPairList(list, MarketCountLimitMax+1), err
 }

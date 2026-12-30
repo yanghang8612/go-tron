@@ -28,14 +28,28 @@ func accountActivePermissionKey(id int32) []byte {
 }
 
 func decodeAccountPermissionRow(key, value []byte) (*corepb.Permission, byte, error) {
-	if len(key) != 1 && !(len(key) == 5 && key[0] == accountActivePermissionRoot[0]) {
+	if !(len(key) == 1 && key[0] <= 1) && !(len(key) == 5 && key[0] == accountActivePermissionRoot[0]) {
 		return nil, 0, fmt.Errorf("account permission key %x has invalid length/type", key)
 	}
 	permission, err := decodeAccountPermissionValue(value)
 	if err != nil {
 		return nil, 0, fmt.Errorf("decode account permission %x: %w", key, err)
 	}
+	if err := validatePermissionID(key, permission.GetId()); err != nil {
+		return nil, 0, err
+	}
 	return permission, key[0], nil
+}
+
+func validatePermissionID(key []byte, id int32) error {
+	// Legacy witness permissions can omit the proto3 id field.
+	if len(key) == 1 && (int32(key[0]) == id || (key[0] == 1 && id == 0)) {
+		return nil
+	}
+	if len(key) == 5 && id >= 2 && binary.BigEndian.Uint32(key[1:]) == uint32(id) {
+		return nil
+	}
+	return fmt.Errorf("account permission row %x contains id %d", key, id)
 }
 
 func clearAccountPermissionProto(pb *corepb.Account) {
@@ -207,11 +221,6 @@ func (s *StateDB) accountPermissionByKeyFromObject(obj *stateObject, addr common
 	if err != nil {
 		return nil, err
 	}
-	// Every writer stores an active row under its protobuf id. Treat a mismatch
-	// as corrupted state instead of silently authorizing the wrong permission.
-	if id >= 2 && permission.GetId() != id {
-		return nil, fmt.Errorf("account active permission row %d contains id %d", id, permission.GetId())
-	}
 	if canUsePermCache && !permDirty &&
 		len(value) <= maxCachedPermissionValueBytes &&
 		len(permission.ProtoReflect().GetUnknown()) == 0 {
@@ -303,35 +312,54 @@ func (s *StateDB) materializeAccountPermissions(obj *stateObject) (err error) {
 	return nil
 }
 
-func (s *StateDB) writeAccountPermissionRow(obj *stateObject, key []byte, permission *corepb.Permission) error {
-	if permission == nil {
-		return s.DeleteAccountKV(obj.address, kvdomains.AccountPermissionAux, key)
-	}
-	value, err := appendAccountPermission(s.accountRowMarshalScratch[:0], permission)
-	if err != nil {
-		return err
-	}
-	return s.SetAccountKV(obj.address, kvdomains.AccountPermissionAux, key, value)
-}
-
 func (s *StateDB) writeAccountPermissions(obj *stateObject, owner, witness *corepb.Permission, actives []*corepb.Permission) error {
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	if err := s.writeAccountPermissionRow(obj, accountOwnerPermissionKey, owner); err != nil {
+	type row struct {
+		key, value []byte
+		remove     bool
+	}
+	rows := make([]row, 0, len(actives)+2)
+	encode := func(key []byte, p *corepb.Permission) error {
+		r := row{key: key, remove: p == nil}
+		if p != nil {
+			if err := validatePermissionID(key, p.GetId()); err != nil {
+				return err
+			}
+			value, err := appendAccountPermission(nil, p)
+			if err != nil {
+				return err
+			}
+			r.value = value
+		}
+		rows = append(rows, r)
+		return nil
+	}
+	if err := encode(accountOwnerPermissionKey, owner); err != nil {
 		return err
 	}
-	if err := s.writeAccountPermissionRow(obj, accountWitnessPermissionKey, witness); err != nil {
+	if err := encode(accountWitnessPermissionKey, witness); err != nil {
 		return err
+	}
+	for _, p := range actives {
+		if p != nil {
+			if err := encode(accountActivePermissionKey(p.GetId()), p); err != nil {
+				return err
+			}
+		}
 	}
 	if err := s.DeleteAccountKVPrefix(obj.address, kvdomains.AccountPermissionAux, accountActivePermissionRoot); err != nil {
 		return err
 	}
-	for _, permission := range actives {
-		if permission == nil {
-			continue
+	for _, r := range rows {
+		var err error
+		if r.remove {
+			err = s.DeleteAccountKV(obj.address, kvdomains.AccountPermissionAux, r.key)
+		} else {
+			err = s.SetAccountKV(obj.address, kvdomains.AccountPermissionAux, r.key, r.value)
 		}
-		if err := s.writeAccountPermissionRow(obj, accountActivePermissionKey(permission.GetId()), permission); err != nil {
+		if err != nil {
 			return err
 		}
 	}

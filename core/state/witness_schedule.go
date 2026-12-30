@@ -102,7 +102,8 @@ func appendAddressListEncoded(data []byte, addr tcommon.Address) (encoded []byte
 	return encoded, false
 }
 
-func (s *StateDB) readAddressListStrict(key []byte, label string) ([]tcommon.Address, bool, error) {
+func (s *StateDB) readAddressListStrict(key []byte, label string) (result []tcommon.Address, present bool, failure error) {
+	defer s.latchStoreError("readAddressListStrict", &failure)
 	raw, ok, err := s.SystemKVGet(kvdomains.SystemWitnessSchedule, key)
 	if err != nil {
 		return nil, false, err
@@ -137,7 +138,8 @@ func (s *StateDB) ReadActiveWitnessesStrict() ([]tcommon.Address, bool, error) {
 // WriteActiveWitnesses stages the active witness list into the system-KV. The
 // error is non-nil only for an unregistered domain (a programmer error), since
 // SystemWitnessSchedule is registered at init.
-func (s *StateDB) WriteActiveWitnesses(addrs []tcommon.Address) error {
+func (s *StateDB) WriteActiveWitnesses(addrs []tcommon.Address) (failure error) {
+	defer s.latchStoreError("WriteActiveWitnesses", &failure)
 	return s.SystemKVPut(kvdomains.SystemWitnessSchedule, witnessScheduleActiveKey, encodeAddressList(addrs))
 }
 
@@ -159,14 +161,16 @@ func (s *StateDB) ReadWitnessIndexStrict() ([]tcommon.Address, bool, error) {
 }
 
 // WriteWitnessIndex stages the full witness index into the system-KV.
-func (s *StateDB) WriteWitnessIndex(addrs []tcommon.Address) error {
+func (s *StateDB) WriteWitnessIndex(addrs []tcommon.Address) (failure error) {
+	defer s.latchStoreError("WriteWitnessIndex", &failure)
 	return s.SystemKVPut(kvdomains.SystemWitnessSchedule, witnessScheduleIndexKey, encodeAddressList(addrs))
 }
 
 // AppendWitnessIndex adds addr to the witness index if absent. The read error is
 // propagated (not swallowed) so a transient trie failure aborts the append
 // instead of overwriting the index with a truncated list.
-func (s *StateDB) AppendWitnessIndex(addr tcommon.Address) error {
+func (s *StateDB) AppendWitnessIndex(addr tcommon.Address) (failure error) {
+	defer s.latchStoreError("AppendWitnessIndex", &failure)
 	existing, _, err := s.ReadWitnessIndexStrict()
 	if err != nil {
 		return err

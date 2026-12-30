@@ -179,6 +179,10 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 			strings.HasPrefix(key, string(callTraceMetaPrefix)) {
 			return PhysicalKeyFamilyStateChangeIndex
 		}
+	case 'G':
+		if key == string(genesisBlackholeAddrKey) {
+			return PhysicalKeyFamilyChainMetadata
+		}
 	case 'L':
 		if key == "LastBlock" || key == "LastSolidBlock" {
 			return PhysicalKeyFamilyChainMetadata
@@ -1177,6 +1181,7 @@ var stateCommitmentRestoreMarkerKey = []byte("state-muhash3072-restore-in-progre
 var stateCommitmentUnwindCleanupKey = []byte("state-muhash3072-unwind-cleanup-v1")
 
 // Immutable fresh-genesis replay recipe; never one accumulator per block.
+var genesisBlackholeAddrKey = []byte("GenesisBlackholeAddr")
 var stateGenesisRecipeKey = []byte("state-muhash3072-genesis-recipe-v1")
 
 // VotesIndex keys are logical keys in WitnessVoteState, not physical DB keys.

@@ -772,6 +772,10 @@ func TestStateDBWitnessVoteCount(t *testing.T) {
 		t.Fatalf("vote count: got %d, want 100", w.VoteCount())
 	}
 	db.AddWitnessVoteCount(wAddr, -30)
+	if w.VoteCount() != 100 {
+		t.Fatal("witness aliased the live cache")
+	}
+	w = db.GetWitness(wAddr)
 	if w.VoteCount() != 70 {
 		t.Fatalf("after sub: got %d, want 70", w.VoteCount())
 	}

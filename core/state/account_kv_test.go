@@ -360,8 +360,8 @@ func TestRecreatedAccountKVGenerationSkipsOldDurableRowsAcrossRevert(t *testing.
 		t.Fatalf("first recreate object = %+v, want created generation 1", obj)
 	}
 	sdb.RevertToSnapshot(snapshot)
-	if obj := sdb.getStateObject(addr); obj == nil || !obj.deleted || obj.accountKVGeneration != 0 {
-		t.Fatalf("reverted recreate object = %+v, want deleted generation 0", obj)
+	if obj := sdb.getStateObject(addr); obj != nil {
+		t.Fatalf("reverted recreate object = %+v, want absent after view switch", obj)
 	}
 	if err := sdb.SetAccountKV(addr, domain, key, []byte("new")); err != nil {
 		t.Fatal(err)

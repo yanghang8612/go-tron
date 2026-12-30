@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
 )
@@ -72,6 +73,10 @@ type OfflineHistoryPlan struct {
 	CoverageRefs           []snapshots.SegmentRef   `json:"coverageRefs,omitempty"`
 	VerificationBytes      uint64                   `json:"verificationBytes"`
 	Input                  OfflineHistoryInputStats `json:"input"`
+	StageRepairNeeded      bool                     `json:"stageRepairNeeded"`
+	JournalSource          bool                     `json:"journalSource"`
+	journal                *archivejournal.ReadOnlyStateJournalIndex
+	previousHash           common.Hash
 	rows                   []rawdb.StateTxRange
 }
 
@@ -177,11 +182,17 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 	if plan.PreviousPruneBlock == 0 && plan.PreviousPruneTxNum != 0 {
 		return plan, nil, errors.New("pruning: offline history cursor has a transaction without a block")
 	}
+	journalDir := filepath.Join(filepath.Dir(filepath.Clean(opts.SnapshotDir)), "journal")
+	idx, err := archivejournal.OpenReadOnlyStateJournalIndex(journalDir)
+	if err != nil {
+		return plan, nil, err
+	}
 	if plan.PreviousPruneBlock != 0 {
-		row, ok, err := offlineHistoryStateTxRange(ctx, db, opts.SnapshotDir, manifest, plan.PreviousPruneBlock)
+		row, ok, err := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, plan.PreviousPruneBlock)
 		if err != nil || !ok || row.EndTxNum != plan.PreviousPruneTxNum {
 			return plan, nil, fmt.Errorf("pruning: offline history hot-prune cursor has no matching retained tx range: %w", offlineHistoryCause(err))
 		}
+		plan.previousHash = row.BlockHash
 		if err := offlineHistoryCheckHash(opts, row.BlockNum, row.BlockHash); err != nil {
 			return plan, nil, err
 		}
@@ -207,6 +218,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		}
 		if stage == rawdb.StageSnapshotHotPrune {
 			limit = plan.PreviousPruneTxNum
+			plan.StageRepairNeeded = limit > 0 && (!ok || row.BlockNum < limit)
 		}
 		if ok && row.BlockNum > limit {
 			return plan, nil, fmt.Errorf("pruning: offline history %s stage %d exceeds manifest boundary %d", stage, row.BlockNum, limit)
@@ -221,7 +233,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		if err := offlineHistoryCheckHash(opts, row.BlockNum, row.BlockHash); err != nil {
 			return plan, nil, err
 		}
-		source, exists, err := offlineHistoryStateTxRange(ctx, db, opts.SnapshotDir, manifest, row.BlockNum)
+		source, exists, err := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, row.BlockNum)
 		if err != nil || !exists || source.EndTxNum > plan.HistoryFrontierTxNum {
 			return plan, nil, fmt.Errorf("pruning: SnapshotBuild exceeds authenticated cold frontier: %w", offlineHistoryCause(err))
 		}
@@ -235,7 +247,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 	}
 	start := plan.PreviousPruneBlock + 1
 	cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
-	err = cfg.IterateHotHistoryTxRangeBorrowed(db, start, plan.EligibleCutoffBlock, func(row *rawdb.StateTxRange) (bool, error) {
+	visitRange := func(row *rawdb.StateTxRange) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -267,7 +279,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		if plan.TxNums > opts.MaxTxNums-txNums {
 			return false, nil
 		}
-		input, err := scanOfflineHistoryBlock(ctx, db, *row, opts.MaxInputBytes)
+		input, err := scanOfflineHistorySource(ctx, db, plan.journal, *row, opts.MaxInputBytes)
 		if err != nil {
 			return false, err
 		}
@@ -288,7 +300,28 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		plan.TxNums += txNums
 		plan.rows = append(plan.rows, *row)
 		return plan.Blocks < opts.MaxBlocks, nil
-	})
+	}
+	if idx.HasBlock(start) {
+		plan.journal, plan.JournalSource = idx, true
+		for block := start; ; block++ {
+			row, ok, readErr := idx.ReadStateTxRange(block)
+			if readErr != nil {
+				return plan, nil, readErr
+			}
+			if !ok {
+				break
+			}
+			cont, visitErr := visitRange(row)
+			if visitErr != nil {
+				return plan, nil, visitErr
+			}
+			if !cont || block == plan.EligibleCutoffBlock {
+				break
+			}
+		}
+	} else {
+		err = cfg.IterateHotHistoryTxRangeBorrowed(db, start, plan.EligibleCutoffBlock, visitRange)
+	}
 	if err != nil {
 		return plan, nil, err
 	}
@@ -342,7 +375,7 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	}
 	plan, manifest, err := planOfflineHistory(ctx, db, opts)
 	result.Plan = plan
-	if err != nil || plan.Blocks == 0 {
+	if err != nil || (plan.Blocks == 0 && !plan.StageRepairNeeded) {
 		return result, err
 	}
 	if err := opts.BeforeWrite(plan); err != nil {
@@ -354,10 +387,20 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	if err := offlineHistoryRecheck(db, opts, plan); err != nil {
 		return result, err
 	}
+	if plan.Blocks == 0 {
+		if err := offlineHistoryCheckHash(opts, plan.PreviousPruneBlock, plan.previousHash); err != nil {
+			return result, err
+		}
+		return persistOfflineStages(db, opts, result, plan.PreviousPruneBlock, plan.PreviousPruneTxNum, plan.previousHash)
+	}
 	refs := plan.CoverageRefs
 	if plan.BuildNeeded {
 		cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
-		refs, err = snapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(ctx, db, opts.SnapshotDir,
+		var source ethdb.Iteratee = db
+		if plan.JournalSource {
+			source = journalHistorySource{ctx, plan.journal, plan.rows}
+		}
+		refs, err = snapshots.BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(ctx, source, opts.SnapshotDir,
 			plan.FromTxNum, plan.ToTxNum, plan.FromBlock, plan.ToBlock, cfg.HistoryPath(plan.FromTxNum, plan.ToTxNum), opts.ETL)
 		if err != nil {
 			return result, err
@@ -419,20 +462,24 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	if err := offlineHistoryRecheck(db, opts, plan); err != nil {
 		return result, err
 	}
-	store, flush := newPruneBatchStore(db)
-	store = pruneBatchStore{KeyValueReader: store, KeyValueWriter: offlineHistoryContextWriter{ctx: ctx, KeyValueWriter: store}, Iteratee: store}
-	blocks := make([]uint64, len(plan.rows))
-	for i, row := range plan.rows {
-		blocks[i] = row.BlockNum
+	// ArchiveJournal extents are reclaimed only by their lifecycle owner.
+	if !plan.JournalSource {
+		store, flush, closeBatch := newPruneBatchStore(db)
+		defer closeBatch()
+		store = pruneBatchStore{KeyValueReader: store, KeyValueWriter: offlineHistoryContextWriter{ctx: ctx, KeyValueWriter: store}, Iteratee: store}
+		blocks := make([]uint64, len(plan.rows))
+		for i, row := range plan.rows {
+			blocks[i] = row.BlockNum
+		}
+		cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
+		if err := cfg.DeleteHotHistoryBlocks(store, blocks); err != nil {
+			return result, err
+		}
+		if err := flush(); err != nil {
+			return result, err
+		}
+		result.DeletedBlocks = uint64(len(blocks))
 	}
-	cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
-	if err := cfg.DeleteHotHistoryBlocks(store, blocks); err != nil {
-		return result, err
-	}
-	if err := flush(); err != nil {
-		return result, err
-	}
-	result.DeletedBlocks = uint64(len(blocks))
 	if err := opts.Sync(); err != nil {
 		return result, fmt.Errorf("pruning: offline history delete durability barrier: %w", err)
 	}
@@ -458,8 +505,13 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 		return result, err // Deletes were durable before this cursor became visible.
 	}
 	result.ProgressPublished = true
+	return persistOfflineStages(db, opts, result, plan.ToBlock, plan.ToTxNum, plan.rows[len(plan.rows)-1].BlockHash)
+}
+
+func persistOfflineStages(db ethdb.KeyValueStore, opts OfflineHistoryOptions, result OfflineHistoryResult, block, txNum uint64, hash common.Hash) (OfflineHistoryResult, error) {
 	batch := db.NewBatch()
-	if err := rawdb.WriteStageProgress(batch, rawdb.StageSnapshotHotPrune, plan.ToTxNum); err != nil {
+	defer batch.Close()
+	if err := rawdb.WriteStageProgress(batch, rawdb.StageSnapshotHotPrune, txNum); err != nil {
 		return result, err
 	}
 	// Repair manifest-first/stage-second interruption during prune-only retries
@@ -470,8 +522,8 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 		if err != nil {
 			return result, err
 		}
-		if !ok || row.BlockNum < plan.ToTxNum {
-			if err := rawdb.WriteStageProgress(batch, stage, plan.ToTxNum); err != nil {
+		if !ok || row.BlockNum < txNum {
+			if err := rawdb.WriteStageProgress(batch, stage, txNum); err != nil {
 				return result, err
 			}
 		}
@@ -480,8 +532,8 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	if err != nil {
 		return result, err
 	}
-	if !buildExists || buildRow.BlockNum < plan.ToBlock {
-		if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageSnapshotBuild, plan.ToBlock, plan.rows[len(plan.rows)-1].BlockHash); err != nil {
+	if !buildExists || buildRow.BlockNum < block {
+		if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageSnapshotBuild, block, hash); err != nil {
 			return result, err
 		}
 	}
@@ -577,7 +629,12 @@ func offlineHistoryRecheck(db ethdb.KeyValueStore, opts OfflineHistoryOptions, p
 		return err
 	}
 	for _, expected := range plan.rows {
-		row, ok, err := rawdb.ReadStateTxRange(db, expected.BlockNum)
+		var row *rawdb.StateTxRange
+		if plan.JournalSource {
+			row, ok, err = plan.journal.ReadStateTxRange(expected.BlockNum)
+		} else {
+			row, ok, err = rawdb.ReadStateTxRange(db, expected.BlockNum)
+		}
 		if err != nil || !ok || *row != expected {
 			return fmt.Errorf("pruning: offline history source tx range changed at block %d", expected.BlockNum)
 		}
@@ -603,7 +660,10 @@ func offlineHistoryCause(err error) error {
 	return errors.New("required boundary is absent or inconsistent")
 }
 
-func offlineHistoryStateTxRange(ctx context.Context, db ethdb.KeyValueReader, dir string, manifest *snapshots.Manifest, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+func offlineHistoryStateTxRange(ctx context.Context, db ethdb.KeyValueReader, idx *archivejournal.ReadOnlyStateJournalIndex, dir string, manifest *snapshots.Manifest, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if idx.HasBlock(blockNum) {
+		return idx.ReadStateTxRange(blockNum)
+	}
 	row, ok, err := rawdb.ReadStateTxRange(db, blockNum)
 	if err != nil || ok {
 		return row, ok, err
@@ -615,6 +675,7 @@ func offlineHistoryStateTxRange(ctx context.Context, db ethdb.KeyValueReader, di
 	if err != nil {
 		return nil, false, err
 	}
+	defer mgr.Close()
 	return mgr.StateTxRangeForBlockContext(ctx, blockNum)
 }
 

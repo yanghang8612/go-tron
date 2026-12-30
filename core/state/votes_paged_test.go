@@ -64,8 +64,8 @@ func TestVotesPagesOrderDuplicateClearAndRevert(t *testing.T) {
 	if err := s.AppendVotesIndex(want[0]); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ReadVotesIndex(); !reflect.DeepEqual(got, want) {
-		t.Fatal("explicit duplicates lost")
+	if got := s.ReadVotesIndex(); !reflect.DeepEqual(got, want[:2]) {
+		t.Fatal("duplicate voter retained")
 	}
 }
 

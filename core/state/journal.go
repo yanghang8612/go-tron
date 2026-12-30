@@ -3,8 +3,10 @@ package state
 import (
 	"bytes"
 	"fmt"
+	"math"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -109,6 +111,7 @@ type recyclableJournalChange interface {
 
 // accountChange records the previous account state for revert.
 type accountChange struct {
+	deleteOnly             bool
 	address                tcommon.Address
 	prev                   []byte // serialized Account protobuf before mutation, nil if account didn't exist
 	prevLatest             []byte // encoded flat account-latest envelope before mutation
@@ -257,8 +260,9 @@ func (e accountChange) revert(stateObjects map[tcommon.Address]*stateObject, _ m
 
 // witnessChange records the previous witness state for revert.
 type witnessChange struct {
-	address tcommon.Address
-	prev    *types.Witness // nil means witness didn't exist before
+	wasDirty bool
+	address  tcommon.Address
+	prev     *types.Witness // nil means witness didn't exist before
 }
 
 func (e witnessChange) revert(_ map[tcommon.Address]*stateObject, witnesses map[tcommon.Address]*types.Witness) {
@@ -283,8 +287,44 @@ type shieldedBestChange struct {
 func (e shieldedBestChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 }
 
+// Masking an optimized row may cache its legacy fallback even on a no-op write.
+type optimizedSlotMaskChange struct {
+	address tcommon.Address
+	key     tcommon.Hash
+}
+
+func (e optimizedSlotMaskChange) revert(objects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	if obj := objects[e.address]; obj != nil {
+		delete(obj.storage, e.key)
+	}
+}
+
+type storageOverrideChange struct {
+	address           tcommon.Address
+	storage           map[tcommon.Hash]storageSlot
+	dirtyStorage      map[tcommon.Hash]storageOrigin
+	kvDirty           map[string]kvEntry
+	live              int
+	cleared, wasDirty bool
+}
+
+func (e storageOverrideChange) revert(objects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	if obj := objects[e.address]; obj != nil {
+		obj.releaseStorage()
+		obj.releaseDirtyStorage()
+		obj.releaseLegacyStorageRows()
+		obj.releaseKVDirty()
+		obj.storage, obj.storageHighWater = e.storage, len(e.storage)
+		obj.dirtyStorage, obj.dirtyStorageHighWater = e.dirtyStorage, len(e.dirtyStorage)
+		obj.dirtyStoragePhysIdx = nil
+		obj.kvDirty, obj.kvDirtyHighWater, obj.kvDirtyLiveCount = e.kvDirty, len(e.kvDirty), e.live
+		obj.overrideClearedStorage, obj.dirty = e.cleared, e.wasDirty
+	}
+}
+
 // storageChange records a single storage slot change for revert.
 type storageChange struct {
+	wasDirty               bool
 	address                tcommon.Address
 	key                    tcommon.Hash
 	prev                   tcommon.Hash
@@ -342,7 +382,7 @@ func (e *storageChange) revert(stateObjects map[tcommon.Address]*stateObject, _ 
 	} else {
 		obj.deleteDirtyStorageOrigin(e.key)
 	}
-	obj.markDirty()
+	obj.dirty = e.wasDirty
 }
 
 // storageOriginReconcileChange reverts layout-reconciliation metadata updates
@@ -511,6 +551,7 @@ func (e selfDestructChange) revert(stateObjects map[tcommon.Address]*stateObject
 
 // kvChange records a single generic-KV overlay change for revert.
 type kvChange struct {
+	wasDirty  bool
 	address   tcommon.Address
 	mapKey    string
 	hadEntry  bool
@@ -610,7 +651,7 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, witnesse
 	obj := stateObjects[e.address]
 	if obj == nil {
 		if !e.hadEntry || e.prevEntry.deleted {
-			if domain, _, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok && domain == kvdomains.WitnessCapsule {
+			if domain, key, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok && domain == kvdomains.WitnessCapsule && bytes.Equal(key, rawdb.WitnessCapsuleStateKey(e.address)) {
 				delete(witnesses, e.address)
 			}
 			return
@@ -618,6 +659,7 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, witnesse
 		obj = newRestoredLocalStateObject(e.address)
 		stateObjects[e.address] = obj
 	}
+	obj.dirty = e.wasDirty
 	if e.hadEntry {
 		obj.setKVDirty(e.mapKey, e.prevEntry)
 	} else {
@@ -625,7 +667,7 @@ func (e kvChange) revert(stateObjects map[tcommon.Address]*stateObject, witnesse
 		obj.deleteKVDirty(e.mapKey)
 	}
 	if domain, key, ok := splitKVCompositeKeyView([]byte(e.mapKey)); ok {
-		if domain == kvdomains.WitnessCapsule {
+		if domain == kvdomains.WitnessCapsule && bytes.Equal(key, rawdb.WitnessCapsuleStateKey(e.address)) {
 			delete(witnesses, e.address)
 		}
 		invalidateAccountKVMaterializationForKey(obj, domain, key)
@@ -685,7 +727,8 @@ type kvResetChange struct {
 	resetAtFinalizeEpoch      uint64
 }
 
-func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+func (e kvResetChange) revert(stateObjects map[tcommon.Address]*stateObject, witnesses map[tcommon.Address]*types.Witness) {
+	delete(witnesses, e.address)
 	obj := stateObjects[e.address]
 	if obj == nil {
 		if e.prevKVDirtyLiveCount <= 0 && !hasLiveKVDirtyEntry(e.prevDirty) && !(e.prevContractMetaDirty && (e.prevContractMeta != nil || len(e.prevContractMetaEncoded) > 0)) && !e.prevGenerationDirty && len(e.prevDirtyStorage) == 0 {
@@ -776,6 +819,15 @@ type tvmSelfDestructMarkChange struct {
 }
 
 func (e tvmSelfDestructMarkChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
+	delete(e.marks, e.address)
+}
+
+type tvmNewContractMarkChange struct {
+	marks   map[tcommon.Address]struct{}
+	address tcommon.Address
+}
+
+func (e tvmNewContractMarkChange) revert(_ map[tcommon.Address]*stateObject, _ map[tcommon.Address]*types.Witness) {
 	delete(e.marks, e.address)
 }
 
@@ -963,6 +1015,10 @@ func (s *StateDB) recomputeDurableAbsentGeneration(addr tcommon.Address) (uint64
 		}
 	}
 	if genExists {
+		if durableGen == math.MaxUint64 {
+			s.setError(fmt.Errorf("recompute generation for %s: KV generation overflow", addr.Hex()))
+			return 0, false
+		}
 		return durableGen + 1, true
 	}
 	return 0, true
@@ -1068,6 +1124,8 @@ func journalEntryAddress(entry journalChange) (tcommon.Address, bool) {
 		if e != nil {
 			return e.address, true
 		}
+	case storageOverrideChange:
+		return e.address, true
 	case storageOverlayClearChange:
 		return e.address, true
 	case storageOriginReconcileChange:
@@ -1263,6 +1321,12 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					s.storagePreimages[idx].terminalDeleteRollbackOnly = false
 				}
 			}
+		case witnessChange:
+			if e.wasDirty {
+				s.dirtyWitnesses[e.address] = struct{}{}
+			} else {
+				delete(s.dirtyWitnesses, e.address)
+			}
 		case witnessDirtyClearChange:
 			for _, wAddr := range e.prev {
 				s.dirtyWitnesses[wAddr] = struct{}{}
@@ -1296,6 +1360,8 @@ func (j *journal) revertForState(s *StateDB, to int) bool {
 					// dirtyAccountCommitPlans and CopyBlockExecutionBase see it.
 					obj.dirty = true
 					s.dirtyObjects[addr] = struct{}{}
+				} else {
+					delete(s.dirtyObjects, addr)
 				}
 				if obj.selfDestructed && !obj.deleted {
 					if s.txFinalizeDirty == nil {

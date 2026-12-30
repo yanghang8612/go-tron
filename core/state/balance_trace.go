@@ -10,7 +10,21 @@ import (
 
 const balanceTraceSuccessStatus = "SUCCESS"
 
+type balanceTraceDelta struct {
+	addr    tcommon.Address
+	amount  int64
+	deleted bool
+}
+
+// Events remain append-only until commit. Snapshot headers can therefore
+// restore a pending repository even after its commit was reverted.
+type balanceRepository struct {
+	pending  []balanceTraceDelta
+	depth    int
+	implicit bool
+}
 type balanceTraceRecorder struct {
+	balanceRepository
 	blockNum  int64
 	blockHash []byte
 	timestamp int64
@@ -23,6 +37,7 @@ type balanceTraceRecorder struct {
 }
 
 type balanceTraceSnapshot struct {
+	balanceRepository
 	recorder *balanceTraceRecorder
 
 	txCount         int
@@ -43,10 +58,11 @@ func newBalanceTraceRecorder(blockNum int64, blockHash []byte, timestamp int64) 
 
 func (r *balanceTraceRecorder) snapshot() balanceTraceSnapshot {
 	snap := balanceTraceSnapshot{
-		recorder:   r,
-		txCount:    len(r.txs),
-		currentTx:  r.currentTx,
-		touchCount: len(r.touchOrder),
+		recorder:          r,
+		balanceRepository: r.balanceRepository,
+		txCount:           len(r.txs),
+		currentTx:         r.currentTx,
+		touchCount:        len(r.touchOrder),
 	}
 	if r.currentTx != nil {
 		snap.currentTxOps = len(r.currentTx.Operation)
@@ -65,6 +81,7 @@ func (r *balanceTraceRecorder) revert(snap balanceTraceSnapshot) {
 		}
 		r.txs = r.txs[:snap.txCount]
 	}
+	r.balanceRepository = snap.balanceRepository
 	r.currentTx = snap.currentTx
 	if r.currentTx != nil {
 		if snap.currentTxOps < len(r.currentTx.Operation) {
@@ -87,6 +104,7 @@ func (r *balanceTraceRecorder) beginTransaction(txID []byte, txType string) {
 	if r == nil {
 		return
 	}
+	r.balanceRepository = balanceRepository{implicit: txType == "TriggerSmartContract" || txType == "CreateSmartContract"}
 	r.currentTx = &contractpb.TransactionBalanceTrace{
 		TransactionIdentifier: append([]byte(nil), txID...),
 		Type:                  txType,
@@ -97,6 +115,8 @@ func (r *balanceTraceRecorder) endTransaction(status string) {
 	if r == nil || r.currentTx == nil {
 		return
 	}
+	r.flushRepository(true)
+	r.balanceRepository = balanceRepository{}
 	if status == "" || status == "DEFAULT" {
 		status = balanceTraceSuccessStatus
 	}
@@ -107,13 +127,71 @@ func (r *balanceTraceRecorder) endTransaction(status string) {
 	r.currentTx = nil
 }
 
-func (r *balanceTraceRecorder) recordBalanceChange(addr tcommon.Address, amount int64) {
+// BeginBalanceTraceRepositoryScope isolates TVM changes from fees and other
+// AccountStore puts outside RepositoryImpl.commit.
+func (s *StateDB) BeginBalanceTraceRepositoryScope() {
+	r := s.balanceTrace
 	if r == nil {
 		return
 	}
-	if amount == 0 {
+	if r.implicit {
+		r.flushRepository(false)
+		r.implicit = false
+	}
+	r.depth++
+}
+
+func (s *StateDB) CommitBalanceTraceRepositoryScope() {
+	r := s.balanceTrace
+	if r == nil || r.depth == 0 {
 		return
 	}
+	r.depth--
+	if r.depth == 0 {
+		r.flushRepository(true)
+	}
+}
+
+func (r *balanceTraceRecorder) flushRepository(coalesce bool) {
+	if len(r.pending) == 0 {
+		return
+	}
+	events := r.pending
+	r.pending = nil
+	if coalesce {
+		first := make(map[tcommon.Address]int, len(events))
+		net := make([]balanceTraceDelta, 0, len(events))
+		for _, e := range events {
+			if !e.deleted {
+				if idx, ok := first[e.addr]; ok {
+					net[idx].amount += e.amount
+					continue
+				}
+				first[e.addr] = len(net)
+			}
+			net = append(net, e)
+		}
+		events = net
+	}
+	for _, e := range events {
+		if e.deleted || e.amount != 0 {
+			r.emit(e.addr, e.amount)
+		}
+	}
+}
+
+func (r *balanceTraceRecorder) record(addr tcommon.Address, amount int64, deleted bool) {
+	if r == nil || (!deleted && amount == 0) {
+		return
+	}
+	if r.implicit || r.depth > 0 {
+		r.pending = append(r.pending, balanceTraceDelta{addr, amount, deleted})
+		return
+	}
+	r.emit(addr, amount)
+}
+
+func (r *balanceTraceRecorder) emit(addr tcommon.Address, amount int64) {
 	r.touch(addr)
 	if r.currentTx == nil {
 		return
@@ -247,12 +325,6 @@ func (s *StateDB) FinishBalanceTrace() (*contractpb.BlockBalanceTrace, map[tcomm
 
 func (s *StateDB) recordBalanceTraceChange(addr tcommon.Address, amount int64) {
 	if s.balanceTrace != nil {
-		s.balanceTrace.recordBalanceChange(addr, amount)
-	}
-}
-
-func (s *StateDB) touchBalanceTraceAccount(addr tcommon.Address) {
-	if s.balanceTrace != nil {
-		s.balanceTrace.touch(addr)
+		s.balanceTrace.record(addr, amount, false)
 	}
 }

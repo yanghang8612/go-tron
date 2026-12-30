@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/tronprotocol/go-tron/core/rawdb"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 // This file roots java-tron's VotesStore into the reserved system account's
@@ -85,21 +85,36 @@ func (s *StateDB) ReadVotesStrict(addr tcommon.Address) (*corepb.Votes, bool, er
 // flat accessor did). The error is non-nil only for a marshal failure or an
 // unregistered domain (a programmer error), since WitnessVoteState is
 // registered at init.
-func (s *StateDB) WriteVotes(addr tcommon.Address, votes *corepb.Votes) error {
+func (s *StateDB) WriteVotes(addr tcommon.Address, votes *corepb.Votes) (failure error) {
+	defer s.latchStoreError("WriteVotes", &failure)
 	if votes == nil {
 		return s.DeleteVotes(addr)
 	}
 	if len(votes.Address) == 0 {
+		votes = proto.Clone(votes).(*corepb.Votes)
 		votes.Address = addr.Bytes()
 	}
 	data, err := statecodec.MarshalVotes(votes)
 	if err != nil {
 		return err
 	}
+	snap := s.Snapshot()
+	defer func() {
+		if failure != nil {
+			s.RevertToSnapshot(snap)
+			return
+		}
+		s.balanceTraceSnapshots[snap] = balanceTraceSnapshot{}
+		s.snapshots = s.snapshots[:snap]
+		s.balanceTraceSnapshots = s.balanceTraceSnapshots[:snap]
+	}()
+	if err := s.AppendVotesIndex(addr); err != nil {
+		return err
+	}
 	if err := s.SystemKVPut(kvdomains.WitnessVoteState, votesStoreKeyInto(s.votesKeyScratch[:], addr), data); err != nil {
 		return err
 	}
-	return s.AppendVotesIndex(addr)
+	return nil
 }
 
 // DeleteVotes removes a voter's pending vote record from the system-KV. The
@@ -181,7 +196,7 @@ func readVotesIndexRows(get func([]byte) ([]byte, bool, error)) ([]tcommon.Addre
 		}
 		all = append(all, entries...)
 	}
-	return all, true, nil
+	return uniqueVoters(all), true, nil
 }
 
 // ReadVotesIndexStrict distinguishes absent metadata, present empty and corruption.
@@ -189,9 +204,26 @@ func (s *StateDB) ReadVotesIndexStrict() ([]tcommon.Address, bool, error) {
 	return readVotesIndexRows(func(key []byte) ([]byte, bool, error) { return s.SystemKVGet(kvdomains.WitnessVoteState, key) })
 }
 
-// WriteVotesIndex preserves explicit list order/duplicates. Empty is present,
+func uniqueVoters(voters []tcommon.Address) []tcommon.Address {
+	if len(voters) < 2 {
+		return voters
+	}
+	seen := make(map[tcommon.Address]struct{}, len(voters))
+	out := make([]tcommon.Address, 0, len(voters))
+	for _, a := range voters {
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// WriteVotesIndex preserves first occurrence order. Empty is present,
 // with no pages or memberships. Replacement uses normal journaled row deletes.
-func (s *StateDB) WriteVotesIndex(voters []tcommon.Address) error {
+func (s *StateDB) WriteVotesIndex(voters []tcommon.Address) (failure error) {
+	defer s.latchStoreError("WriteVotesIndex", &failure)
+	voters = uniqueVoters(voters)
 	for _, prefix := range [][]byte{rawdb.VotesIndexPageStatePrefix(), rawdb.VotesIndexMemberStatePrefix()} {
 		if err := s.DeleteAccountKVPrefix(tcommon.SystemAccountAddress, kvdomains.WitnessVoteState, prefix); err != nil {
 			return err
@@ -212,7 +244,8 @@ func (s *StateDB) WriteVotesIndex(voters []tcommon.Address) error {
 }
 
 // AppendVotesIndex performs bounded point reads and only rewrites the tail page.
-func (s *StateDB) AppendVotesIndex(addr tcommon.Address) error {
+func (s *StateDB) AppendVotesIndex(addr tcommon.Address) (failure error) {
+	defer s.latchStoreError("AppendVotesIndex", &failure)
 	member, exists, err := s.SystemKVGet(kvdomains.WitnessVoteState, rawdb.AppendVotesIndexMemberStateKey(s.votesKeyScratch[:0], addr))
 	if err != nil {
 		return err

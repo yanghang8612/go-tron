@@ -328,14 +328,14 @@ func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCyc
 		if s.Error() != nil {
 			return nil, false
 		}
-		if totalReward <= 0 {
+		if totalReward == 0 {
 			continue
 		}
 		totalVote := s.ReadCycleVote(cycle, witness[:])
 		if s.Error() != nil {
 			return nil, false
 		}
-		if totalVote <= 0 {
+		if totalVote == 0 {
 			continue
 		}
 		numScratch.SetInt64(totalReward)
@@ -363,6 +363,7 @@ func (s *StateDB) OldRewardVISum(witness tcommon.Address, begin, end, currentCyc
 	for i, cycle := range missing {
 		if !entry.hasCycle(cycle) {
 			entry.setCycle(cycle, loadedDeltas[i])
+			cache.maxLoadedCycle = max(cache.maxLoadedCycle, cycle)
 		}
 	}
 	for cycle := begin; cycle < end; cycle++ {
@@ -414,6 +415,24 @@ func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, c
 		entries = make([]*oldRewardWitnessCycles, len(witnesses))
 	}
 
+	// Copy the slice headers under the lock. Loaded pairs are immutable. A
+	// reset or eviction may detach an entry while the caller visits the snapshot.
+	snapshotPairs := func() [][]oldRewardCyclePair {
+		pairs := make([][]oldRewardCyclePair, len(entries))
+		for i, entry := range entries {
+			entry.hits.Add(1)
+			pairs[i] = entry.pairs[begin:end]
+		}
+		return pairs
+	}
+	visitPairs := func(pairs [][]oldRewardCyclePair) {
+		for cycle := begin; cycle < end; cycle++ {
+			for i, rows := range pairs {
+				p := rows[cycle-begin]
+				visit(cycle, i, p.reward, p.vote)
+			}
+		}
+	}
 	type missingCyclePair struct {
 		witness tcommon.Address
 		cycle   int64
@@ -439,17 +458,9 @@ func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, c
 		}
 	}
 	if allHit {
-		for _, entry := range entries {
-			entry.hits.Add(1)
-		}
-		for cycle := begin; cycle < end; cycle++ {
-			cidx := int(cycle)
-			for i, entry := range entries {
-				p := entry.pairs[cidx]
-				visit(cycle, i, p.reward, p.vote)
-			}
-		}
+		pairs := snapshotPairs()
 		cache.mu.RUnlock()
+		visitPairs(pairs)
 		return true
 	}
 
@@ -479,12 +490,9 @@ func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, c
 		if s.Error() != nil {
 			return false
 		}
-		var totalVote int64
-		if totalReward > 0 {
-			totalVote = s.ReadCycleVote(cycle, w[:])
-			if s.Error() != nil {
-				return false
-			}
+		totalVote := s.ReadCycleVote(cycle, w[:])
+		if s.Error() != nil {
+			return false
 		}
 		missing[i].reward = totalReward
 		missing[i].vote = totalVote
@@ -535,17 +543,9 @@ func (s *StateDB) OldRewardVisitPairs(witnesses []tcommon.Address, begin, end, c
 		cache.mu.Unlock()
 		return false
 	}
-	for _, entry := range entries {
-		entry.hits.Add(1)
-	}
-	for cycle := begin; cycle < end; cycle++ {
-		cidx := int(cycle)
-		for i, entry := range entries {
-			p := entry.pairs[cidx]
-			visit(cycle, i, p.reward, p.vote)
-		}
-	}
+	pairs := snapshotPairs()
 	cache.mu.Unlock()
+	visitPairs(pairs)
 	return true
 }
 

@@ -48,10 +48,10 @@ func (s pruneBatchStore) IsPinnedKeyValueView() bool {
 	return ok && view.IsPinnedKeyValueView()
 }
 
-func newPruneBatchStore(store Store) (Store, func() error) {
+func newPruneBatchStore(store Store) (Store, func() error, func()) {
 	batcher, ok := store.(ethdb.Batcher)
 	if !ok {
-		return store, func() error { return nil }
+		return store, func() error { return nil }, func() {}
 	}
 	writer := &boundedPruneBatchWriter{
 		batch: batcher.NewBatch(),
@@ -62,7 +62,7 @@ func newPruneBatchStore(store Store) (Store, func() error) {
 		KeyValueWriter: writer,
 		Iteratee:       store,
 	}
-	return wrapped, writer.Flush
+	return wrapped, writer.Flush, writer.batch.Close
 }
 
 type boundedPruneBatchWriter struct {

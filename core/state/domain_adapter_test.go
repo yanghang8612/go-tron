@@ -1504,3 +1504,81 @@ func TestDomainCommitmentAccountLatestCapturedValueSkipsReaderLookup(t *testing.
 		t.Fatalf("reader.accountReads = %d, want 1", reader.accountReads)
 	}
 }
+
+func TestTemporalDomainsRecreateAndRefold(t *testing.T) {
+	for _, durable := range []bool{true, false} {
+		s := newTestStateDB(t)
+		a := testAddr(0x42)
+		k := []byte("key")
+		s.CreateAccount(a, 0)
+		requireStorageOK(t, s.ResetAccountKV(a))
+		_, err := s.Commit()
+		requireStorageOK(t, err)
+		s.DeleteAccount(a)
+		if durable {
+			root, err := s.Commit()
+			requireStorageOK(t, err)
+			s, err = New(root, s.db)
+			requireStorageOK(t, err)
+		}
+		d := NewDomainCommitmentState(s)
+		requireStorageOK(t, d.RecordCommitmentMutations(t.Context(), []statedomains.Mutation{{Kind: statedomains.MutationPut, Owner: a, Domain: kvdomains.SystemReward, Key: k, Value: []byte("v")}}))
+		var generation, latest bool
+		for _, touch := range d.touchKeys {
+			if touch.flatDomain == rawdb.StateFlatDomainKVGeneration {
+				generation = true
+			}
+			if touch.flatDomain == rawdb.StateFlatDomainKVLatest && touch.generation == 2 {
+				latest = true
+			}
+		}
+		if !generation || !latest {
+			t.Fatalf("recreated touches %+v", d.touchKeys)
+		}
+		tx := s.TemporalDomains(0)
+		for i := uint64(1); i <= 2; i++ {
+			if i == 1 {
+				err = tx.DomainPut(a, kvdomains.SystemReward, k, []byte("v"))
+			} else {
+				err = tx.DomainDel(a, kvdomains.SystemReward, k)
+			}
+			requireStorageOK(t, err)
+			requireStorageOK(t, tx.Flush(t.Context()))
+			_, err = tx.ComputeCommitment(t.Context(), i, i)
+			requireStorageOK(t, err)
+			verified, err := statedomains.VerifyMuHashCommitment(s.db.DiskDB())
+			requireStorageOK(t, err)
+			if !verified.Match {
+				t.Fatalf("commitment diverged: %+v", verified)
+			}
+			g, ok, err := rawdb.ReadStateKVGeneration(s.db.DiskDB(), a)
+			if err != nil || !ok || g != 2 {
+				t.Fatal(g, ok, err)
+			}
+			_, ok, err = rawdb.ReadStateKVLatest(s.db.DiskDB(), a, 2, kvdomains.SystemReward, k)
+			if err != nil || ok != (i == 1) {
+				t.Fatal(i, ok, err)
+			}
+		}
+	}
+}
+
+func TestDomainCommitmentConsumesBaseline(t *testing.T) {
+	s := newTestStateDB(t)
+	d := NewDomainCommitmentState(s)
+	a := testAddr(0x43)
+	k := []byte("key")
+	for i, kind := range []statedomains.MutationKind{statedomains.MutationPut, statedomains.MutationDel} {
+		requireStorageOK(t, d.RecordCommitmentMutations(t.Context(), []statedomains.Mutation{{Kind: kind, Owner: a, Domain: kvdomains.SystemReward, Key: k, Value: []byte("v")}}))
+		_, err := d.ComputeCommitment(t.Context(), uint64(i+1), uint64(i+1))
+		requireStorageOK(t, err)
+		if d.touchedCount != 0 || len(d.touchKeys) != 0 {
+			t.Fatal("retained old touches")
+		}
+		verified, err := statedomains.VerifyMuHashCommitment(s.db.DiskDB())
+		requireStorageOK(t, err)
+		if !verified.Match {
+			t.Fatalf("commitment diverged: %+v", verified)
+		}
+	}
+}

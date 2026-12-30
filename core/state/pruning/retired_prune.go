@@ -3,6 +3,7 @@ package pruning
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -67,9 +68,11 @@ func verifyActiveSnapshotManifest(
 		return nil
 	}
 
-	candidates := presentRetiredSegmentRefs(dir, manifest)
+	candidates, err := presentRetiredSegmentRefs(dir, manifest)
+	if err != nil {
+		return err
+	}
 	retiredStateHistory, retiredEventLogs, retiredRouting, retiredCallTraces, hasOther := partitionRetiredSegmentRefs(candidates)
-	var err error
 	retainFullHistory := false
 	if len(candidates) == 0 || hasOther {
 		_, err = snapshots.VerifyLoadedManifestFiles(dir, manifest, snapshots.VerifyManifestOptions{
@@ -121,15 +124,23 @@ func verifyActiveSnapshotManifest(
 		}
 	}
 	if err == nil && retainFullHistory {
-		err = cache.retain(active)
+		cache.retain(active)
+	}
+	if err == nil {
+		cache.flush()
 	}
 	return err
 }
 
-func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) []snapshots.SegmentRef {
+func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) ([]snapshots.SegmentRef, error) {
 	if manifest == nil || len(manifest.Retired) == 0 {
-		return nil
+		return nil, nil
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	activePaths := make(map[string]struct{}, len(manifest.Segments))
 	for _, ref := range manifest.Segments {
 		activePaths[ref.Path] = struct{}{}
@@ -140,6 +151,9 @@ func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) []snaps
 		nonActive []snapshots.SegmentRef
 	)
 	for _, ref := range manifest.Retired {
+		if !filepath.IsLocal(ref.Path) || filepath.Clean(ref.Path) != ref.Path || ref.Path == "." {
+			return nil, fmt.Errorf("pruning: invalid retired path %q", ref.Path)
+		}
 		if _, ok := activePaths[ref.Path]; ok {
 			continue
 		}
@@ -148,16 +162,22 @@ func presentRetiredSegmentRefs(dir string, manifest *snapshots.Manifest) []snaps
 		}
 		seen[ref.Path] = struct{}{}
 		nonActive = append(nonActive, ref)
-		if dir != "" {
-			if st, err := os.Lstat(filepath.Join(dir, ref.Path)); err == nil && !st.IsDir() {
-				present = append(present, ref)
-			}
+		st, err := root.Lstat(ref.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
+		if err != nil {
+			return nil, fmt.Errorf("pruning: stat retired segment %q: %w", ref.Path, err)
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("pruning: retired segment %q is not a regular file", ref.Path)
+		}
+		present = append(present, ref)
 	}
 	if len(present) > 0 {
-		return present
+		return present, nil
 	}
-	return nonActive
+	return nonActive, nil
 }
 
 func partitionRetiredSegmentRefs(refs []snapshots.SegmentRef) (stateHistory, eventLogs, routing, callTraces []snapshots.SegmentRef, hasOther bool) {

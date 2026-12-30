@@ -349,18 +349,12 @@ func TestFrozenDemandDeletedVisibilityBoundaries(t *testing.T) {
 					switch consumer {
 					case "count":
 						want := 0
-						if materialized {
-							want = 1
-						}
 						n, err := view.GetFreezeV1BandwidthCount(addr)
 						if err != nil || n != want {
 							t.Fatalf("deleted count=%d err=%v want=%d", n, err, want)
 						}
 					case "balance_expire":
 						wantAmount, wantExpiry := int64(0), int64(0)
-						if materialized {
-							wantAmount, wantExpiry = 11, 100
-						}
 						amount, expiry := view.GetFreezeV1BalanceAndExpire(addr, 0)
 						if amount != wantAmount || expiry != wantExpiry {
 							t.Fatalf("deleted balance/expiry=%d/%d want=%d/%d", amount, expiry, wantAmount, wantExpiry)

@@ -1,6 +1,7 @@
 package pruning
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 )
 
 var ErrOfflineHistoryInputLimit = errors.New("pruning: offline history input byte limit exceeded")
@@ -55,6 +57,10 @@ type OfflineHistoryInputStats struct {
 // Legacy/non-ordered packs are rejected by the production borrowed iterator;
 // the maintenance planner must not silently switch to a different decoder.
 func scanOfflineHistoryBlock(ctx context.Context, db ethdb.Iteratee, row rawdb.StateTxRange, maxInputBytes ...uint64) (OfflineHistoryInputStats, error) {
+	return scanOfflineHistorySource(ctx, db, nil, row, maxInputBytes...)
+}
+
+func scanOfflineHistorySource(ctx context.Context, db ethdb.Iteratee, idx *archivejournal.ReadOnlyStateJournalIndex, row rawdb.StateTxRange, maxInputBytes ...uint64) (OfflineHistoryInputStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -69,7 +75,7 @@ func scanOfflineHistoryBlock(ctx context.Context, db ethdb.Iteratee, row rawdb.S
 		limit = maxInputBytes[0]
 	}
 	s := OfflineHistoryInputStats{Blocks: 1, FirstBlock: row.BlockNum, LastBlock: row.BlockNum, Ordered: true}
-	err := rawdb.IterateStateDomainChangesByBlockTxRangeBorrowed(db, row.BlockNum, row.BlockNum, 0, math.MaxUint64, func(c *rawdb.StateDomainChange) (bool, error) {
+	visit := func(c *rawdb.StateDomainChange) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -115,7 +121,13 @@ func scanOfflineHistoryBlock(ctx context.Context, db ethdb.Iteratee, row rawdb.S
 		s.Records++
 		s.MaxRecordBytes = max(s.MaxRecordBytes, input)
 		return true, nil
-	})
+	}
+	var err error
+	if idx != nil {
+		err = idx.IterateStateDomainChanges(ctx, row.BlockNum, row.BlockNum, visit)
+	} else {
+		err = rawdb.IterateStateDomainChangesByBlockTxRangeBorrowed(db, row.BlockNum, row.BlockNum, 0, math.MaxUint64, visit)
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -232,4 +244,67 @@ func offlineHistoryAddBytes(dst *uint64, values ...uint64) error {
 		*dst += value
 	}
 	return nil
+}
+
+// journalHistorySource adapts the admitted journal ranges to the two ordered
+// iterators requested by the offline V7 builder. Use rawdb's serializers to
+// keep physical keys private to rawdb. Each iterator holds at most one block.
+type journalHistorySource struct {
+	ctx  context.Context
+	idx  *archivejournal.ReadOnlyStateJournalIndex
+	rows []rawdb.StateTxRange
+}
+
+func (src journalHistorySource) NewIterator(prefix, start []byte) ethdb.Iterator {
+	return &journalHistoryIterator{journalHistorySource: src, prefix: bytes.Clone(prefix), start: bytes.Clone(start)}
+}
+
+type journalHistoryIterator struct {
+	journalHistorySource
+	prefix, start, key, value []byte
+	err                       error
+}
+
+func (it *journalHistoryIterator) Key() []byte   { return it.key }
+func (it *journalHistoryIterator) Value() []byte { return it.value }
+func (it *journalHistoryIterator) Error() error  { return it.err }
+func (it *journalHistoryIterator) Release()      { it.rows = nil; it.key = nil; it.value = nil }
+func (it *journalHistoryIterator) Delete([]byte) error {
+	return errors.New("pruning: read-only journal iterator")
+}
+func (it *journalHistoryIterator) Put(k, v []byte) error {
+	if bytes.HasPrefix(k, it.prefix) && bytes.Compare(k[len(it.prefix):], it.start) >= 0 {
+		it.key, it.value = bytes.Clone(k), bytes.Clone(v)
+	}
+	return nil
+}
+func (it *journalHistoryIterator) Next() bool {
+	it.key, it.value = nil, nil
+	for it.err == nil && len(it.rows) > 0 {
+		r := it.rows[0]
+		it.rows = it.rows[1:]
+		if it.err = it.ctx.Err(); it.err != nil {
+			return false
+		}
+		it.err = rawdb.WriteStateTxRange(it, r.BlockNum, r.BlockHash, r.BeginTxNum, r.EndTxNum)
+		if it.err != nil || it.key != nil {
+			return it.err == nil
+		}
+		var changes []*rawdb.StateDomainChange
+		it.err = it.idx.IterateStateDomainChanges(it.ctx, r.BlockNum, r.BlockNum, func(c *rawdb.StateDomainChange) (bool, error) {
+			// Packed hot rows reserve sequence zero. The cold representation uses
+			// ordinal order within each transaction, already checked at admission.
+			c.Seq = uint64(len(changes)) + 1
+			changes = append(changes, c)
+			return true, nil
+		})
+		if it.err != nil {
+			return false
+		}
+		it.err = rawdb.WriteStateDomainChangeBlockRows(it, changes)
+		if it.key != nil {
+			return it.err == nil
+		}
+	}
+	return false
 }

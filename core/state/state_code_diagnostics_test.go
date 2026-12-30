@@ -62,11 +62,11 @@ func TestStateCodeRejectionDiagnosticSourcesPreserveReadBehavior(t *testing.T) {
 			}},
 		{"cold", "strict_cold", fmt.Sprintf("cold contract runtime code hash mismatch contract=%s codeHash=%s", addr.Hex(), expected.Hex()), true,
 			func(s *StateDB) { s.SetCodeColdHistory(&countingColdCodeHistory{code: code}, 91) }},
-		{"permissive_hot", "cache_admission_hot", "", false,
+		{"permissive_hot", "strict_hot", "", false,
 			func(s *StateDB) {
 				s.codeStore = rawDBStateCodeStore{reader: diagnosticCodeReader{code}, writer: s.db.DiskDB()}
 			}},
-		{"permissive_cold", "cache_admission_cold", "", false,
+		{"permissive_cold", "strict_cold", "", false,
 			func(s *StateDB) { s.SetCodeColdHistory(&countingColdCodeHistory{code: code}, 91) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -86,16 +86,13 @@ func TestStateCodeRejectionDiagnosticSourcesPreserveReadBehavior(t *testing.T) {
 				if got != nil || err == nil || err.Error() != test.errorText {
 					t.Fatalf("strict return changed: bytes=%d err=%v", len(got), err)
 				}
-			} else if got := s.GetCode(addr); !bytes.Equal(got, code) {
-				t.Fatal("cache-admission diagnostic changed the permissive read result")
+			} else if got := s.GetCode(addr); got != nil || s.Error() == nil {
+				t.Fatal("rejected code did not poison state")
 			}
 			if delta := stateCodeCacheRejectCounter.Snapshot().Count() - rejected; delta != 1 {
 				t.Fatalf("rejection count delta=%d, want 1", delta)
 			}
-			wantStrict := int64(0)
-			if test.strict {
-				wantStrict = 1
-			}
+			wantStrict := int64(1)
 			if delta := stateCodeStrictErrorCounter.Snapshot().Count() - strictErrors; delta != wantStrict {
 				t.Fatalf("strict error delta=%d, want %d", delta, wantStrict)
 			}

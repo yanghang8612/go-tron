@@ -101,7 +101,8 @@ func splitLegacyDelegationPages(record *corepb.DelegatedResourceAccountIndex) le
 	return legacyDelegationPages{from: split(record.FromAccounts), to: split(record.ToAccounts)}
 }
 
-func (s *StateDB) writeLegacyDelegationDescriptor(e *legacyDelegationEntry) error {
+func (s *StateDB) writeLegacyDelegationDescriptor(e *legacyDelegationEntry) (failure error) {
+	defer s.latchStoreError("writeLegacyDelegationDescriptor", &failure)
 	data, err := statecodec.MarshalDelegationDescriptor(e.record, uint64(len(e.pages.from)), uint64(len(e.pages.to)))
 	if err != nil {
 		return err
@@ -109,7 +110,8 @@ func (s *StateDB) writeLegacyDelegationDescriptor(e *legacyDelegationEntry) erro
 	return s.writeSystemDelegation([]byte(e.key), data)
 }
 
-func (s *StateDB) deleteDrAccountIndexLegacy(account []byte) error {
+func (s *StateDB) deleteDrAccountIndexLegacy(account []byte) (failure error) {
+	defer s.latchStoreError("deleteDrAccountIndexLegacy", &failure)
 	// Read only the small descriptor to obtain page counts instead of loading
 	// and decoding every page into legacyDelegationCache right before deleting
 	// them (which otherwise causes transient CPU/heap spikes during post-Proposal-69
@@ -136,7 +138,8 @@ func (s *StateDB) deleteDrAccountIndexLegacy(account []byte) error {
 	return s.deleteSystemDelegation(descKey)
 }
 
-func (s *StateDB) writeLegacyDelegationPage(e *legacyDelegationEntry, incoming bool, page int, list [][]byte) error {
+func (s *StateDB) writeLegacyDelegationPage(e *legacyDelegationEntry, incoming bool, page int, list [][]byte) (failure error) {
+	defer s.latchStoreError("writeLegacyDelegationPage", &failure)
 	encoded, err := statecodec.MarshalDelegationPage(list)
 	if err != nil {
 		return err
@@ -170,6 +173,8 @@ func removeDelegationAccountSinglePass(list [][]byte, target []byte) ([][]byte, 
 // every page in the index. Duplicates across multiple pages (pageHint < 0)
 // rewrite each page that actually contained the peer and preserve all others.
 func (s *StateDB) changeLegacyDelegationPages(e *legacyDelegationEntry, peer []byte, incoming, remove bool, pageHint int32) (writtenPage int, removedTotal int, err error) {
+	defer s.latchStoreError("change legacy delegation pages", &err)
+	defer s.latchStoreError("changeLegacyDelegationPages", &err)
 	pages := &e.pages.to
 	if incoming {
 		pages = &e.pages.from

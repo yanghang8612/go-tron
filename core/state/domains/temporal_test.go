@@ -314,3 +314,41 @@ func key(owner common.Address, domain kvdomains.KVDomain, k []byte, txNum uint64
 	binary.BigEndian.PutUint64(suffix[2:], txNum)
 	return string(owner.Bytes()) + string(suffix[:]) + string(k)
 }
+
+type interruptedCommitmentRecorder struct{ benchmarkCommitmentRecorder }
+
+func (r *interruptedCommitmentRecorder) RecordCommitmentMutations(_ context.Context, ms []Mutation) error {
+	for i := range ms {
+		if i == 1 {
+			return errors.New("record interrupted")
+		}
+		r.count++
+	}
+	return nil
+}
+
+func TestSharedDomainTxRecorderFailureIsSticky(t *testing.T) {
+	latest := NewMemoryStore()
+	r := new(interruptedCommitmentRecorder)
+	tx := NewSharedDomainTx(SharedDomainTxConfig{Latest: latest, Writer: latest, Commitment: r})
+	a := testAddress(9)
+	for _, k := range []string{"a", "b"} {
+		if err := tx.DomainPut(a, kvdomains.SystemReward, []byte(k), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failure := tx.Flush(context.Background())
+	if failure == nil || r.count != 1 {
+		t.Fatal("expected mid-batch failure")
+	}
+	tx.Discard()
+	if err := tx.Flush(context.Background()); err != failure {
+		t.Fatal(err)
+	}
+	if _, err := tx.ComputeCommitment(context.Background(), 1, 1); err != failure {
+		t.Fatal(err)
+	}
+	if _, ok, err := latest.GetLatest(a, kvdomains.SystemReward, []byte("a")); err != nil || ok {
+		t.Fatal("partial writer mutation", err)
+	}
+}

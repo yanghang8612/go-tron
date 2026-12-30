@@ -45,9 +45,11 @@ func (s *StateDB) JavaAccountStateRoot(parentRoot tcommon.Hash, mark int) (tcomm
 		case javaAccountPutChange:
 			touched[change.address] = struct{}{}
 		case accountChange:
-			touched[change.address] = struct{}{}
+			if !change.deleteOnly {
+				touched[change.address] = struct{}{}
+			}
 		case *accountChange:
-			if change != nil {
+			if change != nil && !change.deleteOnly {
 				touched[change.address] = struct{}{}
 			}
 		case *accountScalarChange:

@@ -3,6 +3,7 @@ package state
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -233,7 +234,7 @@ func (r *PersistentHistoryReader) ListExchangesV2UpToAt(latestID int64, maxColle
 
 func (s *StateDB) listExchanges(discriminator byte, latestID int64) []*corepb.Exchange {
 	var out []*corepb.Exchange
-	for id := int64(1); id <= latestID; id++ {
+	for id := range inclusiveIDs(1, latestID) {
 		if ex := s.readExchange(discriminator, id); ex != nil {
 			out = append(out, ex)
 		}
@@ -350,4 +351,32 @@ func (r *PersistentHistoryReader) listExchangesRangeAt(discriminator byte, start
 		chunkStart = chunkEnd + 1
 	}
 	return out, nil
+}
+
+func SortExchangesByCreateTimeDesc(rows []*corepb.Exchange) {
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].GetCreateTime() > rows[j].GetCreateTime() })
+}
+
+func (s *StateDB) ListExchangesJavaOrderStrict(latestID int64) ([]*corepb.Exchange, error) {
+	rows, err := s.ListExchangesStrict(latestID)
+	SortExchangesByCreateTimeDesc(rows)
+	return rows, err
+}
+
+func (r *PersistentHistoryReader) ListExchangesJavaOrderAt(latestID int64, blockNum uint64) ([]*corepb.Exchange, error) {
+	rows, err := r.ListExchangesAt(latestID, blockNum)
+	SortExchangesByCreateTimeDesc(rows)
+	return rows, err
+}
+
+func (s *StateDB) ListExchangesV2JavaOrderStrict(latestID int64) ([]*corepb.Exchange, error) {
+	rows, err := s.ListExchangesV2Strict(latestID)
+	SortExchangesByCreateTimeDesc(rows)
+	return rows, err
+}
+
+func (r *PersistentHistoryReader) ListExchangesV2JavaOrderAt(latestID int64, blockNum uint64) ([]*corepb.Exchange, error) {
+	rows, err := r.ListExchangesV2At(latestID, blockNum)
+	SortExchangesByCreateTimeDesc(rows)
+	return rows, err
 }

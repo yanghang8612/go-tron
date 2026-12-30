@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
 type sloadLifecycleReadCounter struct {
@@ -99,7 +99,7 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 				number := uint64(i + 1)
 				buf.BeginBlock(pruneBlockHash(i+1), number)
 				if i%5 == 0 {
-					s.stateObjects[addr].releaseStorage()
+					s.getStateObject(addr).releaseStorage()
 				}
 				for repeat := 0; repeat < 2; repeat++ {
 					for j, slot := range slots {
@@ -125,7 +125,7 @@ func TestSLOADFixedLifecycleEvidence(t *testing.T) {
 				roots.Write(root[:])
 
 				if i%7 == 0 {
-					s.stateObjects[addr].releaseStorage()
+					s.getStateObject(addr).releaseStorage()
 					if got, exists := s.GetStateWithExist(addr, slots[0]); !exists || got != (tcommon.Hash{30: byte(i & 1), 31: 1}) {
 						t.Fatalf("pending %x/%v", got, exists)
 					}

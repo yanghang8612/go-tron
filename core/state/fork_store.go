@@ -9,11 +9,18 @@ import (
 // ReadForkStats loads a software-version vote bitmap from the rooted
 // SystemForkVote domain.
 func (s *StateDB) ReadForkStats(version int32) []byte {
-	data, ok, err := s.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+	data, ok, err := s.ReadForkStatsStrict(version)
+	if err != nil {
+		s.recordStateError("read fork stats", err)
+	}
 	if err != nil || !ok {
 		return nil
 	}
 	return data
+}
+
+func (s *StateDB) ReadForkStatsStrict(version int32) ([]byte, bool, error) {
+	return s.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
 }
 
 // ReadForkStatsBatch loads multiple software-version vote bitmaps with a
@@ -26,6 +33,7 @@ func (s *StateDB) ReadForkStatsBatch(versions []int32) map[int32][]byte {
 	}
 	values, err := s.GetAccountKVBatch(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, keys)
 	if err != nil {
+		s.recordStateError("read fork stats batch", err)
 		return nil
 	}
 	out := make(map[int32][]byte, len(values))
@@ -40,11 +48,11 @@ func (s *StateDB) ReadForkStatsBatch(versions []int32) map[int32][]byte {
 // WriteForkStats stages a software-version vote bitmap in the rooted
 // SystemForkVote domain.
 func (s *StateDB) WriteForkStats(version int32, stats []byte) {
-	_ = s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version), stats)
+	s.recordStateError("write fork stats", s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version), stats))
 }
 
 // WriteForkStatsFinal stages a block-final fork vote bitmap without
 // transaction-snapshot journaling.
 func (s *StateDB) WriteForkStatsFinal(version int32, stats []byte) {
-	_ = s.SetAccountKVFinal(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version), stats)
+	s.recordStateError("write fork stats", s.SetAccountKVFinal(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version), stats))
 }

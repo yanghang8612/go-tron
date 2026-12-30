@@ -55,6 +55,7 @@ type inspectKeyspace struct {
 }
 
 var inspectSingletons = []inspectKeyspace{
+	{name: "genesis-blackhole-address", pattern: "=GenesisBlackholeAddr", key: genesisBlackholeAddrKey},
 	{name: "state-genesis-recipe", pattern: "=state-muhash3072-genesis-recipe-v1", key: stateGenesisRecipeKey},
 	{name: "state-muhash3072-head", pattern: "=state-muhash3072-head-v1", key: stateMuHashCommitmentHeadKey},
 	{name: "state-muhash3072-restore-in-progress", pattern: "=state-muhash3072-restore-in-progress-v1", key: stateCommitmentRestoreMarkerKey},

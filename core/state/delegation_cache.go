@@ -468,7 +468,8 @@ func legacyDelegationPagesContains(pages [][][]byte, set *legacyDelegationSet, p
 
 // loadLegacyDelegation returns a private decoded row, never borrowed raw state
 // bytes. A hit still records precisely the generic point/existence dependency.
-func (s *StateDB) loadLegacyDelegation(account []byte) (*legacyDelegationEntry, bool, error) {
+func (s *StateDB) loadLegacyDelegation(account []byte) (result *legacyDelegationEntry, present bool, failure error) {
+	defer s.latchStoreError("loadLegacyDelegation", &failure)
 	key := rawdb.DrAccountIndexLegacyStateKey(account)
 	obj := s.getStateObject(tcommon.SystemAccountAddress)
 	cache := s.legacyDelegationCacheFor(obj)
@@ -504,7 +505,8 @@ func (s *StateDB) detachLegacyDelegation(e *legacyDelegationEntry) {
 // changeLegacyDelegation detaches before modifying a private decoded row. Undo
 // and temporal history retain only immutable encoded KV, so no cache undo or
 // shared mutable snapshot is necessary. A failed write leaves no stale entry.
-func (s *StateDB) changeLegacyDelegation(e *legacyDelegationEntry, peer []byte, incoming, remove bool) error {
+func (s *StateDB) changeLegacyDelegation(e *legacyDelegationEntry, peer []byte, incoming, remove bool) (failure error) {
+	defer s.latchStoreError("changeLegacyDelegation", &failure)
 	s.detachLegacyDelegation(e)
 	oldFromPages, oldToPages := len(e.pages.from), len(e.pages.to)
 	pagesPtr, countPtr, setPtr, setCharge, setHighWater := &e.pages.to, &e.toCount, &e.toSet, &e.toSetCharge, &e.toSetHighWater

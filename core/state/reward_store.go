@@ -28,7 +28,8 @@ func (s *StateDB) SetCycleRewardSink(sink CycleRewardSink) {
 	s.cycleRewardSink = sink
 }
 
-func (s *StateDB) readSystemRewardWithError(key []byte) ([]byte, bool, error) {
+func (s *StateDB) readSystemRewardWithError(key []byte) (result []byte, present bool, failure error) {
+	defer s.latchStoreError("readSystemRewardWithError", &failure)
 	return s.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemReward, key)
 }
 
@@ -44,7 +45,7 @@ func (s *StateDB) readSystemReward(key []byte) ([]byte, bool) {
 // readSystemRewardForDecoding borrows immutable bytes for immediate scalar or
 // big.Int decoding. Callers must not retain or mutate the returned slice.
 func (s *StateDB) readSystemRewardForDecoding(key []byte) ([]byte, bool) {
-	raw, ok, err := s.getAccountKVForDecoding(tcommon.SystemAccountAddress, kvdomains.SystemReward, key)
+	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
 	if err != nil || !ok {
 		return nil, false
 	}
@@ -53,11 +54,13 @@ func (s *StateDB) readSystemRewardForDecoding(key []byte) ([]byte, bool) {
 
 // readSystemRewardForDecodingStrict routes strict single-row reward decoding
 // through StateDB's scoped/buffered read path without allocating a copy.
-func (s *StateDB) readSystemRewardForDecodingStrict(key []byte) ([]byte, bool, error) {
+func (s *StateDB) readSystemRewardForDecodingStrict(key []byte) (result []byte, present bool, failure error) {
+	defer s.latchStoreError("readSystemRewardForDecodingStrict", &failure)
 	return s.getAccountKVForDecoding(tcommon.SystemAccountAddress, kvdomains.SystemReward, key)
 }
 
-func (s *StateDB) writeSystemReward(key, value []byte) error {
+func (s *StateDB) writeSystemReward(key, value []byte) (failure error) {
+	defer s.latchStoreError("writeSystemReward", &failure)
 	return s.SetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemReward, key, value)
 }
 
@@ -80,7 +83,8 @@ func (s *StateDB) ReadCycleReward(cycle int64, addr []byte) int64 {
 	return base
 }
 
-func (s *StateDB) ReadCycleRewardStrict(cycle int64, addr []byte) (int64, bool, error) {
+func (s *StateDB) ReadCycleRewardStrict(cycle int64, addr []byte) (result int64, present bool, failure error) {
+	defer s.latchStoreError("ReadCycleRewardStrict", &failure)
 	key := rawdb.AppendCycleRewardStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
 	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
 	base, present, err := decodeSystemRewardInt64(raw, ok, err, 0, "cycle reward")
@@ -104,7 +108,8 @@ func (s *StateDB) ReadCycleRewards(cycle int64, addrs []tcommon.Address) map[tco
 	return out
 }
 
-func (s *StateDB) ReadCycleRewardsStrict(cycle int64, addrs []tcommon.Address) (map[tcommon.Address]int64, error) {
+func (s *StateDB) ReadCycleRewardsStrict(cycle int64, addrs []tcommon.Address) (result map[tcommon.Address]int64, failure error) {
+	defer s.latchStoreError("ReadCycleRewardsStrict", &failure)
 	keys := make([][]byte, 0, len(addrs))
 	for _, addr := range addrs {
 		keys = append(keys, rawdb.CycleRewardStateKey(cycle, addr.Bytes()))
@@ -115,6 +120,9 @@ func (s *StateDB) ReadCycleRewardsStrict(cycle int64, addrs []tcommon.Address) (
 		return out, err
 	}
 	for i, addr := range addrs {
+		if _, seen := out[addr]; seen {
+			continue
+		}
 		raw, exists := values[string(keys[i])]
 		if exists {
 			if len(raw) != 8 {
@@ -131,7 +139,8 @@ func (s *StateDB) ReadCycleRewardsStrict(cycle int64, addrs []tcommon.Address) (
 	return out, nil
 }
 
-func (s *StateDB) WriteCycleReward(cycle int64, addr []byte, value int64) error {
+func (s *StateDB) WriteCycleReward(cycle int64, addr []byte, value int64) (failure error) {
+	defer s.latchStoreError("WriteCycleReward", &failure)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(value))
 	key := rawdb.AppendCycleRewardStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
@@ -141,7 +150,8 @@ func (s *StateDB) WriteCycleReward(cycle int64, addr []byte, value int64) error 
 	return s.writeSystemReward(key, buf[:])
 }
 
-func (s *StateDB) WriteCycleRewardFinal(cycle int64, addr []byte, value int64) error {
+func (s *StateDB) WriteCycleRewardFinal(cycle int64, addr []byte, value int64) (failure error) {
+	defer s.latchStoreError("WriteCycleRewardFinal", &failure)
 	if s.oldRewardVICache != nil {
 		s.oldRewardVICache.InvalidateCycle(cycle)
 	}
@@ -153,7 +163,8 @@ func (s *StateDB) WriteCycleRewardFinal(cycle int64, addr []byte, value int64) e
 	return s.writeCycleRewardFinalWithPrev(key, raw, exists, value)
 }
 
-func (s *StateDB) writeCycleRewardFinalWithPrev(key, prev []byte, prevExists bool, value int64) error {
+func (s *StateDB) writeCycleRewardFinalWithPrev(key, prev []byte, prevExists bool, value int64) (failure error) {
+	defer s.latchStoreError("writeCycleRewardFinalWithPrev", &failure)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(value))
 	return s.setAccountKVFinalWithPrev(tcommon.SystemAccountAddress, kvdomains.SystemReward, key, prev, buf[:], prevExists)
@@ -169,15 +180,18 @@ func decodeCycleReward(raw []byte, exists bool) (int64, error) {
 	return int64(binary.BigEndian.Uint64(raw)), nil
 }
 
-func (s *StateDB) AddCycleReward(cycle int64, addr []byte, delta int64) error {
-	current, _, err := s.ReadCycleRewardStrict(cycle, addr)
+func (s *StateDB) AddCycleReward(cycle int64, addr []byte, delta int64) (failure error) {
+	defer s.latchStoreError("AddCycleReward", &failure)
+	raw, ok, err := s.readSystemRewardForDecodingStrict(rawdb.CycleRewardStateKey(cycle, addr))
+	current, _, err := decodeSystemRewardInt64(raw, ok, err, 0, "cycle reward")
 	if err != nil {
 		return err
 	}
 	return s.WriteCycleReward(cycle, addr, current+delta)
 }
 
-func (s *StateDB) AddCycleRewardFinal(cycle int64, addr []byte, delta int64) error {
+func (s *StateDB) AddCycleRewardFinal(cycle int64, addr []byte, delta int64) (failure error) {
+	defer s.latchStoreError("AddCycleRewardFinal", &failure)
 	if s.oldRewardVICache != nil {
 		s.oldRewardVICache.InvalidateCycle(cycle)
 	}
@@ -216,7 +230,8 @@ func (s *StateDB) AddCycleRewardsFinal(cycle int64, deltas map[tcommon.Address]i
 	return s.addCycleRewards(cycle, deltas, true)
 }
 
-func (s *StateDB) addCycleRewards(cycle int64, deltas map[tcommon.Address]int64, final bool) error {
+func (s *StateDB) addCycleRewards(cycle int64, deltas map[tcommon.Address]int64, final bool) (failure error) {
+	defer s.latchStoreError("addCycleRewards", &failure)
 	if len(deltas) == 0 {
 		return nil
 	}
@@ -253,6 +268,13 @@ func (s *StateDB) addCycleRewards(cycle int64, deltas map[tcommon.Address]int64,
 	if err != nil {
 		return err
 	}
+	// Validate the entire read set before staging any final (unjournaled) rows.
+	for _, key := range keys {
+		raw, exists := current[string(key)]
+		if _, err := decodeCycleReward(raw, exists); err != nil {
+			return err
+		}
+	}
 	for i, addr := range addrs {
 		var err error
 		key := keys[i]
@@ -286,13 +308,15 @@ func (s *StateDB) ReadCycleVote(cycle int64, addr []byte) int64 {
 	return value
 }
 
-func (s *StateDB) ReadCycleVoteStrict(cycle int64, addr []byte) (int64, bool, error) {
+func (s *StateDB) ReadCycleVoteStrict(cycle int64, addr []byte) (result int64, present bool, failure error) {
+	defer s.latchStoreError("ReadCycleVoteStrict", &failure)
 	key := rawdb.AppendCycleVoteStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
 	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
 	return decodeSystemRewardInt64(raw, ok, err, rawdb.RewardRemark, "cycle vote")
 }
 
-func (s *StateDB) WriteCycleVote(cycle int64, addr []byte, value int64) error {
+func (s *StateDB) WriteCycleVote(cycle int64, addr []byte, value int64) (failure error) {
+	defer s.latchStoreError("WriteCycleVote", &failure)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(value))
 	if s.oldRewardVICache != nil {
@@ -314,23 +338,42 @@ func (s *StateDB) ReadWitnessVI(cycle int64, addr []byte) *big.Int {
 	return value
 }
 
-func (s *StateDB) ReadWitnessVIStrict(cycle int64, addr []byte) (*big.Int, bool, error) {
+func (s *StateDB) ReadWitnessVIStrict(cycle int64, addr []byte) (result *big.Int, present bool, failure error) {
+	defer s.latchStoreError("ReadWitnessVIStrict", &failure)
 	key := rawdb.AppendWitnessVIStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
 	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
 	if err != nil || !ok || len(raw) == 0 {
 		return new(big.Int), ok, err
 	}
-	return new(big.Int).SetBytes(raw), true, nil
+	v := new(big.Int).SetBytes(raw)
+	if raw[0]&0x80 != 0 {
+		v.Sub(v, new(big.Int).Lsh(big.NewInt(1), uint(len(raw)*8)))
+	}
+	return v, true, nil
 }
 
-func (s *StateDB) WriteWitnessVI(cycle int64, addr []byte, vi *big.Int) error {
+// signedVIBytes matches BigInteger.toByteArray, including the sign octet.
+func signedVIBytes(v *big.Int) []byte {
+	if v.Sign() >= 0 {
+		return v.FillBytes(make([]byte, v.BitLen()/8+1))
+	}
+	inv := new(big.Int).Not(v)
+	buf := inv.FillBytes(make([]byte, inv.BitLen()/8+1))
+	for i := range buf {
+		buf[i] = ^buf[i]
+	}
+	return buf
+}
+
+func (s *StateDB) WriteWitnessVI(cycle int64, addr []byte, vi *big.Int) (failure error) {
+	defer s.latchStoreError("WriteWitnessVI", &failure)
 	if vi == nil {
 		vi = new(big.Int)
 	}
 	if s.oldRewardVICache != nil {
 		s.oldRewardVICache.InvalidateCycle(cycle)
 	}
-	return s.writeSystemReward(rawdb.WitnessVIStateKey(cycle, addr), vi.Bytes())
+	return s.writeSystemReward(rawdb.WitnessVIStateKey(cycle, addr), signedVIBytes(vi))
 }
 
 func (s *StateDB) ReadCycleBrokerage(cycle int64, addr []byte) int {
@@ -345,7 +388,8 @@ func (s *StateDB) ReadCycleBrokerage(cycle int64, addr []byte) int {
 	return value
 }
 
-func (s *StateDB) ReadCycleBrokerageStrict(cycle int64, addr []byte) (int, bool, error) {
+func (s *StateDB) ReadCycleBrokerageStrict(cycle int64, addr []byte) (result int, present bool, failure error) {
+	defer s.latchStoreError("ReadCycleBrokerageStrict", &failure)
 	key := rawdb.AppendCycleBrokerageStateKey(s.delegRewardKeyScratch[:0], cycle, addr)
 	raw, ok, err := s.readSystemRewardForDecodingStrict(key)
 	if err != nil || !ok {
@@ -374,7 +418,8 @@ func (r *PersistentHistoryReader) CycleBrokerageAt(cycle int64, addr []byte, blo
 	return int64(int32(binary.BigEndian.Uint32(raw))), nil
 }
 
-func (s *StateDB) WriteCycleBrokerage(cycle int64, addr []byte, rate int) error {
+func (s *StateDB) WriteCycleBrokerage(cycle int64, addr []byte, rate int) (failure error) {
+	defer s.latchStoreError("WriteCycleBrokerage", &failure)
 	var buf [4]byte
 	binary.BigEndian.PutUint32(buf[:], uint32(int32(rate)))
 	return s.writeSystemReward(rawdb.CycleBrokerageStateKey(cycle, addr), buf[:])
@@ -392,7 +437,8 @@ func (s *StateDB) ReadCycleAccountVote(cycle int64, addr []byte) []byte {
 	return raw
 }
 
-func (s *StateDB) ReadCycleAccountVoteStrict(cycle int64, addr []byte) ([]byte, bool, error) {
+func (s *StateDB) ReadCycleAccountVoteStrict(cycle int64, addr []byte) (result []byte, present bool, failure error) {
+	defer s.latchStoreError("ReadCycleAccountVoteStrict", &failure)
 	raw, ok, err := s.readSystemRewardWithError(rawdb.CycleAccountVoteStateKey(cycle, addr))
 	if err != nil || !ok {
 		return nil, ok, err
@@ -408,7 +454,8 @@ func (s *StateDB) ReadCycleAccountVoteStrict(cycle int64, addr []byte) ([]byte, 
 	return data, true, nil
 }
 
-func (s *StateDB) WriteCycleAccountVote(cycle int64, addr, data []byte) error {
+func (s *StateDB) WriteCycleAccountVote(cycle int64, addr, data []byte) (failure error) {
+	defer s.latchStoreError("WriteCycleAccountVote", &failure)
 	account := new(corepb.Account)
 	if err := proto.Unmarshal(data, account); err != nil {
 		return fmt.Errorf("state: decode cycle account vote API value: %w", err)
@@ -422,7 +469,8 @@ func (s *StateDB) WriteCycleAccountVote(cycle int64, addr, data []byte) error {
 
 // WriteCycleAccountVoteNative stores an already statecodec-encoded Account
 // snapshot without round-tripping through protobuf wire serialization.
-func (s *StateDB) WriteCycleAccountVoteNative(cycle int64, addr, native []byte) error {
+func (s *StateDB) WriteCycleAccountVoteNative(cycle int64, addr, native []byte) (failure error) {
+	defer s.latchStoreError("WriteCycleAccountVoteNative", &failure)
 	if !statecodec.IsNative(native) {
 		return fmt.Errorf("state: non-native cycle account vote snapshot")
 	}
@@ -481,12 +529,14 @@ func (s *StateDB) ReadBeginCycle(addr []byte) int64 {
 	return value
 }
 
-func (s *StateDB) ReadBeginCycleStrict(addr []byte) (int64, bool, error) {
+func (s *StateDB) ReadBeginCycleStrict(addr []byte) (result int64, present bool, failure error) {
+	defer s.latchStoreError("ReadBeginCycleStrict", &failure)
 	raw, ok, err := s.readSystemRewardWithError(rawdb.BeginCycleStateKey(addr))
 	return decodeSystemRewardInt64(raw, ok, err, 0, "begin cycle")
 }
 
-func (s *StateDB) WriteBeginCycle(addr []byte, cycle int64) error {
+func (s *StateDB) WriteBeginCycle(addr []byte, cycle int64) (failure error) {
+	defer s.latchStoreError("WriteBeginCycle", &failure)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(cycle))
 	return s.writeSystemReward(rawdb.BeginCycleStateKey(addr), buf[:])
@@ -504,12 +554,14 @@ func (s *StateDB) ReadEndCycle(addr []byte) int64 {
 	return value
 }
 
-func (s *StateDB) ReadEndCycleStrict(addr []byte) (int64, bool, error) {
+func (s *StateDB) ReadEndCycleStrict(addr []byte) (result int64, present bool, failure error) {
+	defer s.latchStoreError("ReadEndCycleStrict", &failure)
 	raw, ok, err := s.readSystemRewardWithError(rawdb.EndCycleStateKey(addr))
 	return decodeSystemRewardInt64(raw, ok, err, rawdb.RewardRemark, "end cycle")
 }
 
-func (s *StateDB) WriteEndCycle(addr []byte, cycle int64) error {
+func (s *StateDB) WriteEndCycle(addr []byte, cycle int64) (failure error) {
+	defer s.latchStoreError("WriteEndCycle", &failure)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(cycle))
 	return s.writeSystemReward(rawdb.EndCycleStateKey(addr), buf[:])

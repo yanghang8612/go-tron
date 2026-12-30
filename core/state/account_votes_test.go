@@ -171,7 +171,7 @@ func TestAccountVotesUseBoundedPointReadsAndPreserveSparseSlots(t *testing.T) {
 	sdb.CreateAccount(addr, corepb.AccountType_Normal)
 	first := splitTestVote(0x73, 11)
 	last := splitTestVote(0x74, 22)
-	for index, vote := range map[uint32]*corepb.Vote{0: first, 29: last} {
+	for index, vote := range map[uint32]*corepb.Vote{0: first, 29: last, 42: last} {
 		value, err := encodeAccountVote(vote)
 		if err != nil {
 			t.Fatal(err)
@@ -201,8 +201,11 @@ func TestAccountVotesUseBoundedPointReadsAndPreserveSparseSlots(t *testing.T) {
 
 	replacement := splitTestVote(0x75, 33)
 	reopened.SetVotes(addr, []*corepb.Vote{replacement})
-	if store.iteratorCalls != 0 {
+	if store.iteratorCalls > 1 {
 		t.Fatalf("vote rewrite opened %d iterators", store.iteratorCalls)
+	}
+	if _, ok, err := reopened.GetAccountKV(addr, kvdomains.AccountVotesAux, accountVoteKey(42)); ok || err != nil {
+		t.Fatal("sparse tail survived replacement", err)
 	}
 	root, err = reopened.Commit()
 	if err != nil {

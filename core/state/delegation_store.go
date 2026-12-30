@@ -228,11 +228,17 @@ func (s *StateDB) WriteDelegatedResourceV2(from, to tcommon.Address, locked bool
 }
 
 func (s *StateDB) WriteDelegatedResourceV2WithPrev(from, to tcommon.Address, locked bool, dr *rawdb.DelegatedResource, prev []byte, prevExists, prevLoaded bool) error {
+	if dr == nil {
+		return nil
+	}
 	val := appendCanonicalDelegatedResource(s.delegValScratch[:0], dr)
 	return s.writeSystemDelegationWithPrev(rawdb.AppendDelegatedResourceV2StateKey(s.delegKeyScratch[:0], from, to, locked), val, prev, prevExists, prevLoaded)
 }
 
 func (s *StateDB) writeDelegatedResourceByKey(key []byte, dr *rawdb.DelegatedResource) error {
+	if dr == nil {
+		return nil
+	}
 	return s.writeSystemDelegation(key, appendCanonicalDelegatedResource(s.delegValScratch[:0], dr))
 }
 
@@ -321,11 +327,13 @@ func (s *StateDB) UnlockExpiredDelegatedResourceWithPreloaded(
 		unlockResource = &rawdb.DelegatedResource{From: from, To: to}
 	}
 	if lockResource.ExpireTimeForEnergy < now {
+		unlockResource.ExpireTimeForEnergy = 0
 		unlockResource.FrozenBalanceForEnergy += lockResource.FrozenBalanceForEnergy
 		lockResource.FrozenBalanceForEnergy = 0
 		lockResource.ExpireTimeForEnergy = 0
 	}
 	if lockResource.ExpireTimeForBandwidth < now {
+		unlockResource.ExpireTimeForBandwidth = 0
 		unlockResource.FrozenBalanceForBandwidth += lockResource.FrozenBalanceForBandwidth
 		lockResource.FrozenBalanceForBandwidth = 0
 		lockResource.ExpireTimeForBandwidth = 0

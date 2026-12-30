@@ -4,10 +4,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
 // Phase 3d roots the proposal governance store into the reserved system
@@ -164,7 +166,7 @@ func (s *StateDB) ReadProposalsRangeStrict(startID, endID int64) ([]*rawdb.Propo
 // ProposalAt reconstructs a rooted proposal record at the end of blockNum.
 func (r *PersistentHistoryReader) ProposalAt(id int64, blockNum uint64) (*rawdb.Proposal, error) {
 	raw, ok, err := r.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemProposal, proposalStoreKey(id), blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return nil, err
 	}
 	p := &rawdb.Proposal{}
@@ -178,6 +180,9 @@ func (r *PersistentHistoryReader) ProposalAt(id int64, blockNum uint64) (*rawdb.
 // non-nil only for a marshal failure or an unregistered domain (a programmer
 // error), since SystemProposal is registered at init.
 func (s *StateDB) WriteProposal(id int64, p *rawdb.Proposal) error {
+	if p == nil {
+		return nil
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
@@ -244,4 +249,44 @@ func (s *StateDB) AppendProposalIndex(id int64) error {
 		}
 	}
 	return s.WriteProposalIndex(append(existing, id))
+}
+
+func SortProposalsByCreateTimeDesc(rows []*corepb.Proposal) {
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].GetCreateTime() > rows[j].GetCreateTime() })
+}
+
+func javaProposals(ids []int64, read func(int64) (*rawdb.Proposal, error)) ([]*corepb.Proposal, error) {
+	var out []*corepb.Proposal
+	for _, id := range ids {
+		p, err := read(id)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		row := &corepb.Proposal{ProposalId: p.ID, ProposerAddress: p.Proposer.Bytes(), Parameters: p.Parameters, ExpirationTime: p.ExpirationTime, CreateTime: p.CreateTime, State: corepb.Proposal_State(p.State)}
+		for _, addr := range p.Approvals {
+			row.Approvals = append(row.Approvals, addr.Bytes())
+		}
+		out = append(out, row)
+	}
+	SortProposalsByCreateTimeDesc(out)
+	return out, nil
+}
+
+func (s *StateDB) ListProposalsJavaOrderStrict() ([]*corepb.Proposal, error) {
+	ids, _, err := s.ReadProposalIndexStrict()
+	if err != nil {
+		return nil, err
+	}
+	return javaProposals(ids, func(id int64) (*rawdb.Proposal, error) { p, _, err := s.ReadProposalStrict(id); return p, err })
+}
+
+func (r *PersistentHistoryReader) ListProposalsJavaOrderAt(blockNum uint64) ([]*corepb.Proposal, error) {
+	ids, err := r.ProposalIndexAt(blockNum)
+	if err != nil {
+		return nil, err
+	}
+	return javaProposals(ids, func(id int64) (*rawdb.Proposal, error) { return r.ProposalAt(id, blockNum) })
 }

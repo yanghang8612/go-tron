@@ -201,11 +201,8 @@ type StateDB struct {
 	// GetWitness / LoadWitness does NOT mark dirty — it just hydrates the
 	// in-memory cache.
 	//
-	// Revert: the set is deliberately NOT cleared by RevertToSnapshot.
-	// Flushing a witness whose net change is zero costs one Read+Write but
-	// is correctness-preserving (the stored counters round-trip unchanged).
-	// Precise clearing would require walking the journal to undo dirty
-	// marks per change — the saved IO doesn't justify the complexity.
+	// Each witness change restores the preceding dirty mark on rollback,
+	// so rebinding a clean witness never carries a reverted edit forward.
 	dirtyWitnesses map[tcommon.Address]struct{}
 
 	// standbyWitnessVersion changes only when the membership or vote weights
@@ -233,7 +230,7 @@ type StateDB struct {
 	// FinalizeTransaction re-resolves the live object by address via
 	// stateObjects, and the v==0 / (selfDestructed && !deleted) guards no-op on
 	// a reverted object. It is therefore deliberately NOT cleared by
-	// RevertToSnapshot, matching dirtyWitnesses. It IS cleared at the end of
+	// RevertToSnapshot. It IS cleared at the end of
 	// every FinalizeTransaction (per-transaction scope).
 	txFinalizeDirty           map[tcommon.Address]struct{}
 	txZeroStorageSlots        []txZeroStorageSlot
@@ -258,7 +255,7 @@ type StateDB struct {
 	// Revert: an object re-dirtied during RevertToSnapshot (journal replay) is
 	// already in the set from the forward mutation that journaled it, and an
 	// address stays in the set until the next commit clears it, so the set is
-	// never cleared by RevertToSnapshot — matching dirtyWitnesses. Stale entries
+	// never cleared by RevertToSnapshot. Stale entries
 	// (a created-then-reverted address, or one re-dirtied to its original value)
 	// are harmless: dirtyAccountCommitPlans re-resolves the live object by
 	// address and the obj == nil / !obj.dirty guards skip it.
@@ -325,6 +322,7 @@ type StateDB struct {
 	// selfDestructMarks tracks successful SELFDESTRUCTs for the current TVM
 	// transaction, including restricted operations that keep the account.
 	selfDestructMarks map[tcommon.Address]struct{}
+	newContractMarks  map[tcommon.Address]struct{}
 
 	// domainChangeNoJournalAccounts and domainChangeNoJournalKVs mirror
 	// block-final writes that intentionally bypass the snapshot/revert journal
@@ -427,11 +425,13 @@ type StateDB struct {
 	demotedAttachSeq        uint64
 	// Execution-confined bounded caches for committed TRC10 SystemAsset static
 	// metadata (tags 0x01/0x02) and split mutable bandwidth counters (0x06/0x07).
-	assetStaticCache    map[string]cachedAssetStaticMeta
-	assetBandwidthCache map[string]cachedAssetBandwidth
-	blackholeAddr       tcommon.Address
-	blackholeAddrCached bool
-	shortLivedReadView  bool
+	assetStaticCache         map[string]cachedAssetStaticMeta
+	assetBandwidthCache      map[string]cachedAssetBandwidth
+	explicitBlackholeAddr    tcommon.Address
+	hasExplicitBlackholeAddr bool
+	blackholeAddr            tcommon.Address
+	blackholeAddrCached      bool
+	shortLivedReadView       bool
 	// Execution-confined cache for the immutable genesis witness set keyed by
 	// db identity once a non-empty genesis witness list is observed.
 	genesisWitnessDB ethdb.KeyValueReader
@@ -3069,6 +3069,14 @@ func (s *StateDB) recordStateError(context string, err error) error {
 	return wrapped
 }
 
+// latchStoreError also covers callers that handle a failed operation as
+// a TVM soft failure. The first storage error survives frame rollback.
+func (s *StateDB) latchStoreError(operation string, err *error) {
+	if *err != nil && s.Error() == nil {
+		s.recordStateError(operation, *err)
+	}
+}
+
 // NewFlat is an explicit alias for New. New databases have only one state
 // layout: flat latest domains plus CommitmentDomain.
 func NewFlat(root tcommon.Hash, db *Database) (*StateDB, error) {
@@ -3097,12 +3105,19 @@ func (s *StateDB) SetAccountKVIndexStore(store interface {
 			}
 		}
 	}
+	_, historical := s.flatLatestReader.(historicalLatestView)
+	if historical {
+		s.flatLatestReader = nil
+		s.accountKVLatestReader = nil
+		s.accountKVLatestIterator = nil
+	}
 	storeType := reflect.TypeOf(store)
-	sameView := storeType != nil && storeType.Kind() == reflect.Pointer &&
+	sameView := !historical && storeType != nil && storeType.Kind() == reflect.Pointer &&
 		reflect.TypeOf(s.accountKVIndexStore) == storeType && s.accountKVIndexStore == store
 	if !sameView {
 		s.clearLegacyDelegationCache()
 		s.clearLegacyStorageRowCache()
+		s.evictCleanViewObjects()
 		s.oldRewardVICache = nil
 		if s.borrowedAtomicBuffer {
 			s.borrowedAtomicBuffer = false
@@ -3159,6 +3174,24 @@ func (s *StateDB) hasUnflushedAtomicScopeHeritage() bool {
 	return false
 }
 
+func (s *StateDB) evictCleanViewObjects() {
+	s.lastStateObject = nil
+	for addr, obj := range s.stateObjects {
+		if obj == nil || !obj.dirty {
+			delete(s.stateObjects, addr)
+		}
+	}
+	for addr := range s.witnesses {
+		if _, dirty := s.dirtyWitnesses[addr]; !dirty {
+			delete(s.witnesses, addr)
+		}
+	}
+	if !s.hasExplicitBlackholeAddr {
+		s.blackholeAddrCached = false
+	}
+	s.shieldedBest = shieldedBestCache{}
+}
+
 func (s *StateDB) clearLegacyStorageRowCache() {
 	if s == nil {
 		return
@@ -3205,7 +3238,7 @@ func (s *StateDB) clearLegacyStorageRowCache() {
 	s.clearCleanAccountCache()
 	s.resetStorageCacheTierTracking()
 	s.clearAssetReadCaches()
-	s.blackholeAddrCached = false
+	s.shieldedBest = shieldedBestCache{}
 	s.genesisWitnessDB = nil
 	s.genesisWitnesses = nil
 }
@@ -3468,14 +3501,14 @@ func (s *StateDB) invalidateDerivedKVKeyCache(owner tcommon.Address, domain kvdo
 		return
 	}
 	switch domain {
+	case kvdomains.WitnessCapsule:
+		if bytes.Equal(key, s.witnessCapsuleStateKey(owner)) {
+			delete(s.witnesses, owner)
+		}
 	case kvdomains.ContractMetadata:
 		delete(s.contractRuntimeCache, owner)
 	case kvdomains.AccountPermissionAux:
 		s.invalidateDefaultPermissionMissCache(owner)
-	case kvdomains.SystemAccountIndex:
-		if owner == tcommon.SystemAccountAddress {
-			s.blackholeAddrCached = false
-		}
 	case kvdomains.SystemReward:
 		if owner == tcommon.SystemAccountAddress {
 			if len(key) == 0 {
@@ -5428,7 +5461,7 @@ func (s *StateDB) SetAssetIssued(addr tcommon.Address, name []byte, id string) {
 	}
 	s.journalAccountWithMask(addr, obj, localAccFieldAssetIssued)
 	pb := obj.account.Proto()
-	pb.AssetIssuedName = name
+	pb.AssetIssuedName = bytes.Clone(name)
 	pb.AssetIssued_ID = []byte(id)
 	obj.markDirty()
 }
@@ -5442,7 +5475,7 @@ func (s *StateDB) AddFrozenSupply(addr tcommon.Address, frozen []*corepb.Account
 	if obj == nil {
 		return
 	}
-	_ = s.addAccountFrozenSupply(obj, frozen)
+	s.recordStateError("addAccountFrozenSupply", s.addAccountFrozenSupply(obj, frozen))
 }
 
 func (s *StateDB) RemoveExpiredFrozenSupply(addr tcommon.Address, now int64) int64 {
@@ -5507,6 +5540,7 @@ func (s *StateDB) TransferAllTRC10Balance(from, to tcommon.Address) {
 		balances[string(key)] = amount
 		return true, nil
 	}); err != nil {
+		s.recordStateError("transfer all TRC10 balances", err)
 		return
 	}
 	for tokenID, amount := range balances {
@@ -5552,7 +5586,7 @@ func (s *StateDB) AddFreezeV2(addr tcommon.Address, resourceType corepb.Resource
 	if obj == nil || obj.deleted {
 		return
 	}
-	_ = s.addAccountFrozenV2(obj, resourceType, amount)
+	s.recordStateError("addAccountFrozenV2", s.addAccountFrozenV2(obj, resourceType, amount))
 }
 
 // ClearV2Freeze zeroes an account's Stake-2.0 freeze state in place, mirroring
@@ -5592,7 +5626,7 @@ func (s *StateDB) ClearV2Freeze(addr tcommon.Address) {
 // was cached by an earlier transaction.
 func (s *StateDB) GetFreezeV1BandwidthCount(addr tcommon.Address) (int, error) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0, nil
 	}
 	if err := s.materializeAccountFrozenBandwidthFast(obj); err != nil {
@@ -5883,11 +5917,14 @@ func (s *StateDB) GetStateObject(addr tcommon.Address) *types.Account {
 
 // GetWitness returns the witness at addr.
 func (s *StateDB) GetWitness(addr tcommon.Address) *types.Witness {
-	return s.getWitnessRef(addr)
+	if w := s.getWitnessRef(addr); w != nil {
+		return w.Copy()
+	}
+	return nil
 }
 
 func (s *StateDB) getWitnessRef(addr tcommon.Address) *types.Witness {
-	if obj := s.stateObjects[addr]; obj != nil && obj.deleted {
+	if obj := s.stateObjects[addr]; obj != nil && (obj.deleted || obj.selfDestructed) {
 		return nil
 	}
 	if w := s.witnesses[addr]; w != nil {
@@ -5974,13 +6011,17 @@ func (s *StateDB) FlushWitnesses() {
 	for addr := range s.dirtyWitnesses {
 		w := s.witnesses[addr]
 		if w == nil {
-			// Witness was created and then reverted within this block.
-			// The dirty mark survived (RevertToSnapshot deliberately
-			// does not clear the set — see field doc), but there is
-			// nothing to write.
+			// A direct capsule deletion may have invalidated the cached value.
 			continue
 		}
-		stored, _ := s.readWitnessCapsule(addr)
+		if obj := s.getStateObject(addr); obj != nil && (obj.deleted || obj.selfDestructed) {
+			continue
+		}
+		stored, err := s.readWitnessCapsule(addr)
+		if err != nil {
+			s.recordStateError("flush witness", err)
+			continue
+		}
 		if stored == nil {
 			// Witness not yet persisted (e.g. WitnessCreateActuator
 			// already wrote it via ctx.DB earlier in this block, OR a
@@ -6036,14 +6077,6 @@ func (s *StateDB) Snapshot() int {
 }
 
 // RevertToSnapshot reverts state changes to the given snapshot.
-//
-// NOTE: s.dirtyWitnesses is deliberately NOT cleared here. A witness mark
-// can outlive its mutation when an actuator reverts — FlushWitnesses will
-// then do a Read+Write that round-trips the unchanged stored fields. The
-// IO cost (~one Pebble read+write per reverted witness, capped at the
-// number of witnesses touched in the block) is far cheaper than the
-// journal walk a precise undo would require. See the dirtyWitnesses
-// field doc for the design rationale.
 func (s *StateDB) RevertToSnapshot(id int) {
 	if id < 0 || id >= len(s.snapshots) {
 		return
@@ -6196,6 +6229,37 @@ func (s *StateDB) finalizeTxZeroStorageSlots() {
 	}
 }
 
+// Reset discards uncommitted execution state and reopens the current view at
+// its committed root. Active scopes own their buffers and must be closed first.
+func (s *StateDB) Reset() error {
+	if s.activeAtomicScope != nil || s.borrowedAtomicBuffer || s.storageReadScope != nil || s.hasUnflushedAtomicScopeHeritage() {
+		return errors.New("state: cannot reset a view with an active or unflushed scope")
+	}
+	fresh, err := New(tcommon.Hash(s.originRoot), s.db)
+	if err != nil {
+		return err
+	}
+	fresh.accountKVIndexStore = s.accountKVIndexStore
+	fresh.accountKVLatestReader, fresh.accountKVLatestIterator = s.accountKVLatestReader, s.accountKVLatestIterator
+	fresh.flatLatestReader = s.flatLatestReader
+	fresh.codeStore, fresh.codeColdHistory, fresh.codeColdTxNum = s.codeStore, s.codeColdHistory, s.codeColdTxNum
+	fresh.explicitBlackholeAddr, fresh.hasExplicitBlackholeAddr = s.explicitBlackholeAddr, s.hasExplicitBlackholeAddr
+	fresh.blackholeAddr, fresh.blackholeAddrCached = s.blackholeAddr, s.blackholeAddrCached
+	fresh.shortLivedReadView = s.shortLivedReadView
+	*s = *fresh
+	return nil
+}
+
+// PrepareForNextBlock clears transaction-local execution metadata when a
+// committed view is reused. It does not commit or discard pending writes.
+func (s *StateDB) PrepareForNextBlock() { s.clearTVMTransactionState() }
+
+func (s *StateDB) clearTVMTransactionState() {
+	clear(s.transientStorage)
+	clear(s.selfDestructMarks)
+	clear(s.newContractMarks)
+}
+
 // FinalizeTransaction mirrors java-tron's rootRepository.commit() boundary for
 // storage-row existence. java-tron keeps a zero StorageRow visible inside the
 // executing transaction, then commit() deletes it before the next transaction.
@@ -6216,8 +6280,7 @@ func (s *StateDB) FinalizeTransaction() {
 	// EIP-1153: transient storage is discarded at the end of every
 	// transaction. clear() on a nil map is a no-op, and it preserves the map
 	// header so any journal entries still referencing it stay valid.
-	clear(s.transientStorage)
-	clear(s.selfDestructMarks)
+	s.clearTVMTransactionState()
 }
 
 const maxRetainedTxZeroStorageSlots = 4096
@@ -6243,6 +6306,25 @@ func (s *StateDB) MarkTVMSelfDestruct(addr tcommon.Address) {
 
 func (s *StateDB) HasTVMSelfDestructMark(addr tcommon.Address) bool {
 	_, ok := s.selfDestructMarks[addr]
+	return ok
+}
+
+// MarkTVMNewContract records contract creation in the current frame.
+// The marker is reverted with its enclosing frame and discarded at the
+// transaction boundary.
+func (s *StateDB) MarkTVMNewContract(addr tcommon.Address) {
+	if s.HasTVMNewContractMark(addr) {
+		return
+	}
+	if s.newContractMarks == nil {
+		s.newContractMarks = make(map[tcommon.Address]struct{})
+	}
+	s.journal.append(tvmNewContractMarkChange{marks: s.newContractMarks, address: addr})
+	s.newContractMarks[addr] = struct{}{}
+}
+
+func (s *StateDB) HasTVMNewContractMark(addr tcommon.Address) bool {
+	_, ok := s.newContractMarks[addr]
 	return ok
 }
 
@@ -6365,7 +6447,9 @@ func (s *StateDB) ClearAcquiredDelegatedResource(addr tcommon.Address) {
 	pb := obj.account.Proto()
 	pb.AcquiredDelegatedFrozenBalanceForBandwidth = 0
 	pb.AcquiredDelegatedFrozenV2BalanceForBandwidth = 0
-	if pb.AccountResource != nil {
+	if pb.AccountResource == nil {
+		pb.AccountResource = &corepb.Account_AccountResource{}
+	} else {
 		pb.AccountResource.AcquiredDelegatedFrozenBalanceForEnergy = 0
 		pb.AccountResource.AcquiredDelegatedFrozenV2BalanceForEnergy = 0
 	}
@@ -6421,7 +6505,7 @@ func (s *StateDB) AddUnfreezeV2(addr tcommon.Address, resourceType corepb.Resour
 	if obj == nil || obj.deleted {
 		return
 	}
-	_ = s.addAccountUnfrozenV2(obj, resourceType, amount, expireTime)
+	s.recordStateError("addAccountUnfrozenV2", s.addAccountUnfrozenV2(obj, resourceType, amount, expireTime))
 }
 
 // GetFreezeV1ExpireTime returns the expire time (ms) of the V1 frozen balance
@@ -6452,7 +6536,7 @@ func (s *StateDB) GetFreezeV1ExpireTime(addr tcommon.Address, resourceType int64
 // malformed extra rows), while energy uses frozen_balance_for_energy.
 func (s *StateDB) GetFreezeV1BalanceAndExpire(addr tcommon.Address, resourceType int64) (int64, int64) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return 0, 0
 	}
 	switch resourceType {
@@ -6520,6 +6604,7 @@ func (s *StateDB) CancelAllUnfreezeV2Detailed(addr tcommon.Address, now int64) (
 	}
 	rows, err := s.accountUnfrozenV2Rows(obj)
 	if err != nil || len(rows) == 0 {
+		s.recordStateError("read pending unfreezes", err)
 		return 0, nil, nil
 	}
 	var withdrawExpire int64
@@ -6543,14 +6628,20 @@ func (s *StateDB) CancelAllUnfreezeV2Detailed(addr tcommon.Address, now int64) (
 			}
 			// Refreeze and record the global resource weight delta for the caller.
 			oldWeight := s.frozenV2WeightWithDelegated(addr, u.Type)
-			_ = s.addAccountFrozenV2(obj, u.Type, u.UnfreezeAmount)
+			if err := s.addAccountFrozenV2(obj, u.Type, u.UnfreezeAmount); err != nil {
+				s.recordStateError("refreeze cancelled balance", err)
+				return 0, nil, nil
+			}
 			newWeight := s.frozenV2WeightWithDelegated(addr, u.Type)
 			weightDeltas[u.Type] += newWeight - oldWeight
 		} else {
 			withdrawExpire += u.UnfreezeAmount
 		}
 	}
-	_ = s.clearAccountUnfrozenV2(obj)
+	if err := s.clearAccountUnfrozenV2(obj); err != nil {
+		s.recordStateError("clear cancelled unfreezes", err)
+		return 0, nil, nil
+	}
 	return withdrawExpire, weightDeltas, cancelledByResource
 }
 
@@ -6601,7 +6692,7 @@ func (s *StateDB) AddResourceWeightJournaled(dp *DynamicProperties, resource cor
 	})
 	// Mirror java-tron RepositoryImpl.addTotal{Net,Energy,TronPower}Weight
 	// (unclamped signed 64-bit addition).
-	dp.Set(key, dp.readInt(key)+delta)
+	dp.setIntUnjournaled(key, prevValue+delta)
 }
 
 // UnfreezeV2Count returns the number of pending unfreeze entries.
@@ -6799,10 +6890,7 @@ func (s *StateDB) GetVotes(addr tcommon.Address) []*corepb.Vote {
 	cloned := make([]*corepb.Vote, len(votes))
 	for i, v := range votes {
 		if v != nil {
-			cloned[i] = &corepb.Vote{
-				VoteAddress: append([]byte(nil), v.VoteAddress...),
-				VoteCount:   v.VoteCount,
-			}
+			cloned[i] = proto.Clone(v).(*corepb.Vote)
 		}
 	}
 	return cloned
@@ -6814,7 +6902,7 @@ func (s *StateDB) SetVotes(addr tcommon.Address, votes []*corepb.Vote) {
 	if obj == nil || obj.deleted {
 		return
 	}
-	_ = s.writeAccountVotes(obj, votes)
+	s.recordStateError("write votes", s.writeAccountVotes(obj, votes))
 }
 
 // ClearVotes clears all votes on an account.
@@ -6823,7 +6911,7 @@ func (s *StateDB) ClearVotes(addr tcommon.Address) {
 	if obj == nil || obj.deleted {
 		return
 	}
-	_ = s.writeAccountVotes(obj, nil)
+	s.recordStateError("clear votes", s.writeAccountVotes(obj, nil))
 }
 
 // AddWitnessVoteCount adds delta to a witness's vote count. Marks the
@@ -7341,27 +7429,14 @@ func (s *StateDB) GetCode(addr tcommon.Address) []byte {
 	if obj == nil || obj.deleted {
 		return nil
 	}
-	if obj.code == nil && !obj.codeDirty && obj.codeHash != (tcommon.Hash{}) {
-		if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
-			// Materialize a private mutable copy from the hash-verified
-			// immutable slice so callers of GetCode/SetCode/revert never
-			// diverge from GetCodeReadOnlyStrict even if hot storage was
-			// pruned and the shared LRU cache evicted this entry.
-			obj.code = bytes.Clone(obj.codeReadOnly)
-			return obj.code
+	if obj.code == nil && !obj.codeDirty && obj.codeHash != (tcommon.Hash{}) && obj.codeHash != emptyCodeHash {
+		code, err := s.getCodeStrictLoaded(addr, obj)
+		if err == nil && len(code) == 0 {
+			err = fmt.Errorf("missing runtime code %s", obj.codeHash.Hex())
 		}
-		if code := s.readStateCodeWithContext(obj.codeHash, stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "cache_admission_hot"}); len(code) > 0 {
-			// stateCodeReader transfers ownership. Bytecode is immutable and the
-			// state object retains it for the rest of its cache lifetime, so no
-			// second defensive copy is needed here.
-			obj.code = code
-		} else if s.codeColdHistory != nil {
-			if code, ok, err := s.codeColdHistory.GetCodeAtOrBefore(obj.codeHash, s.codeColdTxNum); err == nil && ok && len(code) > 0 {
-				obj.code = append([]byte(nil), code...)
-				if store := s.getStateCodeStore(); store != nil {
-					s.admitStateCode(obj.codeHash, obj.code, store, stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "cache_admission_cold"})
-				}
-			}
+		if err != nil {
+			s.recordStateError("load contract code", err)
+			return nil
 		}
 	}
 	return obj.code
@@ -7486,7 +7561,7 @@ func (s *StateDB) GetCodeSize(addr tcommon.Address) int {
 			return len(obj.code)
 		}
 		if idx := s.resolveCodeSizeIndex(); idx != nil {
-			if size, ok := idx.Lookup(codeHash); ok {
+			if size, ok := idx.Lookup(codeHash); ok && size > 0 {
 				return int(size)
 			}
 			store := s.getStateCodeStore()
@@ -7874,6 +7949,7 @@ func (s *StateDB) ReplaceContractStorageForOverride(addr tcommon.Address, slots 
 	if obj == nil {
 		return
 	}
+	s.journal.append(storageOverrideChange{address: addr, storage: obj.storage, dirtyStorage: obj.dirtyStorage, kvDirty: maps.Clone(obj.kvDirty), live: obj.kvDirtyLiveCount, cleared: obj.overrideClearedStorage, wasDirty: obj.dirty})
 	obj.storage = make(map[tcommon.Hash]storageSlot, len(slots))
 	obj.releaseLegacyStorageRows()
 	s.resetObjectStorageCacheTier(obj)
@@ -7905,10 +7981,18 @@ func (s *StateDB) reconcileOptimizedStorageSlotForSetState(obj *stateObject, add
 	if obj == nil {
 		return nil
 	}
+	// Reading the legacy before-image after masking an optimized row can
+	// populate a clean slot even when the legacy value makes SetState a no-op.
+	journalEviction := func() {
+		if _, dirty := obj.dirtyStorage[key]; !dirty {
+			s.journal.append(optimizedSlotMaskChange{addr, key})
+		}
+	}
 	optRow := appendOptimizedStorageRowKeyWithAddrHash(s.storageOptRowKeyScratch[:0], addrHash, key)
 	if len(obj.kvDirty) > 0 {
 		if optEntry, optDirty := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, optRow); optDirty {
 			if !optEntry.deleted {
+				journalEviction()
 				return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, nil, false, false, false)
 			}
 			return nil
@@ -7925,6 +8009,7 @@ func (s *StateDB) reconcileOptimizedStorageSlotForSetState(obj *stateObject, add
 	if !optExists {
 		return nil
 	}
+	journalEviction()
 	optPrev := bytes.Clone(optRaw)
 	return s.deleteAccountKVForObjectWithPrevOpts(obj, kvdomains.ContractStorage, optRow, optPrev, true, true, false)
 }
@@ -8160,6 +8245,7 @@ func (s *StateDB) SetState(addr tcommon.Address, key, value tcommon.Hash) {
 		}
 	}
 	sc := s.journal.allocStorageChange(addr, key, prev, prevExists, prevDirty)
+	sc.wasDirty = obj.dirty
 	sc.prevFromKV = hasDirtyLegacyKV
 	if !hasDirtyLegacyKV {
 		sc.prevPhysicalZero = cachedSlot.physicalZero
@@ -8913,10 +8999,10 @@ func (s *StateDB) WriteContractABI(addr tcommon.Address, abi *contractpb.SmartCo
 	return s.SetAccountKV(addr, kvdomains.ContractABI, contractABIKVKey, data)
 }
 
-// IsContract returns whether the address has contract code or metadata.
+// IsContract returns whether the address has contract metadata.
 func (s *StateDB) IsContract(addr tcommon.Address) bool {
 	_, hasMetadata := s.ContractRuntime(addr)
-	return hasMetadata || len(s.GetCode(addr)) > 0
+	return hasMetadata
 }
 
 // Exist returns whether an account exists (non-nil and not deleted).
@@ -8935,7 +9021,7 @@ func (s *StateDB) Empty(addr tcommon.Address) bool {
 // SelfDestruct marks an account as self-destructed.
 func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	obj := s.getStateObject(addr)
-	if obj == nil {
+	if obj == nil || obj.deleted {
 		return
 	}
 	if err := s.journalDeletedAccountGeneration(obj); err != nil {
@@ -8954,7 +9040,8 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	if prevDirty && len(obj.contractMetaEncoded) > 0 {
 		prevMetaBytes = bytes.Clone(obj.contractMetaEncoded)
 	}
-	s.journalAccount(addr, obj)
+	s.evictWitnessForMutation(addr)
+	s.journalDeleteAccount(addr, obj)
 	s.journal.append(codeChange{
 		address:       addr,
 		prevCode:      prevCode,
@@ -8978,7 +9065,7 @@ func (s *StateDB) SelfDestruct(addr tcommon.Address) {
 	delete(s.contractRuntimeCache, addr)
 	s.invalidateDefaultPermissionMissCache(addr)
 	if addr == tcommon.SystemAccountAddress {
-		s.blackholeAddrCached = false
+		s.shieldedBest = shieldedBestCache{}
 		s.clearAssetReadCaches()
 		s.systemRewardCycleDataDirty = true
 		if s.oldRewardVICache != nil {
@@ -9000,8 +9087,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 		s.recordStateError("capture deleted account generation history", err)
 		return
 	}
-	s.recordBalanceTraceChange(addr, -obj.account.Balance())
-	s.touchBalanceTraceAccount(addr)
+	s.balanceTrace.record(addr, -obj.account.Balance(), true)
 	prevCode := append([]byte(nil), s.GetCode(addr)...)
 	var prevMeta *contractpb.SmartContract
 	if meta := s.GetContract(addr); meta != nil {
@@ -9014,7 +9100,8 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	if prevDirty && len(obj.contractMetaEncoded) > 0 {
 		prevMetaBytes = bytes.Clone(obj.contractMetaEncoded)
 	}
-	s.journalAccount(addr, obj)
+	s.evictWitnessForMutation(addr)
+	s.journalDeleteAccount(addr, obj)
 	s.journal.append(codeChange{
 		address:       addr,
 		prevCode:      prevCode,
@@ -9051,7 +9138,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	delete(s.contractRuntimeCache, addr)
 	s.invalidateDefaultPermissionMissCache(addr)
 	if addr == tcommon.SystemAccountAddress {
-		s.blackholeAddrCached = false
+		s.shieldedBest = shieldedBestCache{}
 		s.clearAssetReadCaches()
 		s.systemRewardCycleDataDirty = true
 		if s.oldRewardVICache != nil {
@@ -9613,6 +9700,9 @@ func (s *StateDB) newCopyBase(accountHint int) *StateDB {
 		journal:                              newJournal(),
 		transientStorage:                     maps.Clone(s.transientStorage),
 		selfDestructMarks:                    maps.Clone(s.selfDestructMarks),
+		newContractMarks:                     maps.Clone(s.newContractMarks),
+		explicitBlackholeAddr:                s.explicitBlackholeAddr,
+		hasExplicitBlackholeAddr:             s.hasExplicitBlackholeAddr,
 		dynProps:                             s.dynProps,
 		originRoot:                           s.originRoot,
 		accountKVIndexStore:                  s.accountKVIndexStore,
@@ -11128,7 +11218,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		delete(s.contractRuntimeCache, obj.address)
 		s.invalidateDefaultPermissionMissCache(obj.address)
 		if obj.address == tcommon.SystemAccountAddress {
-			s.blackholeAddrCached = false
+			s.shieldedBest = shieldedBestCache{}
 			s.clearAssetReadCaches()
 			if s.oldRewardVICache != nil {
 				s.oldRewardVICache.Reset()
@@ -11148,7 +11238,7 @@ func (s *StateDB) finalizeAccountCommitPlan(plan *accountCommitPlan) {
 		delete(s.contractRuntimeCache, obj.address)
 		s.invalidateDefaultPermissionMissCache(obj.address)
 		if obj.address == tcommon.SystemAccountAddress {
-			s.blackholeAddrCached = false
+			s.shieldedBest = shieldedBestCache{}
 			s.clearAssetReadCaches()
 			if s.oldRewardVICache != nil {
 				s.oldRewardVICache.Reset()
@@ -11979,7 +12069,7 @@ func (s *StateDB) SetPermissions(addr tcommon.Address, owner, witness *corepb.Pe
 	if obj == nil || obj.deleted {
 		return
 	}
-	_ = s.writeAccountPermissions(obj, owner, witness, actives)
+	s.recordStateError("writeAccountPermissions", s.writeAccountPermissions(obj, owner, witness, actives))
 }
 
 // ApplyDefaultAccountPermissions installs the default Owner permission and a
@@ -11998,7 +12088,7 @@ func (s *StateDB) ApplyDefaultAccountPermissions(addr tcommon.Address, dp *Dynam
 	}
 	owner := types.MakeDefaultOwnerPermission(addr)
 	active := types.MakeDefaultActivePermission(addr, dp.ActiveDefaultOperations())
-	_ = s.writeAccountPermissions(obj, owner, nil, []*corepb.Permission{active})
+	s.recordStateError("writeAccountPermissions", s.writeAccountPermissions(obj, owner, nil, []*corepb.Permission{active}))
 }
 
 // ApplyWitnessPermissions installs the witness permission on addr and
@@ -12034,7 +12124,7 @@ func (s *StateDB) ApplyWitnessPermissions(addr tcommon.Address, dp *DynamicPrope
 		active := types.MakeDefaultActivePermission(addr, dp.ActiveDefaultOperations())
 		actives = []*corepb.Permission{active}
 	}
-	_ = s.writeAccountPermissions(obj, owner, witness, actives)
+	s.recordStateError("writeAccountPermissions", s.writeAccountPermissions(obj, owner, witness, actives))
 }
 
 // GetDelegatedFrozenV2 returns the delegated (outgoing) frozen balance for a resource type.
@@ -12374,6 +12464,18 @@ func (s *StateDB) releaseUnusedLoadedAccountProtos() {
 }
 
 // journalAccount records the current state of an account for revert.
+// An undo image for AccountStore.delete is not a trie put. If a put
+// already owns this snapshot's pre-image, retain that earlier callback.
+func (s *StateDB) journalDeleteAccount(addr tcommon.Address, obj *stateObject) {
+	pos := s.journal.length()
+	s.journalAccount(addr, obj)
+	if s.journal.length() > pos {
+		if change, ok := s.journal.entries[pos].(*accountChange); ok {
+			change.deleteOnly = true
+		}
+	}
+}
+
 func (s *StateDB) journalAccount(addr tcommon.Address, obj *stateObject) {
 	s.journalAccountPreimageWithMask(addr, obj, localAccFieldFull)
 }
@@ -12676,6 +12778,7 @@ func (s *StateDB) effectiveCommitStoragePreimages() []StoragePreimageRecord {
 }
 
 func (s *StateDB) resetJournal() {
+	s.PrepareForNextBlock()
 	s.journal.reset()
 	s.journalLatestArena.reset()
 	s.copiedPublished = nil
@@ -12739,9 +12842,11 @@ func (s *StateDB) journalWitness(addr tcommon.Address) {
 	if existing != nil {
 		prev = existing.Copy()
 	}
+	_, wasDirty := s.dirtyWitnesses[addr]
 	s.journal.append(witnessChange{
-		address: addr,
-		prev:    prev,
+		wasDirty: wasDirty,
+		address:  addr,
+		prev:     prev,
 	})
 }
 

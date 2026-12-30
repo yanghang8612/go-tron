@@ -48,7 +48,7 @@ func TestCanonicalStorageScopeLifecycleDifferential(t *testing.T) {
 			defer commits.Discard()
 			for block := uint64(1); block <= 12; block++ {
 				buffer.BeginBlock(tcommon.Hash{31: byte(block)}, block)
-				s.stateObjects[addr].releaseStorage()
+				s.getStateObject(addr).releaseStorage()
 				closeScope := func() error { return nil }
 				if enabled {
 					closeScope, err = s.BeginCanonicalStorageReadScope(block)

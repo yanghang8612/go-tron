@@ -79,12 +79,11 @@ func (s *StateDB) writeAccountVotes(obj *stateObject, votes []*corepb.Vote) erro
 	if obj == nil || obj.account == nil {
 		return nil
 	}
-	// The protocol admits at most MaxVoteNumber rows. Delete those bounded slots
-	// directly instead of opening a prefix iterator over the whole block overlay.
-	for index := uint32(0); index < uint32(params.MaxVoteNumber); index++ {
-		if err := s.DeleteAccountKV(obj.address, kvdomains.AccountVotesAux, s.accountUint32Key(index)); err != nil {
-			return err
-		}
+	// The bound on consensus votes does not bound imported physical rows.
+	// A sparse tail can skip the first out-of-range slot. Enumerate this
+	// owner's vote domain once on replacement, keeping reads point-based.
+	if err := s.DeleteAccountKVPrefix(obj.address, kvdomains.AccountVotesAux, nil); err != nil {
+		return err
 	}
 	for index, vote := range votes {
 		if vote == nil {

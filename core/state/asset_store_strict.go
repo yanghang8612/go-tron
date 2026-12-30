@@ -5,12 +5,28 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
+	"sort"
 	"strconv"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+// inclusiveIDs stops before incrementing MaxInt64, including on continue.
+func inclusiveIDs(first, last int64) iter.Seq[int64] {
+	return func(yield func(int64) bool) {
+		for id := first; id <= last; id++ {
+			if !yield(id) || id == last {
+				return
+			}
+		}
+	}
+}
+func sortLegacyAssets(assets []*contractpb.AssetIssueContract) {
+	sort.SliceStable(assets, func(i, j int) bool { return bytes.Compare(assets[i].Name, assets[j].Name) < 0 })
+}
 
 // ErrNonUniqueAsset mirrors java-tron Wallet.getAssetIssueByName throwing
 // NonUniqueObjectException when multiple TRC-10 assets match the requested
@@ -96,7 +112,7 @@ func (s *StateDB) ReadAssetIssueTimeStrict(tokenID int64) (int64, bool, error) {
 
 func (s *StateDB) ListAssetsV2Strict(firstTokenID, latestTokenID int64) ([]*contractpb.AssetIssueContract, error) {
 	var out []*contractpb.AssetIssueContract
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		asset, ok, err := s.ReadAssetIssueStrict(id)
 		if err != nil {
 			return nil, err
@@ -109,17 +125,16 @@ func (s *StateDB) ListAssetsV2Strict(firstTokenID, latestTokenID int64) ([]*cont
 }
 
 // ListAssetsV2ByNameStrict scans V2 TRC-10 assets [firstTokenID, latestTokenID]
-// for exact Name matches, pre-filtering raw protobuf bytes via bytes.Contains
-// before unmarshaling or fetching per-asset bandwidth rows.
+// for exact name matches, validating each metadata row before filtering.
 func (s *StateDB) ListAssetsV2ByNameStrict(firstTokenID, latestTokenID int64, name []byte) ([]*contractpb.AssetIssueContract, error) {
 	var out []*contractpb.AssetIssueContract
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		key := assetIDKey(assetV2Tag, id)
 		raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAsset, key)
 		if err != nil {
 			return nil, err
 		}
-		if !ok || (len(name) > 0 && !bytes.Contains(raw, name)) {
+		if !ok {
 			continue
 		}
 		c, err := decodeAssetIssue(raw)
@@ -155,7 +170,7 @@ func (s *StateDB) FindAssetIssueV2ByNameStrict(firstTokenID, latestTokenID int64
 		match   *contractpb.AssetIssueContract
 		matchID int64
 	)
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		asset, ok, err := s.ReadAssetIssueStrict(id)
 		if err != nil {
 			return nil, err
@@ -186,7 +201,7 @@ func (s *StateDB) FindAssetIssueV2ByNameStrict(firstTokenID, latestTokenID int64
 
 func (s *StateDB) ListAssetsLegacyStrict(firstTokenID, latestTokenID int64) ([]*contractpb.AssetIssueContract, error) {
 	var out []*contractpb.AssetIssueContract
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		v2, ok, err := s.ReadAssetIssueStrict(id)
 		if err != nil {
 			return nil, err
@@ -202,12 +217,13 @@ func (s *StateDB) ListAssetsLegacyStrict(firstTokenID, latestTokenID int64) ([]*
 			out = append(out, legacy)
 		}
 	}
+	sortLegacyAssets(out)
 	return out, nil
 }
 
 func (r *PersistentHistoryReader) readAssetMetaAt(key []byte, blockNum uint64) (*contractpb.AssetIssueContract, error) {
 	raw, ok, err := r.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemAsset, key, blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return nil, err
 	}
 	c, err := decodeAssetIssue(raw)
@@ -240,11 +256,11 @@ func (r *PersistentHistoryReader) AssetIssueByNameAt(name []byte, blockNum uint6
 
 func (r *PersistentHistoryReader) AssetOwnerIndexAt(ownerAddr []byte, blockNum uint64) (int64, bool, error) {
 	raw, ok, err := r.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.SystemAsset, assetBytesKey(assetOwnerIndexTag, ownerAddr), blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return 0, false, err
 	}
-	if len(raw) < 8 {
-		return 0, false, fmt.Errorf("decode asset owner index at block %d: value length %d, want at least 8", blockNum, len(raw))
+	if len(raw) != 8 {
+		return 0, false, fmt.Errorf("decode asset owner index at block %d: value length %d, want 8", blockNum, len(raw))
 	}
 	return int64(binary.BigEndian.Uint64(raw[:8])), true, nil
 }
@@ -258,7 +274,7 @@ type HistoricalAssetMeta struct {
 }
 
 func assetChunkEnd(chunkStart, latestTokenID int64) int64 {
-	if latestTokenID-chunkStart < historyKVBatchChunkSize-1 {
+	if chunkStart >= latestTokenID || uint64(latestTokenID)-uint64(chunkStart) < historyKVBatchChunkSize-1 {
 		return latestTokenID
 	}
 	return chunkStart + historyKVBatchChunkSize - 1
@@ -284,7 +300,7 @@ func (r *PersistentHistoryReader) readAssetsV2ChunkAt(fromID, toID int64, includ
 	}
 	for i := 0; i < count; i++ {
 		raw, ok := metaVals[string(metaKeys[i])]
-		if !ok || len(raw) == 0 {
+		if !ok {
 			continue
 		}
 		c, err := decodeAssetIssue(raw)
@@ -353,8 +369,7 @@ func (r *PersistentHistoryReader) ListAssetsV2At(firstTokenID, latestTokenID int
 }
 
 // ListAssetsV2ByNameAt scans historical V2 TRC-10 assets [firstTokenID, latestTokenID]
-// at blockNum for exact Name matches, pre-filtering raw protobuf bytes before
-// decoding and fetching SystemAsset bandwidth rows only for matched assets.
+// at blockNum, decoding bandwidth only for matched assets.
 func (r *PersistentHistoryReader) ListAssetsV2ByNameAt(firstTokenID, latestTokenID int64, name []byte, blockNum uint64) ([]*contractpb.AssetIssueContract, error) {
 	if err := r.contextError(); err != nil {
 		return nil, err
@@ -380,7 +395,7 @@ func (r *PersistentHistoryReader) ListAssetsV2ByNameAt(firstTokenID, latestToken
 		)
 		for i := 0; i < count; i++ {
 			raw, ok := metaVals[string(metaKeys[i])]
-			if !ok || len(raw) == 0 || (len(name) > 0 && !bytes.Contains(raw, name)) {
+			if !ok {
 				continue
 			}
 			c, err := decodeAssetIssue(raw)
@@ -451,7 +466,7 @@ func (r *PersistentHistoryReader) listAssetsLegacyEntriesAt(firstTokenID, latest
 			}
 			for i, e := range v2Chunk {
 				raw, ok := legacyVals[string(legacyKeys[i])]
-				if !ok || len(raw) == 0 {
+				if !ok {
 					continue
 				}
 				c, err := decodeAssetIssue(raw)
@@ -502,6 +517,7 @@ func (r *PersistentHistoryReader) ListAssetsLegacyAt(firstTokenID, latestTokenID
 	for i, e := range entries {
 		out[i] = e.Asset
 	}
+	sortLegacyAssets(out)
 	return out, nil
 }
 

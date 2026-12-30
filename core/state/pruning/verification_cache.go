@@ -27,61 +27,6 @@ const (
 	maxSnapshotVerificationCacheEntries      = 1_000_000
 )
 
-type trustedSnapshotActiveRefs struct {
-	candidates map[snapshots.SegmentRef]bool
-	catalog    map[snapshots.SegmentRef]struct{}
-}
-
-func (a trustedSnapshotActiveRefs) contains(ref snapshots.SegmentRef) bool {
-	if a.candidates != nil {
-		return a.candidates[ref]
-	}
-	_, found := a.catalog[ref]
-	return found
-}
-
-// activeTrustedSnapshotRefs limits membership metadata to the smaller of the
-// supplied state-history candidates and the active catalog. It does not grant
-// trust: callers still process refs in their original order, with fresh file
-// identities and the existing verification-cache checks. In particular, a
-// duplicate input must still be recorded again and errors must retain the same
-// already-recorded prefix.
-func activeTrustedSnapshotRefs(active, refs []snapshots.SegmentRef) trustedSnapshotActiveRefs {
-	candidates := 0
-	for _, ref := range refs {
-		if ref.NormalizedDataset() == snapshots.SegmentDatasetStateDomainChange && ref.Kind == snapshots.SegmentHistory {
-			candidates++
-			if candidates > len(active) {
-				// Large batches retain the original catalog-map strategy, so
-				// duplicate or unrelated input cannot grow a larger mapping.
-				found := make(map[snapshots.SegmentRef]struct{}, len(active))
-				for _, ref := range active {
-					found[ref] = struct{}{}
-				}
-				return trustedSnapshotActiveRefs{catalog: found}
-			}
-		}
-	}
-	if candidates == 0 {
-		return trustedSnapshotActiveRefs{}
-	}
-	found := make(map[snapshots.SegmentRef]bool, candidates)
-	for _, ref := range refs {
-		if ref.NormalizedDataset() == snapshots.SegmentDatasetStateDomainChange && ref.Kind == snapshots.SegmentHistory {
-			found[ref] = false
-		}
-	}
-	for _, ref := range active {
-		if ref.NormalizedDataset() != snapshots.SegmentDatasetStateDomainChange || ref.Kind != snapshots.SegmentHistory {
-			continue
-		}
-		if _, candidate := found[ref]; candidate {
-			found[ref] = true
-		}
-	}
-	return trustedSnapshotActiveRefs{candidates: found}
-}
-
 type snapshotFileIdentity struct {
 	size        int64
 	modUnixNano int64
@@ -114,24 +59,6 @@ type snapshotCoverageVerificationDisk struct {
 	Entries []snapshotHistoryVerificationRecord `json:"entries"`
 }
 
-type snapshotCoverageVerificationCacheStats struct {
-	MemoryHits             uint64
-	PersistentHits         uint64
-	FullVerified           uint64
-	TrustedRecorded        uint64
-	Entries                uint64
-	ActiveEntries          uint64
-	ActiveBytes            uint64
-	ChecksumInFlight       uint64
-	ChecksumStarted        uint64
-	ChecksumCompleted      uint64
-	ChecksumFailed         uint64
-	ChecksumCanceled       uint64
-	ChecksumBytesInFlight  uint64
-	ChecksumBytesStarted   uint64
-	ChecksumBytesCompleted uint64
-}
-
 type snapshotHistoryVerificationRoute uint8
 
 const (
@@ -141,14 +68,12 @@ const (
 )
 
 type snapshotCoverageVerificationCache struct {
-	mu            sync.Mutex
-	publishMu     sync.Mutex
-	dir           string
-	verified      map[snapshotHistoryVerificationKey]struct{}
-	persistent    map[snapshotHistoryVerificationRecord]struct{}
-	loadErr       error
-	stats         snapshotCoverageVerificationCacheStats
-	statsObserver func(snapshotCoverageVerificationCacheStats)
+	mu         sync.Mutex
+	dir        string
+	verified   map[snapshotHistoryVerificationKey]struct{}
+	persistent map[snapshotHistoryVerificationRecord]struct{}
+	loadErr    error
+	dirty      bool
 }
 
 func newSnapshotCoverageVerificationCache(dir string) *snapshotCoverageVerificationCache {
@@ -182,13 +107,7 @@ func (c *snapshotCoverageVerificationCache) contains(key snapshotHistoryVerifica
 	}
 	c.mu.Lock()
 	_, ok := c.verified[key]
-	if ok {
-		c.stats.MemoryHits++
-	}
 	c.mu.Unlock()
-	if ok {
-		c.publishStats()
-	}
 	return ok
 }
 
@@ -209,20 +128,10 @@ func (c *snapshotCoverageVerificationCache) promotePersistent(key snapshotHistor
 	}
 	c.mu.Lock()
 	c.verified[key] = struct{}{}
-	c.stats.PersistentHits++
 	c.mu.Unlock()
-	c.publishStats()
 }
 
 func (c *snapshotCoverageVerificationCache) addFull(key snapshotHistoryVerificationKey) error {
-	return c.add(key, false)
-}
-
-func (c *snapshotCoverageVerificationCache) addTrusted(key snapshotHistoryVerificationKey) error {
-	return c.add(key, true)
-}
-
-func (c *snapshotCoverageVerificationCache) add(key snapshotHistoryVerificationKey, trusted bool) error {
 	if c == nil {
 		return nil
 	}
@@ -231,33 +140,16 @@ func (c *snapshotCoverageVerificationCache) add(key snapshotHistoryVerificationK
 		return err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.verified[key] = struct{}{}
-	if trusted {
-		c.stats.TrustedRecorded++
-	} else {
-		c.stats.FullVerified++
+	if _, ok := c.persistent[record]; !ok {
+		c.persistent[record] = struct{}{}
+		c.dirty = true
 	}
-	if _, ok := c.persistent[record]; ok {
-		c.mu.Unlock()
-		c.publishStats()
-		return nil
-	}
-	c.persistent[record] = struct{}{}
-	if err := c.persistLocked(); err != nil {
-		delete(c.persistent, record)
-		c.mu.Unlock()
-		c.publishStats()
-		return err
-	}
-	c.mu.Unlock()
-	c.publishStats()
 	return nil
 }
 
-func (c *snapshotCoverageVerificationCache) retain(active map[snapshotHistoryVerificationKey]struct{}) error {
-	if c == nil {
-		return nil
-	}
+func (c *snapshotCoverageVerificationCache) retain(active map[snapshotHistoryVerificationKey]struct{}) {
 	activeRecords := make(map[snapshotHistoryVerificationRecord]struct{}, len(active))
 	for key := range active {
 		activeRecords[snapshotHistoryVerificationRecordFor(key)] = struct{}{}
@@ -268,168 +160,28 @@ func (c *snapshotCoverageVerificationCache) retain(active map[snapshotHistoryVer
 			delete(c.verified, key)
 		}
 	}
-	dirty := false
+	defer c.mu.Unlock()
 	for record := range c.persistent {
 		if _, ok := activeRecords[record]; !ok {
 			delete(c.persistent, record)
-			dirty = true
+			c.dirty = true
 		}
 	}
-	if !dirty {
-		c.mu.Unlock()
-		c.publishStats()
-		return nil
-	}
-	err := c.persistLocked()
-	c.mu.Unlock()
-	c.publishStats()
-	return err
 }
 
-func (c *snapshotCoverageVerificationCache) retainRecords(activeRecords map[snapshotHistoryVerificationRecord]struct{}) error {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	for key := range c.verified {
-		if _, ok := activeRecords[snapshotHistoryVerificationRecordFor(key)]; !ok {
-			delete(c.verified, key)
-		}
-	}
-	dirty := false
-	for record := range c.persistent {
-		if _, ok := activeRecords[record]; !ok {
-			delete(c.persistent, record)
-			dirty = true
-		}
-	}
-	if !dirty {
-		c.mu.Unlock()
-		c.publishStats()
-		return nil
-	}
-	err := c.persistLocked()
-	c.mu.Unlock()
-	c.publishStats()
-	return err
-}
-
-func (c *snapshotCoverageVerificationCache) Stats() snapshotCoverageVerificationCacheStats {
-	if c == nil {
-		return snapshotCoverageVerificationCacheStats{}
-	}
+// flush persists one advisory cache update per successful verification pass.
+// Space pressure must not block reclamation of already verified files.
+func (c *snapshotCoverageVerificationCache) flush() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	stats, _ := c.statsSnapshotLocked()
-	return stats
-}
-
-func (c *snapshotCoverageVerificationCache) setStatsObserver(observer func(snapshotCoverageVerificationCacheStats)) {
-	if c == nil {
+	if !c.dirty {
 		return
 	}
-	c.mu.Lock()
-	c.statsObserver = observer
-	c.mu.Unlock()
-	c.publishStats()
-}
-
-func (c *snapshotCoverageVerificationCache) statsSnapshotLocked() (snapshotCoverageVerificationCacheStats, func(snapshotCoverageVerificationCacheStats)) {
-	stats := c.stats
-	stats.Entries = uint64(len(c.persistent))
-	return stats, c.statsObserver
-}
-
-// publishStats serializes observer callbacks and snapshots state only after it
-// owns the publication sequence. A delayed publisher therefore emits the most
-// recent state instead of overwriting newer gauges with the stale snapshot it
-// originally triggered.
-func (c *snapshotCoverageVerificationCache) publishStats() {
-	if c == nil {
+	if err := c.persistLocked(); err != nil {
+		log.Warn("Could not persist snapshot verification cache", "err", err)
 		return
 	}
-	c.publishMu.Lock()
-	defer c.publishMu.Unlock()
-	c.mu.Lock()
-	stats, observer := c.statsSnapshotLocked()
-	c.mu.Unlock()
-	if observer != nil {
-		observer(stats)
-	}
-}
-
-func (c *snapshotCoverageVerificationCache) beginChecksum(bytes uint64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.stats.ChecksumInFlight++
-	c.stats.ChecksumStarted++
-	c.stats.ChecksumBytesInFlight += bytes
-	c.stats.ChecksumBytesStarted += bytes
-	c.mu.Unlock()
-	c.publishStats()
-}
-
-func (c *snapshotCoverageVerificationCache) setActiveManifest(active map[snapshotHistoryVerificationKey]struct{}) {
-	if c == nil {
-		return
-	}
-	var bytes uint64
-	for key := range active {
-		size := snapshotHistoryVerificationKeyBytes(key)
-		if ^uint64(0)-bytes < size {
-			bytes = ^uint64(0)
-			break
-		}
-		bytes += size
-	}
-	c.setActiveManifestSummary(uint64(len(active)), bytes)
-}
-
-func (c *snapshotCoverageVerificationCache) setActiveManifestSummary(entries, bytes uint64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.stats.ActiveEntries = entries
-	c.stats.ActiveBytes = bytes
-	c.mu.Unlock()
-	c.publishStats()
-}
-
-func (c *snapshotCoverageVerificationCache) finishChecksum(bytes uint64, err error) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.stats.ChecksumInFlight > 0 {
-		c.stats.ChecksumInFlight--
-	}
-	if bytes >= c.stats.ChecksumBytesInFlight {
-		c.stats.ChecksumBytesInFlight = 0
-	} else {
-		c.stats.ChecksumBytesInFlight -= bytes
-	}
-	if err == nil {
-		c.stats.ChecksumCompleted++
-		c.stats.ChecksumBytesCompleted += bytes
-	} else {
-		c.stats.ChecksumFailed++
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			c.stats.ChecksumCanceled++
-		}
-	}
-	c.mu.Unlock()
-	c.publishStats()
-}
-
-// verifyHistory authenticates one immutable history/index/accessor triple and
-// records the exact file identity used by the in-process fast path. Destructive
-// callers set reauthenticateMemory so even a same-process trusted build is
-// checksum-bound immediately before retired fallback files are removed.
-func (c *snapshotCoverageVerificationCache) verifyHistory(ctx context.Context, dir string, manifest *snapshots.Manifest, ref snapshots.SegmentRef, reauthenticateMemory bool, operation string) (snapshotHistoryVerificationKey, snapshotHistoryVerificationRoute, error) {
-	return c.verifyHistoryWithView(ctx, dir, manifest, ref, nil, reauthenticateMemory, operation)
+	c.dirty = false
 }
 
 func (c *snapshotCoverageVerificationCache) verifyHistoryWithView(ctx context.Context, dir string, manifest *snapshots.Manifest, ref snapshots.SegmentRef, companions *snapshots.HistoryCompanionView, reauthenticateMemory bool, operation string) (snapshotHistoryVerificationKey, snapshotHistoryVerificationRoute, error) {
@@ -507,14 +259,14 @@ func (c *snapshotCoverageVerificationCache) verifyHistoryWithView(ctx context.Co
 func (c *snapshotCoverageVerificationCache) observeChecksumVerification(key snapshotHistoryVerificationKey, operation string, ref snapshots.SegmentRef, route snapshotHistoryVerificationRoute, verify func() error) (err error) {
 	bytes := snapshotHistoryVerificationKeyBytes(key)
 	started := time.Now()
-	c.beginChecksum(bytes)
+
 	log.Info("Verifying domain snapshot history",
 		"operation", operation,
 		"route", snapshotHistoryVerificationRouteName(route),
 		"path", ref.Path,
 		"checksumBytes", bytes)
 	defer func() {
-		c.finishChecksum(bytes, err)
+
 		if err != nil {
 			log.Warn("Domain snapshot history verification failed",
 				"operation", operation,
@@ -733,54 +485,6 @@ func validSnapshotVerificationChecksum(checksum string) bool {
 	}
 	_, err := hex.DecodeString(checksum[len(prefix):])
 	return err == nil
-}
-
-// snapshotHistoryVerificationRecordForView resolves the active companion refs
-// purely from manifest metadata without calling os.Stat. Callers using this
-// lazy summary still run full Stat + identity verification when verifying any
-// individual segment prior to destructive pruning.
-func snapshotHistoryVerificationRecordForView(manifest *snapshots.Manifest, history snapshots.SegmentRef, companions *snapshots.HistoryCompanionView) (snapshotHistoryVerificationRecord, uint64, error) {
-	record := snapshotHistoryVerificationRecord{History: history}
-	bytes := history.Size
-	cfg, ok := snapshots.DefaultDomainRegistry().ConfigForRef(history)
-	if !ok || !cfg.IsHistoryBinarySegmentPath(history.Path) {
-		return normalizeSnapshotHistoryVerificationRecord(record), bytes, nil
-	}
-	var hasAccessor bool
-	if cfg.HasHistoryAccessor {
-		if companions != nil {
-			record.Accessor, hasAccessor = companions.HistoryAccessorRef(cfg, history)
-		} else {
-			record.Accessor, hasAccessor = cfg.HistoryAccessorRef(manifest, history)
-		}
-		if !hasAccessor {
-			return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history accessor companion")
-		}
-		bytes = addSaturatingUint64(bytes, record.Accessor.Size)
-	}
-	if cfg.HasHistoryInvertedIndex {
-		var found bool
-		if companions != nil {
-			record.Index, found = companions.HistoryIndexRef(cfg, history)
-		} else {
-			record.Index, found = cfg.HistoryIndexRef(manifest, history)
-		}
-		if !found {
-			if !(hasAccessor && record.Accessor.SelfIndexed) {
-				return snapshotHistoryVerificationRecord{}, 0, errors.New("missing history index companion")
-			}
-		} else {
-			bytes = addSaturatingUint64(bytes, record.Index.Size)
-		}
-	}
-	return normalizeSnapshotHistoryVerificationRecord(record), bytes, nil
-}
-
-func addSaturatingUint64(a, b uint64) uint64 {
-	if ^uint64(0)-a < b {
-		return ^uint64(0)
-	}
-	return a + b
 }
 
 func snapshotHistoryVerificationKeyFor(dir string, manifest *snapshots.Manifest, history snapshots.SegmentRef) (snapshotHistoryVerificationKey, error) {

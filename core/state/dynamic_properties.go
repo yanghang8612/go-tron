@@ -53,6 +53,7 @@ var emptyBlockFilledSlots = string(make([]byte, BlockFilledSlotsNumber))
 
 var defaultProps = map[string]int64{
 	"maintenance_time_interval":                 21600000,
+	"maintenance_skip_slots":                    0,
 	"account_upgrade_cost":                      9999000000,
 	"create_account_fee":                        100000,
 	"transaction_fee":                           10,
@@ -261,6 +262,9 @@ type DynamicProperties struct {
 	// callers only prefetch/read core execution flags up front and demand-load
 	// infrequent staking/resource counters on access.
 	lazyLoader *dpLazyLoader
+	// A cached historical context must never retain its source StateDB.
+	detachedLoader *dpLazyLoader
+	flushErr       error
 }
 
 type dpLazyLoader struct {
@@ -268,6 +272,17 @@ type dpLazyLoader struct {
 	baseLoaded map[string]struct{} // immutable shared set of eagerly loaded keys
 	loaded     map[string]struct{}
 	err        error
+}
+
+func (dp *DynamicProperties) copyLoader() *dpLazyLoader {
+	l := dp.lazyLoader
+	if l == nil {
+		l = dp.detachedLoader
+	}
+	if l == nil {
+		return nil
+	}
+	return &dpLazyLoader{baseLoaded: l.baseLoaded, loaded: maps.Clone(l.loaded), err: l.err}
 }
 
 func (l *dpLazyLoader) isLoaded(key string) bool {
@@ -338,6 +353,10 @@ func NewDynamicProperties() *DynamicProperties {
 	for k, v := range defaultProps {
 		dp.props[k] = v
 	}
+	// Keep the optional override in the load registry, but leave it absent
+	// until explicitly set. Java skips two maintenance slots by default and
+	// a configured zero must still be distinguishable from an absent row.
+	delete(dp.props, "maintenance_skip_slots")
 	for k, v := range defaultStringProps {
 		dp.stringProps[k] = v
 	}
@@ -359,7 +378,9 @@ func (dp *DynamicProperties) Copy() *DynamicProperties {
 		latestBlockHeaderHash: dp.latestBlockHeaderHash,
 		hashDirty:             dp.hashDirty,
 		slotVals:              dp.slotVals,
-		slotSynced:            dp.slotSynced,
+		slotSynced:            dp.slotSynced && dp.lazyLoader == nil,
+		detachedLoader:        dp.copyLoader(),
+		flushErr:              dp.flushErr,
 	}
 	return out
 }
@@ -385,8 +406,10 @@ func (dp *DynamicProperties) CopyInto(dst *DynamicProperties) *DynamicProperties
 	dst.latestBlockHeaderHash = dp.latestBlockHeaderHash
 	dst.hashDirty = dp.hashDirty
 	dst.slotVals = dp.slotVals
-	dst.slotSynced = dp.slotSynced
+	dst.slotSynced = dp.slotSynced && dp.lazyLoader == nil
 	dst.lazyLoader = nil
+	dst.detachedLoader = dp.copyLoader()
+	dst.flushErr = dp.flushErr
 	clear(dst.journal[:cap(dst.journal)])
 	dst.journal = dst.journal[:0]
 	clear(dst.snapshots[:cap(dst.snapshots)])
@@ -602,20 +625,21 @@ func (dp *DynamicProperties) AttachTVMLazyLoader(sysKV *StateDB) {
 	if dp == nil || sysKV == nil {
 		return
 	}
-	var loaded map[string]struct{}
-	if len(dp.dirty)+len(dp.stringDirty) > 0 {
-		loaded = make(map[string]struct{}, len(dp.dirty)+len(dp.stringDirty))
-		for k := range dp.dirty {
-			loaded[k] = struct{}{}
-		}
-		for k := range dp.stringDirty {
-			loaded[k] = struct{}{}
-		}
+	if dp.detachedLoader != nil {
+		dp.lazyLoader, dp.detachedLoader = dp.detachedLoader, nil
 	}
-	dp.lazyLoader = &dpLazyLoader{
-		state:      sysKV,
-		baseLoaded: tvmExecutionDPKeySet,
-		loaded:     loaded,
+	if dp.lazyLoader == nil {
+		dp.lazyLoader = &dpLazyLoader{baseLoaded: tvmExecutionDPKeySet}
+	}
+	dp.lazyLoader.state = sysKV
+	for k := range dp.dirty {
+		dp.lazyLoader.markLoaded(k)
+	}
+	for k := range dp.stringDirty {
+		dp.lazyLoader.markLoaded(k)
+	}
+	if dp.lazyLoader.err != nil {
+		sysKV.recordStateError("attach lazy dynamic properties", dp.lazyLoader.err)
 	}
 }
 
@@ -654,31 +678,48 @@ func (dp *DynamicProperties) loadRootedKeysStrict(sysKV *StateDB, keyNames []str
 
 // LazyError returns the first error encountered by on-demand DP loading.
 func (dp *DynamicProperties) LazyError() error {
+	if dp != nil && dp.detachedLoader != nil {
+		return dp.detachedLoader.err
+	}
 	if dp == nil || dp.lazyLoader == nil {
 		return nil
 	}
 	return dp.lazyLoader.err
 }
 
+// A detached copy has values only for its loaded keys. Report accidental
+// access to an unloaded key until AttachTVMLazyLoader supplies the view.
+func (dp *DynamicProperties) checkDetachedKey(key string) {
+	if l := dp.detachedLoader; l != nil && l.err == nil && !isDerivedDPKey(key) && !l.isLoaded(key) {
+		l.err = fmt.Errorf("dynamic property %q requires a historical state view", key)
+	}
+}
+
 func (dp *DynamicProperties) ensureLazyInt(key string) {
+	if dp != nil && dp.detachedLoader != nil {
+		dp.checkDetachedKey(key)
+		return
+	}
 	if dp == nil || dp.lazyLoader == nil || dp.lazyLoader.state == nil || isDerivedDPKey(key) {
 		return
 	}
 	if dp.lazyLoader.isLoaded(key) {
 		return
 	}
-	dp.lazyLoader.markLoaded(key)
 	val, ok, err := dp.lazyLoader.state.GetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte(key))
+	if err == nil {
+		err = dp.lazyLoader.state.Error()
+	}
 	if err != nil {
 		if dp.lazyLoader.err == nil {
-			dp.lazyLoader.err = fmt.Errorf("load dynamic property %q: %w", key, err)
+			dp.lazyLoader.err = dp.lazyLoader.state.recordStateError(fmt.Sprintf("load dynamic property %q", key), err)
 		}
 		return
 	}
 	if ok {
 		if len(val) != 8 {
 			if dp.lazyLoader.err == nil {
-				dp.lazyLoader.err = fmt.Errorf("dynamic property %q has length %d, want 8", key, len(val))
+				dp.lazyLoader.err = dp.lazyLoader.state.recordStateError("load dynamic property", fmt.Errorf("dynamic property %q has length %d, want 8", key, len(val)))
 			}
 			return
 		}
@@ -689,20 +730,27 @@ func (dp *DynamicProperties) ensureLazyInt(key string) {
 		dp.props[key] = parsed
 		dp.syncIntSlot(key, parsed)
 	}
+	dp.lazyLoader.markLoaded(key)
 }
 
 func (dp *DynamicProperties) ensureLazyString(key string) {
+	if dp != nil && dp.detachedLoader != nil {
+		dp.checkDetachedKey(key)
+		return
+	}
 	if dp == nil || dp.lazyLoader == nil || dp.lazyLoader.state == nil || isDerivedDPKey(key) {
 		return
 	}
 	if dp.lazyLoader.isLoaded(key) {
 		return
 	}
-	dp.lazyLoader.markLoaded(key)
 	val, ok, err := dp.lazyLoader.state.GetAccountKV(common.SystemAccountAddress, kvdomains.SystemDynamicProperty, []byte(key))
+	if err == nil {
+		err = dp.lazyLoader.state.Error()
+	}
 	if err != nil {
 		if dp.lazyLoader.err == nil {
-			dp.lazyLoader.err = fmt.Errorf("load dynamic property %q: %w", key, err)
+			dp.lazyLoader.err = dp.lazyLoader.state.recordStateError(fmt.Sprintf("load dynamic property %q", key), err)
 		}
 		return
 	}
@@ -712,6 +760,7 @@ func (dp *DynamicProperties) ensureLazyString(key string) {
 		}
 		dp.stringProps[key] = string(val)
 	}
+	dp.lazyLoader.markLoaded(key)
 }
 
 func (dp *DynamicProperties) ensureAllLazyInt() {
@@ -868,37 +917,48 @@ func applyLoadedDPValueStrict(dp *DynamicProperties, name string, value []byte) 
 // state. Rooted governance properties live in SystemDynamicProperty KV and must
 // not keep writing the legacy dp- namespace.
 func (dp *DynamicProperties) Flush(db ethdb.KeyValueWriter) {
-	dp.flushDerived(newRawDBDerivedDynamicPropertyWriter(db))
+	// Compatibility entry point. Failed keys stay dirty for the next flush.
+	if err := dp.FlushStrict(db); err != nil && dp.lazyLoader != nil {
+		if dp.lazyLoader.err == nil {
+			dp.lazyLoader.err = err
+		}
+		dp.lazyLoader.state.recordStateError("flush dynamic properties", err)
+	}
 }
 
-func (dp *DynamicProperties) flushDerived(store derivedDynamicPropertyWriter) {
-	buf := make([]byte, 8)
+// FlushStrict persists derived runtime fields only, returning the first error.
+func (dp *DynamicProperties) FlushStrict(db ethdb.KeyValueWriter) error {
+	dp.flushErr = dp.flushDerived(newRawDBDerivedDynamicPropertyWriter(db))
+	return dp.flushErr
+}
+
+// FlushError reports the result of the last Flush or FlushStrict call.
+func (dp *DynamicProperties) FlushError() error { return dp.flushErr }
+
+func (dp *DynamicProperties) flushDerived(store derivedDynamicPropertyWriter) error {
 	for k := range dp.dirty {
-		if !isDerivedDPKey(k) {
-			continue
+		if isDerivedDPKey(k) {
+			if err := store.WriteDerivedDynamicProperty(k, binary.BigEndian.AppendUint64(nil, uint64(dp.props[k]))); err != nil {
+				return err
+			}
+			delete(dp.dirty, k)
 		}
-		binary.BigEndian.PutUint64(buf, uint64(dp.props[k]))
-		writeDerivedDynamicProperty(store, k, append([]byte{}, buf...))
 	}
 	for k := range dp.stringDirty {
-		if !isDerivedDPKey(k) {
-			continue
+		if isDerivedDPKey(k) {
+			if err := store.WriteDerivedDynamicProperty(k, []byte(dp.stringProps[k])); err != nil {
+				return err
+			}
+			delete(dp.stringDirty, k)
 		}
-		writeDerivedDynamicProperty(store, k, []byte(dp.stringProps[k]))
 	}
 	if dp.hashDirty {
-		writeDerivedDynamicProperty(store, "latest_block_header_hash", dp.latestBlockHeaderHash.Bytes())
+		if err := store.WriteDerivedDynamicProperty("latest_block_header_hash", dp.latestBlockHeaderHash.Bytes()); err != nil {
+			return err
+		}
 		dp.hashDirty = false
 	}
-	clear(dp.dirty)
-	clear(dp.stringDirty)
-}
-
-func writeDerivedDynamicProperty(store derivedDynamicPropertyWriter, name string, value []byte) {
-	if store == nil {
-		return
-	}
-	store.WriteDerivedDynamicProperty(name, value)
+	return nil
 }
 
 // Get returns the value for a key and whether it was found.
@@ -968,6 +1028,10 @@ func (dp *DynamicProperties) Set(key string, value int64) {
 			})
 		}
 	}
+	dp.setIntUnjournaled(key, value)
+}
+
+func (dp *DynamicProperties) setIntUnjournaled(key string, value int64) {
 	if dp.props == nil {
 		dp.props = make(map[string]int64)
 	}
@@ -1554,7 +1618,11 @@ func (dp *DynamicProperties) TotalSignNum() int64 {
 
 // ProposalExpireTime returns the proposal expiration window in milliseconds (default 3 days).
 func (dp *DynamicProperties) ProposalExpireTime() int64 {
-	return dp.readIntSlot(dpSlotProposalExpireTime, "proposal_expire_time")
+	v := dp.readIntSlot(dpSlotProposalExpireTime, "proposal_expire_time")
+	if v <= 0 || v >= 31_536_003_000 {
+		return defaultProps["proposal_expire_time"]
+	}
+	return v
 }
 
 // AllowShieldedTransaction returns true if shielded (Sapling) transactions are enabled.
@@ -1947,7 +2015,7 @@ func (dp *DynamicProperties) SetAllowHigherLimitForMaxCpuTimeOfOneTx(v bool) {
 }
 
 func (dp *DynamicProperties) AllowNewReward() bool {
-	return dp.readBoolSlot(dpSlotAllowNewReward, "allow_new_reward")
+	return dp.readIntSlot(dpSlotAllowNewReward, "allow_new_reward") == 1
 }
 func (dp *DynamicProperties) SetAllowNewReward(v bool) {
 	boolSet(dp, "allow_new_reward", v)

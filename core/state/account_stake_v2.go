@@ -9,6 +9,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"google.golang.org/protobuf/proto"
 )
 
 const accountFrozenV2ValueLength = 12
@@ -436,7 +437,17 @@ func (s *StateDB) GetUnfrozenV2(addr tcommon.Address) []*corepb.Account_UnFreeze
 		return nil
 	}
 	if obj.accountStakeV2Loaded {
-		return obj.account.UnfrozenV2()
+		entries := obj.account.UnfrozenV2()
+		if entries == nil {
+			return nil
+		}
+		out := make([]*corepb.Account_UnFreezeV2, len(entries))
+		for i, e := range entries {
+			if e != nil {
+				out[i] = proto.Clone(e).(*corepb.Account_UnFreezeV2)
+			}
+		}
+		return out
 	}
 	rows, err := s.accountUnfrozenV2Rows(obj)
 	if err != nil || len(rows) == 0 {

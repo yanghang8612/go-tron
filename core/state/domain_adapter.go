@@ -157,6 +157,7 @@ func (s *StateDB) Domains() *DomainState {
 func (s *StateDB) TemporalDomains(headTxNum uint64) statedomains.TemporalTx {
 	commitment := NewDomainCommitmentState(s)
 	commitment.captureBeforeOnRecord = true
+	commitment.standalone = true
 	tx := statedomains.NewSharedDomainTx(statedomains.SharedDomainTxConfig{
 		Latest:     s.Domains(),
 		Writer:     s.Domains(),
@@ -234,6 +235,7 @@ type DomainCommitmentState struct {
 	touchedCount          int
 	touchedKeyArenaSize   int
 	captureBeforeOnRecord bool
+	standalone            bool
 }
 
 type domainCommitmentTouch struct {
@@ -315,8 +317,9 @@ func NewDomainCommitmentState(s *StateDB) *DomainCommitmentState {
 
 func NewDomainCommitmentStateWithGenerationResolver(s *StateDB, generation statedomains.GenerationResolver) *DomainCommitmentState {
 	return &DomainCommitmentState{
-		state:      s,
-		generation: generation,
+		state:                 s,
+		generation:            generation,
+		captureBeforeOnRecord: generation == nil && s != nil && s.db != nil,
 	}
 }
 
@@ -326,6 +329,7 @@ func (d *DomainCommitmentState) resetForCommit(s *StateDB, generation statedomai
 	}
 	d.finishCommit()
 	d.state = s
+	d.captureBeforeOnRecord = false
 	d.generation = generation
 }
 
@@ -463,6 +467,11 @@ func (d *DomainCommitmentState) ensureKVLatestBeforeCaptured(reader domainCommit
 	if d == nil || !d.captureBeforeOnRecord || d.hasKVLatestBefore(owner, generation, domain, key) {
 		return nil
 	}
+	if len(d.legacyBefore) > 0 {
+		if _, ok := d.legacyBefore[string(rawdb.StateKVLatestCommitmentKey(owner, generation, domain, key))]; ok {
+			return nil
+		}
+	}
 	if reader == nil || (d.latestReader == nil && (d.state == nil || (d.state.db == nil && d.state.accountKVIndexStore == nil && d.state.accountKVLatestReader == nil))) {
 		d.recordKVLatestBefore(owner, generation, domain, key, nil, false, false, true)
 		return nil
@@ -497,6 +506,9 @@ func (d *DomainCommitmentState) RecordCommitmentMutations(ctx context.Context, m
 		}
 		switch mutation.Kind {
 		case statedomains.MutationPut:
+			if err := d.recordRecreatedGeneration(reader, mutation.Owner, generation); err != nil {
+				return err
+			}
 			if err := d.ensureKVLatestBeforeCaptured(reader, mutation.Owner, generation, mutation.Domain, mutation.Key); err != nil {
 				return err
 			}
@@ -710,6 +722,9 @@ func (d *DomainCommitmentState) latestUpdateFromTouch(reader domainCommitmentLat
 		if len(commitmentKey) == 0 {
 			commitmentKey = rawdb.StateKVGenerationCommitmentKey(owner)
 		}
+		if captured.loaded {
+			return rawdb.NewStateCommitmentPutOwned(commitmentKey, captured.encodedValue), nil
+		}
 		generation, ok, err := reader.KVGeneration(owner)
 		if err != nil {
 			return rawdb.StateCommitmentUpdate{}, err
@@ -891,14 +906,40 @@ func (d *DomainCommitmentState) resolveGeneration(owner tcommon.Address) (uint64
 	if d.generation != nil {
 		return d.generation(owner)
 	}
-	if obj := d.state.getStateObject(owner); obj != nil {
+	if obj := d.state.stateObjects[owner]; obj != nil {
+		if obj.deleted {
+			return d.state.nextAccountKVGeneration(owner, obj)
+		}
 		return obj.accountKVGeneration, nil
 	}
-	generation, ok, err := d.state.readStateKVGeneration(owner)
-	if err != nil || ok {
-		return generation, err
+	gen, ok, err := d.state.readStateKVGeneration(owner)
+	if err != nil || !ok {
+		return gen, err
 	}
-	return 0, nil
+	// A retained generation without an account envelope is a tombstone,
+	// including the first generation (zero).
+	if _, live, err := d.state.readStateAccountLatest(owner); err != nil || live {
+		return gen, err
+	}
+	return d.state.nextAccountKVGeneration(owner, nil)
+}
+
+func (d *DomainCommitmentState) recordRecreatedGeneration(reader domainCommitmentLatestReader, owner tcommon.Address, gen uint64) error {
+	if gen == 0 || d.generation != nil {
+		return nil
+	}
+	if obj := d.state.stateObjects[owner]; obj != nil && !obj.deleted && !obj.created {
+		return nil
+	}
+	old, exists, err := reader.KVGeneration(owner)
+	if err != nil || (exists && old == gen) {
+		return err
+	}
+	d.recordKVGenerationBefore(owner, rawdb.EncodeStateKVGenerationValue(old), exists, true)
+	d.recordTouchWithValue(domainCommitmentTouch{flatDomain: rawdb.StateFlatDomainKVGeneration, owner: owner.AccountID()}, domainCommitmentCapturedValue{
+		loaded: true, touched: true, exists: true, encodedValue: rawdb.EncodeStateKVGenerationValue(gen),
+	})
+	return nil
 }
 
 func (d *DomainCommitmentState) SeekCommitment(ctx context.Context) (uint64, uint64, error) {
@@ -920,13 +961,21 @@ func (d *DomainCommitmentState) SeekCommitment(ctx context.Context) (uint64, uin
 }
 
 func (d *DomainCommitmentState) ComputeCommitment(ctx context.Context, blockNum, txNum uint64) (tcommon.Hash, error) {
-	_ = blockNum
-	_ = txNum
 	if err := contextError(ctx); err != nil {
 		return tcommon.Hash{}, err
 	}
 	if d == nil || d.state == nil {
 		return tcommon.Hash{}, nil
+	}
+	// DomainState.Flush updates StateDB's journal. Use its existing atomic
+	// commit scope for the full cut, including created account envelopes and
+	// generation counters. A prior explicit Commit has already consumed it.
+	if d.standalone {
+		root, _, err := d.state.CommitWithStatsOptions(CommitOptions{BlockNumber: blockNum, CommitmentTxNum: txNum})
+		if err == nil {
+			d.finishCommit()
+		}
+		return root, err
 	}
 	index := d.state.accountKVIndex()
 	batch, err := d.latestUpdateBatchFromTouchesSorted(false)
@@ -939,8 +988,13 @@ func (d *DomainCommitmentState) ComputeCommitment(ctx context.Context, blockNum,
 		updates = batch.updates
 	}
 	root, err := statedomains.ApplyMuHashCommitment(index, updates, statedomains.CommitmentIdentity{BlockNum: blockNum, TxNum: txNum})
-	if err == nil && d.afterCompute != nil {
-		d.afterCompute()
+	if err == nil {
+		if d.afterCompute != nil {
+			d.afterCompute()
+		}
+		resolver, reader := d.generation, d.latestReader
+		d.finishCommit()
+		d.generation, d.latestReader = resolver, reader
 	}
 	return root, err
 }

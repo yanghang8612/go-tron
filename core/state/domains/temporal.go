@@ -231,6 +231,8 @@ func (tx *SharedDomainTx) Flush(ctx context.Context) error {
 		// key/value solely to enumerate them before the same Flush call discards
 		// the overlay.
 		if err := recorder.RecordCommitmentMutations(ctx, tx.overlay.mutationsView()); err != nil {
+			// A recorder may already have consumed a prefix. Discard cannot undo it.
+			tx.flushErr = err
 			return err
 		}
 		recorded = true

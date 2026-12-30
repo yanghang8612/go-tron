@@ -311,3 +311,28 @@ func TestMuHashBareStaleParentRejectsSourceAndHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestTemporalCommitmentBatchFailureIsAtomic(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		store := &muhashFailStore{KeyValueStore: ethrawdb.NewMemoryDatabase()}
+		t.Cleanup(func() { store.Close() })
+		s, err := New(common.Hash{}, NewDatabase(rawdb.WrapKeyValueStore(store)))
+		requireStorageOK(t, err)
+		a := testAddr(27)
+		before := physicalRows(t, store)
+		store.fail = true
+		if direct {
+			d := NewDomainCommitmentState(s)
+			requireStorageOK(t, d.RecordCommitmentMutations(t.Context(), []domains.Mutation{{Kind: domains.MutationPut, Owner: a, Domain: kvdomains.SystemReward, Key: []byte("k"), Value: []byte("v")}}))
+			_, err = d.ComputeCommitment(t.Context(), 1, 1)
+		} else {
+			tx := s.TemporalDomains(0)
+			requireStorageOK(t, tx.DomainPut(a, kvdomains.SystemReward, []byte("k"), []byte("v")))
+			requireStorageOK(t, tx.Flush(t.Context()))
+			_, err = tx.ComputeCommitment(t.Context(), 1, 1)
+		}
+		if err == nil || !reflect.DeepEqual(before, physicalRows(t, store)) {
+			t.Fatal("partial standalone commitment", direct, err)
+		}
+	}
+}

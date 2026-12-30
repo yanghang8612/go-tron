@@ -138,8 +138,11 @@ func (r *PersistentHistoryReader) ActiveWitnessesAt(blockNum uint64) ([]tcommon.
 // WitnessAt reconstructs a witness capsule at the end of blockNum.
 func (r *PersistentHistoryReader) WitnessAt(addr tcommon.Address, blockNum uint64) (*types.Witness, error) {
 	raw, ok, err := r.AccountKVAt(addr, kvdomains.WitnessCapsule, rawdb.WitnessCapsuleStateKey(addr), blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty WitnessAt row at block %d", blockNum)
 	}
 	pb := new(corepb.Witness)
 	if err := statecodec.Unmarshal(raw, pb); err != nil {
@@ -212,15 +215,18 @@ func (r *PersistentHistoryReader) VotesIndexAt(blockNum uint64) ([]tcommon.Addre
 		}
 		startPage = endPage
 	}
-	return all, nil
+	return uniqueVoters(all), nil
 }
 
 // VotesAt reconstructs a voter's pending vote-state record at the end of
 // blockNum.
 func (r *PersistentHistoryReader) VotesAt(addr tcommon.Address, blockNum uint64) (*corepb.Votes, error) {
 	raw, ok, err := r.AccountKVAt(tcommon.SystemAccountAddress, kvdomains.WitnessVoteState, votesStoreKey(addr), blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty VotesAt row at block %d", blockNum)
 	}
 	votes := &corepb.Votes{}
 	if err := statecodec.Unmarshal(raw, votes); err != nil {
@@ -255,8 +261,11 @@ func (r *PersistentHistoryReader) PendingVoteDeltasAt(blockNum uint64) (map[tcom
 		}
 		for i := range chunk {
 			raw, ok := vals[string(keys[i])]
-			if !ok || len(raw) == 0 {
+			if !ok {
 				continue
+			}
+			if len(raw) == 0 {
+				return nil, false, fmt.Errorf("empty PendingVoteDeltasAt row at block %d", blockNum)
 			}
 			votes := &corepb.Votes{}
 			if err := statecodec.Unmarshal(raw, votes); err != nil {
@@ -276,7 +285,7 @@ func (r *PersistentHistoryReader) PendingVoteDeltasAt(blockNum uint64) (map[tcom
 				addr := tcommon.BytesToAddress(vote.VoteAddress)
 				deltas[addr] += vote.VoteCount
 			}
-			hasRecords = true
+			hasRecords = len(deltas) > 0
 		}
 	}
 	return deltas, hasRecords, nil

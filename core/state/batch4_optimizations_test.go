@@ -108,10 +108,7 @@ func TestOldRewardVisitPairsBoundaryMultiTxAndInvalidation(t *testing.T) {
 			rec := first[idx]
 			idx++
 			wantR := cached.ReadCycleReward(c, w.Bytes())
-			wantV := int64(0)
-			if wantR > 0 {
-				wantV = cached.ReadCycleVote(c, w.Bytes())
-			}
+			wantV := cached.ReadCycleVote(c, w.Bytes())
 			if rec.cycle != c || rec.wi != wi || rec.reward != wantR || rec.vote != wantV {
 				t.Fatalf("visit[%d] = %+v, want cycle=%d wi=%d r=%d v=%d", idx-1, rec, c, wi, wantR, wantV)
 			}

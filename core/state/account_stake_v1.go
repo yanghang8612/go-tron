@@ -690,9 +690,6 @@ func (s *StateDB) removeExpiredAccountFrozenBandwidth(obj *stateObject, now int6
 		if row.entry.ExpireTime > now {
 			continue
 		}
-		if err := s.DeleteAccountKV(obj.address, kvdomains.AccountFrozenBandwidthAux, row.key); err != nil {
-			return 0, err
-		}
 		refunded += row.entry.FrozenBalance
 		removed = true
 	}
@@ -703,7 +700,9 @@ func (s *StateDB) removeExpiredAccountFrozenBandwidth(obj *stateObject, now int6
 				remaining = append(remaining, row.entry)
 			}
 		}
-		cacheAccountFrozenBandwidth(obj, remaining)
+		if err := s.writeAccountFrozenBandwidthReplacing(obj, rows, remaining); err != nil {
+			return 0, err
+		}
 	}
 	return refunded, nil
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/common/muhash3072"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -146,7 +147,7 @@ type mutationBatchWriter interface {
 	ApplyMutationBatch(count, totalKeyBytes, totalValBytes int, next func(i int) (key, value []byte, isDelete bool)) error
 }
 
-func materializeMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta) error {
+func materializeMuHashDeltas(db ethdb.KeyValueWriter, deltas []rawdb.StateCommitmentDelta) error {
 	if len(deltas) == 0 {
 		return nil
 	}
@@ -287,8 +288,17 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 	}
 	// Materialize the captured source cut into the SAME bound layer unless the
 	// caller already flushed the exact same latest-domain updates into db.
+	var writer ethdb.KeyValueWriter = db
+	var batch ethdb.Batch
+	if store, ok := db.(ethdb.KeyValueStore); ok && materialize {
+		// A bare store has no enclosing block layer. Publish source rows, HEAD
+		// and its root mirror as one indivisible write.
+		batch = store.NewBatch()
+		defer batch.Close()
+		writer = batch
+	}
 	if materialize {
-		if err = materializeMuHashDeltas(db, deltas); err != nil {
+		if err = materializeMuHashDeltas(writer, deltas); err != nil {
 			return common.Hash{}, err
 		}
 	}
@@ -308,11 +318,16 @@ func applyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id 
 		next.ParentHash = id.ParentHash
 		next.TxNum = id.TxNum
 	}
-	if err = rawdb.WriteStateCommitmentHead(db, next); err != nil {
+	if err = rawdb.WriteStateCommitmentHead(writer, next); err != nil {
 		return common.Hash{}, err
 	}
-	if err = rawdb.WriteLatestDomainCommitmentRoot(db, root); err != nil {
+	if err = rawdb.WriteLatestDomainCommitmentRoot(writer, root); err != nil {
 		return common.Hash{}, err
+	}
+	if batch != nil {
+		if err := batch.Write(); err != nil {
+			return common.Hash{}, err
+		}
 	}
 	return root, nil
 }

@@ -284,6 +284,13 @@ func TestLegacyDelegationCacheReaderChanges(t *testing.T) {
 				s.setAccountKVLatestView(reader, nil)
 			case "index-store":
 				store := ethrawdb.NewMemoryDatabase()
+				account, ok, err := rawdb.ReadStateAccountLatest(s.db.DiskDB(), tcommon.SystemAccountAddress)
+				if err != nil || !ok {
+					t.Fatal("missing system account", err)
+				}
+				if err := rawdb.WriteStateAccountLatest(store, tcommon.SystemAccountAddress, account); err != nil {
+					t.Fatal(err)
+				}
 				t.Cleanup(func() { _ = store.Close() })
 				for _, row := range []struct {
 					key []byte
@@ -649,12 +656,12 @@ func TestLegacyDelegationCacheRepeatedIndexBindingAcrossCommit(t *testing.T) {
 	// happens to match. This preserves explicit source-switch invalidation.
 	otherView := &delegationCacheStoreWrapper{KeyValueStore: store}
 	s.SetAccountKVIndexStore(otherView)
-	if s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation != nil {
+	if obj := s.stateObjects[tcommon.SystemAccountAddress]; obj != nil && obj.legacyDelegation != nil {
 		t.Fatal("a different store pointer retained the old resident view")
 	}
 	delegationCacheWarm(t, s, from, to)
 	s.SetAccountKVIndexStore(nil)
-	if s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation != nil {
+	if obj := s.stateObjects[tcommon.SystemAccountAddress]; obj != nil && obj.legacyDelegation != nil {
 		t.Fatal("switching to the default store retained the previous cache")
 	}
 }
@@ -673,13 +680,13 @@ func TestLegacyDelegationCacheNonComparableIndexStore(t *testing.T) {
 	s.SetAccountKVIndexStore(store)
 	delegationCacheWarm(t, s, from, to)
 	s.SetAccountKVIndexStore(store)
-	if s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation != nil {
+	if obj := s.stateObjects[tcommon.SystemAccountAddress]; obj != nil && obj.legacyDelegation != nil {
 		t.Fatal("value-wrapper rebinding did not invalidate its cached view")
 	}
 	delegationCacheWarm(t, s, from, to)
 	store.nonComparable = []byte{2}
 	s.SetAccountKVIndexStore(store)
-	if s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation != nil {
+	if obj := s.stateObjects[tcommon.SystemAccountAddress]; obj != nil && obj.legacyDelegation != nil {
 		t.Fatal("changed non-comparable view did not invalidate residency")
 	}
 }
@@ -702,7 +709,7 @@ func TestLegacyDelegationCachePhysicalRebindWithinCommitScope(t *testing.T) {
 	// A genuinely new latest reader remains an unconditional invalidation
 	// boundary. The normal scope only binds once, at NewCommitScope.
 	s.setAccountKVLatestView(nil, nil)
-	if s.stateObjects[tcommon.SystemAccountAddress].legacyDelegation != nil {
+	if obj := s.stateObjects[tcommon.SystemAccountAddress]; obj != nil && obj.legacyDelegation != nil {
 		t.Fatal("latest-reader replacement retained the old scope cache")
 	}
 }

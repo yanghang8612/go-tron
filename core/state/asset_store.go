@@ -93,6 +93,9 @@ func assetIDKey(tag byte, tokenID int64) []byte {
 	return k
 }
 func decodeAssetIssue(raw []byte) (*contractpb.AssetIssueContract, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("empty asset issue")
+	}
 	return decodeAssetIssueNative(raw)
 }
 
@@ -117,7 +120,7 @@ func (s *StateDB) storeAssetBandwidthCache(key []byte, entry cachedAssetBandwidt
 func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, error) {
 	sysObj := s.getStateObject(tcommon.SystemAccountAddress)
 	if sysObj == nil || sysObj.deleted {
-		return cachedAssetStaticMeta{}, nil
+		return cachedAssetStaticMeta{}, s.Error()
 	}
 	canCache := s.supportsExecutionReadCaches() && !hasFreshAccountKVGeneration(sysObj)
 	dirty := false
@@ -162,7 +165,7 @@ func (s *StateDB) lookupAssetStaticMeta(key []byte) (cachedAssetStaticMeta, erro
 func (s *StateDB) lookupAssetBandwidthHot(hotKey []byte) (usage, latest int64, exists bool, err error) {
 	sysObj := s.getStateObject(tcommon.SystemAccountAddress)
 	if sysObj == nil || sysObj.deleted {
-		return 0, 0, false, nil
+		return 0, 0, false, s.Error()
 	}
 	canCache := s.supportsExecutionReadCaches() && !hasFreshAccountKVGeneration(sysObj)
 	dirty := false
@@ -561,7 +564,7 @@ func (s *StateDB) WriteAssetIssueTime(tokenID int64, issueTimeMs int64) error {
 // authoritative superset of all assets ever created.
 func (s *StateDB) ListAssetsV2(firstTokenID, latestTokenID int64) []*contractpb.AssetIssueContract {
 	var out []*contractpb.AssetIssueContract
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		if c := s.ReadAssetIssue(id); c != nil {
 			out = append(out, c)
 		}
@@ -576,7 +579,7 @@ func (s *StateDB) ListAssetsV2(firstTokenID, latestTokenID int64) []*contractpb.
 // legacy record's name is recoverable from its V2 twin's Name field.
 func (s *StateDB) ListAssetsLegacy(firstTokenID, latestTokenID int64) []*contractpb.AssetIssueContract {
 	var out []*contractpb.AssetIssueContract
-	for id := firstTokenID; id <= latestTokenID; id++ {
+	for id := range inclusiveIDs(firstTokenID, latestTokenID) {
 		v2 := s.ReadAssetIssue(id)
 		if v2 == nil {
 			continue
@@ -585,5 +588,6 @@ func (s *StateDB) ListAssetsLegacy(firstTokenID, latestTokenID int64) []*contrac
 			out = append(out, legacy)
 		}
 	}
+	sortLegacyAssets(out)
 	return out
 }

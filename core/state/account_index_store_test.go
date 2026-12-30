@@ -2,13 +2,17 @@ package state
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/params"
 )
 
 // TestAccountNameIndexRoundTrip exercises write/read/has/delete and confirms the
@@ -59,85 +63,96 @@ func TestAccountNameIndexRoundTrip(t *testing.T) {
 	}
 }
 
-func TestBlackholeAddressUsesGenesisNameIndex(t *testing.T) {
-	sdb := newTestStateDB(t)
-	nileBlackhole := testAddr(0x42)
-	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), nileBlackhole); err != nil {
+func TestBlackholeAddressIgnoresMutableName(t *testing.T) {
+	s := newTestStateDB(t)
+	if err := s.WriteAccountNameIndex([]byte("Blackhole"), testAddr(5)); err != nil {
 		t.Fatal(err)
 	}
-	if got := sdb.BlackholeAddress(); got != nileBlackhole {
-		t.Fatalf("blackhole address = %s, want %s", got.Hex(), nileBlackhole.Hex())
+	if s.BlackholeAddress() != params.BlackholeAddress {
+		t.Fatal("uncommitted name redirected burn")
+	}
+	root, err := s.Commit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(root, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.BlackholeAddress() != params.BlackholeAddress || reopened.Error() != nil {
+		t.Fatal("committed name redirected burn", reopened.Error())
 	}
 }
 
 func TestBlackholeAddressCacheLifecycleAndInvalidation(t *testing.T) {
-	sdb := newTestStateDB(t)
-	// First call on empty DB caches mainnet default fallback.
-	if got := sdb.BlackholeAddress(); got == (tcommon.Address{}) || !sdb.blackholeAddrCached {
-		t.Fatalf("initial BlackholeAddress = %s cached=%v", got.Hex(), sdb.blackholeAddrCached)
+	s := newTestStateDB(t)
+	want := testAddr(6)
+	s.SetBlackholeAddress(want)
+	for _, copyState := range []func() (*StateDB, error){s.Copy, s.CopyBlockExecutionBase} {
+		cp, err := copyState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.FinalizeTransaction()
+		cp.SetHistoricalLatestView(newHistoryFixture(t).reader(), 1)
+		db := rawdb.NewMemoryDatabase()
+		defer db.Close()
+		if err := rawdb.WriteGenesisBlackholeAddress(db, testAddr(7)); err != nil {
+			t.Fatal(err)
+		}
+		cp.SetAccountKVIndexStore(db)
+		if cp.BlackholeAddress() != want {
+			t.Fatal("lost explicit address")
+		}
+		cp.SetBlackholeAddress(tcommon.Address{})
+		if cp.BlackholeAddress() != testAddr(7) {
+			t.Fatal("missing singleton")
+		}
+		cp.SetAccountKVIndexStore(s.db.DiskDB())
+		if cp.BlackholeAddress() != params.BlackholeAddress {
+			t.Fatal("stale singleton")
+		}
 	}
+}
 
-	// Uncommitted write must invalidate cache and never cache dirty bytes.
-	snap := sdb.Snapshot()
-	custom1 := testAddr(0x51)
-	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), custom1); err != nil {
-		t.Fatal(err)
-	}
-	if sdb.blackholeAddrCached {
-		t.Fatal("WriteAccountNameIndex must invalidate blackholeAddrCached")
-	}
-	if got := sdb.BlackholeAddress(); got != custom1 {
-		t.Fatalf("uncommitted BlackholeAddress = %s, want %s", got.Hex(), custom1.Hex())
-	}
-	if sdb.blackholeAddrCached {
-		t.Fatal("dirty BlackholeAddress must not be cached before commit")
-	}
-
-	// Revert must restore fallback cleanly.
-	sdb.RevertToSnapshot(snap)
-	if got := sdb.BlackholeAddress(); got == custom1 {
-		t.Fatalf("reverted BlackholeAddress still returned %s", custom1.Hex())
-	}
-
-	// Committed write caches the committed address.
-	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), custom1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sdb.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if got := sdb.BlackholeAddress(); got != custom1 || !sdb.blackholeAddrCached {
-		t.Fatalf("committed BlackholeAddress = %s cached=%v, want %s true", got.Hex(), sdb.blackholeAddrCached, custom1.Hex())
-	}
-
-	// Copy must NOT leak blackholeAddrCached.
-	cp, err := sdb.Copy()
+func TestBlackholeAddressGenesisRecipe(t *testing.T) {
+	custom := testAddr(9)
+	payload, err := json.Marshal(params.Genesis{Accounts: []params.GenesisAccount{{Address: custom, AccountName: "Blackhole"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cp.blackholeAddrCached {
-		t.Fatal("Copy leaked blackholeAddrCached")
+	nile, err := hex.DecodeString("412576ed42ef309f840211bae07c859ef1f2c2dabd")
+	if err != nil {
+		t.Fatal(err)
 	}
+	for hash, want := range map[tcommon.Hash]tcommon.Address{
+		params.NileGenesisHash:    tcommon.BytesToAddress(nile),
+		params.MainnetGenesisHash: params.BlackholeAddress,
+		{1}:                       custom,
+	} {
+		s := newTestStateDB(t)
+		if err := rawdb.WriteStateGenesisRecipe(s.db.DiskDB(), hash, payload); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.BlackholeAddress(); got != want || s.Error() != nil {
+			t.Fatal(got, want, s.Error())
+		}
+	}
+	s := newTestStateDB(t)
+	if err := rawdb.WriteStateGenesisRecipe(s.db.DiskDB(), tcommon.Hash{2}, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if s.BlackholeAddress() != params.BlackholeAddress || s.Error() == nil || s.blackholeAddrCached {
+		t.Fatal("cached invalid recipe")
+	}
+}
 
-	// DeleteAccountNameIndex and ResetAccountKV must invalidate cache.
-	if err := sdb.DeleteAccountNameIndex([]byte("Blackhole")); err != nil {
-		t.Fatal(err)
+func TestAccountIDLocaleRoot(t *testing.T) {
+	if !bytes.Equal(accountIdIndexKVKey([]byte("İ")), accountIdIndexKVKey([]byte("i\u0307"))) {
+		t.Fatal("missing combining dot")
 	}
-	if sdb.blackholeAddrCached {
-		t.Fatal("DeleteAccountNameIndex must invalidate blackholeAddrCached")
-	}
-	if _, err := sdb.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = sdb.BlackholeAddress()
-	if !sdb.blackholeAddrCached {
-		t.Fatal("expected cache repopulation after delete commit")
-	}
-	if err := sdb.ResetAccountKV(tcommon.SystemAccountAddress); err != nil {
-		t.Fatal(err)
-	}
-	if sdb.blackholeAddrCached {
-		t.Fatal("ResetAccountKV(SystemAccountAddress) must invalidate blackholeAddrCached")
+	if got := accountIdIndexKVKey([]byte{0xff, 'A'}); !bytes.Equal(got, []byte{accountIdIndexTag, 0xff, 'a'}) {
+		t.Fatal(got)
 	}
 }
 
@@ -146,7 +161,7 @@ func BenchmarkBlackholeAddress(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	want := testAddr(0x42)
+	want := params.BlackholeAddress
 	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), want); err != nil {
 		b.Fatal(err)
 	}
@@ -163,7 +178,7 @@ func BenchmarkBlackholeAddressCommitted(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	want := testAddr(0x42)
+	want := params.BlackholeAddress
 	if err := sdb.WriteAccountNameIndex([]byte("Blackhole"), want); err != nil {
 		b.Fatal(err)
 	}

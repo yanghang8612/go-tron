@@ -2242,10 +2242,18 @@ func (s *StateDB) setAccountKVLatestView(reader statedomains.LatestReader, itera
 	if s == nil {
 		return
 	}
+	if current, ok := s.accountKVLatestReader.(historicalLatestView); ok {
+		if next, sameType := reader.(historicalLatestView); sameType && current == next {
+			return
+		}
+	}
+	if _, historical := reader.(historicalLatestView); historical {
+		s.oldRewardVICache = nil
+	}
 	s.clearLegacyDelegationCache()
 	s.clearLegacyStorageRowCache()
 	s.clearCleanLogicalStorageCache()
-	s.shieldedBest = shieldedBestCache{}
+	s.evictCleanViewObjects()
 	s.accountKVLatestReader = reader
 	s.accountKVLatestIterator = iterator
 }
@@ -2399,6 +2407,9 @@ func (s *StateDB) nextAccountKVGeneration(owner tcommon.Address, prev *stateObje
 
 func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev *stateObject) (nextGen uint64, durableGen uint64, durableExists bool, err error) {
 	if prev != nil {
+		if prev.accountKVGeneration == math.MaxUint64 {
+			return 0, 0, false, s.recordStateError("recreate account", errors.New("KV generation overflow"))
+		}
 		return prev.accountKVGeneration + 1, prev.accountKVGeneration, true, nil
 	}
 	gen, ok, readErr := s.readStateKVGeneration(owner)
@@ -2436,6 +2447,9 @@ func (s *StateDB) nextAccountKVGenerationWithDurable(owner tcommon.Address, prev
 		}
 	}
 	if ok {
+		if gen == math.MaxUint64 {
+			return 0, 0, false, s.recordStateError("create account", errors.New("KV generation overflow"))
+		}
 		return gen + 1, durableGen, durableExists, nil
 	}
 	return 0, durableGen, durableExists, nil
@@ -2455,6 +2469,9 @@ func (s *StateDB) GetAccountKV(owner tcommon.Address, domain kvdomains.KVDomain,
 		return nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
 	obj := s.getStateObject(owner)
+	if obj == nil && s.Error() != nil {
+		return nil, false, s.Error()
+	}
 	if obj == nil || obj.deleted {
 		return nil, false, nil
 	}
@@ -2500,6 +2517,9 @@ func (s *StateDB) getAccountKVForDecodingFromObjectRecorded(obj *stateObject, ow
 	}
 	if obj == nil {
 		obj = s.getStateObject(owner)
+	}
+	if obj == nil && s.Error() != nil {
+		return nil, false, s.Error()
 	}
 	if obj == nil || obj.deleted {
 		return nil, false, nil
@@ -2621,6 +2641,9 @@ func (s *StateDB) GetAccountKVBatch(owner tcommon.Address, domain kvdomains.KVDo
 			return nil, err
 		}
 	}
+	if obj == nil && s.Error() != nil {
+		return nil, s.Error()
+	}
 	if obj == nil || obj.deleted {
 		return out, nil
 	}
@@ -2672,6 +2695,9 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 		return fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
 	}
 	obj := s.getStateObject(owner)
+	if obj == nil && s.Error() != nil {
+		return s.Error()
+	}
 	if obj == nil || obj.deleted {
 		return nil
 	}
@@ -2680,7 +2706,7 @@ func (s *StateDB) IterateAccountKV(owner tcommon.Address, domain kvdomains.KVDom
 		recordFreshAccountKVPrefixIteratorAvoided()
 	} else {
 		if err := s.collectAccountKVLatestInto(owner, obj.accountKVGeneration, domain, prefix, entries); err != nil {
-			return err
+			return s.recordStateError("iterate account KV", err)
 		}
 	}
 	if len(obj.kvDirty) > 0 {
@@ -2981,7 +3007,9 @@ func (s *StateDB) writeLegacyContractStorageRowKV(obj *stateObject, key, value t
 			return nil
 		}
 		mk := s.kvCompositeHashKeyString(kvdomains.ContractStorage, key)
-		s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+		undoKV := s.journal.allocKVChange(obj.address, mk, dirty, prevDirty)
+		undoKV.wasDirty = obj.dirty
+		s.journal.append(undoKV)
 		entry := kvEntry{deleted: true}
 		if dirty {
 			entry.inheritPrev(prevDirty)
@@ -3032,7 +3060,9 @@ func (s *StateDB) writeLegacyContractStorageRowKV(obj *stateObject, key, value t
 		return nil
 	}
 	mk := s.kvCompositeHashKeyString(kvdomains.ContractStorage, key)
-	s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+	undoKV := s.journal.allocKVChange(obj.address, mk, dirty, prevDirty)
+	undoKV.wasDirty = obj.dirty
+	s.journal.append(undoKV)
 	entry := s.newKVHashEntry(value, false)
 	if dirty {
 		entry.inheritPrev(prevDirty)
@@ -3067,6 +3097,14 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 			return err
 		}
 	}
+	if domain == kvdomains.WitnessCapsule && bytes.Equal(key, s.witnessCapsuleStateKey(obj.address)) {
+		if journal {
+			s.evictWitnessForMutation(obj.address)
+		} else {
+			delete(s.witnesses, obj.address)
+			delete(s.dirtyWitnesses, obj.address)
+		}
+	}
 	typedMetaPending := !dirty && obj.contractMetaDirty && domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey)
 	if dirty {
 		if !prevDirty.deleted && bytes.Equal(prevDirty.val, value) {
@@ -3081,7 +3119,7 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 	} else if s.mustRecordReplayableTemporalHistory() {
 		s.domainChangeNoJournalKVs = append(s.domainChangeNoJournalKVs, kvFinalDomainTouch{
 			journalPos: s.journal.length(),
-			change:     kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
+			change:     kvChange{wasDirty: obj.dirty, address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty},
 		})
 	} else {
 		s.disabledCaptureUnreplayableNoJournal = true
@@ -3117,8 +3155,9 @@ func (s *StateDB) setAccountKVResolved(obj *stateObject, domain kvdomains.KVDoma
 }
 
 func (s *StateDB) appendAccountKVJournalChange(obj *stateObject, domain kvdomains.KVDomain, key []byte, mk string, dirty bool, prevDirty kvEntry, prevValue []byte, prevExists, prevLoaded bool) {
+
 	if domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) {
-		change := kvChange{address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty}
+		change := kvChange{wasDirty: obj.dirty, address: obj.address, mapKey: mk, hadEntry: dirty, prevEntry: prevDirty}
 		metaChange := contractMetadataKVChange{kvChange: change, prevMetaDirty: obj.contractMetaDirty}
 		if obj.contractMetaDirty && !dirty {
 			// R10-P1-01 / R10-P2-02: Preserve the immutable per-object typed
@@ -3133,7 +3172,9 @@ func (s *StateDB) appendAccountKVJournalChange(obj *stateObject, domain kvdomain
 		s.journal.append(metaChange)
 		return
 	}
-	s.journal.append(s.journal.allocKVChange(obj.address, mk, dirty, prevDirty))
+	undoKV := s.journal.allocKVChange(obj.address, mk, dirty, prevDirty)
+	undoKV.wasDirty = obj.dirty
+	s.journal.append(undoKV)
 }
 
 func (s *StateDB) stageAccountKVCommit(obj *stateObject, domain kvdomains.KVDomain, key, value []byte, deleted bool) (bool, error) {
@@ -3326,6 +3367,9 @@ func (s *StateDB) deleteAccountKVForObjectWithPrevOpts(obj *stateObject, domain 
 			return s.recordAccountKVDeleteErr(owner, domain, key, err)
 		}
 	}
+	if domain == kvdomains.WitnessCapsule && bytes.Equal(key, s.witnessCapsuleStateKey(owner)) {
+		s.evictWitnessForMutation(owner)
+	}
 	if noopDelete && !(!dirty && obj.contractMetaDirty && domain == kvdomains.ContractMetadata && bytes.Equal(key, contractMetaKVKey) && (len(obj.contractMetaEncoded) > 0 || obj.contractMeta != nil)) {
 		return nil
 	}
@@ -3427,6 +3471,9 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	if obj == nil || obj.deleted {
 		return nil
 	}
+	if obj.accountKVGeneration == math.MaxUint64 {
+		return s.recordStateError("reset account", errors.New("KV generation overflow"))
+	}
 	var (
 		historyPrevGen       uint64
 		historyPrevGenExists bool
@@ -3457,6 +3504,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 		prevContractMeta = proto.Clone(obj.contractMeta).(*contractpb.SmartContract)
 	}
 	prevContractMetaEncoded := bytes.Clone(obj.contractMetaEncoded)
+	s.evictWitnessForMutation(owner)
 	s.journal.append(kvResetChange{
 		address:                   owner,
 		prevRoot:                  obj.accountKVRoot,
@@ -3530,7 +3578,7 @@ func (s *StateDB) ResetAccountKV(owner tcommon.Address) error {
 	s.invalidateDefaultPermissionMissCache(owner)
 	if owner == tcommon.SystemAccountAddress {
 		s.shieldedBest = shieldedBestCache{}
-		s.blackholeAddrCached = false
+
 		s.clearAssetReadCaches()
 		s.systemRewardCycleDataDirty = true
 		if s.oldRewardVICache != nil {

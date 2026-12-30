@@ -166,7 +166,7 @@ func (s *StateDB) readStateCodeStrictWithContext(hash tcommon.Hash, diagnostic s
 	}
 	stateCodeStrictHotHitCounter.Inc(1)
 	s.admitVerifiedStateCode(hash, code, store)
-	return append([]byte(nil), code...), true, nil
+	return code, true, nil
 }
 
 func (s *StateDB) writeStateCode(hash tcommon.Hash, code []byte) error {

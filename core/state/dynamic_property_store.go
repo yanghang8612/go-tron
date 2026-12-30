@@ -1,6 +1,8 @@
 package state
 
 import (
+	"errors"
+
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
@@ -16,7 +18,7 @@ type strictDerivedDynamicPropertyReader interface {
 }
 
 type derivedDynamicPropertyWriter interface {
-	WriteDerivedDynamicProperty(name string, value []byte)
+	WriteDerivedDynamicProperty(name string, value []byte) error
 }
 
 type rawDBDerivedDynamicPropertyStore struct {
@@ -66,9 +68,36 @@ func (s rawDBDerivedDynamicPropertyStore) IterateDerivedDynamicPropertiesStrict(
 	return true, rawdb.IterateDynamicPropertiesStrict(s.iter, fn)
 }
 
-func (s rawDBDerivedDynamicPropertyStore) WriteDerivedDynamicProperty(name string, value []byte) {
+func (s rawDBDerivedDynamicPropertyStore) WriteDerivedDynamicProperty(name string, value []byte) error {
 	if s.writer == nil {
-		return
+		return errors.New("dynamic properties: nil derived writer")
 	}
-	rawdb.WriteDynamicPropertyOwned(s.writer, name, value)
+	w := &derivedPropertyWrite{KeyValueWriter: s.writer}
+	rawdb.WriteDynamicPropertyOwned(w, name, value)
+	return w.err
+}
+
+// Capture the error discarded by the legacy rawdb accessor while keeping key
+// construction in rawdb.
+type derivedPropertyWrite struct {
+	ethdb.KeyValueWriter
+	err error
+}
+
+func (w *derivedPropertyWrite) Put(k, v []byte) error {
+	w.err = w.KeyValueWriter.Put(k, v)
+	return w.err
+}
+
+// Preserve the blockbuffer ownership-transfer fast path used by rawdb.
+func (w *derivedPropertyWrite) PutStringOwnedValue(k string, v []byte) error {
+	switch dst := w.KeyValueWriter.(type) {
+	case interface{ PutStringOwnedValue(string, []byte) error }:
+		w.err = dst.PutStringOwnedValue(k, v)
+	case interface{ PutOwnedValue([]byte, []byte) error }:
+		w.err = dst.PutOwnedValue([]byte(k), v)
+	default:
+		w.err = dst.Put([]byte(k), v)
+	}
+	return w.err
 }

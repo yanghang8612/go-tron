@@ -1,12 +1,16 @@
 package state
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/params"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // Account name/ID uniqueness indexes are rooted into the reserved system
@@ -15,7 +19,7 @@ import (
 //
 //   - AccountIndexStore (db "account-index"): account_name bytes -> 21-byte
 //     owner address. Written by AccountUpdateContract and genesis; read by the
-//     name-uniqueness precheck and the TVM Blackhole-address lookup.
+//     name-uniqueness precheck.
 //   - AccountIdIndexStore (db "accountid-index"): account_id (a user-chosen
 //     UTF-8 string, lower-cased before insert) -> 21-byte owner address.
 //     Written by SetAccountIdContract; read by its uniqueness check and the
@@ -35,10 +39,6 @@ const (
 	accountIdIndexTag   byte = 0x02
 )
 
-var blackholeAccountNameIndexKey = [...]byte{
-	accountNameIndexTag, 'B', 'l', 'a', 'c', 'k', 'h', 'o', 'l', 'e',
-}
-
 // accountNameIndexKVKey is the SystemAccountIndex logical key for a name entry.
 func accountNameIndexKVKey(accountName []byte) []byte {
 	out := make([]byte, 1+len(accountName))
@@ -51,7 +51,16 @@ func accountNameIndexKVKey(accountName []byte) []byte {
 // The id is lower-cased here (the java-tron AccountIdIndexStore boundary) so
 // callers never have to, matching the prior flat accessor's behavior.
 func accountIdIndexKVKey(accountID []byte) []byte {
-	lower := bytes.ToLower(accountID)
+	// Locale.ROOT includes multi-rune mappings such as U+0130 -> i + dot.
+	if utf8.Valid(accountID) {
+		return append([]byte{accountIdIndexTag}, cases.Lower(language.Und).Bytes(accountID)...)
+	}
+	lower := append([]byte(nil), accountID...)
+	for i, c := range lower {
+		if c >= 'A' && c <= 'Z' {
+			lower[i] = c + 'a' - 'A'
+		}
+	}
 	out := make([]byte, 1+len(lower))
 	out[0] = accountIdIndexTag
 	copy(out[1:], lower)
@@ -72,39 +81,88 @@ func (s *StateDB) ReadAccountNameIndex(accountName []byte) []byte {
 	return raw
 }
 
-// BlackholeAddress resolves the chain-specific genesis Blackhole account.
-// Nile and mainnet use different addresses; the rooted genesis name index is
-// the same source already used by TVM execution. The mainnet constant remains
-// a compatibility fallback for unit tests and legacy databases without the
-// index row.
+// SetBlackholeAddress pins the configured genesis account across view changes.
+// A zero address restores automatic resolution.
+func (s *StateDB) SetBlackholeAddress(addr tcommon.Address) {
+	s.explicitBlackholeAddr = addr
+	s.hasExplicitBlackholeAddr = addr != (tcommon.Address{})
+	s.blackholeAddrCached = false
+}
+
+// BlackholeAddress follows AccountStore.setAccount. The mutable name index
+// has no authority over the configured burn destination.
 func (s *StateDB) BlackholeAddress() tcommon.Address {
-	if s.blackholeAddrCached && s.supportsExecutionReadCaches() {
+	if s.hasExplicitBlackholeAddr {
+		return s.explicitBlackholeAddr
+	}
+	if s.blackholeAddrCached {
 		return s.blackholeAddr
 	}
-	raw, ok, err := s.systemKVGetForDecoding(kvdomains.SystemAccountIndex, blackholeAccountNameIndexKey[:])
+	addr, err := s.genesisBlackholeAddress()
 	if err != nil {
 		return params.BlackholeAddress
 	}
-	addr := params.BlackholeAddress
-	cacheable := true
-	if ok && len(raw) == tcommon.AddressLength {
-		addr = tcommon.BytesToAddress(raw)
-	} else if ok {
-		s.recordStateError("decode blackhole account name index", fmt.Errorf("length %d, want %d", len(raw), tcommon.AddressLength))
-		cacheable = false
-	}
-	if cacheable && s.supportsExecutionReadCaches() {
-		sysObj := s.stateObjects[tcommon.SystemAccountAddress]
-		dirtyBlackhole := false
-		if sysObj != nil && len(sysObj.kvDirty) > 0 {
-			_, dirtyBlackhole = lookupKVEntry(sysObj.kvDirty, kvdomains.SystemAccountIndex, blackholeAccountNameIndexKey[:])
-		}
-		if sysObj == nil || (!sysObj.deleted && !hasFreshAccountKVGeneration(sysObj) && !dirtyBlackhole) {
-			s.blackholeAddr = addr
-			s.blackholeAddrCached = true
-		}
-	}
+	s.blackholeAddr, s.blackholeAddrCached = addr, true
 	return addr
+}
+
+func (s *StateDB) genesisBlackholeAddress() (tcommon.Address, error) {
+	if s.accountKVIndexStore == nil && s.db == nil {
+		return params.BlackholeAddress, nil
+	}
+	reader := s.accountKVIndex()
+	if reader == nil {
+		return params.BlackholeAddress, nil
+	}
+	addr, ok, err := rawdb.ReadGenesisBlackholeAddressStrict(reader)
+	if err != nil {
+		return addr, s.recordStateError("read genesis blackhole address", err)
+	}
+	if ok {
+		return addr, nil
+	}
+	hash, payload, present, err := rawdb.ReadStateGenesisRecipe(reader)
+	if err != nil {
+		return addr, s.recordStateError("read state genesis recipe", err)
+	}
+	if !present {
+		hash, _, err = rawdb.ReadGenesisBlockHashStrict(reader)
+		if err != nil {
+			return addr, s.recordStateError("read genesis block hash", err)
+		}
+	}
+	switch hash {
+	case params.NileGenesisHash:
+		for _, a := range params.DefaultNileGenesis().Accounts {
+			if a.AccountName == "Blackhole" {
+				return a.Address, nil
+			}
+		}
+	case params.MainnetGenesisHash:
+		return params.BlackholeAddress, nil
+	default:
+		if present {
+			var recipe struct {
+				Accounts []struct {
+					Address     tcommon.Address `json:"address"`
+					AccountName string          `json:"accountName"`
+				} `json:"accounts"`
+			}
+			if err := json.Unmarshal(payload, &recipe); err != nil {
+				return addr, s.recordStateError("decode state genesis recipe", err)
+			}
+			for i := len(recipe.Accounts) - 1; i >= 0; i-- {
+				a := recipe.Accounts[i]
+				if a.AccountName == "Blackhole" {
+					if !a.Address.ValidPrefix() {
+						return addr, s.recordStateError("decode state genesis recipe", fmt.Errorf("invalid blackhole address"))
+					}
+					return a.Address, nil
+				}
+			}
+		}
+	}
+	return params.BlackholeAddress, nil
 }
 
 // HasAccountNameIndex reports whether accountName is registered. Mirrors

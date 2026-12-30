@@ -448,6 +448,7 @@ func (s *recordingDerivedDPStore) IterateDerivedDynamicProperties(fn func(name s
 	return true
 }
 
-func (s *recordingDerivedDPStore) WriteDerivedDynamicProperty(name string, value []byte) {
+func (s *recordingDerivedDPStore) WriteDerivedDynamicProperty(name string, value []byte) error {
 	s.writes[name] = append([]byte(nil), value...)
+	return nil
 }
