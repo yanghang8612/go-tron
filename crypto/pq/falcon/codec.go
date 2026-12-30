@@ -195,8 +195,7 @@ func comp_encode(logn uint, s []int16, dst []byte) bool {
 //   - The source does not contain enough bytes for the requested output
 //     polynomial degree.
 //   - An invalid coefficient encoding is encountered.
-//   - Any of the remaining unused bits (after all coefficients have been
-//     decoded) is non-zero.
+//   - Unused bits in the final byte are non-zero, or extra bytes follow it.
 //
 // Valid encodings cover exactly the integers in the [-2047,+2047] range,
 // and each such integer has a unique valid encoding. In particular, the
@@ -252,11 +251,9 @@ func comp_decode(logn uint, src []byte, f []int16) error {
 			return errors.New("Non-zero padding bits")
 		}
 	}
-	for i < len(src) {
-		if src[i] != 0 {
-			return errors.New("Non-zero padding bits")
-		}
-		i++
+	// BouncyCastle requires the compressed polynomial to consume sig_len.
+	if i != len(src) {
+		return errors.New("Trailing padding bytes")
 	}
 	return nil
 }

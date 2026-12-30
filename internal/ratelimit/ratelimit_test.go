@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
@@ -339,10 +340,16 @@ func TestManager_TrustProxyHeaders(t *testing.T) {
 		t.Fatalf("untrusted proxy should use RemoteAddr, got %q", ip)
 	}
 
-	// Without TrustedProxies, right-to-left selects the proxy-appended rightmost IP.
 	cfgTrusted := DefaultConfig()
 	cfgTrusted.TrustProxyHeaders = true
-	mgrTrusted, _ := NewManager(cfgTrusted)
+	if _, err := NewManager(cfgTrusted); err == nil {
+		t.Fatal("HTTP header trust requires trusted proxies")
+	}
+	cfgTrusted.TrustedProxies = []string{"192.168.1.10"}
+	mgrTrusted, err := NewManager(cfgTrusted)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ip := mgrTrusted.ClientIP(req); ip != "5.6.7.8" {
 		t.Fatalf("trusted proxy should use rightmost X-Forwarded-For, got %q", ip)
 	}
@@ -887,5 +894,93 @@ func TestRateLimitAuditEdgeCases_MiddleCancelXFFAndExactPath(t *testing.T) {
 	}
 	if got := TRONHTTPComponentName("/wallet/getBrokerage"); got != "GetBrokerageServlet" {
 		t.Fatalf("TRONHTTPComponentName(/wallet/getBrokerage) = %q, want GetBrokerageServlet", got)
+	}
+}
+
+func TestManagerGRPCProxyTrustIndependentOfHTTP(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.GRPCTrustProxyHeaders {
+		t.Fatal("gRPC proxy trust must default to off")
+	}
+	cfg.GRPCTrustProxyHeaders = true
+	if _, err := NewManager(cfg); err == nil {
+		t.Fatal("gRPC header trust requires trusted proxies")
+	}
+	cfg.TrustedProxies = []string{"127.0.0.1"}
+	for _, tc := range []struct {
+		httpTrust, grpcTrust bool
+		wantHTTP, wantGRPC   string
+	}{
+		{true, false, "203.0.113.7", "127.0.0.1"},
+		{false, true, "127.0.0.1", "203.0.113.7"},
+		{true, true, "203.0.113.7", "203.0.113.7"},
+	} {
+		cfg.TrustProxyHeaders, cfg.GRPCTrustProxyHeaders = tc.httpTrust, tc.grpcTrust
+		m, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, header := range []string{"x-forwarded-for", "x-real-ip"} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set(header, "203.0.113.7")
+			if got := m.ClientIP(req); got != tc.wantHTTP {
+				t.Errorf("HTTP %s = %q, want %q", header, got, tc.wantHTTP)
+			}
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(header, "203.0.113.7"))
+			for ip, want := range map[string]string{"127.0.0.1": tc.wantGRPC, "192.0.2.1": "192.0.2.1"} {
+				p := &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 5000}}
+				if got := m.grpcClientIP(peer.NewContext(ctx, p)); got != want {
+					t.Errorf("gRPC %s via %s = %q, want %q", header, ip, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestManagerEagerRulesAndCamelCaseQuotas(t *testing.T) {
+	clock := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.NowFunc = clock.Now
+	cfg.APINonBlocking = true
+	routes := map[string]string{
+		"/wallet/createCommonTransaction": "CreateCommonTransactionServlet",
+		"/wallet/updateBrokerage":         "UpdateBrokerageServlet",
+	}
+	for path, servlet := range routes {
+		if got := TRONHTTPComponentName(path); got != servlet {
+			t.Fatalf("%s resolved to %q, want %q", path, got, servlet)
+		}
+		cfg.HTTPRules = append(cfg.HTTPRules, Rule{Component: path, Strategy: AdapterGlobalPreemptible, ParamString: "permit=1"})
+	}
+	cfg.RPCRules = []Rule{{Component: "/protocol.Wallet/GetAccount", Strategy: AdapterIPQPS}}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.HTTPLimiterCount() != len(routes) || m.RPCLimiterCount() != 1 {
+		t.Fatalf("startup limiter counts: HTTP=%d RPC=%d", m.HTTPLimiterCount(), m.RPCLimiterCount())
+	}
+	if v, ok := m.rpcLimiters.Load(keyPrefixRPC + "protocol.Wallet/GetAccount"); !ok || v.(Limiter).Name() != AdapterIPQPS {
+		t.Fatal("missing configured gRPC adapter at startup")
+	}
+	for path, servlet := range routes {
+		if v, ok := m.httpLimiters.Load(keyPrefixHTTP + servlet); !ok || v.(Limiter).Name() != AdapterGlobalPreemptible {
+			t.Fatalf("missing %s adapter at startup", servlet)
+		}
+		release, _, ok := m.AcquireHTTP(t.Context(), path, "192.0.2.3")
+		if !ok || release == nil {
+			t.Fatalf("failed to acquire %s permit", path)
+		}
+		if _, tier, ok := m.AcquireHTTP(t.Context(), servlet, "192.0.2.4"); ok || tier != RejectEndpoint {
+			t.Errorf("%s did not share its servlet quota, tier=%s", path, tier)
+		}
+		release()
+		clock.Advance(time.Second)
+	}
+	m.getHTTPLimiter("GetAccountServlet")
+	m.getRPCLimiter("/protocol.Wallet/GetNowBlock")
+	if m.HTTPLimiterCount() != len(routes)+1 || m.RPCLimiterCount() != 2 {
+		t.Fatal("unconfigured known endpoints should get lazy default limiters")
 	}
 }

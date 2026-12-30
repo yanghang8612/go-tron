@@ -37,10 +37,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/metrics"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
+	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/internal/rpc"
 )
+
+const maxStateHotspotsTop = 10000
 
 var log = gtronlog.NewModule("api/debug")
 
@@ -54,6 +57,11 @@ var processStartUnixNano = time.Now().UnixNano()
 type Server struct {
 	httpServer *http.Server
 	addr       string
+	mu         sync.Mutex
+	started    bool
+	stopped    bool
+	stopOnce   sync.Once
+	stopErr    error
 	listener   net.Listener // populated after Start; exposes the bound port when addr used :0
 	baseCancel context.CancelFunc
 	inFlightWG sync.WaitGroup
@@ -62,6 +70,8 @@ type Server struct {
 // ListenAddr returns the actual bind address after Start. Returns the empty
 // string if Start has not been called yet. Useful for tests that bind to :0.
 func (s *Server) ListenAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.listener == nil {
 		return ""
 	}
@@ -132,7 +142,7 @@ func NewServer(addr string) *Server {
 
 	// /debug/state-hotspots: per-(domain,key) write activity since process
 	// start. Supports query params:
-	//   ?top=N            limit results (default 100; 0 = unlimited)
+	//   ?top=N            limit results (default 100, 0 or larger than 10000 returns up to 10000)
 	//   ?sort=activity|puts|deletes|bytes  (default activity)
 	//   ?domain=Name      filter to a single KVDomain (e.g. SystemDynamicProperty)
 	//   ?enabled=true|false  toggle tracker recording (requires loopback POST + CSRF header)
@@ -148,7 +158,14 @@ func NewServer(addr string) *Server {
 		baseCancel: baseCancel,
 	}
 	tracked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.mu.Lock()
+		if srv.stopped {
+			srv.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		srv.inFlightWG.Add(1)
+		srv.mu.Unlock()
 		defer srv.inFlightWG.Done()
 		mux.ServeHTTP(w, r)
 	})
@@ -156,6 +173,7 @@ func NewServer(addr string) *Server {
 		Addr:              addr,
 		Handler:           rpc.NewTraceRejectMiddleware(tracked),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	return srv
@@ -163,14 +181,29 @@ func NewServer(addr string) *Server {
 
 // Start begins listening. Implements node.Lifecycle.
 func (s *Server) Start() error {
-	ln, err := net.Listen("tcp", s.addr)
+	return s.start(net.Listen)
+}
+
+func (s *Server) start(listen func(string, string) (net.Listener, error)) error {
+	s.mu.Lock()
+	if s.started || s.stopped {
+		s.mu.Unlock()
+		return errors.New("debug server already started or stopped")
+	}
+	ln, err := listen("tcp", s.addr)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("debug listen: %w", err)
 	}
 	s.listener = ln
+	s.started = true
+	// Also wait for Serve if Stop races with the initial listener handoff.
+	s.inFlightWG.Add(1)
+	s.mu.Unlock()
 	addr := ln.Addr().String()
 	log.Info("Debug API listening", "addr", addr)
 	go func() {
+		defer s.inFlightWG.Done()
 		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("Debug API serve failed", "addr", addr, "err", err)
 		}
@@ -178,27 +211,23 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Stop shuts down the server with a short grace period.
+// Stop closes admission and drains all active handlers before returning.
+// A stopped http.Server cannot be reused, even if it never started serving.
 func (s *Server) Stop() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := s.httpServer.Shutdown(ctx)
-	if s.baseCancel != nil {
-		s.baseCancel()
-	}
-	s.inFlightWG.Wait()
-	return err
-}
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopped = true
+		s.started = false
+		s.listener = nil
+		s.mu.Unlock()
 
-func parseIntDefault(s string, def int) int {
-	if s == "" {
-		return def
-	}
-	var n int
-	if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
-		return def
-	}
-	return n
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s.stopErr = s.httpServer.Shutdown(ctx)
+		s.baseCancel()
+		s.inFlightWG.Wait()
+	})
+	return s.stopErr
 }
 
 func parseOptionalNonNegativeInt(s string, def int) (int, error) {
@@ -221,6 +250,8 @@ func parseOptionalNonNegativeInt(s string, def int) (int, error) {
 // multiple families from one registry snapshot without returning unrelated
 // metrics or taking temporally skewed snapshots.
 func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	// The periodic collector may be disabled on a debug-only node.
+	rawdbfreezer.RefreshV2WorkMetrics()
 	requested := r.URL.Query()["prefix"]
 	prefixes := requested[:0]
 	for _, prefix := range requested {
@@ -269,6 +300,15 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 func stateHotspotsHandler(w http.ResponseWriter, r *http.Request) {
 	tracker := state.DefaultKVHotspotTracker()
 	q := r.URL.Query()
+	top, err := parseOptionalNonNegativeInt(q.Get("top"), 100)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid top: %v", err)})
+		return
+	}
+	// The tracker treats zero as unlimited. Always pass it a positive bound.
+	if top == 0 || top > maxStateHotspotsTop {
+		top = maxStateHotspotsTop
+	}
 	wantsMutation := q.Has("enabled") || q.Has("reset")
 
 	switch r.Method {
@@ -318,7 +358,6 @@ func stateHotspotsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	top := parseIntDefault(q.Get("top"), 100)
 	sortKey := state.HotspotSortByActivity
 	switch q.Get("sort") {
 	case "puts":

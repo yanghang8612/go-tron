@@ -3,6 +3,7 @@ package log
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"math"
 	"os"
@@ -654,4 +655,127 @@ func TestThrottlePrimitivesAndMemStats(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestFileSinkDefaultsAndClose(t *testing.T) {
+	if defaultFileMaxSizeMB != 200 || defaultFileBackups != 10 {
+		t.Fatalf("file rotation defaults: %d MiB x %d", defaultFileMaxSizeMB, defaultFileBackups)
+	}
+	defer SetDefault(Root())
+	path := filepath.Join(t.TempDir(), "gtron.log")
+	if err := Setup(3, "logfmt", path); err != nil {
+		t.Fatal(err)
+	}
+	saved := New("source", "saved")
+	Info("before close")
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	Info("after close")
+	saved.Info("saved logger after close")
+	EmitAudit("test", "after close")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("closed log recreated or inaccessible: %v", err)
+	}
+}
+
+func TestConcurrentSetupAndClose(t *testing.T) {
+	defer SetDefault(Root())
+	defer Close()
+	opts := SetupOptions{
+		Verbosity: 1, FileVerbosity: 4, FileMaxSizeMB: 1,
+		File: filepath.Join(t.TempDir(), "concurrent.log"),
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range 30 {
+				if err := SetupWithOptions(opts); err != nil {
+					t.Error(err)
+					return
+				}
+				Debug("concurrent file log")
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 60 {
+			if err := Close(); err != nil {
+				t.Error(err)
+			}
+			SetDefault(NewLogger(DiscardHandler()))
+		}
+	})
+	wg.Go(func() {
+		for range 200 {
+			Debug("concurrent write")
+			fileSinkState.Lock()
+			baseline, managed := managedFilter(rootHandler())
+			state := activeFilter.Load()
+			fileSinkState.Unlock()
+			if managed != (state != nil) || baseline != state {
+				t.Error("filter and logger out of sync")
+				return
+			}
+		}
+	})
+	wg.Wait()
+}
+
+type failedLogFile struct{ err error }
+
+func (f failedLogFile) Write([]byte) (int, error) { return 0, f.err }
+func (f failedLogFile) Close() error              { return f.err }
+
+func TestFileSinkDiagnostics(t *testing.T) {
+	defer SetDefault(Root())
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = old; stderr.Close() }()
+
+	failure := errors.New("file unavailable")
+	state := newFilterState(LevelInfo, LevelInfo, true, nil, nil, "")
+	sink := &fileSink{writer: failedLogFile{failure}}
+	h := teeHandler{primary: dynamicFilterHandler{next: DiscardHandler(), baseline: state}, secondary: JSONHandlerWithLevel(sink, LevelInfo), reportOnce: new(sync.Once)}
+	installLogger(NewLogger(h), sink)
+	Info("first")
+	New("extra", 1).Warn("second")
+	EmitAudit("test", "third")
+	SetDefault(NewLogger(DiscardHandler()))
+	raw, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []string{"write log file: file unavailable", "close previous log file: file unavailable"} {
+		if strings.Count(string(raw), msg) != 1 {
+			t.Fatalf("expected one %q in %q", msg, raw)
+		}
+	}
+	installLogger(NewLogger(h), &fileSink{writer: failedLogFile{failure}})
+	if err := Close(); !errors.Is(err, failure) {
+		t.Fatalf("Close = %v, want %v", err, failure)
+	}
+}
+
+func TestSetDefaultRestoresSavedFilter(t *testing.T) {
+	defer SetDefault(Root())
+	path := filepath.Join(t.TempDir(), "saved.log")
+	if err := Setup(4, "logfmt", path); err != nil {
+		t.Fatal(err)
+	}
+	saved := New("source", "saved")
+	if err := Setup(1, "logfmt", ""); err != nil {
+		t.Fatal(err)
+	}
+	SetDefault(saved)
+	if cfg := CurrentConfig(); cfg.Verbosity != "debug" || cfg.FileEnabled {
+		t.Fatalf("saved logger restored with wrong configuration: %+v", cfg)
+	}
 }

@@ -24,7 +24,9 @@ type nodeState int
 
 const (
 	nodeInitial nodeState = iota
+	nodeStarting
 	nodeRunning
+	nodeStopping
 	nodeStopped
 )
 
@@ -53,73 +55,121 @@ func (n *Node) RegisterLifecycle(lc Lifecycle) {
 		return
 	}
 	n.lock.Lock()
-	defer n.lock.Unlock()
 	if n.state != nodeInitial {
+		n.lock.Unlock()
 		log.Warn("Ignoring lifecycle registration after node start/stop", "component", fmt.Sprintf("%T", lc))
 		return
 	}
 	n.lifecycles = append(n.lifecycles, lc)
+	n.lock.Unlock()
 }
 
 func (n *Node) Start() error {
 	n.lock.Lock()
-	defer n.lock.Unlock()
-
 	switch n.state {
-	case nodeRunning:
+	case nodeStarting, nodeRunning:
+		n.lock.Unlock()
 		return ErrNodeRunning
-	case nodeStopped:
+	case nodeStopping, nodeStopped:
+		n.lock.Unlock()
 		return ErrNodeStopped
 	}
+	// Registration is now frozen. Start owns the started prefix until it
+	// either commits nodeRunning or finishes rolling that prefix back.
+	n.state = nodeStarting
+	n.lock.Unlock()
 
-	var started []Lifecycle
-	for _, lc := range n.lifecycles {
-		if err := lc.Start(); err != nil {
-			for i := len(started) - 1; i >= 0; i-- {
-				if stopErr := started[i].Stop(); stopErr != nil {
-					log.Warn("Component rollback stop failed", "component", fmt.Sprintf("%T", started[i]), "err", stopErr)
-				}
-			}
-			n.state = nodeStopped
-			n.stopOnce.Do(func() {
-				close(n.stop)
-			})
+	started := 0
+	running := false
+	defer func() {
+		if !running {
+			n.lock.Lock()
+			n.state = nodeStopping
+			n.lock.Unlock()
+			n.shutdown(started, recover())
+		}
+	}()
+
+	for {
+		n.lock.Lock()
+		if n.state == nodeStopping {
+			n.lock.Unlock()
+			return ErrNodeStopped
+		}
+		if started == len(n.lifecycles) {
+			n.state = nodeRunning
+			running = true
+			n.lock.Unlock()
+			return nil
+		}
+		n.lock.Unlock()
+		if err := n.lifecycles[started].Start(); err != nil {
 			return err
 		}
-		started = append(started, lc)
+		started++
 	}
-	n.state = nodeRunning
-	return nil
 }
 
+// Stop requests shutdown. During startup or an ongoing shutdown the transition
+// owner completes cleanup, so even a callback can call Stop. Use Wait outside
+// callbacks to wait for that cleanup to finish.
 func (n *Node) Stop() error {
 	n.lock.Lock()
-	defer n.lock.Unlock()
-
-	if n.state == nodeStopped {
+	switch n.state {
+	case nodeStarting:
+		n.state = nodeStopping
+		n.lock.Unlock()
+		return nil
+	case nodeStopping, nodeStopped:
+		n.lock.Unlock()
 		return nil
 	}
-	wasRunning := n.state == nodeRunning
-	n.state = nodeStopped
+	count := 0
+	if n.state == nodeRunning {
+		count = len(n.lifecycles)
+	}
+	n.state = nodeStopping
+	n.lock.Unlock()
+	return n.shutdown(count, nil)
+}
+
+// shutdown unwinds all successfully started components. Preserve the first
+// panic (including a Start panic) until the remaining callbacks have run.
+func (n *Node) shutdown(count int, firstPanic any) error {
+	defer func() {
+		n.lock.Lock()
+		n.state = nodeStopped
+		n.stopOnce.Do(func() { close(n.stop) })
+		n.lock.Unlock()
+	}()
+
 	var stopErr error
-	if wasRunning {
-		for i := len(n.lifecycles) - 1; i >= 0; i-- {
-			lc := n.lifecycles[i]
-			started := time.Now()
-			err := lc.Stop()
-			elapsed := time.Since(started)
-			if err != nil {
-				stopErr = errors.Join(stopErr, fmt.Errorf("stop %T: %w", lc, err))
-				log.Warn("Component stop failed", "component", fmt.Sprintf("%T", lc), "err", err, "elapsed", gtronlog.Duration(elapsed))
-			} else if elapsed >= slowComponentStopThreshold {
-				log.Info("Component stopped", "component", fmt.Sprintf("%T", lc), "elapsed", gtronlog.Duration(elapsed))
+	for i := count - 1; i >= 0; i-- {
+		lc := n.lifecycles[i]
+		started := time.Now()
+		err, panicked := stopLifecycle(lc)
+		elapsed := time.Since(started)
+		if panicked != nil {
+			if firstPanic == nil {
+				firstPanic = panicked
 			}
+			log.Warn("Component stop panicked", "component", fmt.Sprintf("%T", lc), "panic", panicked)
+		} else if err != nil {
+			stopErr = errors.Join(stopErr, fmt.Errorf("stop %T: %w", lc, err))
+			log.Warn("Component stop failed", "component", fmt.Sprintf("%T", lc), "err", err, "elapsed", gtronlog.Duration(elapsed))
+		} else if elapsed >= slowComponentStopThreshold {
+			log.Info("Component stopped", "component", fmt.Sprintf("%T", lc), "elapsed", gtronlog.Duration(elapsed))
 		}
 	}
-	n.stopOnce.Do(func() {
-		close(n.stop)
-	})
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 	return stopErr
+}
+
+func stopLifecycle(lc Lifecycle) (err error, panicked any) {
+	defer func() { panicked = recover() }()
+	return lc.Stop(), nil
 }
 
 func (n *Node) Wait() {

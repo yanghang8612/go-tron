@@ -81,6 +81,7 @@ func TestNodeStartFailure(t *testing.T) {
 	if err := n.Start(); err == nil {
 		t.Fatal("should fail when service fails to start")
 	}
+	requireNodeStopped(t, n)
 	if !good.stopped {
 		t.Fatal("previously started service should be stopped on failure")
 	}
@@ -193,5 +194,133 @@ func TestNodeConcurrentStopAndWait(t *testing.T) {
 	}
 	if got := svc.stopCount.Load(); got != 1 {
 		t.Fatalf("concurrent Stop called lifecycle Stop %d times, want 1", got)
+	}
+}
+
+type callbackLifecycle struct {
+	start, stop func() error
+}
+
+func (lc callbackLifecycle) Start() error { return lc.start() }
+func (lc callbackLifecycle) Stop() error  { return lc.stop() }
+
+func requireNodeStopped(t *testing.T, n *Node) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		n.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Wait blocked after shutdown")
+	}
+	if err := n.Start(); !errors.Is(err, ErrNodeStopped) {
+		t.Fatalf("restart returned %v", err)
+	}
+}
+
+func TestNodePanicCleanup(t *testing.T) {
+	for _, phase := range []string{"start", "stop"} {
+		t.Run(phase, func(t *testing.T) {
+			n, _ := New(&Config{})
+			var order string
+			for _, id := range []string{"a", "b", "c"} {
+				n.RegisterLifecycle(callbackLifecycle{
+					start: func() error {
+						if phase == "start" && id == "c" {
+							panic("start")
+						}
+						return nil
+					},
+					stop: func() error {
+						order += id
+						if id == "b" {
+							panic("stop") // also exercise a panic during rollback
+						}
+						return nil
+					},
+				})
+			}
+			func() {
+				defer func() {
+					if got := recover(); got != phase {
+						t.Fatalf("panic = %v, want %s", got, phase)
+					}
+				}()
+				if err := n.Start(); err != nil {
+					t.Fatal(err)
+				}
+				_ = n.Stop()
+			}()
+			requireNodeStopped(t, n)
+			if want := map[string]string{"start": "ba", "stop": "cba"}[phase]; order != want {
+				t.Fatalf("stop order = %s, want %s", order, want)
+			}
+		})
+	}
+}
+
+func TestNodeReentrantCallbacks(t *testing.T) {
+	cfg := &Config{}
+	n, _ := New(cfg)
+	late, next := &mockService{}, &mockService{}
+	var stops int
+	check := func(want error) error {
+		n.RegisterLifecycle(late)
+		if n.Config() != cfg || !errors.Is(n.Start(), want) {
+			return errors.New("unexpected config or nested Start result")
+		}
+		return n.Stop()
+	}
+	n.RegisterLifecycle(callbackLifecycle{
+		start: func() error { return check(ErrNodeRunning) },
+		stop: func() error {
+			stops++
+			if err := check(ErrNodeStopped); err != nil {
+				t.Error(err)
+			}
+			return nil
+		},
+	})
+	n.RegisterLifecycle(next)
+	result := make(chan error, 1)
+	go func() { result <- n.Start() }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrNodeStopped) {
+			t.Fatalf("interrupted Start returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reentrant lifecycle deadlocked")
+	}
+	requireNodeStopped(t, n)
+	if stops != 1 || late.started || late.stopped || next.started || next.stopped {
+		t.Fatal("shutdown did not stop exactly the started prefix")
+	}
+}
+
+func TestNodeStopDuringStart(t *testing.T) {
+	n, _ := New(&Config{})
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var stopped atomic.Bool
+	n.RegisterLifecycle(callbackLifecycle{
+		start: func() error { close(entered); <-resume; return nil },
+		stop:  func() error { stopped.Store(true); return nil },
+	})
+	result := make(chan error, 1)
+	go func() { result <- n.Start() }()
+	<-entered
+	if err := n.Stop(); err != nil || stopped.Load() {
+		t.Fatalf("Stop during Start: err=%v, stopped=%v", err, stopped.Load())
+	}
+	close(resume)
+	if err := <-result; !errors.Is(err, ErrNodeStopped) {
+		t.Fatalf("interrupted Start returned %v", err)
+	}
+	requireNodeStopped(t, n)
+	if !stopped.Load() {
+		t.Fatal("in-flight component was not stopped")
 	}
 }

@@ -173,3 +173,48 @@ func findValidSecp256k1X(start *big.Int) *big.Int {
 		x.Add(x, big.NewInt(1))
 	}
 }
+
+func TestRecoverySignatureValidation(t *testing.T) {
+	hash := Keccak256([]byte("recovery signature format"))
+	key, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := Sign(hash, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(s []byte) {
+		t.Helper()
+		if pub, err := SigToPub(hash, s); err == nil || pub != nil {
+			t.Errorf("SigToPub accepted %x", s)
+		}
+		if addr, err := SigToAddressJavaCompat(hash, s); err == nil || addr != (common.Address{}) {
+			t.Errorf("SigToAddressJavaCompat accepted %x", s)
+		}
+	}
+	for _, s := range [][]byte{nil, sig[:1], sig[:64], append(sig, 0)} {
+		reject(s)
+	}
+	for _, id := range []byte{4, 5, 6, 7, 27, 28, 29, 30, 31, 32, 33, 34, 255} {
+		sig[64] = id
+		reject(sig)
+	}
+	for id := byte(0); id <= 3; id++ {
+		if id == 2 {
+			// Reuse the Proposal 100 fixture for the two high recovery IDs.
+			x := findValidSecp256k1X(new(big.Int).Add(secp256k1N, big.NewInt(1)))
+			new(big.Int).Sub(x, secp256k1N).FillBytes(sig[:32])
+			big.NewInt(7).FillBytes(sig[32:64])
+		}
+		sig[64] = id
+		pub, err := SigToPub(hash, sig)
+		if err != nil {
+			t.Fatalf("SigToPub(%d): %v", id, err)
+		}
+		addr, err := SigToAddressJavaCompat(hash, sig)
+		if err != nil || addr != PubkeyToAddress(pub) {
+			t.Fatalf("recovery mismatch for ID %d: %x, %v", id, addr, err)
+		}
+	}
+}

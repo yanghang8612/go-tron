@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
 	"regexp"
 	"runtime"
 	"strings"
@@ -218,9 +219,11 @@ func globComponentToRegex(comp string) string {
 // dynamicFilterHandler reads the active atomic filterState so runtime level
 // changes take effect immediately without rebuilding writers or rotating files.
 type dynamicFilterHandler struct {
-	next   slog.Handler
-	isFile bool
-	attrs  []slog.Attr
+	// Retain the setup baseline when a saved or derived logger is reinstalled.
+	baseline *filterState
+	next     slog.Handler
+	isFile   bool
+	attrs    []slog.Attr
 }
 
 func (h dynamicFilterHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
@@ -258,24 +261,22 @@ func (h dynamicFilterHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	nextAttrs := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
 	nextAttrs = append(nextAttrs, h.attrs...)
 	nextAttrs = append(nextAttrs, attrs...)
-	return dynamicFilterHandler{
-		next:   h.next.WithAttrs(attrs),
-		isFile: h.isFile,
-		attrs:  nextAttrs,
-	}
+	h.next = h.next.WithAttrs(attrs)
+	h.attrs = nextAttrs
+	return h
 }
 
 func (h dynamicFilterHandler) WithGroup(name string) slog.Handler {
-	return dynamicFilterHandler{
-		next:   h.next.WithGroup(name),
-		isFile: h.isFile,
-		attrs:  h.attrs,
-	}
+	h.next = h.next.WithGroup(name)
+	return h
 }
 
 // teeHandler fans each record out to two slog handlers.
 type teeHandler struct {
 	primary, secondary slog.Handler
+	// Shared by derived loggers and audit records. slog callers can discard
+	// Handle errors, so report the first failed file write at the tee itself.
+	reportOnce *sync.Once
 }
 
 func (t teeHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
@@ -291,6 +292,9 @@ func (t teeHandler) Handle(ctx context.Context, r slog.Record) error {
 	}
 	if t.secondary.Enabled(ctx, r.Level) {
 		if err := t.secondary.Handle(ctx, r.Clone()); err != nil {
+			if t.reportOnce != nil {
+				t.reportOnce.Do(func() { fmt.Fprintf(os.Stderr, "write log file: %v\n", err) })
+			}
 			errs = append(errs, err)
 		}
 	}
@@ -298,30 +302,38 @@ func (t teeHandler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func (t teeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return teeHandler{
-		primary:   t.primary.WithAttrs(attrs),
-		secondary: t.secondary.WithAttrs(attrs),
-	}
+	t.primary = t.primary.WithAttrs(attrs)
+	t.secondary = t.secondary.WithAttrs(attrs)
+	return t
 }
 
 func (t teeHandler) WithGroup(name string) slog.Handler {
-	return teeHandler{
-		primary:   t.primary.WithGroup(name),
-		secondary: t.secondary.WithGroup(name),
-	}
+	t.primary = t.primary.WithGroup(name)
+	t.secondary = t.secondary.WithGroup(name)
+	return t
 }
 
-func usesManagedFilter(h slog.Handler) bool {
+// managedFilter returns the original Setup baseline. Internal handlers
+// built without Setup share the filter installed by their caller.
+func managedFilter(h slog.Handler) (*filterState, bool) {
 	switch x := h.(type) {
-	case dynamicFilterHandler, *dynamicFilterHandler, moduleLevelHandler, *moduleLevelHandler:
-		return true
+	case dynamicFilterHandler:
+		return x.baseline, true
+	case *dynamicFilterHandler:
+		return x.baseline, true
+	case moduleLevelHandler, *moduleLevelHandler:
+		return nil, true
 	case teeHandler:
-		return usesManagedFilter(x.primary) || usesManagedFilter(x.secondary)
+		if baseline, ok := managedFilter(x.primary); ok {
+			return baseline, true
+		}
+		return managedFilter(x.secondary)
 	case *teeHandler:
-		return x != nil && (usesManagedFilter(x.primary) || usesManagedFilter(x.secondary))
-	default:
-		return false
+		if x != nil {
+			return managedFilter(*x)
+		}
 	}
+	return nil, false
 }
 
 func bypassFilterHandler(h slog.Handler) slog.Handler {
@@ -341,18 +353,14 @@ func bypassFilterHandler(h slog.Handler) slog.Handler {
 		}
 		return bypassFilterHandler(x.next)
 	case teeHandler:
-		return teeHandler{
-			primary:   bypassFilterHandler(x.primary),
-			secondary: bypassFilterHandler(x.secondary),
-		}
+		x.primary = bypassFilterHandler(x.primary)
+		x.secondary = bypassFilterHandler(x.secondary)
+		return x
 	case *teeHandler:
 		if x == nil {
 			return h
 		}
-		return teeHandler{
-			primary:   bypassFilterHandler(x.primary),
-			secondary: bypassFilterHandler(x.secondary),
-		}
+		return bypassFilterHandler(*x)
 	default:
 		return h
 	}

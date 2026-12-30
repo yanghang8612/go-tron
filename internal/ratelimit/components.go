@@ -204,7 +204,7 @@ func resolveKnownTRONHTTPPath(cleanedPath string) (string, bool) {
 // TRONHTTPComponentName resolves an incoming TRON HTTP (:8090) request path to
 // its canonical servlet name. It matches exact ServeMux route casing (without
 // path.Clean `..`/`//` folding or case-insensitive matching beyond explicit
-// camelCase aliases `getReward` and `getBrokerage`) so unmatched 404/301 URLs
+// camelCase aliases) so unmatched 404/301 URLs
 // cannot burn real servlet rate-limiter quotas.
 func TRONHTTPComponentName(reqPath string) string {
 	if !strings.HasPrefix(reqPath, "/") {
@@ -216,10 +216,13 @@ func TRONHTTPComponentName(reqPath string) string {
 		return UnknownHTTPComponentName
 	}
 	lookupSuffix := suffix
-	if suffix == "getReward" || suffix == "getBrokerage" {
+	switch suffix {
+	case "getReward", "getBrokerage", "createCommonTransaction", "updateBrokerage":
 		lookupSuffix = strings.ToLower(suffix)
-	} else if suffix != strings.ToLower(suffix) {
-		return UnknownHTTPComponentName
+	default:
+		if suffix != strings.ToLower(suffix) {
+			return UnknownHTTPComponentName
+		}
 	}
 	base, known := httpSuffixToServlet[lookupSuffix]
 	if !known {

@@ -7,7 +7,7 @@ type Config struct {
 	P2PPort int
 	// DiscoverPort is the UDP port used by Kademlia discovery. 0 → reuse P2PPort
 	// (java-tron's default; UDP and TCP share the same port number).
-	DiscoverPort             int
+	DiscoverPort               int
 	HTTPPort                   int
 	JSONRPCPort                int
 	RPCMaxLogBlockRange        uint64
@@ -34,9 +34,9 @@ type Config struct {
 	PProfAddr string
 	// MetricsEnabled enables the dedicated Prometheus listener. The listener
 	// never serves pprof or other debug endpoints.
-	MetricsEnabled bool
-	MetricsAddr    string
-	MetricsPort    int
+	MetricsEnabled       bool
+	MetricsAddr          string
+	MetricsPort          int
 	SeedNodes            []string      // "host:port" entries for initial peer discovery
 	ActiveNodes          []string      // persistent outbound peers (like java-tron node.active)
 	PassiveNodes         []string      // trusted inbound peers/IPs (like java-tron node.passive)

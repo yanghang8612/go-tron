@@ -1,12 +1,21 @@
 package metricsapi
 
 import (
+	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 func TestServerExportsMetricsWithoutDebugRoutes(t *testing.T) {
@@ -15,9 +24,7 @@ func TestServerExportsMetricsWithoutDebugRoutes(t *testing.T) {
 	gauge.Update(42)
 
 	server := newServer("127.0.0.1:0", registry)
-	if err := server.Start(); err != nil {
-		t.Fatalf("start metrics server: %v", err)
-	}
+	client := startTestServer(t, server)
 	t.Cleanup(func() {
 		if err := server.Stop(); err != nil {
 			t.Errorf("stop metrics server: %v", err)
@@ -26,7 +33,7 @@ func TestServerExportsMetricsWithoutDebugRoutes(t *testing.T) {
 
 	baseURL := "http://" + server.ListenAddr()
 	for _, path := range []string{"/metrics", "/debug/metrics/prometheus"} {
-		resp, err := http.Get(baseURL + path)
+		resp, err := client.Get(baseURL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}
@@ -43,7 +50,7 @@ func TestServerExportsMetricsWithoutDebugRoutes(t *testing.T) {
 		}
 	}
 
-	resp, err := http.Get(baseURL + "/debug/pprof/")
+	resp, err := client.Get(baseURL + "/debug/pprof/")
 	if err != nil {
 		t.Fatalf("GET pprof route: %v", err)
 	}
@@ -71,15 +78,13 @@ func TestServerExportsHTTPAndGRPCPerRouteMetricsInValidPrometheusFormat(t *testi
 	}).Update(54321)
 
 	server := newServer("127.0.0.1:0", registry)
-	if err := server.Start(); err != nil {
-		t.Fatalf("start metrics server: %v", err)
-	}
+	client := startTestServer(t, server)
 	t.Cleanup(func() { _ = server.Stop() })
 
 	// C-05 regression: scrape /metrics TWICE consecutively with zero traffic
 	// between scrapes and verify duration _count counters never reset to 0.
 	for scrape := 1; scrape <= 2; scrape++ {
-		resp, err := http.Get("http://" + server.ListenAddr() + "/metrics")
+		resp, err := client.Get("http://" + server.ListenAddr() + "/metrics")
 		if err != nil {
 			t.Fatalf("scrape %d GET /metrics: %v", scrape, err)
 		}
@@ -102,6 +107,143 @@ func TestServerExportsHTTPAndGRPCPerRouteMetricsInValidPrometheusFormat(t *testi
 			if !strings.Contains(body, want) {
 				t.Fatalf("scrape %d missing %q in /metrics output:\n%s", scrape, want, body)
 			}
+		}
+	}
+}
+
+// Exercise net/http over an in-memory listener when the test sandbox denies
+// loopback binds. Other listen failures must still fail the test.
+func startTestServer(t *testing.T, s *Server) *http.Client {
+	t.Helper()
+	err := s.Start()
+	client := &http.Client{Timeout: 5 * time.Second}
+	if errors.Is(err, syscall.EPERM) {
+		ln := bufconn.Listen(1 << 20)
+		err = s.start(func(string, string) (net.Listener, error) { return ln, nil })
+		client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return ln.DialContext(ctx)
+		}}
+		t.Cleanup(client.CloseIdleConnections)
+	}
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return client
+}
+
+func TestServerConcurrentLifecycle(t *testing.T) {
+	s := newServer("127.0.0.1:0", metrics.NewRegistry())
+	if s.ListenAddr() != "" || s.httpServer.IdleTimeout != 120*time.Second {
+		t.Fatal("unexpected initial listener or idle timeout")
+	}
+	if s.httpServer.ReadTimeout != 15*time.Second || s.httpServer.WriteTimeout != 30*time.Second {
+		t.Fatal("unexpected metrics timeouts")
+	}
+	var wg sync.WaitGroup
+	var listens int
+	listen := func(string, string) (net.Listener, error) {
+		listens++
+		return bufconn.Listen(1024), nil
+	}
+	for range 8 {
+		wg.Go(func() {
+			_ = s.start(listen)
+			_ = s.ListenAddr()
+		})
+	}
+	wg.Wait()
+	addr := s.ListenAddr()
+	if addr == "" || listens != 1 || s.Start() == nil || s.ListenAddr() != addr {
+		t.Fatalf("duplicate Start replaced listener: address=%q listens=%d", addr, listens)
+	}
+	for range 8 {
+		wg.Go(func() {
+			_ = s.ListenAddr()
+			if err := s.Stop(); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Go(func() {
+			if s.start(listen) == nil {
+				t.Error("restarted a single-use server")
+			}
+		})
+	}
+	wg.Wait()
+	if s.ListenAddr() != "" || listens != 1 {
+		t.Fatal("listener leaked after Stop")
+	}
+}
+
+type blockingRegistry struct {
+	metrics.Registry
+	entered, resume chan struct{}
+}
+
+func (b *blockingRegistry) Each(visit func(string, any)) {
+	close(b.entered)
+	<-b.resume
+	b.Registry.Each(visit)
+}
+
+func TestStopDrainsMetricsRequest(t *testing.T) {
+	// Dispatch directly to isolate handler tracking from net/http's own
+	// connection draining, which can finish earlier on timeout.
+	synctest.Test(t, func(t *testing.T) {
+		reg := &blockingRegistry{metrics.NewRegistry(), make(chan struct{}), make(chan struct{})}
+		s := newServer("127.0.0.1:0", reg)
+		base := s.httpServer.BaseContext(nil)
+		req := httptest.NewRequestWithContext(base, http.MethodGet, "/metrics", nil)
+		rec := httptest.NewRecorder()
+		go s.httpServer.Handler.ServeHTTP(rec, req)
+		<-reg.entered
+		stopped := make(chan error, 1)
+		go func() { stopped <- s.Stop() }()
+		synctest.Wait()
+		if base.Err() != context.Canceled {
+			t.Fatal("Stop did not cancel the server context")
+		}
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned with a scrape still active")
+		default:
+		}
+		close(reg.resume)
+		if err := <-stopped; err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("drain: Stop=%v, HTTP=%d", err, rec.Code)
+		}
+	})
+}
+
+func TestPrometheusCounterTypesAndLength(t *testing.T) {
+	reg := metrics.NewRegistry()
+	c := newNodeCollector(NodeSources{
+		APIRateLimitStats:           func() APIRateLimitSnapshot { return APIRateLimitSnapshot{AllowedTotal: 17} },
+		StateLifecycleFailureActive: func() bool { return true },
+	}, reg, time.Hour)
+	c.collect()
+	metrics.NewRegisteredCounterFloat64("test/total_cost", reg).Inc(2.5)
+	chain := NewChainMetrics()
+	chain.witnessSetChanges.WithLabelValues("add", "test").Inc()
+	for i, s := range []*Server{newServer("", reg), newServer("", reg, chain.registry)} {
+		rec := httptest.NewRecorder()
+		s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		body := rec.Body.String()
+		for _, want := range []string{
+			"# TYPE api_ratelimit_allowed counter\napi_ratelimit_allowed 17\n",
+			"# TYPE test_total_cost counter\ntest_total_cost 2.5\n",
+			"# TYPE api_ratelimit_global_ip_cache_size gauge\n",
+			"# TYPE state_lifecycle_failure_active gauge\nstate_lifecycle_failure_active 1\n",
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("missing %q in %s", want, body)
+			}
+		}
+		if i == 1 && !strings.Contains(body, "# TYPE tron:sr_set_change_total counter") {
+			t.Fatal("chain metrics missing from combined response")
+		}
+		if got := rec.Result().ContentLength; (i == 0 || got >= 0) && got != int64(len(body)) {
+			t.Fatalf("Content-Length = %d for %d bytes", got, len(body))
 		}
 	}
 }

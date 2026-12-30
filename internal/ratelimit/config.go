@@ -20,8 +20,10 @@ const (
 	MinQPS = 1e-6
 
 	// Per-strategy defaults matching java-tron QpsStrategy, IPQpsStrategy, and GlobalPreemptibleStrategy.
-	DefaultIPQPS                     = 2.0
-	DefaultPreemptiblePermits        = 1
+	DefaultIPQPS              = 2.0
+	DefaultPreemptiblePermits = 1
+	// Bound blocking requests, with a shorter cap while contending for or
+	// holding a preemptible permit so queued calls cannot monopolize slots.
 	DefaultPreemptibleAcquireTimeout = 2 * time.Second
 	DefaultMaxBlockingWait           = 5 * time.Second
 
@@ -78,14 +80,17 @@ type Config struct {
 	// (false, default) matching java-tron rate.limiter.apiNonBlocking.
 	APINonBlocking bool
 
-	// TrustProxyHeaders allows reading client IP from X-Forwarded-For / X-Real-IP
-	// when running behind a trusted reverse proxy. Default false matches java-tron's
-	// req.getRemoteAddr() so untrusted clients cannot spoof their IP.
+	// TrustProxyHeaders lets HTTP and JSON-RPC use X-Forwarded-For or X-Real-IP.
+	// The default uses the immediate peer, matching java-tron's req.getRemoteAddr().
 	TrustProxyHeaders bool
 
-	// TrustedProxies restricts which immediate peer IPs/CIDRs are allowed to supply
-	// X-Forwarded-For / X-Real-IP headers when TrustProxyHeaders is true, and which
-	// proxy hops are stripped from the right of X-Forwarded-For. Each entry may be
+	// GRPCTrustProxyHeaders independently opts gRPC into forwarded metadata.
+	// A trusted HTTP proxy may share its IP with direct gRPC clients.
+	GRPCTrustProxyHeaders bool
+
+	// TrustedProxies is required by either opt-in. It limits which peers can
+	// supply forwarded addresses and which proxy hops are stripped from the
+	// right of X-Forwarded-For. Each entry may be
 	// a CIDR (e.g. "127.0.0.1/32", "10.0.0.0/8") or single IP (e.g. "127.0.0.1").
 	TrustedProxies []string
 
@@ -118,6 +123,7 @@ func DefaultConfig() Config {
 		GlobalAPIQPS:              DefaultGlobalAPIQPS,
 		APINonBlocking:            false,
 		TrustProxyHeaders:         false,
+		GRPCTrustProxyHeaders:     false,
 		PreemptibleAcquireTimeout: DefaultPreemptibleAcquireTimeout,
 		MaxBlockingWait:           DefaultMaxBlockingWait,
 		GlobalIPCacheMaxSize:      DefaultGlobalIPCacheMaxSize,

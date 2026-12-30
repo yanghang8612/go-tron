@@ -97,13 +97,10 @@ func SigToAddressStrictJava(hash, recoverySig []byte) (common.Address, error) {
 	if len(hash) != 32 {
 		return common.Address{}, fmt.Errorf("invalid message hash length %d, want 32", len(hash))
 	}
-	if len(recoverySig) != ethcrypto.SignatureLength {
-		return common.Address{}, fmt.Errorf("invalid signature length %d, want %d", len(recoverySig), ethcrypto.SignatureLength)
+	if err := validateRecoverySignature(recoverySig); err != nil {
+		return common.Address{}, err
 	}
 	recID := recoverySig[ethcrypto.RecoveryIDOffset]
-	if recID > 3 {
-		return common.Address{}, fmt.Errorf("invalid recovery id %d", recID)
-	}
 	if recID <= 1 {
 		pubBytes, err := ethcrypto.Ecrecover(hash, recoverySig)
 		if err != nil {
@@ -126,7 +123,7 @@ func SigToAddressStrictJava(hash, recoverySig []byte) (common.Address, error) {
 // including the point-at-infinity quirk that go-ethereum/decred reject.
 //
 // recoverySig must be the 65-byte [r||s||v] form with v already normalized to
-// a geth-style recovery id (0/1), i.e. the output of signatureForRecovery.
+// a geth-style recovery id (0 through 3), i.e. the output of signatureForRecovery.
 //
 // java's recoverPubBytesFromSignature never checks whether the recovered
 // public key Q is the point at infinity; for such a signature it returns a
@@ -139,6 +136,9 @@ func SigToAddressStrictJava(hash, recoverySig []byte) (common.Address, error) {
 func SigToAddressJavaCompat(hash, recoverySig []byte) (common.Address, error) {
 	if len(hash) != 32 {
 		return common.Address{}, fmt.Errorf("invalid message hash length %d, want 32", len(hash))
+	}
+	if err := validateRecoverySignature(recoverySig); err != nil {
+		return common.Address{}, err
 	}
 	// Ecrecover returns the uncompressed SEC public key directly. Compared with
 	// SigToPub + PubkeyToAddress this avoids converting the native secp256k1 key
@@ -231,9 +231,9 @@ func recoverJavaBouncyCastle(hash, recoverySig []byte, strict bool) (common.Addr
 
 	curve := ethcrypto.S256()
 	var (
-		x1, y1 *big.Int
+		x1, y1  *big.Int
 		x2, y2p *big.Int
-		qx, qy *big.Int
+		qx, qy  *big.Int
 	)
 	p1Inf := eInvrInv.Sign() == 0
 	if !p1Inf {

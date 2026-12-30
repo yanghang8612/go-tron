@@ -45,34 +45,25 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 	}
 
 	wants := map[string]int64{
-		"chain/head/block":           100,
-		"chain/solidified/block":     92,
-		"chain/solidified/lag":       8,
-		"chain/lowest/block":         64,
-		"state/muhash/head/block":    100,
-		"p2p/peers/connected":        9,
-		"p2p/peers/handshaked":       7,
-		"txpool/pending":             12,
-		"sync/active":                1,
-		"sync/remaining/blocks":      55,
-		"p2p/traffic/tcp/in/bytes":   10,
-		"p2p/traffic/tcp/out/bytes":  20,
-		"p2p/traffic/tcp/in/packets": 1,
-		"p2p/traffic/tcp/out/packets": 2,
-		"p2p/traffic/udp/in/bytes":   30,
-		"p2p/traffic/udp/out/bytes":  40,
+		"chain/head/block":                   100,
+		"chain/solidified/block":             92,
+		"chain/solidified/lag":               8,
+		"chain/lowest/block":                 64,
+		"state/muhash/head/block":            100,
+		"p2p/peers/connected":                9,
+		"p2p/peers/handshaked":               7,
+		"txpool/pending":                     12,
+		"sync/active":                        1,
+		"sync/remaining/blocks":              55,
+		"p2p/traffic/tcp/in/bytes":           10,
+		"p2p/traffic/tcp/out/bytes":          20,
+		"p2p/traffic/tcp/in/packets":         1,
+		"p2p/traffic/tcp/out/packets":        2,
+		"p2p/traffic/udp/in/bytes":           30,
+		"p2p/traffic/udp/out/bytes":          40,
 		"p2p/traffic/udp/in/packets":         3,
 		"p2p/traffic/udp/out/packets":        4,
-		"api/ratelimit/allowed":              150,
-		"api/ratelimit/rejected/endpoint":    3,
-		"api/ratelimit/rejected/ip":          2,
-		"api/ratelimit/rejected/global":      1,
-		"api/ratelimit/http/allowed":         70,
-		"api/ratelimit/http/rejected":        4,
-		"api/ratelimit/jsonrpc/allowed":      50,
-		"api/ratelimit/jsonrpc/rejected":     1,
-		"api/ratelimit/grpc/allowed":         30,
-		"api/ratelimit/grpc/rejected":        1,
+		"state/lifecycle/failure_active":     0,
 		"api/ratelimit/global_ip_cache_size": 17,
 	}
 	for name, want := range wants {
@@ -81,6 +72,26 @@ func TestNodeCollectorPublishesSnapshot(t *testing.T) {
 			t.Fatalf("metric %q is not a gauge", name)
 		}
 		if got := gauge.Snapshot().Value(); got != want {
+			t.Errorf("metric %q = %d, want %d", name, got, want)
+		}
+	}
+	for name, want := range map[string]int64{
+		"api/ratelimit/allowed":           150,
+		"api/ratelimit/rejected/endpoint": 3,
+		"api/ratelimit/rejected/ip":       2,
+		"api/ratelimit/rejected/global":   1,
+		"api/ratelimit/http/allowed":      70,
+		"api/ratelimit/http/rejected":     4,
+		"api/ratelimit/jsonrpc/allowed":   50,
+		"api/ratelimit/jsonrpc/rejected":  1,
+		"api/ratelimit/grpc/allowed":      30,
+		"api/ratelimit/grpc/rejected":     1,
+	} {
+		counter, ok := registry.Get(name).(*metrics.Counter)
+		if !ok {
+			t.Fatalf("metric %q is not a counter", name)
+		}
+		if got := counter.Snapshot().Count(); got != want {
 			t.Errorf("metric %q = %d, want %d", name, got, want)
 		}
 	}
@@ -118,5 +129,40 @@ func TestNodeCollectorStopBeforeStartAndDoubleStop(t *testing.T) {
 	}
 	if err := collector.Stop(); err != nil {
 		t.Fatalf("double Stop: %v", err)
+	}
+}
+
+func TestNodeCollectorMonotonicCountersAndLifecycleFailure(t *testing.T) {
+	registry := metrics.NewRegistry()
+	var snapshot APIRateLimitSnapshot
+	var failed bool
+	c := newNodeCollector(NodeSources{
+		APIRateLimitStats:           func() APIRateLimitSnapshot { return snapshot },
+		StateLifecycleFailureActive: func() bool { return failed },
+	}, registry, time.Hour)
+	for _, tc := range []struct {
+		total                  uint64
+		failure                bool
+		cache                  int
+		wantCount, wantFailure int64
+	}{
+		{7, false, 4, 7, 0},
+		{7, true, 2, 7, 1},
+		{3, false, 0, 7, 0},
+		{12, true, 1, 12, 1},
+		{^uint64(0), false, 3, 1<<63 - 1, 0},
+	} {
+		snapshot = APIRateLimitSnapshot{AllowedTotal: tc.total, GlobalIPCacheSize: tc.cache}
+		failed = tc.failure
+		c.collect()
+		if got := c.rlAllowed.Snapshot().Count(); got != tc.wantCount {
+			t.Errorf("allowed = %d, want %d", got, tc.wantCount)
+		}
+		if got := c.rlGlobalIPCacheSize.Snapshot().Value(); got != int64(tc.cache) {
+			t.Errorf("cache size = %d, want %d", got, tc.cache)
+		}
+		if got := c.stateLifecycleFailure.Snapshot().Value(); got != tc.wantFailure {
+			t.Errorf("failure active = %d, want %d", got, tc.wantFailure)
+		}
 	}
 }

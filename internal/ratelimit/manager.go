@@ -23,6 +23,7 @@ import (
 var log = gtronlog.NewModule("api/ratelimit")
 
 const (
+	// Missing or malformed client addresses share one bucket to retain the IP tier.
 	unknownIPBucket       = "_unknown_ip"
 	maxDynamicRPCLimiters = 512
 	rejectWarnInterval    = 30 * time.Second
@@ -108,6 +109,10 @@ func NewManager(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 
+	if (norm.TrustProxyHeaders || norm.GRPCTrustProxyHeaders) && len(proxies) == 0 {
+		return nil, fmt.Errorf("ratelimit: proxy header trust requires non-empty TrustedProxies")
+	}
+
 	unknownHTTP, err := newQpsAdapter(AdapterDefaultBaseQps, "", norm.GlobalAPIQPS, norm.MaxBlockingWait, norm.NowFunc)
 	if err != nil {
 		return nil, err
@@ -126,10 +131,8 @@ func NewManager(cfg Config) (*Manager, error) {
 		unknownRPCLimiter:  unknownRPC,
 	}
 
-	if norm.TrustProxyHeaders && len(proxies) == 0 {
-		log.Warn("ratelimit: trust-proxy-headers enabled without trusted-proxies CIDR restriction; consider configuring --ratelimit.trusted-proxies")
-	}
-
+	// Build configured adapters before admission starts. Only unconfigured,
+	// known endpoints allocate their default QPS limiter on first use.
 	for _, r := range norm.HTTPRules {
 		if strings.TrimSpace(r.Strategy) == "" {
 			continue
@@ -496,13 +499,16 @@ func (m *Manager) acquireGRPCBucket(ctx context.Context, fullMethod, ipBucket st
 
 // ClientIP extracts the canonical rate-limit client IP bucket from an HTTP request.
 // By default it uses r.RemoteAddr (matching java-tron's req.getRemoteAddr()).
-// When TrustProxyHeaders is enabled (and r.RemoteAddr matches TrustedProxies if
-// configured), X-Forwarded-For is parsed right-to-left skipping trusted proxies,
+// When TrustProxyHeaders is enabled and r.RemoteAddr matches TrustedProxies,
+// X-Forwarded-For is parsed right-to-left skipping trusted proxies,
 // falling back to X-Real-IP and finally r.RemoteAddr. Malformed header values
 // never suppress per-IP rate limiting.
 func (m *Manager) ClientIP(r *http.Request) string {
 	if r == nil {
 		return ""
+	}
+	if m == nil || !m.cfg.TrustProxyHeaders {
+		return canonicalIPBucket(parseAddrOnly(r.RemoteAddr))
 	}
 	var xri string
 	if vals := r.Header.Values("X-Real-IP"); len(vals) > 0 {
@@ -516,27 +522,22 @@ func (m *Manager) grpcClientIP(ctx context.Context) string {
 	if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
 		peerAddr = p.Addr.String()
 	}
-	var xff []string
-	var xri string
-	if m != nil && m.cfg.TrustProxyHeaders {
-		if md, ok := metadata.FromIncomingContext(ctx); ok {
-			xff = md.Get("x-forwarded-for")
-			if vals := md.Get("x-real-ip"); len(vals) > 0 {
-				xri = vals[len(vals)-1]
-			}
-		}
+	if m == nil || !m.cfg.GRPCTrustProxyHeaders {
+		return canonicalIPBucket(parseAddrOnly(peerAddr))
 	}
-	return m.extractClientIP(peerAddr, xff, xri)
+	md, _ := metadata.FromIncomingContext(ctx)
+	var xri string
+	if vals := md.Get("x-real-ip"); len(vals) > 0 {
+		xri = vals[len(vals)-1]
+	}
+	return m.extractClientIP(peerAddr, md.Get("x-forwarded-for"), xri)
 }
 
 func (m *Manager) extractClientIP(peerRaw string, xffValues []string, xRealIP string) string {
 	peerAddr, peerValid := parseAddrOnly(peerRaw)
 	peerBucket := canonicalIPBucket(peerAddr, peerValid)
 
-	if m == nil || !m.cfg.TrustProxyHeaders {
-		return peerBucket
-	}
-	if len(m.trustedProxies) > 0 && (!peerValid || !m.isTrustedProxy(peerAddr)) {
+	if !peerValid || !m.isTrustedProxy(peerAddr) {
 		return peerBucket
 	}
 
@@ -557,7 +558,7 @@ func (m *Manager) extractClientIP(peerRaw string, xffValues []string, xRealIP st
 			}
 			lastValid = addr
 			hasValid = true
-			if len(m.trustedProxies) > 0 && m.isTrustedProxy(addr) {
+			if m.isTrustedProxy(addr) {
 				continue
 			}
 			return canonicalIPBucket(addr, true)

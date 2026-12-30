@@ -1,18 +1,24 @@
 package debugapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // TestServer_PProfIndexServes binds on an ephemeral port, fetches the pprof
@@ -22,18 +28,14 @@ import (
 func TestServer_PProfIndexServes(t *testing.T) {
 	s := NewServer("127.0.0.1:0")
 	t.Cleanup(func() { _ = s.Stop() })
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	// Start spawns Serve on a goroutine; give it a tick to bind.
-	time.Sleep(20 * time.Millisecond)
+	client := startTestServer(t, s)
 
 	addr := s.ListenAddr()
-	if !strings.Contains(addr, ":") {
+	if addr != "bufconn" && !strings.Contains(addr, ":") {
 		t.Fatalf("expected host:port addr, got %q", addr)
 	}
 	url := "http://" + addr + "/debug/pprof/"
-	resp, err := http.Get(url)
+	resp, err := client.Get(url)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
@@ -63,10 +65,8 @@ func TestServer_MetricsSupportsPrefixFilter(t *testing.T) {
 
 	s := NewServer("127.0.0.1:0")
 	t.Cleanup(func() { _ = s.Stop() })
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	resp, err := http.Get("http://" + s.ListenAddr() + "/debug/pprof/metrics?prefix=debugapi-test/cache/")
+	client := startTestServer(t, s)
+	resp, err := client.Get("http://" + s.ListenAddr() + "/debug/pprof/metrics?prefix=debugapi-test/cache/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,10 +110,8 @@ func TestServer_MetricsSupportsMultiplePrefixFilters(t *testing.T) {
 
 	s := NewServer("127.0.0.1:0")
 	t.Cleanup(func() { _ = s.Stop() })
-	if err := s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	resp, err := http.Get("http://" + s.ListenAddr() + "/debug/metrics?prefix=debugapi-multi%2Fcache%2F&prefix=debugapi-multi%2Fcompact%2F")
+	client := startTestServer(t, s)
+	resp, err := client.Get("http://" + s.ListenAddr() + "/debug/metrics?prefix=debugapi-multi%2Fcache%2F&prefix=debugapi-multi%2Fcompact%2F")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,5 +295,121 @@ func TestDebugMutationGuardsBlockMutexAndStateHotspots(t *testing.T) {
 	}
 	if !tracker.Enabled() {
 		t.Fatal("invalid reset param should not have partially applied enabled=false")
+	}
+}
+
+// Exercise net/http over an in-memory listener when the test sandbox denies
+// loopback binds. Other listen failures must still fail the test.
+func startTestServer(t *testing.T, s *Server) *http.Client {
+	t.Helper()
+	err := s.Start()
+	client := &http.Client{Timeout: 5 * time.Second}
+	if errors.Is(err, syscall.EPERM) {
+		ln := bufconn.Listen(1 << 20)
+		err = s.start(func(string, string) (net.Listener, error) { return ln, nil })
+		client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return ln.DialContext(ctx)
+		}}
+		t.Cleanup(client.CloseIdleConnections)
+	}
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return client
+}
+
+func TestServerConcurrentLifecycle(t *testing.T) {
+	s := NewServer("127.0.0.1:0")
+	if s.ListenAddr() != "" || s.httpServer.IdleTimeout != 120*time.Second {
+		t.Fatal("unexpected initial listener or idle timeout")
+	}
+	var wg sync.WaitGroup
+	var listens int
+	listen := func(string, string) (net.Listener, error) {
+		listens++
+		return bufconn.Listen(1024), nil
+	}
+	for range 8 {
+		wg.Go(func() {
+			_ = s.start(listen)
+			_ = s.ListenAddr()
+		})
+	}
+	wg.Wait()
+	addr := s.ListenAddr()
+	if addr == "" || listens != 1 || s.Start() == nil || s.ListenAddr() != addr {
+		t.Fatalf("duplicate Start replaced listener: address=%q listens=%d", addr, listens)
+	}
+	for range 8 {
+		wg.Go(func() {
+			_ = s.ListenAddr()
+			if err := s.Stop(); err != nil {
+				t.Error(err)
+			}
+		})
+		wg.Go(func() {
+			if s.start(listen) == nil {
+				t.Error("restarted a single-use server")
+			}
+		})
+	}
+	wg.Wait()
+	if s.ListenAddr() != "" || listens != 1 {
+		t.Fatal("listener leaked after Stop")
+	}
+}
+
+func TestDebugMetricsRefreshFreezerWork(t *testing.T) {
+	const name = "chain/freezer/v2/work/refresh_unix_nanos"
+	s := NewServer("127.0.0.1:0")
+	for _, path := range []string{"/debug/metrics", "/debug/pprof/metrics"} {
+		metrics.GetOrRegisterGauge(name, nil).Update(0)
+		rec := httptest.NewRecorder()
+		s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?prefix="+name, nil))
+		var body struct {
+			Metrics map[string]map[string]int64
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Metrics[name]["value"] <= 0 {
+			t.Fatalf("%s did not refresh work metrics: %s", path, rec.Body.String())
+		}
+	}
+}
+
+func TestStateHotspotsTopBound(t *testing.T) {
+	tracker := state.DefaultKVHotspotTracker()
+	enabled := tracker.Enabled()
+	t.Cleanup(func() {
+		tracker.SetEnabled(enabled)
+		tracker.Reset()
+	})
+	tracker.Reset()
+	tracker.SetEnabled(true)
+	for i := 0; i <= maxStateHotspotsTop; i++ {
+		tracker.Record(kvdomains.SystemDynamicProperty, []byte{byte(i >> 8), byte(i)}, false, 1)
+	}
+	s := NewServer("127.0.0.1:0")
+	for _, top := range []string{"0", "10001", "-1", "3bad"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/debug/state-hotspots?top="+top, nil)
+		s.httpServer.Handler.ServeHTTP(rec, req)
+		if top == "-1" || top == "3bad" {
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("top=%s status=%d, want 400", top, rec.Code)
+			}
+			continue
+		}
+		var body struct {
+			Count int
+			Top   []struct{}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Count != 10000 || len(body.Top) != 10000 {
+			t.Errorf("top=%s returned count=%d, rows=%d", top, body.Count, len(body.Top))
+		}
 	}
 }

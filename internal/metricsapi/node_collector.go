@@ -29,55 +29,57 @@ type APIRateLimitSnapshot struct {
 // implementations and make the collection loop cheap to test.
 type NodeSources struct {
 	// RefreshMaintenanceMetrics publishes open spans without adding a goroutine.
-	RefreshMaintenanceMetrics func()
-	HeadBlock                 func() uint64
-	SolidifiedBlock           func() int64
-	LowestBlock               func() uint64
-	MuHashHeadBlock           func() uint64
-	ConnectedPeers            func() int
-	HandshakedPeers           func() int
-	PendingTransactions       func() int
-	Syncing                   func() bool
-	SyncRemainingBlocks       func() (int64, bool)
-	P2PTraffic                func() (tcpInBytes, tcpOutBytes, tcpInPkts, tcpOutPkts, udpInBytes, udpOutBytes, udpInPkts, udpOutPkts int64)
-	APIRateLimitStats         func() APIRateLimitSnapshot
+	RefreshMaintenanceMetrics   func()
+	HeadBlock                   func() uint64
+	SolidifiedBlock             func() int64
+	LowestBlock                 func() uint64
+	MuHashHeadBlock             func() uint64
+	ConnectedPeers              func() int
+	HandshakedPeers             func() int
+	PendingTransactions         func() int
+	Syncing                     func() bool
+	SyncRemainingBlocks         func() (int64, bool)
+	P2PTraffic                  func() (tcpInBytes, tcpOutBytes, tcpInPkts, tcpOutPkts, udpInBytes, udpOutBytes, udpInPkts, udpOutPkts int64)
+	APIRateLimitStats           func() APIRateLimitSnapshot
+	StateLifecycleFailureActive func() bool
 }
 
 // NodeCollector periodically publishes the most useful operator-level node
-// gauges. It implements node.Lifecycle.
+// gauges and counters. It implements node.Lifecycle.
 type NodeCollector struct {
 	sources  NodeSources
 	interval time.Duration
 
-	headBlock       *metrics.Gauge
-	solidifiedBlock *metrics.Gauge
-	solidifiedLag   *metrics.Gauge
-	lowestBlock     *metrics.Gauge
-	muHashHeadBlock *metrics.Gauge
-	connectedPeers  *metrics.Gauge
-	handshakedPeers *metrics.Gauge
-	pendingTxs      *metrics.Gauge
-	syncing         *metrics.Gauge
-	syncRemaining   *metrics.Gauge
-	tcpInBytes      *metrics.Gauge
-	tcpOutBytes     *metrics.Gauge
-	tcpInPackets    *metrics.Gauge
-	tcpOutPackets   *metrics.Gauge
-	udpInBytes      *metrics.Gauge
-	udpOutBytes     *metrics.Gauge
-	udpInPackets    *metrics.Gauge
-	udpOutPackets   *metrics.Gauge
-	rlAllowed           *metrics.Gauge
-	rlRejEndpoint       *metrics.Gauge
-	rlRejIP             *metrics.Gauge
-	rlRejGlobal         *metrics.Gauge
-	rlHTTPAllowed       *metrics.Gauge
-	rlHTTPRej           *metrics.Gauge
-	rlJSONRPCAllowed    *metrics.Gauge
-	rlJSONRPCRej        *metrics.Gauge
-	rlGRPCAllowed       *metrics.Gauge
-	rlGRPCRej           *metrics.Gauge
-	rlGlobalIPCacheSize *metrics.Gauge
+	headBlock             *metrics.Gauge
+	solidifiedBlock       *metrics.Gauge
+	solidifiedLag         *metrics.Gauge
+	lowestBlock           *metrics.Gauge
+	muHashHeadBlock       *metrics.Gauge
+	connectedPeers        *metrics.Gauge
+	handshakedPeers       *metrics.Gauge
+	pendingTxs            *metrics.Gauge
+	syncing               *metrics.Gauge
+	syncRemaining         *metrics.Gauge
+	tcpInBytes            *metrics.Gauge
+	tcpOutBytes           *metrics.Gauge
+	tcpInPackets          *metrics.Gauge
+	tcpOutPackets         *metrics.Gauge
+	udpInBytes            *metrics.Gauge
+	udpOutBytes           *metrics.Gauge
+	udpInPackets          *metrics.Gauge
+	udpOutPackets         *metrics.Gauge
+	stateLifecycleFailure *metrics.Gauge
+	rlAllowed             *metrics.Counter
+	rlRejEndpoint         *metrics.Counter
+	rlRejIP               *metrics.Counter
+	rlRejGlobal           *metrics.Counter
+	rlHTTPAllowed         *metrics.Counter
+	rlHTTPRej             *metrics.Counter
+	rlJSONRPCAllowed      *metrics.Counter
+	rlJSONRPCRej          *metrics.Counter
+	rlGRPCAllowed         *metrics.Counter
+	rlGRPCRej             *metrics.Counter
+	rlGlobalIPCacheSize   *metrics.Gauge
 
 	mu       sync.Mutex
 	started  bool
@@ -93,39 +95,40 @@ func NewNodeCollector(sources NodeSources) *NodeCollector {
 
 func newNodeCollector(sources NodeSources, registry metrics.Registry, interval time.Duration) *NodeCollector {
 	return &NodeCollector{
-		sources:         sources,
-		interval:        interval,
-		headBlock:       metrics.NewRegisteredGauge("chain/head/block", registry),
-		solidifiedBlock: metrics.NewRegisteredGauge("chain/solidified/block", registry),
-		solidifiedLag:   metrics.NewRegisteredGauge("chain/solidified/lag", registry),
-		lowestBlock:     metrics.NewRegisteredGauge("chain/lowest/block", registry),
-		muHashHeadBlock: metrics.NewRegisteredGauge("state/muhash/head/block", registry),
-		connectedPeers:  metrics.NewRegisteredGauge("p2p/peers/connected", registry),
-		handshakedPeers: metrics.NewRegisteredGauge("p2p/peers/handshaked", registry),
-		pendingTxs:      metrics.NewRegisteredGauge("txpool/pending", registry),
-		syncing:         metrics.NewRegisteredGauge("sync/active", registry),
-		syncRemaining:   metrics.NewRegisteredGauge("sync/remaining/blocks", registry),
-		tcpInBytes:      metrics.NewRegisteredGauge("p2p/traffic/tcp/in/bytes", registry),
-		tcpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/tcp/out/bytes", registry),
-		tcpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/tcp/in/packets", registry),
-		tcpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/tcp/out/packets", registry),
-		udpInBytes:      metrics.NewRegisteredGauge("p2p/traffic/udp/in/bytes", registry),
-		udpOutBytes:     metrics.NewRegisteredGauge("p2p/traffic/udp/out/bytes", registry),
-		udpInPackets:    metrics.NewRegisteredGauge("p2p/traffic/udp/in/packets", registry),
-		udpOutPackets:   metrics.NewRegisteredGauge("p2p/traffic/udp/out/packets", registry),
-		rlAllowed:           metrics.NewRegisteredGauge("api/ratelimit/allowed", registry),
-		rlRejEndpoint:       metrics.NewRegisteredGauge("api/ratelimit/rejected/endpoint", registry),
-		rlRejIP:             metrics.NewRegisteredGauge("api/ratelimit/rejected/ip", registry),
-		rlRejGlobal:         metrics.NewRegisteredGauge("api/ratelimit/rejected/global", registry),
-		rlHTTPAllowed:       metrics.NewRegisteredGauge("api/ratelimit/http/allowed", registry),
-		rlHTTPRej:           metrics.NewRegisteredGauge("api/ratelimit/http/rejected", registry),
-		rlJSONRPCAllowed:    metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/allowed", registry),
-		rlJSONRPCRej:        metrics.NewRegisteredGauge("api/ratelimit/jsonrpc/rejected", registry),
-		rlGRPCAllowed:       metrics.NewRegisteredGauge("api/ratelimit/grpc/allowed", registry),
-		rlGRPCRej:           metrics.NewRegisteredGauge("api/ratelimit/grpc/rejected", registry),
-		rlGlobalIPCacheSize: metrics.NewRegisteredGauge("api/ratelimit/global_ip_cache_size", registry),
-		stop:            make(chan struct{}),
-		done:            make(chan struct{}),
+		sources:               sources,
+		interval:              interval,
+		headBlock:             metrics.NewRegisteredGauge("chain/head/block", registry),
+		solidifiedBlock:       metrics.NewRegisteredGauge("chain/solidified/block", registry),
+		solidifiedLag:         metrics.NewRegisteredGauge("chain/solidified/lag", registry),
+		lowestBlock:           metrics.NewRegisteredGauge("chain/lowest/block", registry),
+		muHashHeadBlock:       metrics.NewRegisteredGauge("state/muhash/head/block", registry),
+		connectedPeers:        metrics.NewRegisteredGauge("p2p/peers/connected", registry),
+		handshakedPeers:       metrics.NewRegisteredGauge("p2p/peers/handshaked", registry),
+		pendingTxs:            metrics.NewRegisteredGauge("txpool/pending", registry),
+		syncing:               metrics.NewRegisteredGauge("sync/active", registry),
+		syncRemaining:         metrics.NewRegisteredGauge("sync/remaining/blocks", registry),
+		tcpInBytes:            metrics.NewRegisteredGauge("p2p/traffic/tcp/in/bytes", registry),
+		tcpOutBytes:           metrics.NewRegisteredGauge("p2p/traffic/tcp/out/bytes", registry),
+		tcpInPackets:          metrics.NewRegisteredGauge("p2p/traffic/tcp/in/packets", registry),
+		tcpOutPackets:         metrics.NewRegisteredGauge("p2p/traffic/tcp/out/packets", registry),
+		udpInBytes:            metrics.NewRegisteredGauge("p2p/traffic/udp/in/bytes", registry),
+		udpOutBytes:           metrics.NewRegisteredGauge("p2p/traffic/udp/out/bytes", registry),
+		udpInPackets:          metrics.NewRegisteredGauge("p2p/traffic/udp/in/packets", registry),
+		udpOutPackets:         metrics.NewRegisteredGauge("p2p/traffic/udp/out/packets", registry),
+		stateLifecycleFailure: metrics.NewRegisteredGauge("state/lifecycle/failure_active", registry),
+		rlAllowed:             metrics.NewRegisteredCounter("api/ratelimit/allowed", registry),
+		rlRejEndpoint:         metrics.NewRegisteredCounter("api/ratelimit/rejected/endpoint", registry),
+		rlRejIP:               metrics.NewRegisteredCounter("api/ratelimit/rejected/ip", registry),
+		rlRejGlobal:           metrics.NewRegisteredCounter("api/ratelimit/rejected/global", registry),
+		rlHTTPAllowed:         metrics.NewRegisteredCounter("api/ratelimit/http/allowed", registry),
+		rlHTTPRej:             metrics.NewRegisteredCounter("api/ratelimit/http/rejected", registry),
+		rlJSONRPCAllowed:      metrics.NewRegisteredCounter("api/ratelimit/jsonrpc/allowed", registry),
+		rlJSONRPCRej:          metrics.NewRegisteredCounter("api/ratelimit/jsonrpc/rejected", registry),
+		rlGRPCAllowed:         metrics.NewRegisteredCounter("api/ratelimit/grpc/allowed", registry),
+		rlGRPCRej:             metrics.NewRegisteredCounter("api/ratelimit/grpc/rejected", registry),
+		rlGlobalIPCacheSize:   metrics.NewRegisteredGauge("api/ratelimit/global_ip_cache_size", registry),
+		stop:                  make(chan struct{}),
+		done:                  make(chan struct{}),
 	}
 }
 
@@ -228,19 +231,32 @@ func (c *NodeCollector) collect() {
 		c.udpInPackets.Update(uiP)
 		c.udpOutPackets.Update(uoP)
 	}
+	if c.sources.StateLifecycleFailureActive != nil && c.sources.StateLifecycleFailureActive() {
+		c.stateLifecycleFailure.Update(1)
+	} else {
+		c.stateLifecycleFailure.Update(0)
+	}
 	if c.sources.APIRateLimitStats != nil {
 		st := c.sources.APIRateLimitStats()
-		c.rlAllowed.Update(clampUint64(st.AllowedTotal))
-		c.rlRejEndpoint.Update(clampUint64(st.RejectedEndpoint))
-		c.rlRejIP.Update(clampUint64(st.RejectedGlobalIP))
-		c.rlRejGlobal.Update(clampUint64(st.RejectedGlobal))
-		c.rlHTTPAllowed.Update(clampUint64(st.HTTPAllowed))
-		c.rlHTTPRej.Update(clampUint64(st.HTTPRejected))
-		c.rlJSONRPCAllowed.Update(clampUint64(st.JSONRPCAllowed))
-		c.rlJSONRPCRej.Update(clampUint64(st.JSONRPCRejected))
-		c.rlGRPCAllowed.Update(clampUint64(st.GRPCAllowed))
-		c.rlGRPCRej.Update(clampUint64(st.GRPCRejected))
+		advanceCounter(c.rlAllowed, st.AllowedTotal)
+		advanceCounter(c.rlRejEndpoint, st.RejectedEndpoint)
+		advanceCounter(c.rlRejIP, st.RejectedGlobalIP)
+		advanceCounter(c.rlRejGlobal, st.RejectedGlobal)
+		advanceCounter(c.rlHTTPAllowed, st.HTTPAllowed)
+		advanceCounter(c.rlHTTPRej, st.HTTPRejected)
+		advanceCounter(c.rlJSONRPCAllowed, st.JSONRPCAllowed)
+		advanceCounter(c.rlJSONRPCRej, st.JSONRPCRejected)
+		advanceCounter(c.rlGRPCAllowed, st.GRPCAllowed)
+		advanceCounter(c.rlGRPCRej, st.GRPCRejected)
 		c.rlGlobalIPCacheSize.Update(int64(st.GlobalIPCacheSize))
+	}
+}
+
+// The collector is the sole writer. Ignore repeated or older snapshots so
+// a cumulative metric never decreases or double-counts a scrape.
+func advanceCounter(counter *metrics.Counter, value uint64) {
+	if delta := clampUint64(value) - counter.Snapshot().Count(); delta > 0 {
+		counter.Inc(delta)
 	}
 }
 

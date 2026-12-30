@@ -82,12 +82,7 @@ func SetDefault(l Logger) {
 	if l == nil {
 		l = NewLogger(DiscardHandler())
 	}
-	if !usesManagedFilter(l.Handler()) {
-		setBaselineFilter(nil)
-	}
-	defaultLogger.Store(&l)
-	gethlog.SetDefault(l)
-	slog.SetDefault(slog.New(l.Handler()))
+	installLogger(l, nil)
 }
 
 // EmitAudit emits a WARN-level audit record directly to the active console/file
@@ -170,8 +165,8 @@ func Setup(verbosity int, format, file string) error {
 }
 
 const (
-	defaultFileMaxSizeMB = 100
-	defaultFileBackups   = 3
+	defaultFileMaxSizeMB = 200
+	defaultFileBackups   = 10
 	defaultFileMaxAge    = 28
 )
 
@@ -271,23 +266,23 @@ func SetupWithOptions(opts SetupOptions) error {
 	default:
 		return fmt.Errorf("unknown log format %q (want terminal|json|logfmt)", opts.Format)
 	}
-	primary = dynamicFilterHandler{next: primary, isFile: false}
+	state := newFilterState(consoleLevel, fileLevel, logFile != "", moduleLevels, vmoduleRules, strings.TrimSpace(opts.Vmodule))
+	primary = dynamicFilterHandler{next: primary, baseline: state}
 
 	handler := primary
 	var closer io.Closer
-	hasFile := logFile != ""
-	if hasFile {
+	if state.hasFile {
 		if err := prepareLogFile(logFile); err != nil {
 			return err
 		}
-		writer := &lumberjack.Logger{
+		writer := &fileSink{writer: &lumberjack.Logger{
 			Filename:   logFile,
 			MaxSize:    opts.FileMaxSizeMB,
 			MaxBackups: opts.FileMaxBackups,
 			MaxAge:     opts.FileMaxAgeDays,
 			LocalTime:  true,
 			Compress:   opts.FileCompress,
-		}
+		}}
 		var secondary slog.Handler
 		switch strings.ToLower(strings.TrimSpace(opts.FileFormat)) {
 		case "terminal":
@@ -297,13 +292,11 @@ func SetupWithOptions(opts SetupOptions) error {
 		case "", "json":
 			secondary = JSONHandlerWithLevel(writer, LevelTrace)
 		}
-		secondary = dynamicFilterHandler{next: secondary, isFile: true}
-		handler = teeHandler{primary: primary, secondary: secondary}
+		secondary = dynamicFilterHandler{next: secondary, isFile: true, baseline: state}
+		handler = teeHandler{primary: primary, secondary: secondary, reportOnce: new(sync.Once)}
 		closer = writer
 	}
 
-	state := newFilterState(consoleLevel, fileLevel, hasFile, moduleLevels, vmoduleRules, strings.TrimSpace(opts.Vmodule))
-	setBaselineFilter(state)
 	installLogger(NewLogger(handler), closer)
 	return nil
 }
@@ -328,19 +321,64 @@ func prepareLogFile(path string) error {
 	return nil
 }
 
+// lumberjack reopens a closed file on the next Write. Serialize the closed
+// check with Write and Close, including calls through previously saved loggers.
+type fileSink struct {
+	mu     sync.Mutex
+	writer io.WriteCloser
+	closed bool
+}
+
+func (s *fileSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return len(p), nil
+	}
+	return s.writer.Write(p)
+}
+
+func (s *fileSink) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return s.writer.Close()
+}
+
 var fileSinkState struct {
 	sync.Mutex
-	closer io.Closer
+	closer   io.Closer
+	baseline *filterState
 }
 
 func installLogger(logger Logger, closer io.Closer) {
+	handler := logger.Handler()
+	baseline, managed := managedFilter(handler)
+	var previous io.Closer
 	fileSinkState.Lock()
-	previous := fileSinkState.closer
-	SetDefault(logger)
-	fileSinkState.closer = closer
+	// Deriving from the current setup preserves live overrides and the sink.
+	// Restoring an older logger must not inherit a newer setup's filter.
+	if !managed || (baseline != nil && baseline != fileSinkState.baseline) {
+		fileSinkState.baseline = baseline
+		if baseline != nil && baseline.hasFile && closer == nil {
+			// Rotation already closed this saved logger's file.
+			baseline = newFilterState(baseline.consoleLevel, baseline.fileLevel, false, baseline.modules, baseline.vmodule, baseline.vmoduleRaw)
+		}
+		setBaselineFilter(baseline)
+		previous = fileSinkState.closer
+		fileSinkState.closer = closer
+	}
+	defaultLogger.Store(&logger)
+	gethlog.SetDefault(logger)
+	slog.SetDefault(slog.New(handler))
 	fileSinkState.Unlock()
 	if previous != nil {
-		_ = previous.Close()
+		if err := previous.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "close previous log file: %v\n", err)
+		}
 	}
 }
 

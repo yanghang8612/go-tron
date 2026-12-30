@@ -28,8 +28,14 @@ func TestVersionStrings(t *testing.T) {
 		t.Fatalf("Web3ClientVersion() = %q, want %q", got, wantWeb3)
 	}
 
-	GitCommit = "b26c7dbd0123456789abcdef"
-	GitDate = "20261224"
+	if BuildDate() != "" {
+		t.Fatal("expected an empty date for an unversioned build")
+	}
+	GitCommit = "  B26C7DBD0123456789ABCDEF  "
+	GitDate = " 20261224\n"
+	if got := BuildDate(); got != "20261224" {
+		t.Fatalf("BuildDate() = %q", got)
+	}
 	if got := ShortCommit(); got != "b26c7dbd" {
 		t.Fatalf("ShortCommit() = %q, want %q", got, "b26c7dbd")
 	}
@@ -41,5 +47,14 @@ func TestVersionStrings(t *testing.T) {
 	}
 	if got := Web3ClientVersion(); !strings.HasPrefix(got, "go-tron/v1.0.0-rc.1-b26c7dbd/") {
 		t.Fatalf("Web3ClientVersion() = %q, want prefix go-tron/v1.0.0-rc.1-b26c7dbd/", got)
+	}
+}
+
+func TestNetworkProtocolVersion(t *testing.T) {
+	if NileProtocolVersion != "4.8.3.PQ1_build2" || NetworkProtocolVersion(true) != NileProtocolVersion {
+		t.Fatalf("unexpected Nile protocol %q", NetworkProtocolVersion(true))
+	}
+	if NetworkProtocolVersion(false) != ProtocolVersion {
+		t.Fatalf("unexpected mainnet protocol %q", NetworkProtocolVersion(false))
 	}
 }

@@ -1,11 +1,13 @@
 package pq
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
+	"github.com/tronprotocol/go-tron/crypto/pq/falcon"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
@@ -42,6 +44,25 @@ func TestNileFNDSA512Block69200000(t *testing.T) {
 	// witness_address remains the SR account (411d2984...).
 	if got, want := hex.EncodeToString(addr.Bytes()), "4191774ded82d13959fa7a2059d027f95538300cd3"; got != want {
 		t.Fatalf("derived witness address: got %s want %s", got, want)
+	}
+	auth := &corepb.PQAuthSig{Scheme: corepb.PQScheme_FN_DSA_512, PublicKey: pk, Signature: sig}
+	if len(sig) != 656 || !falcon.Verify512(pk, digest, sig) {
+		t.Fatalf("invalid canonical Nile signature (length %d)", len(sig))
+	}
+	if err := Validate(auth, addr, digest); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= FnDsa512SignatureMaxSize-len(sig); n++ {
+		for _, pad := range []byte{0, 1} {
+			padded := append(sig[:len(sig):len(sig)], bytes.Repeat([]byte{pad}, n)...)
+			auth.Signature = padded
+			if falcon.Verify512(pk, digest, padded) || Verify(auth.Scheme, pk, digest, padded) {
+				t.Errorf("verified signature with %d extra %02x bytes", n, pad)
+			}
+			if err := Validate(auth, addr, digest); err != ErrInvalidSignature {
+				t.Errorf("Validate with %d extra %02x bytes: %v", n, pad, err)
+			}
+		}
 	}
 	digest[0] ^= 1
 	if Verify(corepb.PQScheme_FN_DSA_512, pk, digest, sig) {

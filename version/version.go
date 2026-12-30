@@ -32,7 +32,7 @@ const (
 	ProtocolVersion = "4.8.3"
 
 	// NileProtocolVersion is the aligned java-tron Nile PQ1 protocol parity version.
-	NileProtocolVersion = "4.8.3.PQ1_build1"
+	NileProtocolVersion = "4.8.3.PQ1_build2"
 )
 
 // NetworkProtocolVersion returns the java-tron protocol version string for the
@@ -70,7 +70,12 @@ func ShortCommit() string {
 	if len(c) > 8 {
 		c = c[:8]
 	}
-	return c
+	return strings.ToLower(c)
+}
+
+// BuildDate returns the build's Git date, or an empty string if unavailable.
+func BuildDate() string {
+	return strings.TrimSpace(GitDate)
 }
 
 // WithCommit returns the semantic version suffixed with the short git commit

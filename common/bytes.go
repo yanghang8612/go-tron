@@ -9,7 +9,10 @@ func FromHex(s string) []byte {
 	if len(s)%2 == 1 {
 		s = "0" + s
 	}
-	b, _ := hex.DecodeString(s)
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return nil
+	}
 	return b
 }
 

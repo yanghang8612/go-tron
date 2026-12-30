@@ -11,6 +11,9 @@ import (
 
 func PubkeyToAddress(pub *ecdsa.PublicKey) common.Address {
 	pubBytes := PubkeyToBytes(pub)
+	if len(pubBytes) <= 1 {
+		return common.Address{}
+	}
 	hash := Keccak256(pubBytes[1:]) // strip 0x04 uncompressed prefix
 	var addr common.Address
 	addr[0] = common.AddressPrefixMainnet
@@ -30,6 +33,9 @@ func AddressToBase58(addr common.Address) string {
 
 func Base58ToAddress(s string) (common.Address, error) {
 	var addr common.Address
+	if len(s) != 34 {
+		return addr, errors.New("invalid base58 address length")
+	}
 	b, err := base58.Decode(s)
 	if err != nil {
 		return addr, err
@@ -38,6 +44,9 @@ func Base58ToAddress(s string) (common.Address, error) {
 		return addr, errors.New("invalid base58 address length")
 	}
 	payload := b[:common.AddressLength]
+	if payload[0] != common.AddressPrefixMainnet {
+		return addr, errors.New("invalid TRON address prefix")
+	}
 	checksum := b[common.AddressLength:]
 	h1 := sha256.Sum256(payload)
 	h2 := sha256.Sum256(h1[:])

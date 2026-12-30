@@ -299,3 +299,26 @@ func TestExact128MathZeroAllocs(t *testing.T) {
 		t.Fatalf("128-bit exact math fast paths allocated %v allocs/op, want 0", allocs)
 	}
 }
+
+func TestExactMathZeroDivisors(t *testing.T) {
+	const op = "zero divisor"
+	for name, call := range map[string]func(){
+		"MulDiv":           func() { MulDivInt64Exact(1, 2, 0, op) },
+		"MulDivCeil":       func() { MulDivCeilInt64Exact(0, 2, 0, op) },
+		"MulDivMul/c":      func() { MulDivMulInt64Exact(1, 2, 0, 4, op) },
+		"MulDivMul/d":      func() { MulDivMulInt64Exact(1, 2, 3, 0, op) },
+		"MulAddMulDiv":     func() { MulAddMulDivInt64Exact(-1, 2, 3, 4, 0, op) },
+		"MulAddMulDivCeil": func() { MulAddMulDivCeilInt64Exact(1, 2, 3, 4, 0, op) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				v := recover()
+				err, ok := ArithmeticOverflowFromPanic(v)
+				if !ok || err.(*ArithmeticOverflowError).Operation != op {
+					t.Fatalf("unexpected panic: %#v", v)
+				}
+			}()
+			call()
+		})
+	}
+}

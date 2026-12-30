@@ -128,8 +128,11 @@ func MulDivInt64Check(a, b, c int64) (int64, bool) {
 }
 
 // MulDivInt64Exact computes truncating (a * b) / c or panics with
-// ArithmeticOverflowError if the quotient does not fit in int64.
+// ArithmeticOverflowError if the divisor is zero or the quotient does not fit in int64.
 func MulDivInt64Exact(a, b, c int64, operation string) int64 {
+	if c == 0 {
+		panic(&ArithmeticOverflowError{Operation: operation})
+	}
 	if a >= 0 && b >= 0 && c > 0 {
 		hi, lo := bits.Mul64(uint64(a), uint64(b))
 		if hi >= uint64(c) {
@@ -148,8 +151,11 @@ func MulDivInt64Exact(a, b, c int64, operation string) int64 {
 
 // MulDivCeilInt64Exact computes (a * b) / c rounded up when the QuoRem
 // remainder is strictly positive (matching divideCeilBig), or panics with
-// ArithmeticOverflowError if the result does not fit in int64.
+// ArithmeticOverflowError if the divisor is zero or the result does not fit in int64.
 func MulDivCeilInt64Exact(a, b, c int64, operation string) int64 {
+	if c == 0 {
+		panic(&ArithmeticOverflowError{Operation: operation})
+	}
 	if a >= 0 && b >= 0 && c > 0 {
 		hi, lo := bits.Mul64(uint64(a), uint64(b))
 		if hi >= uint64(c) {
@@ -182,8 +188,11 @@ func MulDivCeilInt64Exact(a, b, c int64, operation string) int64 {
 }
 
 // MulDivMulInt64Exact computes truncating (a * b) / (c * d) or panics with
-// ArithmeticOverflowError if the quotient does not fit in int64.
+// ArithmeticOverflowError if the divisor is zero or the quotient does not fit in int64.
 func MulDivMulInt64Exact(a, b, c, d int64, operation string) int64 {
+	if c == 0 || d == 0 {
+		panic(&ArithmeticOverflowError{Operation: operation})
+	}
 	if a >= 0 && b >= 0 && c > 0 && d > 0 {
 		dHi, dLo := bits.Mul64(uint64(c), uint64(d))
 		if dHi == 0 {
@@ -205,8 +214,11 @@ func MulDivMulInt64Exact(a, b, c, d int64, operation string) int64 {
 }
 
 // MulAddMulDivInt64Exact computes truncating (a*b + c*d) / denom or panics with
-// ArithmeticOverflowError if the quotient does not fit in int64.
+// ArithmeticOverflowError if the divisor is zero or the quotient does not fit in int64.
 func MulAddMulDivInt64Exact(a, b, c, d, denom int64, operation string) int64 {
+	if denom == 0 {
+		panic(&ArithmeticOverflowError{Operation: operation})
+	}
 	if a >= 0 && b >= 0 && c >= 0 && d >= 0 && denom > 0 {
 		hi1, lo1 := bits.Mul64(uint64(a), uint64(b))
 		hi2, lo2 := bits.Mul64(uint64(c), uint64(d))
@@ -233,8 +245,11 @@ func MulAddMulDivInt64Exact(a, b, c, d, denom int64, operation string) int64 {
 
 // MulAddMulDivCeilInt64Exact computes (a*b + c*d) / denom rounded up when the
 // QuoRem remainder is strictly positive, or panics with ArithmeticOverflowError
-// if the result does not fit in int64.
+// if the divisor is zero or the result does not fit in int64.
 func MulAddMulDivCeilInt64Exact(a, b, c, d, denom int64, operation string) int64 {
+	if denom == 0 {
+		panic(&ArithmeticOverflowError{Operation: operation})
+	}
 	if a >= 0 && b >= 0 && c >= 0 && d >= 0 && denom > 0 {
 		hi1, lo1 := bits.Mul64(uint64(a), uint64(b))
 		hi2, lo2 := bits.Mul64(uint64(c), uint64(d))
