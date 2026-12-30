@@ -713,12 +713,14 @@ func runSigJob(job signaturePrewarmJob, engine headerSignaturePrewarmer, signerS
 			}
 			if !needRawLookup && !needCanonLookup {
 				txDupBloomHitsCounter.Inc(1)
+				txDupBloomPrecheckHitsCounter.Inc(1)
 				job.dupSlot.state.Store(txDupPrecheckMiss)
 				blockPreprocessTransactionsCounter.Inc(1)
 				return
 			}
 			if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
 				txDupBloomFallthroughCounter.Inc(1)
+				txDupBloomPrecheckFallthroughCounter.Inc(1)
 			}
 		}
 		var (

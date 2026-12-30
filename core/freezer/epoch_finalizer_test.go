@@ -100,25 +100,69 @@ func (s *pebbleEpochChainSource) frozenCalls() []uint64 {
 }
 
 type epochTestEnv struct {
-	t           *testing.T
-	rootDir     string
-	pebbleDir   string
-	ancientDir  string
-	snapDir     string
-	pdb         *pebbledb.Database
-	fz          *rawdbfreezer.Freezer
-	chainDB     *rawdb.ChainDB
-	source      *pebbleEpochChainSource
-	manifestPub *snapshots.ManifestPublisher
-	verCache    *snapshots.ChainFreezerVerificationCache
-	snapMgr     *snapshots.Manager
-	eventPub    *ManifestEventLogPublisher
-	blocks      map[uint64]seededEpochBlock
+	t             testing.TB
+	rootDir       string
+	pebbleDir     string
+	ancientDir    string
+	snapDir       string
+	pdb           *pebbledb.Database
+	fz            *rawdbfreezer.Freezer
+	chainDB       *rawdb.ChainDB
+	source        *pebbleEpochChainSource
+	manifestPub   *snapshots.ManifestPublisher
+	verCache      *snapshots.ChainFreezerVerificationCache
+	snapMgr       *snapshots.Manager
+	eventPub      *ManifestEventLogPublisher
+	blocks        map[uint64]seededEpochBlock
+	removeOnClose bool
+	closeOnce     sync.Once
+}
+
+func (e *epochTestEnv) close() {
+	if e == nil {
+		return
+	}
+	e.closeOnce.Do(func() {
+		_ = e.eventPub.Close()
+		_ = e.manifestPub.Close()
+		_ = e.snapMgr.Close()
+		_ = e.fz.Close()
+		_ = e.pdb.Close()
+		e.blocks = nil
+		if e.removeOnClose && e.rootDir != "" {
+			_ = os.RemoveAll(e.rootDir)
+		}
+	})
 }
 
 func newEpochTestEnv(t *testing.T, syncActive func() bool) *epochTestEnv {
 	t.Helper()
-	rootDir := t.TempDir()
+	return newEpochEnv(t, syncActive, true)
+}
+
+func newEpochBenchEnv(t testing.TB, syncActive func() bool) *epochTestEnv {
+	t.Helper()
+	return newEpochEnv(t, syncActive, false)
+}
+
+func newEpochEnv(t testing.TB, syncActive func() bool, registerCleanup bool) *epochTestEnv {
+	t.Helper()
+	var rootDir string
+	if registerCleanup {
+		rootDir = t.TempDir()
+	} else {
+		var err error
+		rootDir, err = os.MkdirTemp("", "gtron-epoch-bench-*")
+		if err != nil {
+			t.Fatalf("os.MkdirTemp: %v", err)
+		}
+	}
+	initOK := false
+	defer func() {
+		if !initOK && !registerCleanup && rootDir != "" {
+			_ = os.RemoveAll(rootDir)
+		}
+	}()
 	pebbleDir := filepath.Join(rootDir, "chaindata")
 	ancientDir := filepath.Join(rootDir, "ancient")
 	snapDir := filepath.Join(rootDir, "state-snapshots")
@@ -178,28 +222,26 @@ func newEpochTestEnv(t *testing.T, syncActive func() bool) *epochTestEnv {
 	}
 
 	env := &epochTestEnv{
-		t:           t,
-		rootDir:     rootDir,
-		pebbleDir:   pebbleDir,
-		ancientDir:  ancientDir,
-		snapDir:     snapDir,
-		pdb:         pdb,
-		fz:          fz,
-		chainDB:     chainDB,
-		source:      source,
-		manifestPub: manifestPub,
-		verCache:    verCache,
-		snapMgr:     snapMgr,
-		eventPub:    eventPub,
-		blocks:      make(map[uint64]seededEpochBlock),
+		t:             t,
+		rootDir:       rootDir,
+		pebbleDir:     pebbleDir,
+		ancientDir:    ancientDir,
+		snapDir:       snapDir,
+		pdb:           pdb,
+		fz:            fz,
+		chainDB:       chainDB,
+		source:        source,
+		manifestPub:   manifestPub,
+		verCache:      verCache,
+		snapMgr:       snapMgr,
+		eventPub:      eventPub,
+		blocks:        make(map[uint64]seededEpochBlock),
+		removeOnClose: !registerCleanup,
 	}
-	t.Cleanup(func() {
-		_ = env.eventPub.Close()
-		_ = env.manifestPub.Close()
-		_ = env.snapMgr.Close()
-		_ = env.fz.Close()
-		_ = env.pdb.Close()
-	})
+	if registerCleanup {
+		t.Cleanup(env.close)
+	}
+	initOK = true
 	return env
 }
 
@@ -1727,5 +1769,116 @@ func TestPartitionEpochWorkers_NeverExceedsBudget(t *testing.T) {
 	p4 := partitionEpochWorkers(4, true)
 	if peak := p4.peakConcurrent(true); peak > 4 {
 		t.Fatalf("4-CPU grant oversubscribed to %d workers: %+v", peak, p4)
+	}
+}
+
+func BenchmarkEpochFinalizer(b *testing.B) {
+	const (
+		segBlocks   uint64 = 256
+		frameBlocks uint32 = 16
+	)
+	runBench := func(b *testing.B, buildEvents bool) {
+		syncActive := func() bool { return true }
+		b.StopTimer()
+		var totalBytes uint64
+		func() {
+			warm := newEpochBenchEnv(b, syncActive)
+			defer warm.close()
+			warm.seedBlocks(0, segBlocks-1)
+			for n := uint64(0); n < segBlocks; n++ {
+				totalBytes += warm.blocks[n].totalBytes
+			}
+		}()
+		b.SetBytes(int64(totalBytes))
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			func() {
+				env := newEpochBenchEnv(b, syncActive)
+				defer env.close()
+				env.seedBlocks(0, segBlocks-1)
+				env.source.solidified.Store(int64(segBlocks - 1))
+				env.setStageFinish(segBlocks - 1)
+
+				opts := ChainEpochFinalizeOptions{
+					StartBlock:                 0,
+					Count:                      segBlocks,
+					FrameBlocks:                frameBlocks,
+					Workers:                    4,
+					TransactionIndexPrefixBits: 8,
+					BuildEventLogs:             buildEvents,
+					ExternalizeV2ReceiptLogs:   buildEvents,
+					SyncActive:                 syncActive,
+					Source:                     env.source,
+					Freezer:                    env.fz,
+				}
+				if buildEvents {
+					opts.EventLogPublisher = env.eventPub
+				}
+				b.StartTimer()
+				res, err := FinalizeChainEpoch(context.Background(), opts)
+				b.StopTimer()
+				if err != nil {
+					b.Fatalf("FinalizeChainEpoch: %v", err)
+				}
+				if !res.V2Committed || !res.HotPruned {
+					b.Fatalf("unexpected FinalizeChainEpoch result: %+v", res)
+				}
+			}()
+		}
+	}
+
+	b.Run("Fused_EventLogs_Externalize", func(b *testing.B) {
+		runBench(b, true)
+	})
+	b.Run("V2Only_NoExternalize", func(b *testing.B) {
+		runBench(b, false)
+	})
+}
+
+func TestEpochChunkArenaBoundariesAndReuse(t *testing.T) {
+	var arena epochChunkArena
+	defer arena.release()
+
+	if got := arena.cloneValue(nil); got != nil {
+		t.Fatalf("cloneValue(nil) = %v, want nil", got)
+	}
+	if got := arena.cloneValue([]byte{}); got == nil || len(got) != 0 {
+		t.Fatalf("cloneValue(empty) = %#v, want non-nil empty slice", got)
+	}
+
+	// Fill past one slab to exercise multi-slab spill + capacity clipping.
+	a := arena.cloneValue(bytes.Repeat([]byte{0x11}, 600<<10))
+	b := arena.cloneValue(bytes.Repeat([]byte{0x22}, 600<<10))
+	if len(arena.slabs) != 2 {
+		t.Fatalf("expected 2 slabs, got %d", len(arena.slabs))
+	}
+	if cap(a) != len(a) || cap(b) != len(b) {
+		t.Fatalf("arena slices not capacity-clipped: cap(a)=%d len(a)=%d cap(b)=%d len(b)=%d", cap(a), len(a), cap(b), len(b))
+	}
+	if a[0] != 0x11 || b[0] != 0x22 {
+		t.Fatalf("unexpected slab payload: a[0]=%x b[0]=%x", a[0], b[0])
+	}
+
+	// Oversized single block > 1 MiB must allocate detached without growing slabs.
+	big := arena.cloneValue(bytes.Repeat([]byte{0x33}, epochChunkArenaSlabSize+17))
+	if len(arena.slabs) != 2 || len(big) != epochChunkArenaSlabSize+17 || big[len(big)-1] != 0x33 {
+		t.Fatalf("oversized cloneValue grew slabs=%d len=%d", len(arena.slabs), len(big))
+	}
+
+	// Reset reuses existing slab 0 without allocating new slabs.
+	slab0Ptr := &arena.slabs[0][0]
+	arena.reset()
+	c := arena.cloneValue([]byte("reused-chunk"))
+	if &arena.slabs[0][0] != slab0Ptr || string(c) != "reused-chunk" {
+		t.Fatalf("arena reset failed to reuse slab 0: got %q", c)
+	}
+	if big[0] != 0x33 {
+		t.Fatal("reset affected detached oversized slice")
+	}
+
+	arena.release()
+	if arena.slabs != nil || arena.slabIdx != 0 || arena.off != 0 {
+		t.Fatalf("release did not clear arena: %+v", arena)
 	}
 }

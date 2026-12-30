@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -493,11 +495,84 @@ func marshalTransactionInfosByBlock(blockNum uint64, infos []*corepb.Transaction
 // verified rebuilds can therefore save that space while readers reconstruct it.
 // The input slice and its messages are never modified.
 func WriteCompactTransactionInfosByBlock(db ethdb.KeyValueWriter, blockNum uint64, infos []*corepb.TransactionInfo) error {
-	compact, blockTimestamp, err := compactTransactionInfosByBlock(blockNum, infos, "write compact transaction infos by block")
+	var scratch *compactTxInfoScratch
+	if len(infos) > 0 && len(infos) <= compactTxInfoPoolMaxCap {
+		scratch = acquireCompactTxInfoScratch(len(infos))
+		defer releaseCompactTxInfoScratch(scratch)
+	}
+	compact, blockTimestamp, err := compactTransactionInfosByBlockInto(blockNum, infos, "write compact transaction infos by block", scratch)
 	if err != nil {
 		return err
 	}
 	return writeTransactionInfosByBlock(db, blockNum, compact, blockTimestamp)
+}
+
+const (
+	compactTxInfoScratchMaxBytes = 1 << 20
+	compactTxInfoEntryBytes      = int(unsafe.Sizeof(corepb.TransactionInfo{})) + int(unsafe.Sizeof((*corepb.TransactionInfo)(nil)))
+	compactTxInfoPoolMaxCap      = min(2048, (compactTxInfoScratchMaxBytes-int(unsafe.Sizeof(compactTxInfoScratch{})))/compactTxInfoEntryBytes)
+)
+
+type compactTxInfoScratch struct {
+	compact []*corepb.TransactionInfo
+	shallow []corepb.TransactionInfo
+}
+
+func (s *compactTxInfoScratch) backingBytes() int {
+	if s == nil {
+		return 0
+	}
+	return int(unsafe.Sizeof(*s)) +
+		cap(s.compact)*int(unsafe.Sizeof((*corepb.TransactionInfo)(nil))) +
+		cap(s.shallow)*int(unsafe.Sizeof(corepb.TransactionInfo{}))
+}
+
+var compactTxInfoScratchPool = sync.Pool{
+	New: func() any {
+		return &compactTxInfoScratch{}
+	},
+}
+
+func acquireCompactTxInfoScratch(n int) *compactTxInfoScratch {
+	if n <= 0 || n > compactTxInfoPoolMaxCap {
+		return nil
+	}
+	s := compactTxInfoScratchPool.Get().(*compactTxInfoScratch)
+	if cap(s.compact) < n {
+		s.compact = make([]*corepb.TransactionInfo, n)
+	} else {
+		s.compact = s.compact[:n]
+	}
+	if transactionInfoCompactFieldLayoutOK {
+		if cap(s.shallow) < n {
+			s.shallow = make([]corepb.TransactionInfo, n)
+		} else {
+			s.shallow = s.shallow[:n]
+		}
+	} else {
+		s.shallow = s.shallow[:0]
+	}
+	return s
+}
+
+func releaseCompactTxInfoScratch(s *compactTxInfoScratch) {
+	releaseCompactTxInfoScratchTo(s, compactTxInfoScratchPool.Put)
+}
+
+func releaseCompactTxInfoScratchTo(s *compactTxInfoScratch, put func(any)) {
+	if s == nil {
+		return
+	}
+	if s.backingBytes() > compactTxInfoScratchMaxBytes ||
+		cap(s.compact) > compactTxInfoPoolMaxCap ||
+		cap(s.shallow) > compactTxInfoPoolMaxCap {
+		return
+	}
+	clear(s.compact[:cap(s.compact)])
+	clear(s.shallow[:cap(s.shallow)])
+	s.compact = s.compact[:0]
+	s.shallow = s.shallow[:0]
+	put(s)
 }
 
 var transactionInfoCompactFieldLayoutOK = verifyTransactionInfoCompactFieldLayout()
@@ -526,13 +601,25 @@ func verifyTransactionInfoCompactFieldLayout() bool {
 // returned entries may alias nested slices/submessages of infos and must only
 // be read (never mutated).
 func compactTransactionInfosByBlock(blockNum uint64, infos []*corepb.TransactionInfo, context string) ([]*corepb.TransactionInfo, int64, error) {
+	return compactTransactionInfosByBlockInto(blockNum, infos, context, nil)
+}
+
+func compactTransactionInfosByBlockInto(blockNum uint64, infos []*corepb.TransactionInfo, context string, scratch *compactTxInfoScratch) ([]*corepb.TransactionInfo, int64, error) {
 	if err := validateTransactionInfosForKey(blockNum, infos, context); err != nil {
 		return nil, 0, err
 	}
-	compact := make([]*corepb.TransactionInfo, len(infos))
+	var compact []*corepb.TransactionInfo
 	var shallowBuf []corepb.TransactionInfo
-	if transactionInfoCompactFieldLayoutOK && len(infos) > 0 {
-		shallowBuf = make([]corepb.TransactionInfo, len(infos))
+	if scratch != nil {
+		compact = scratch.compact[:len(infos)]
+		if transactionInfoCompactFieldLayoutOK && len(infos) > 0 {
+			shallowBuf = scratch.shallow[:len(infos)]
+		}
+	} else {
+		compact = make([]*corepb.TransactionInfo, len(infos))
+		if transactionInfoCompactFieldLayoutOK && len(infos) > 0 {
+			shallowBuf = make([]corepb.TransactionInfo, len(infos))
+		}
 	}
 	var blockTimestamp int64
 	for i, info := range infos {

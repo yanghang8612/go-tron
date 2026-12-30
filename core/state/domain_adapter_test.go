@@ -1437,3 +1437,70 @@ func BenchmarkDomainCommitmentLatestUpdateBatchFromTouches(b *testing.B) {
 		batch.release()
 	}
 }
+
+type countingFailingAccountLatestReader struct {
+	accountReads int
+}
+
+func (r *countingFailingAccountLatestReader) AccountLatest(tcommon.Address) ([]byte, bool, error) {
+	r.accountReads++
+	return nil, false, errors.New("unexpected AccountLatest read when captured value is loaded")
+}
+
+func (r *countingFailingAccountLatestReader) accountLatestForCommitment(tcommon.Address) ([]byte, bool, error) {
+	r.accountReads++
+	return nil, false, errors.New("unexpected accountLatestForCommitment read when captured value is loaded")
+}
+
+func (r *countingFailingAccountLatestReader) KVGeneration(tcommon.Address) (uint64, bool, error) {
+	return 0, false, nil
+}
+
+func (r *countingFailingAccountLatestReader) KVLatest(tcommon.Address, uint64, kvdomains.KVDomain, []byte) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func TestDomainCommitmentAccountLatestCapturedValueSkipsReaderLookup(t *testing.T) {
+	ownerPut := testAddr(0x8c)
+	ownerDel := testAddr(0x8d)
+	reader := &countingFailingAccountLatestReader{}
+	commitment := NewDomainCommitmentState(&StateDB{})
+	commitment.latestReader = reader
+
+	// Pre-populate before-images, then record captured AccountLatest post-images.
+	commitment.recordAccountLatestBefore(ownerPut, []byte("acc-before"), true, true)
+	commitment.recordAccountLatestValue(ownerPut, []byte("acc-after"), true)
+	commitment.recordAccountLatestBefore(ownerDel, []byte("del-before"), true, true)
+	commitment.recordAccountLatestValue(ownerDel, nil, false)
+
+	batch, err := commitment.latestUpdateBatchFromTouchesSorted(true)
+	if err != nil {
+		t.Fatalf("latestUpdateBatchFromTouchesSorted: %v", err)
+	}
+	defer batch.release()
+	if reader.accountReads != 0 {
+		t.Fatalf("expected 0 reader lookups for captured AccountLatest values, got %d", reader.accountReads)
+	}
+	if len(batch.updates) != 2 {
+		t.Fatalf("updates len = %d, want 2", len(batch.updates))
+	}
+	byKey := stateCommitmentUpdatesByKey(batch.updates)
+	putUpd := byKey[string(rawdb.StateAccountLatestCommitmentKey(ownerPut))]
+	if putUpd.Delete || string(putUpd.Value) != "acc-after" || !putUpd.BeforeKnown || !putUpd.BeforeExists || string(putUpd.Before) != "acc-before" {
+		t.Fatalf("unexpected put update: %+v", putUpd)
+	}
+	delUpd := byKey[string(rawdb.StateAccountLatestCommitmentKey(ownerDel))]
+	if !delUpd.Delete || !delUpd.BeforeKnown || !delUpd.BeforeExists || string(delUpd.Before) != "del-before" {
+		t.Fatalf("unexpected delete update: %+v", delUpd)
+	}
+
+	// Bare recordAccountLatestTouch after recordAccountLatestValue must clear loaded
+	// so a stale captured value is never served.
+	commitment.recordAccountLatestTouch(ownerPut)
+	if _, err := commitment.latestUpdateBatchFromTouchesSorted(true); err == nil {
+		t.Fatal("expected bare touch to clear captured loaded flag and consult reader")
+	}
+	if reader.accountReads != 1 {
+		t.Fatalf("reader.accountReads = %d, want 1", reader.accountReads)
+	}
+}

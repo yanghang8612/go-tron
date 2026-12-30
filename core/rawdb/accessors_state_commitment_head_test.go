@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -157,6 +158,80 @@ func TestCoalesceStateCommitmentSingleSlabSemantics(t *testing.T) {
 	}
 }
 
+func TestCommitmentCoalesceScratchPoolCapAndClear(t *testing.T) {
+	itemBytes := func(s *commitmentCoalesceScratch) int {
+		return int(unsafe.Sizeof(*s)) +
+			cap(s.slots)*int(unsafe.Sizeof(StateCommitmentDelta{})) +
+			cap(s.hashes)*int(unsafe.Sizeof(uint64(0))) +
+			cap(s.buckets)*int(unsafe.Sizeof(int32(0)))
+	}
+	if got := itemBytes(&commitmentCoalesceScratch{}); got > commitmentCoalescePoolMaxBytes {
+		t.Fatalf("empty scratch %d > %d", got, commitmentCoalescePoolMaxBytes)
+	}
+
+	over := &commitmentCoalesceScratch{
+		slots:   make([]StateCommitmentDelta, 0, (1<<20)/int(unsafe.Sizeof(StateCommitmentDelta{}))+16),
+		hashes:  make([]uint64, 0, 1024),
+		buckets: make([]int32, 0, 2048),
+	}
+	if over.backingBytes() <= commitmentCoalescePoolMaxBytes {
+		t.Fatalf("expected oversized fixture > 1 MiB, got %d", over.backingBytes())
+	}
+	// Page-rounding boundary fixture: logical capacities sum to <= 1 MiB, but
+	// independent 8 KiB page rounding per slice exceeds 1 MiB and must be rejected.
+	pageBoundary := &commitmentCoalesceScratch{
+		slots:   make([]StateCommitmentDelta, 0, 9550),
+		hashes:  make([]uint64, 0, 9550),
+		buckets: make([]int32, 0, 32768),
+	}
+	if pageBoundary.backingBytes() <= commitmentCoalescePoolMaxBytes {
+		t.Fatalf("expected page-rounded boundary fixture > 1 MiB, got %d", pageBoundary.backingBytes())
+	}
+	// Release must deterministically reject oversized scratch without invoking put.
+	putCalls := 0
+	releaseCommitmentCoalesceScratchTo(over, func(any) { putCalls++ })
+	releaseCommitmentCoalesceScratchTo(pageBoundary, func(any) { putCalls++ })
+	if putCalls != 0 {
+		t.Fatalf("oversized scratch pooled %d times, want 0", putCalls)
+	}
+	// Also smoke-test the default pool wrapper.
+	releaseCommitmentCoalesceScratch(over)
+
+	// Releasable scratch must clear slots, hashes, and buckets across full capacity.
+	s := &commitmentCoalesceScratch{
+		slots:   make([]StateCommitmentDelta, 2, 16),
+		hashes:  make([]uint64, 2, 16),
+		buckets: make([]int32, 16, 32),
+	}
+	s.slots[0] = StateCommitmentDelta{Key: []byte("k0"), AfterExists: true, After: []byte("v0")}
+	s.slots[:cap(s.slots)][15] = StateCommitmentDelta{Key: []byte("tail")}
+	s.hashes[0] = 0xdeadbeef
+	s.hashes[:cap(s.hashes)][15] = 0xcafebabe
+	s.buckets[0] = 42
+	s.buckets[15] = 99
+	s.buckets[:cap(s.buckets)][31] = 123
+	if s.backingBytes() > commitmentCoalescePoolMaxBytes {
+		t.Fatalf("small scratch %d exceeds max bytes", s.backingBytes())
+	}
+	releaseCommitmentCoalesceScratchTo(s, func(any) { putCalls++ })
+	if putCalls != 1 {
+		t.Fatalf("small scratch pooled %d times, want 1", putCalls)
+	}
+	if len(s.slots) != 0 || len(s.hashes) != 0 || len(s.buckets) != 0 {
+		t.Fatalf("release left non-zero slice lengths: slots=%d hashes=%d buckets=%d",
+			len(s.slots), len(s.hashes), len(s.buckets))
+	}
+	if s.slots[:cap(s.slots)][15].Key != nil || s.slots[:cap(s.slots)][0].After != nil {
+		t.Fatal("release did not clear slots across capacity")
+	}
+	if s.hashes[:cap(s.hashes)][0] != 0 || s.hashes[:cap(s.hashes)][15] != 0 {
+		t.Fatal("release did not clear hashes across capacity")
+	}
+	if s.buckets[:cap(s.buckets)][0] != 0 || s.buckets[:cap(s.buckets)][15] != 0 || s.buckets[:cap(s.buckets)][31] != 0 {
+		t.Fatal("release did not clear buckets across capacity")
+	}
+}
+
 func benchmarkCommitmentUpdates(n int) []StateCommitmentUpdate {
 	updates := make([]StateCommitmentUpdate, 0, n)
 	for i := 0; i < n; i++ {
@@ -210,5 +285,94 @@ func BenchmarkStateCommitmentDeltasFromUpdates(b *testing.B) {
 		if err != nil || len(out) == 0 {
 			b.Fatalf("fromUpdates: len=%d err=%v", len(out), err)
 		}
+	}
+}
+
+func TestWithBorrowedStateCommitmentDeltasFromUpdates(t *testing.T) {
+	k1 := stateKVLatestKey(common.Address{0x41, 1}, 1, kvdomains.ContractStorage, []byte("k1"))
+	k2 := stateKVLatestKey(common.Address{0x41, 2}, 1, kvdomains.ContractStorage, []byte("k2"))
+
+	// 1. Empty slice invokes fn with empty slice and zero error.
+	var emptyCalls int
+	if err := WithBorrowedStateCommitmentDeltasFromUpdates(nil, func(d []StateCommitmentDelta) error {
+		emptyCalls++
+		if d == nil || len(d) != 0 {
+			t.Fatalf("expected non-nil empty deltas, got %+v", d)
+		}
+		return nil
+	}); err != nil || emptyCalls != 1 {
+		t.Fatalf("empty call = (%d, %v)", emptyCalls, err)
+	}
+
+	// 2. All-cancelled updates invoke fn with 0 surviving deltas.
+	cancelled := []StateCommitmentUpdate{
+		{Key: k1, BeforeKnown: true, BeforeExists: true, Before: []byte("same"), Value: []byte("other")},
+		{Key: k1, BeforeKnown: true, BeforeExists: true, Before: []byte("other"), Value: []byte("same")},
+	}
+	var cancelledCalls int
+	if err := WithBorrowedStateCommitmentDeltasFromUpdates(cancelled, func(d []StateCommitmentDelta) error {
+		cancelledCalls++
+		if len(d) != 0 {
+			t.Fatalf("expected 0 surviving deltas, got %+v", d)
+		}
+		return nil
+	}); err != nil || cancelledCalls != 1 {
+		t.Fatalf("cancelled call = (%d, %v)", cancelledCalls, err)
+	}
+
+	// 3. Error precedence: BeforeKnown before family before consistency, without calling fn.
+	if err := WithBorrowedStateCommitmentDeltasFromUpdates([]StateCommitmentUpdate{{Key: []byte("bad")}}, func([]StateCommitmentDelta) error {
+		t.Fatal("fn called on missing BeforeKnown")
+		return nil
+	}); err == nil {
+		t.Fatal("expected BeforeKnown error")
+	}
+
+	// 4. Parity with StateCommitmentDeltasFromUpdates, sorted, zero allocs after warmup, and fn error cleans scratch.
+	updates := []StateCommitmentUpdate{
+		{Key: k2, BeforeKnown: true, BeforeExists: true, Before: []byte("v1"), Value: []byte("v2")},
+		{Key: k1, BeforeKnown: true, BeforeExists: false, Value: []byte{}},
+		{Key: k1, BeforeKnown: true, BeforeExists: true, Before: []byte{}, Value: []byte("z")},
+	}
+	want, err := StateCommitmentDeltasFromUpdates(updates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WithBorrowedStateCommitmentDeltasFromUpdates(updates, func(got []StateCommitmentDelta) error {
+		if len(got) != len(want) {
+			t.Fatalf("len=%d want %d", len(got), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(got[i].Key, want[i].Key) ||
+				got[i].BeforeExists != want[i].BeforeExists ||
+				!bytes.Equal(got[i].Before, want[i].Before) ||
+				got[i].AfterExists != want[i].AfterExists ||
+				!bytes.Equal(got[i].After, want[i].After) {
+				t.Fatalf("delta[%d] mismatch: got=%+v want=%+v", i, got[i], want[i])
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantErr := fmt.Errorf("boom")
+	if gotErr := WithBorrowedStateCommitmentDeltasFromUpdates(updates, func([]StateCommitmentDelta) error {
+		return wantErr
+	}); gotErr != wantErr {
+		t.Fatalf("fn error = %v, want %v", gotErr, wantErr)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := WithBorrowedStateCommitmentDeltasFromUpdates(updates, func(d []StateCommitmentDelta) error {
+			if len(d) != 2 {
+				t.Fatalf("unexpected len %d", len(d))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !rawdbRaceEnabled && allocs != 0 {
+		t.Fatalf("WithBorrowedStateCommitmentDeltasFromUpdates allocs = %.1f, want 0", allocs)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"hash/maphash"
 	"slices"
 	"sync"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -234,10 +235,34 @@ var (
 	}
 )
 
+const commitmentCoalescePoolMaxBytes = 1 << 20
+
 type commitmentCoalesceScratch struct {
 	slots   []StateCommitmentDelta
 	hashes  []uint64
 	buckets []int32
+}
+
+func poolPageRoundedBytes(n int) int {
+	const goHeapPageSize = 8 << 10
+	if n <= 0 {
+		return 0
+	}
+	return ((n + goHeapPageSize - 1) / goHeapPageSize) * goHeapPageSize
+}
+
+func (s *commitmentCoalesceScratch) backingBytes() int {
+	if s == nil {
+		return 0
+	}
+	// Account for Go's 8 KiB page rounding per backing slice plus a conservative
+	// 128-byte size-class allowance for the wrapper struct so no pooled item can
+	// exceed 1 MiB on the Go heap.
+	wrapperBytes := max(int(unsafe.Sizeof(*s)), 128)
+	return wrapperBytes +
+		poolPageRoundedBytes(cap(s.slots)*int(unsafe.Sizeof(StateCommitmentDelta{}))) +
+		poolPageRoundedBytes(cap(s.hashes)*int(unsafe.Sizeof(uint64(0)))) +
+		poolPageRoundedBytes(cap(s.buckets)*int(unsafe.Sizeof(int32(0))))
 }
 
 func acquireCommitmentCoalesceScratch(n int) *commitmentCoalesceScratch {
@@ -258,16 +283,23 @@ func acquireCommitmentCoalesceScratch(n int) *commitmentCoalesceScratch {
 }
 
 func releaseCommitmentCoalesceScratch(s *commitmentCoalesceScratch) {
+	releaseCommitmentCoalesceScratchTo(s, commitmentCoalescePool.Put)
+}
+
+func releaseCommitmentCoalesceScratchTo(s *commitmentCoalesceScratch, put func(any)) {
 	if s == nil {
 		return
 	}
-	if cap(s.slots) > 1<<17 || cap(s.buckets) > 1<<18 {
+	if s.backingBytes() > commitmentCoalescePoolMaxBytes {
 		return
 	}
 	clear(s.slots[:cap(s.slots)])
+	clear(s.hashes[:cap(s.hashes)])
+	clear(s.buckets[:cap(s.buckets)])
 	s.slots = s.slots[:0]
 	s.hashes = s.hashes[:0]
-	commitmentCoalescePool.Put(s)
+	s.buckets = s.buckets[:0]
+	put(s)
 }
 
 func appendCommitmentBlobSlice(blob []byte, exists bool, src []byte) ([]byte, []byte) {
@@ -286,9 +318,7 @@ func appendCommitmentBlobSlice(blob []byte, exists bool, src []byte) ([]byte, []
 // CoalesceStateCommitmentDeltas retains first-before/last-after and validates
 // intermediate captures. Caller data is copied before retention.
 func CoalesceStateCommitmentDeltas(input []StateCommitmentDelta) ([]StateCommitmentDelta, error) {
-	return coalesceStateCommitmentItems(len(input), false, func(i int) StateCommitmentDelta {
-		return input[i]
-	})
+	return coalesceStateCommitmentItems(input, nil, false)
 }
 
 func StateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate) ([]StateCommitmentDelta, error) {
@@ -308,29 +338,83 @@ func stateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate, borrow bo
 			return nil, fmt.Errorf("commitment update %x lacks pre-write before image", updates[i].Key)
 		}
 	}
-	return coalesceStateCommitmentItems(len(updates), borrow, func(i int) StateCommitmentDelta {
-		u := &updates[i]
-		return StateCommitmentDelta{
-			Key:          u.Key,
-			BeforeExists: u.BeforeExists,
-			Before:       u.Before,
-			AfterExists:  !u.Delete,
-			After:        u.Value,
-		}
-	})
+	return coalesceStateCommitmentItems(nil, updates, borrow)
 }
 
-func coalesceStateCommitmentItems(n int, borrow bool, get func(int) StateCommitmentDelta) ([]StateCommitmentDelta, error) {
-	if n == 0 {
-		return make([]StateCommitmentDelta, 0), nil
+// WithBorrowedStateCommitmentDeltasFromUpdates validates, coalesces, and
+// sorts borrowed deltas into pooled scratch storage strictly for the duration
+// of fn. Callers MUST consume the passed slice synchronously inside fn without
+// mutating or retaining it past fn's return.
+func WithBorrowedStateCommitmentDeltasFromUpdates(updates []StateCommitmentUpdate, fn func([]StateCommitmentDelta) error) error {
+	for i := range updates {
+		if !updates[i].BeforeKnown {
+			return fmt.Errorf("commitment update %x lacks pre-write before image", updates[i].Key)
+		}
 	}
-	s := acquireCommitmentCoalesceScratch(n)
+	if len(updates) == 0 {
+		return fn(make([]StateCommitmentDelta, 0))
+	}
+	s := acquireCommitmentCoalesceScratch(len(updates))
 	defer releaseCommitmentCoalesceScratch(s)
+	if err := coalesceStateCommitmentItemsIntoScratch(s, nil, updates); err != nil {
+		return err
+	}
+	w := 0
+	for i := range s.slots {
+		d := &s.slots[i]
+		if d.BeforeExists == d.AfterExists && (!d.BeforeExists || bytes.Equal(d.Before, d.After)) {
+			continue
+		}
+		before := d.Before
+		if d.BeforeExists && before != nil && len(before) == 0 {
+			before = commitmentEmptyBytes
+		}
+		after := d.After
+		if d.AfterExists && after != nil && len(after) == 0 {
+			after = commitmentEmptyBytes
+		}
+		s.slots[w] = StateCommitmentDelta{
+			Key:          d.Key,
+			BeforeExists: d.BeforeExists,
+			Before:       before,
+			AfterExists:  d.AfterExists,
+			After:        after,
+		}
+		w++
+	}
+	deltas := s.slots[:w]
+	if len(deltas) > 1 {
+		slices.SortFunc(deltas, func(a, b StateCommitmentDelta) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+	}
+	clear(s.slots[w:])
+	s.slots = deltas
+	return fn(deltas)
+}
+
+func coalesceStateCommitmentItemsIntoScratch(s *commitmentCoalesceScratch, deltas []StateCommitmentDelta, updates []StateCommitmentUpdate) error {
+	n := len(deltas)
+	if deltas == nil {
+		n = len(updates)
+	}
 	mask := uint64(len(s.buckets) - 1)
 	for i := 0; i < n; i++ {
-		d := get(i)
+		var d StateCommitmentDelta
+		if deltas != nil {
+			d = deltas[i]
+		} else {
+			u := &updates[i]
+			d = StateCommitmentDelta{
+				Key:          u.Key,
+				BeforeExists: u.BeforeExists,
+				Before:       u.Before,
+				AfterExists:  !u.Delete,
+				After:        u.Value,
+			}
+		}
 		if _, err := StateCommitmentElementFamily(d.Key); err != nil {
-			return nil, err
+			return err
 		}
 		if !d.BeforeExists {
 			d.Before = nil
@@ -354,7 +438,7 @@ func coalesceStateCommitmentItems(n int, borrow bool, get func(int) StateCommitm
 			if s.hashes[slotIdx] == h && bytes.Equal(s.slots[slotIdx].Key, d.Key) {
 				old := &s.slots[slotIdx]
 				if old.AfterExists != d.BeforeExists || (d.BeforeExists && !bytes.Equal(old.After, d.Before)) {
-					return nil, errors.New("inconsistent commitment delta intermediate image")
+					return errors.New("inconsistent commitment delta intermediate image")
 				}
 				old.AfterExists = d.AfterExists
 				old.After = d.After
@@ -364,6 +448,22 @@ func coalesceStateCommitmentItems(n int, borrow bool, get func(int) StateCommitm
 			pos = (pos + 1) & mask
 		}
 		_ = matched
+	}
+	return nil
+}
+
+func coalesceStateCommitmentItems(deltas []StateCommitmentDelta, updates []StateCommitmentUpdate, borrow bool) ([]StateCommitmentDelta, error) {
+	n := len(deltas)
+	if deltas == nil {
+		n = len(updates)
+	}
+	if n == 0 {
+		return make([]StateCommitmentDelta, 0), nil
+	}
+	s := acquireCommitmentCoalesceScratch(n)
+	defer releaseCommitmentCoalesceScratch(s)
+	if err := coalesceStateCommitmentItemsIntoScratch(s, deltas, updates); err != nil {
+		return nil, err
 	}
 	surviving := 0
 	totalBytes := 0

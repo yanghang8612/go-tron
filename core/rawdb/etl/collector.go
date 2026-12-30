@@ -12,22 +12,29 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 )
 
 const (
-	defaultBufferLimit   = 64 * 1024 * 1024
-	defaultBatchSize     = ethdb.IdealBatchSize
-	defaultMaxMergeFanIn = 64
-	runFileMagic         = "gtronetl1"
-	runEntryHeaderSize   = 17
-	runIOBufferSize      = 1 << 20
-	// Keep at most one default-buffer-sized entry array in each pool item.
-	// Larger one-off collectors are released to the garbage collector rather
-	// than pinning an unexpectedly large backing array for future work.
-	collectorRowsPoolMaxCapacity  = 1 << 20
-	collectorOrderPoolMaxCapacity = 1 << 20
+	defaultBufferLimit            = 64 * 1024 * 1024
+	defaultBatchSize              = ethdb.IdealBatchSize
+	defaultMaxMergeFanIn          = 64
+	runFileMagic                  = "gtronetl1"
+	runEntryHeaderSize            = 17
+	collectorRowSlabShift         = 12
+	collectorRowSlabSize          = 1 << collectorRowSlabShift
+	collectorRowSlabMask          = collectorRowSlabSize - 1
+	collectorSmallRowMax          = 1024
+	collectorRowSlabPoolReturnMax = 16 // cap parked row slabs per release at 4 MiB
+	// Go's runtime allocates large objects in 8 KiB pages. Reserve one full page
+	// below 1 MiB so every pooled backing buffer plus its wrapper/bufio struct
+	// stays strictly <= 1 MiB on the Go heap.
+	collectorPoolItemMaxBytes     = 1 << 20
+	collectorPoolBackingMaxBytes  = collectorPoolItemMaxBytes - (8 << 10)
+	runIOBufferSize               = collectorPoolBackingMaxBytes
+	collectorOrderPoolMaxCapacity = collectorPoolBackingMaxBytes / int(unsafe.Sizeof(uint32(0)))
 )
 
 var (
@@ -35,7 +42,8 @@ var (
 	ErrCollectorClosed        = errors.New("etl: collector closed")
 	ErrCollectorLoaded        = errors.New("etl: collector already loaded")
 	ErrLoadInterrupted        = errors.New("etl: load interrupted")
-	collectorRowsPool         = sync.Pool{New: func() any { return new([]entry) }}
+	collectorSmallRowsPool    = sync.Pool{New: func() any { return new([]entry) }}
+	collectorRowSlabPool      = sync.Pool{}
 	collectorOrderPool        = sync.Pool{New: func() any { return new([]uint32) }}
 	collectorOrderScratchPool = sync.Pool{New: func() any { return new([]uint32) }}
 	collectorRadixRangePool   = sync.Pool{New: func() any { return new([]entryOrderRange) }}
@@ -43,9 +51,211 @@ var (
 	collectorRunWriterPool    = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, runIOBufferSize) }}
 )
 
+type entrySlab [collectorRowSlabSize]entry
+
+type entryTable struct {
+	small    []entry
+	smallBuf *[]entry
+	slabs    []*entrySlab
+	count    int
+}
+
+func (t entryTable) at(row uint32) *entry {
+	if len(t.slabs) == 0 {
+		return &t.small[row]
+	}
+	return &t.slabs[row>>collectorRowSlabShift][row&collectorRowSlabMask]
+}
+
+func (t *entryTable) appendEntry(e entry, disablePool bool) {
+	if len(t.slabs) == 0 {
+		if t.small == nil {
+			if !disablePool {
+				buf := collectorSmallRowsPool.Get().(*[]entry)
+				if cap(*buf) > collectorSmallRowMax {
+					clear((*buf)[:cap(*buf)])
+					*buf = nil
+				}
+				if cap(*buf) == 0 {
+					*buf = make([]entry, 0, 16)
+				}
+				t.smallBuf = buf
+				t.small = (*buf)[:0]
+			} else {
+				t.small = make([]entry, 0, 16)
+			}
+		}
+		if t.count == cap(t.small) {
+			if cap(t.small) < collectorSmallRowMax {
+				nextCap := min(max(cap(t.small)*4, 16), collectorSmallRowMax)
+				rows := make([]entry, t.count, nextCap)
+				copy(rows, t.small)
+				clear(t.small[:cap(t.small)])
+				t.small = rows
+				if t.smallBuf != nil {
+					*t.smallBuf = rows
+				}
+			} else {
+				var slab *entrySlab
+				if !disablePool {
+					if raw := collectorRowSlabPool.Get(); raw != nil {
+						slab = raw.(*entrySlab)
+					}
+				}
+				if slab == nil {
+					slab = new(entrySlab)
+				}
+				copy(slab[:t.count], t.small)
+				t.releaseSmall(disablePool, collectorSmallRowsPool.Put)
+				slab[t.count] = e
+				t.slabs = []*entrySlab{slab}
+				t.count++
+				return
+			}
+		}
+		t.small = append(t.small, e)
+		t.count++
+		return
+	}
+	slabIdx := t.count >> collectorRowSlabShift
+	slotIdx := t.count & collectorRowSlabMask
+	if slabIdx >= len(t.slabs) {
+		var slab *entrySlab
+		if !disablePool {
+			if raw := collectorRowSlabPool.Get(); raw != nil {
+				slab = raw.(*entrySlab)
+			}
+		}
+		if slab == nil {
+			slab = new(entrySlab)
+		}
+		t.slabs = append(t.slabs, slab)
+	}
+	t.slabs[slabIdx][slotIdx] = e
+	t.count++
+}
+
+func (t *entryTable) rollbackLast() {
+	if t.count <= 0 {
+		return
+	}
+	last := t.count - 1
+	t.count = last
+	if len(t.slabs) == 0 {
+		t.small[last] = entry{}
+		t.small = t.small[:last]
+		return
+	}
+	t.slabs[last>>collectorRowSlabShift][last&collectorRowSlabMask] = entry{}
+}
+
+func (t *entryTable) resetForNextSpill() {
+	if len(t.slabs) == 0 {
+		clear(t.small)
+		t.small = t.small[:0]
+		t.count = 0
+		return
+	}
+	rem := t.count
+	for _, slab := range t.slabs {
+		if rem <= 0 {
+			break
+		}
+		n := min(rem, collectorRowSlabSize)
+		clear(slab[:n])
+		rem -= n
+	}
+	t.count = 0
+}
+
+func (t *entryTable) releaseSmall(disablePool bool, putSmall func(any)) {
+	if t.small == nil && t.smallBuf == nil {
+		return
+	}
+	if t.small != nil {
+		clear(t.small[:cap(t.small)])
+	}
+	if !disablePool && putSmall != nil && t.smallBuf != nil {
+		if t.small != nil && cap(t.small) <= collectorSmallRowMax {
+			*t.smallBuf = t.small[:0]
+			putSmall(t.smallBuf)
+		} else if cap(*t.smallBuf) <= collectorSmallRowMax {
+			clear((*t.smallBuf)[:cap(*t.smallBuf)])
+			*t.smallBuf = (*t.smallBuf)[:0]
+			putSmall(t.smallBuf)
+		}
+	}
+	t.small = nil
+	t.smallBuf = nil
+}
+
+func (t *entryTable) release(disablePool bool, putSlab, putSmall func(any)) {
+	t.releaseSmall(disablePool, putSmall)
+	if len(t.slabs) > 0 {
+		rem := t.count
+		returned := 0
+		for i, slab := range t.slabs {
+			if slab == nil {
+				continue
+			}
+			if rem > 0 {
+				n := min(rem, collectorRowSlabSize)
+				clear(slab[:n])
+				rem -= n
+			}
+			if !disablePool && putSlab != nil && returned < collectorRowSlabPoolReturnMax {
+				putSlab(slab)
+				returned++
+			}
+			t.slabs[i] = nil
+		}
+		t.slabs = nil
+	}
+	t.count = 0
+}
+
+func (t *entryTable) hasRetained() bool {
+	return t.small != nil || t.smallBuf != nil || len(t.slabs) > 0 || t.count != 0
+}
+
+func (t *entryTable) retainedCapacity() int {
+	if len(t.slabs) > 0 {
+		return len(t.slabs) * collectorRowSlabSize
+	}
+	return cap(t.small)
+}
+
+func (t *entryTable) retainedFirstPtr() *entry {
+	if len(t.slabs) > 0 && t.slabs[0] != nil {
+		return &t.slabs[0][0]
+	}
+	if cap(t.small) > 0 {
+		s := t.small[:cap(t.small)]
+		return &s[0]
+	}
+	return nil
+}
+
+// entryTableFromSlice returns a read-only sorting view over entries.
+func entryTableFromSlice(entries []entry) entryTable {
+	if len(entries) <= collectorSmallRowMax {
+		return entryTable{small: entries[:len(entries):len(entries)], count: len(entries)}
+	}
+	numSlabs := (len(entries) + collectorRowSlabMask) >> collectorRowSlabShift
+	slabs := make([]*entrySlab, numSlabs)
+	for i := 0; i < numSlabs; i++ {
+		start := i << collectorRowSlabShift
+		end := min(start+collectorRowSlabSize, len(entries))
+		slab := new(entrySlab)
+		copy(slab[:end-start], entries[start:end])
+		slabs[i] = slab
+	}
+	return entryTable{slabs: slabs, count: len(entries)}
+}
+
 const (
 	radixEntryOrderMin                 = 128
-	collectorRadixRangePoolMaxCapacity = 1 << 16
+	collectorRadixRangePoolMaxCapacity = collectorPoolBackingMaxBytes / int(unsafe.Sizeof(entryOrderRange{}))
 )
 
 // Options configures a Collector. TempDir is a parent directory; Collector
@@ -81,21 +291,29 @@ type Stats struct {
 // duplicate keys by latest input order, and loads the final stream into a DB.
 // It is intended for large snapshot restore/backfill/index builds where
 // key-ordered writes reduce Pebble write amplification.
+//
+// Collector is single-owner and not goroutine-safe; callers must not invoke its
+// methods concurrently or reentrantly from callbacks.
 type Collector struct {
-	opts         Options
-	dir          string
-	rows         []entry
-	rowBuffer    *[]entry
-	arena        *collectorByteArena
-	bufferBytes  int
-	runFiles     []string
-	nextSpillRun int
-	nextMergeRun int
-	seq          uint64
-	stats        Stats
-	loaded       bool
-	closed       bool
-	dirCleaned   bool
+	opts             Options
+	dir              string
+	rows             entryTable
+	sortOrderBuf     *[]uint32
+	sortScratchBuf   *[]uint32
+	arena            *collectorByteArena
+	bufferBytes      int
+	runFiles         []string
+	nextSpillRun     int
+	nextMergeRun     int
+	seq              uint64
+	stats            Stats
+	inEncodeCallback bool
+	inSpill          bool
+	inLoad           bool
+	disableRowPool   bool
+	loaded           bool
+	closed           bool
+	dirCleaned       bool
 }
 
 // Stats returns a snapshot of collector accounting. In particular,
@@ -192,11 +410,28 @@ func (c *Collector) PutEncoded(keyLen, valueLen int, encode func(key, value []by
 	if keyLen < 0 || valueLen < 0 || keyLen > int(^uint(0)>>1)-valueLen {
 		return fmt.Errorf("etl: invalid encoded key/value sizes %d/%d", keyLen, valueLen)
 	}
+	c.ensureArena()
+	cp := c.arena.checkpoint()
 	storage := c.allocEncoded(keyLen + valueLen)
 	key := storage[:keyLen:keyLen]
 	value := storage[keyLen : keyLen+valueLen : keyLen+valueLen]
-	encode(key, value)
-	return c.append(entry{key: key, value: value, op: opPut})
+	encodedOK := false
+	c.inEncodeCallback = true
+	func() {
+		defer func() {
+			c.inEncodeCallback = false
+			if !encodedOK {
+				c.arena.rollback(cp)
+			}
+		}()
+		encode(key, value)
+		encodedOK = true
+	}()
+	if err := c.append(entry{key: key, value: value, op: opPut}); err != nil {
+		c.arena.rollback(cp)
+		return err
+	}
+	return nil
 }
 
 // PutEncodedKeyAsValue is PutEncoded for fixed records whose sort key and
@@ -212,9 +447,26 @@ func (c *Collector) PutEncodedKeyAsValue(size int, encode func(key []byte)) erro
 	if size < 0 {
 		return fmt.Errorf("etl: invalid encoded key/value size %d", size)
 	}
+	c.ensureArena()
+	cp := c.arena.checkpoint()
 	key := c.allocEncoded(size)
-	encode(key)
-	return c.append(entry{key: key, value: key, op: opPut})
+	encodedOK := false
+	c.inEncodeCallback = true
+	func() {
+		defer func() {
+			c.inEncodeCallback = false
+			if !encodedOK {
+				c.arena.rollback(cp)
+			}
+		}()
+		encode(key)
+		encodedOK = true
+	}()
+	if err := c.append(entry{key: key, value: key, op: opPut}); err != nil {
+		c.arena.rollback(cp)
+		return err
+	}
+	return nil
 }
 
 // Delete records a key deletion. The key is copied.
@@ -255,7 +507,11 @@ func (w streamWriter) Delete([]byte) error         { return errors.New("etl: del
 // crash-recovery contract; callers publish their stage watermark only after a
 // successful return and rerun idempotently otherwise.
 func (c *Collector) LoadInterruptible(writer ethdb.KeyValueWriter, interrupted func() bool) (Stats, error) {
+	if c.inEncodeCallback || c.inSpill || c.inLoad {
+		return c.stats, errors.New("etl: reentrant load during active collector operation")
+	}
 	if writer == nil {
+		c.releaseSortBuffers()
 		return c.stats, errors.New("etl: nil writer")
 	}
 	if c.closed {
@@ -264,6 +520,11 @@ func (c *Collector) LoadInterruptible(writer ethdb.KeyValueWriter, interrupted f
 	if c.loaded {
 		return c.stats, ErrCollectorLoaded
 	}
+	c.inLoad = true
+	defer func() {
+		c.inLoad = false
+		c.releaseSortBuffers()
+	}()
 	if interrupted != nil && interrupted() {
 		return c.stats, ErrLoadInterrupted
 	}
@@ -315,6 +576,9 @@ func (c *Collector) Close() error {
 	if c == nil {
 		return nil
 	}
+	if c.inEncodeCallback || c.inSpill || c.inLoad {
+		return errors.New("etl: reentrant close during active collector operation")
+	}
 	if !c.closed {
 		c.closed = true
 		c.releaseRows()
@@ -339,29 +603,7 @@ func (c *Collector) append(e entry) error {
 	}
 	c.seq++
 	e.seq = c.seq
-	c.ensureRows()
-	// The default append growth factor approaches 1.25 for large slices,
-	// repeatedly copying the pointer-rich metadata. Double only larger buffers
-	// within the existing pool bound; small collectors and huge one-off runs
-	// keep Go's conservative growth.
-	if len(c.rows) == cap(c.rows) && cap(c.rows) >= 1024 && cap(c.rows) < collectorRowsPoolMaxCapacity {
-		capacity := min(2*cap(c.rows), collectorRowsPoolMaxCapacity)
-		rows := make([]entry, len(c.rows), capacity)
-		copy(rows, c.rows)
-		if c.rowBuffer != nil {
-			clear(*c.rowBuffer)
-			*c.rowBuffer = rows[:0]
-		}
-		c.rows = rows
-	} else if len(c.rows) == cap(c.rows) && c.rowBuffer != nil {
-		capacity := max(2*cap(c.rows), 16)
-		rows := make([]entry, len(c.rows), capacity)
-		copy(rows, c.rows)
-		clear(*c.rowBuffer)
-		*c.rowBuffer = rows[:0]
-		c.rows = rows
-	}
-	c.rows = append(c.rows, e)
+	c.rows.appendEntry(e, c.disableRowPool)
 	size := len(e.key) + len(e.value) + runEntryHeaderSize
 	c.bufferBytes += size
 	c.stats.Collected++
@@ -374,9 +616,7 @@ func (c *Collector) append(e entry) error {
 	}
 	if c.bufferBytes >= c.opts.BufferLimit {
 		if err := c.spillBuffer(); err != nil {
-			last := len(c.rows) - 1
-			c.rows[last] = entry{}
-			c.rows = c.rows[:last]
+			c.rows.rollbackLast()
 			c.seq--
 			c.bufferBytes -= size
 			c.stats.Collected--
@@ -397,17 +637,24 @@ func (c *Collector) spillBuffer() error {
 }
 
 func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
-	if len(c.rows) == 0 {
+	if c.rows.count == 0 {
 		return nil
 	}
+	c.inSpill = true
+	releaseOnErr := true
+	defer func() {
+		c.inSpill = false
+		if releaseOnErr {
+			c.releaseSortBuffers()
+		}
+	}()
 	if err := c.checkpoint(uint64(c.bufferBytes)); err != nil {
 		return err
 	}
-	order, err := sortedEntryOrderInterruptible(c.rows, interrupted)
+	order, err := c.sortedCurrentRowOrder(interrupted)
 	if err != nil {
 		return err
 	}
-	defer releaseEntryOrder(&order)
 	if err := c.checkpoint(0); err != nil {
 		return err
 	}
@@ -441,7 +688,7 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 		_ = tmp.Close()
 		return err
 	}
-	for i, row := range *order {
+	for i, row := range order {
 		if i&1023 == 0 {
 			if err := c.checkpoint(0); err != nil {
 				return err
@@ -451,7 +698,7 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 			_ = tmp.Close()
 			return ErrLoadInterrupted
 		}
-		e := c.rows[row]
+		e := *c.rows.at(row)
 		if err := writeRunEntry(w, e); err != nil {
 			_ = tmp.Close()
 			return err
@@ -469,24 +716,14 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 	}
 	ok = true
 	c.runFiles = append(c.runFiles, final)
-	clear(c.rows)
-	c.rows = c.rows[:0]
+	c.rows.resetForNextSpill()
 	if c.arena != nil {
 		c.arena.reset()
 	}
 	c.bufferBytes = 0
 	c.stats.SpilledRuns++
+	releaseOnErr = false
 	return nil
-}
-
-// ensureRows lazily borrows the sortable entry metadata buffer. Collectors
-// which are created but never used allocate no row storage.
-func (c *Collector) ensureRows() {
-	if c.rowBuffer != nil {
-		return
-	}
-	c.rowBuffer = collectorRowsPool.Get().(*[]entry)
-	c.rows = (*c.rowBuffer)[:0]
 }
 
 func (c *Collector) validateAppend() error {
@@ -496,53 +733,79 @@ func (c *Collector) validateAppend() error {
 	if c.loaded {
 		return ErrCollectorLoaded
 	}
+	if c.inEncodeCallback || c.inSpill || c.inLoad {
+		return errors.New("etl: reentrant write during active collector operation")
+	}
 	if c.seq == ^uint64(0) {
 		return errors.New("etl: sequence overflow")
 	}
 	return nil
 }
 
-func (c *Collector) allocEncoded(size int) []byte {
+func (c *Collector) ensureArena() {
 	if c.arena == nil {
 		c.arena = collectorArenaPool.Get().(*collectorByteArena)
 		c.arena.reset()
 	}
+}
+
+func (c *Collector) allocEncoded(size int) []byte {
+	c.ensureArena()
 	storage := c.arena.alloc(size)
 	clear(storage)
 	return storage
 }
 
-// releaseRows drops key/value references before returning reasonably-sized
-// metadata storage to the process-wide pool. The slice capacity is retained
-// across collectors, mirroring Erigon's sortable-buffer lifecycle.
+// releaseRows drops key/value references before returning bounded slabs and
+// order/arena buffers to their process-wide pools. Buffers exceeding the 1 MiB
+// item ceiling (such as oversized collector-local sort order arrays) are dropped
+// for GC rather than cached in global pools.
 func (c *Collector) releaseRows() {
-	if c.rowBuffer == nil {
-		c.rows = nil
-		c.bufferBytes = 0
-		c.releaseArena()
-		return
-	}
-	clear(c.rows)
-	buffer := c.rowBuffer
-	*buffer = c.rows[:0]
-	c.rows = nil
-	c.rowBuffer = nil
-	c.bufferBytes = 0
-	if cap(*buffer) <= collectorRowsPoolMaxCapacity {
-		collectorRowsPool.Put(buffer)
-	}
-	c.releaseArena()
+	c.releaseRowsInto(collectorRowSlabPool.Put, collectorSmallRowsPool.Put, collectorOrderPool.Put, collectorOrderScratchPool.Put, collectorArenaPool.Put)
 }
 
-func (c *Collector) releaseArena() {
+func (c *Collector) releaseSortScratch() {
+	c.releaseSortScratchInto(collectorOrderScratchPool.Put)
+}
+
+func (c *Collector) releaseSortScratchInto(putScratch func(any)) {
+	if c.sortScratchBuf != nil {
+		buf := c.sortScratchBuf
+		c.sortScratchBuf = nil
+		releaseEntryOrderBuffer(buf, putScratch)
+	}
+}
+
+func (c *Collector) releaseSortBuffers() {
+	c.releaseSortBuffersInto(collectorOrderPool.Put, collectorOrderScratchPool.Put)
+}
+
+func (c *Collector) releaseSortBuffersInto(putOrder, putScratch func(any)) {
+	if c.sortOrderBuf != nil {
+		buf := c.sortOrderBuf
+		c.sortOrderBuf = nil
+		releaseEntryOrderBuffer(buf, putOrder)
+	}
+	c.releaseSortScratchInto(putScratch)
+}
+
+func (c *Collector) releaseRowsInto(putSlab, putSmall, putOrder, putScratch, putArena func(any)) {
+	c.rows.release(c.disableRowPool, putSlab, putSmall)
+	c.bufferBytes = 0
+	c.releaseSortBuffersInto(putOrder, putScratch)
+	c.releaseArenaInto(putArena)
+}
+
+func (c *Collector) releaseArenaInto(putArena func(any)) {
 	if c.arena == nil {
 		return
 	}
 	arena := c.arena
 	c.arena = nil
 	arena.reset()
-	if arena.capacity <= collectorArenaPoolMaxCapacity {
-		collectorArenaPool.Put(arena)
+	if arena.pooledBytes() <= collectorPoolBackingMaxBytes {
+		arena.clearPayloads()
+		putArena(arena)
 	}
 }
 
@@ -825,22 +1088,22 @@ func (c *Collector) mergeRunChunkToFile(chunkLen int, interrupted func() bool) e
 // remain owned by the collector until Load succeeds so an interrupted attempt
 // can be retried with the same idempotent contract as the disk merge path.
 func (c *Collector) loadRows(applier *applier, interrupted func() bool) error {
-	if len(c.rows) == 0 {
+	if c.rows.count == 0 {
 		return nil
 	}
 	if err := c.checkpoint(uint64(c.bufferBytes)); err != nil {
 		return err
 	}
-	order, err := sortedEntryOrderInterruptible(c.rows, interrupted)
+	order, err := c.sortedCurrentRowOrder(interrupted)
 	if err != nil {
 		return err
 	}
-	defer releaseEntryOrder(&order)
+	c.releaseSortScratch()
 	if err := c.checkpoint(0); err != nil {
 		return err
 	}
 	var groups uint64
-	for start := 0; start < len(*order); {
+	for start := 0; start < len(order); {
 		if groups&1023 == 0 {
 			if err := c.checkpoint(0); err != nil {
 				return err
@@ -850,7 +1113,8 @@ func (c *Collector) loadRows(applier *applier, interrupted func() bool) error {
 			return ErrLoadInterrupted
 		}
 		end := start + 1
-		for end < len(*order) && bytes.Equal(c.rows[(*order)[start]].key, c.rows[(*order)[end]].key) {
+		startKey := c.rows.at(order[start]).key
+		for end < len(order) && bytes.Equal(startKey, c.rows.at(order[end]).key) {
 			if end&1023 == 0 {
 				if err := c.checkpoint(0); err != nil {
 					return err
@@ -858,7 +1122,7 @@ func (c *Collector) loadRows(applier *applier, interrupted func() bool) error {
 			}
 			end++
 		}
-		winner := c.rows[(*order)[end-1]]
+		winner := *c.rows.at(order[end-1])
 		if winner.op == opDelete {
 			if err := applier.delete(winner.key); err != nil {
 				return err
@@ -877,33 +1141,77 @@ func (c *Collector) loadRows(applier *applier, interrupted func() bool) error {
 	return nil
 }
 
+func (c *Collector) sortedCurrentRowOrder(interrupted func() bool) ([]uint32, error) {
+	n := c.rows.count
+	if uint64(n) > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("etl: entry count %d exceeds compact sort order", n)
+	}
+	if c.sortOrderBuf == nil {
+		c.sortOrderBuf = collectorOrderPool.Get().(*[]uint32)
+	}
+	order := *c.sortOrderBuf
+	if cap(order) < n {
+		order = make([]uint32, n)
+	} else {
+		order = order[:n]
+	}
+	*c.sortOrderBuf = order
+	for i := 0; i < n; i++ {
+		if i&4095 == 0 && interrupted != nil && interrupted() {
+			return nil, ErrLoadInterrupted
+		}
+		order[i] = uint32(i)
+	}
+	if n < radixEntryOrderMin {
+		sortEntryOrderComparison(order, c.rows)
+		if interrupted != nil && interrupted() {
+			return nil, ErrLoadInterrupted
+		}
+		return order, nil
+	}
+	if c.sortScratchBuf == nil {
+		c.sortScratchBuf = collectorOrderScratchPool.Get().(*[]uint32)
+	}
+	scratch := *c.sortScratchBuf
+	if cap(scratch) < n {
+		scratch = make([]uint32, n)
+	} else {
+		scratch = scratch[:n]
+	}
+	*c.sortScratchBuf = scratch
+	if _, err := radixSortEntryOrderWorkers(order, scratch, c.rows, entryOrderRange{hi: n}, radixEntryOrderWorkers(n), interrupted); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
 // sortedEntryOrder keeps the 64-byte entry metadata stationary and moves
 // compact row numbers. Large buffers use a stable MSD radix pass over the key
 // bytes, avoiding repeated bytes.Compare calls on the long shared prefixes
 // used by snapshot accessors. Equal-key rows retain sequence ordering so the
 // collector's latest-operation collapse contract is unchanged.
 func sortedEntryOrder(entries []entry) (*[]uint32, error) {
-	return sortedEntryOrderInterruptible(entries, nil)
+	return sortedEntryOrderInterruptible(entryTableFromSlice(entries), nil)
 }
 
-func sortedEntryOrderInterruptible(entries []entry, interrupted func() bool) (*[]uint32, error) {
-	if uint64(len(entries)) > uint64(^uint32(0)) {
-		return nil, fmt.Errorf("etl: entry count %d exceeds compact sort order", len(entries))
+func sortedEntryOrderInterruptible(entries entryTable, interrupted func() bool) (*[]uint32, error) {
+	if uint64(entries.count) > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("etl: entry count %d exceeds compact sort order", entries.count)
 	}
 	order := collectorOrderPool.Get().(*[]uint32)
-	if cap(*order) < len(entries) {
-		*order = make([]uint32, len(entries))
+	if cap(*order) < entries.count {
+		*order = make([]uint32, entries.count)
 	} else {
-		*order = (*order)[:len(entries)]
+		*order = (*order)[:entries.count]
 	}
-	for i := range entries {
+	for i := 0; i < entries.count; i++ {
 		if i&4095 == 0 && interrupted != nil && interrupted() {
 			releaseEntryOrder(&order)
 			return nil, ErrLoadInterrupted
 		}
 		(*order)[i] = uint32(i)
 	}
-	if len(entries) < radixEntryOrderMin {
+	if entries.count < radixEntryOrderMin {
 		sortEntryOrderComparison(*order, entries)
 		if interrupted != nil && interrupted() {
 			releaseEntryOrder(&order)
@@ -912,12 +1220,12 @@ func sortedEntryOrderInterruptible(entries []entry, interrupted func() bool) (*[
 		return order, nil
 	}
 	scratch := collectorOrderScratchPool.Get().(*[]uint32)
-	if cap(*scratch) < len(entries) {
-		*scratch = make([]uint32, len(entries))
+	if cap(*scratch) < entries.count {
+		*scratch = make([]uint32, entries.count)
 	} else {
-		*scratch = (*scratch)[:len(entries)]
+		*scratch = (*scratch)[:entries.count]
 	}
-	_, err := radixSortEntryOrderWorkers(*order, *scratch, entries, entryOrderRange{hi: len(entries)}, radixEntryOrderWorkers(len(entries)), interrupted)
+	_, err := radixSortEntryOrderWorkers(*order, *scratch, entries, entryOrderRange{hi: entries.count}, radixEntryOrderWorkers(entries.count), interrupted)
 	releaseEntryOrderBuffer(scratch, collectorOrderScratchPool.Put)
 	if err != nil {
 		releaseEntryOrder(&order)
@@ -926,9 +1234,9 @@ func sortedEntryOrderInterruptible(entries []entry, interrupted func() bool) (*[
 	return order, nil
 }
 
-func sortEntryOrderComparison(order []uint32, entries []entry) {
+func sortEntryOrderComparison(order []uint32, entries entryTable) {
 	slices.SortFunc(order, func(left, right uint32) int {
-		a, b := &entries[left], &entries[right]
+		a, b := entries.at(left), entries.at(right)
 		if cmp := bytes.Compare(a.key, b.key); cmp != 0 {
 			return cmp
 		}
@@ -952,10 +1260,11 @@ type entryOrderRange struct {
 // zero represents end-of-key and therefore sorts before every byte value,
 // preserving bytes.Compare's prefix ordering. Small partitions fall back to
 // pdqsort; all-equal terminal partitions need only order their sequence.
-func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initial entryOrderRange, workers int, interrupted func() bool) (int, error) {
+func radixSortEntryOrderWorkers(order, scratch []uint32, entries entryTable, initial entryOrderRange, workers int, interrupted func() bool) (int, error) {
 	stackBuffer := collectorRadixRangePool.Get().(*[]entryOrderRange)
 	stack := append((*stackBuffer)[:0], initial)
 	defer func() {
+		clear(stack[:cap(stack)])
 		*stackBuffer = stack[:0]
 		if cap(*stackBuffer) <= collectorRadixRangePoolMaxCapacity {
 			collectorRadixRangePool.Put(stackBuffer)
@@ -987,7 +1296,7 @@ func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initia
 				if i&4095 == 0 && interrupted != nil && interrupted() {
 					return 0, ErrLoadInterrupted
 				}
-				key := entries[row].key
+				key := entries.at(row).key
 				bucket := 0
 				if current.depth < len(key) {
 					bucket = int(key[current.depth]) + 1
@@ -1001,7 +1310,7 @@ func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initia
 			if nonEmpty == 1 {
 				if onlyBucket == 0 {
 					slices.SortFunc(order[current.lo:current.hi], func(left, right uint32) int {
-						a, b := entries[left].seq, entries[right].seq
+						a, b := entries.at(left).seq, entries.at(right).seq
 						if a < b {
 							return -1
 						}
@@ -1030,7 +1339,7 @@ func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initia
 				if i&4095 == 0 && interrupted != nil && interrupted() {
 					return 0, ErrLoadInterrupted
 				}
-				key := entries[row].key
+				key := entries.at(row).key
 				bucket := 0
 				if current.depth < len(key) {
 					bucket = int(key[current.depth]) + 1
@@ -1043,7 +1352,7 @@ func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initia
 			if counts[0] > 1 {
 				lo, hi := starts[0], starts[0]+counts[0]
 				slices.SortFunc(order[lo:hi], func(left, right uint32) int {
-					a, b := entries[left].seq, entries[right].seq
+					a, b := entries.at(left).seq, entries.at(right).seq
 					if a < b {
 						return -1
 					}
@@ -1082,16 +1391,16 @@ func radixSortEntryOrderWorkers(order, scratch []uint32, entries []entry, initia
 // longer prefix triggers the full range scan. Eight-byte comparisons avoid
 // revisiting long encoded accessor prefixes one byte and one full pass at a
 // time.
-func sharedEntryKeyPrefixDepthInterruptible(order []uint32, entries []entry, start int, interrupted func() bool) int {
+func sharedEntryKeyPrefixDepthInterruptible(order []uint32, entries entryTable, start int, interrupted func() bool) int {
 	if len(order) < 2 {
 		return start
 	}
-	reference := entries[order[0]].key
-	depth := commonKeyPrefixDepthInterruptible(reference, entries[order[len(order)-1]].key, start, len(reference), interrupted)
+	reference := entries.at(order[0]).key
+	depth := commonKeyPrefixDepthInterruptible(reference, entries.at(order[len(order)-1]).key, start, len(reference), interrupted)
 	if depth <= start {
 		return depth
 	}
-	depth = commonKeyPrefixDepthInterruptible(reference, entries[order[len(order)/2]].key, start, depth, interrupted)
+	depth = commonKeyPrefixDepthInterruptible(reference, entries.at(order[len(order)/2]).key, start, depth, interrupted)
 	if depth <= start {
 		return depth
 	}
@@ -1099,7 +1408,7 @@ func sharedEntryKeyPrefixDepthInterruptible(order []uint32, entries []entry, sta
 		if i&255 == 0 && interrupted != nil && interrupted() {
 			return -1
 		}
-		depth = commonKeyPrefixDepthInterruptible(reference, entries[row].key, start, depth, interrupted)
+		depth = commonKeyPrefixDepthInterruptible(reference, entries.at(row).key, start, depth, interrupted)
 		if depth <= start {
 			return depth
 		}
@@ -1136,10 +1445,13 @@ func releaseEntryOrder(order **[]uint32) {
 }
 
 func releaseEntryOrderBuffer(buffer *[]uint32, put func(any)) {
-	*buffer = (*buffer)[:0]
 	if cap(*buffer) <= collectorOrderPoolMaxCapacity {
+		clear((*buffer)[:cap(*buffer)])
+		*buffer = (*buffer)[:0]
 		put(buffer)
+		return
 	}
+	*buffer = nil
 }
 
 // writeRunEntry deliberately accepts the concrete buffered writer. Passing a

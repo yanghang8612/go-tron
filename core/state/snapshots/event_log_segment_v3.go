@@ -1130,6 +1130,8 @@ func (s *EventLogSegment) insertEventLogV3RowSlotLocked(frameIndex uint64, rows 
 	}
 }
 
+const eventLogV8RowScratchMaxBytes = 4 << 20
+
 type eventLogV8RowFrameScratch struct {
 	stored      []byte
 	raw         []byte
@@ -1168,7 +1170,11 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameInto(frameIndex, frameRows uin
 		return nil, 0, err
 	}
 	if scratch != nil {
-		scratch.stored = stored[:0]
+		if cap(stored) <= eventLogV8RowScratchMaxBytes {
+			scratch.stored = stored[:0]
+		} else {
+			scratch.stored = nil
+		}
 	}
 	raw := stored
 	if !isRaw {
@@ -1176,18 +1182,37 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameInto(frameIndex, frameRows uin
 		if err != nil {
 			return nil, 0, err
 		}
+		rawLen := int(frame.rawLen)
+		if uint64(rawLen) != uint64(frame.rawLen) || rawLen < 0 {
+			return nil, 0, fmt.Errorf("snapshots: V8 row frame %d raw length overflows int", frameIndex)
+		}
 		var rawDst []byte
-		if scratch != nil && cap(scratch.raw) >= int(frame.rawLen) {
-			rawDst = scratch.raw[:0]
-		} else {
-			rawDst = make([]byte, 0, int(frame.rawLen))
+		if scratch != nil {
+			if cap(scratch.raw) > eventLogV8RowScratchMaxBytes {
+				scratch.raw = nil
+			}
+			if rawLen > 0 {
+				if cap(scratch.raw) < rawLen {
+					if rawLen <= eventLogV8RowScratchMaxBytes {
+						scratch.raw = make([]byte, 0, rawLen)
+						rawDst = scratch.raw[:0:rawLen]
+					} else {
+						rawDst = make([]byte, 0, rawLen)
+					}
+				} else {
+					// Preserve scratch.raw's full owning capacity while capping DecodeAll's target.
+					rawDst = scratch.raw[:0:rawLen]
+				}
+			}
+		} else if rawLen > 0 {
+			rawDst = make([]byte, 0, rawLen)
 		}
 		raw, err = dec.DecodeAll(stored, rawDst)
 		if err != nil {
 			return nil, 0, err
 		}
-		if scratch != nil {
-			scratch.raw = raw[:0]
+		if scratch != nil && cap(raw) > eventLogV8RowScratchMaxBytes {
+			scratch.raw = nil
 		}
 	}
 	if uint32(len(raw)) != frame.rawLen {
@@ -1202,18 +1227,42 @@ func (s *EventLogSegment) decodeEventLogV3RowFrameInto(frameIndex, frameRows uin
 		topicCountsBuf []int
 	)
 	if scratch != nil {
+		if cap(scratch.rows)*int(unsafe.Sizeof(eventLogV3Row{})) > eventLogV8RowScratchMaxBytes ||
+			cap(scratch.topicSlab)*int(unsafe.Sizeof(uint64(0))) > eventLogV8RowScratchMaxBytes {
+			scratch.rows = nil
+			scratch.topicSlab = nil
+		}
+		if cap(scratch.topicCounts)*int(unsafe.Sizeof(int(0))) > eventLogV8RowScratchMaxBytes {
+			scratch.topicCounts = nil
+		}
 		rowsBuf = scratch.rows
 		topicSlabBuf = scratch.topicSlab
 		topicCountsBuf = scratch.topicCounts
 	}
 	rows, topicSlab, topicCounts, topicSlabBytes, err := decodeEventLogV8RowsInto(raw, int(frame.rowCount), rowsBuf, topicSlabBuf, topicCountsBuf)
 	if err != nil {
+		if scratch != nil {
+			// Clear reused row/topicSlab references so a failed decode cannot pin an oversized slab.
+			scratch.rows = nil
+			scratch.topicSlab = nil
+		}
 		return nil, 0, fmt.Errorf("snapshots: V8 row frame %d: %w", frameIndex, err)
 	}
 	if scratch != nil {
-		scratch.rows = rows
-		scratch.topicSlab = topicSlab
-		scratch.topicCounts = topicCounts
+		if cap(rows)*int(unsafe.Sizeof(eventLogV3Row{})) <= eventLogV8RowScratchMaxBytes &&
+			cap(topicSlab)*int(unsafe.Sizeof(uint64(0))) <= eventLogV8RowScratchMaxBytes {
+			scratch.rows = rows
+			scratch.topicSlab = topicSlab
+		} else {
+			// rows[i].topicIDs aliases topicSlab; drop both together when oversized.
+			scratch.rows = nil
+			scratch.topicSlab = nil
+		}
+		if cap(topicCounts)*int(unsafe.Sizeof(int(0))) <= eventLogV8RowScratchMaxBytes {
+			scratch.topicCounts = topicCounts
+		} else {
+			scratch.topicCounts = nil
+		}
 	}
 	slotBytes := cap(rows)*int(unsafe.Sizeof(eventLogV3Row{})) + topicSlabBytes
 	return rows, slotBytes, nil
@@ -2215,18 +2264,59 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 	var topicExtraCounts map[eventLogV6UnifiedTopicPosKey]uint64
 	payloads := eventLogV4PayloadVerifier{file: file, reader: reader}
 	var previous eventLogIndexEntry
-	var previousRow eventLogV3Row
+	var previousBlockID uint64
 	havePrevious := false
-	for i := uint64(0); i < header.rowCount; i++ {
-		if i&255 == 0 {
+	// Small segments (<= 32 row frames) stay wholly resident in the 32-slot row
+	// cache across both passes so pass 2 avoids a second Zstd decode. Larger
+	// segments would thrash the 32-slot cache on every frame, so stream frames
+	// sequentially through one reusable scratch workspace with zero per-frame
+	// heap churn.
+	var rowScratch eventLogV8RowFrameScratch
+	forEachRow := func(fn func(i uint64, row eventLogV3Row) error) error {
+		if reader.rowFrameCount <= eventLogV3RowCacheSlots {
+			for i := uint64(0); i < header.rowCount; i++ {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				row, err := seg.readEventLogV3Row(i)
+				if err != nil {
+					return err
+				}
+				if err := fn(i, row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var rowIdx uint64
+		for frameIdx := uint64(0); frameIdx < reader.rowFrameCount; frameIdx++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			rows, _, err := seg.decodeEventLogV3RowFrameInto(frameIdx, reader.header.rowFrameRows, &rowScratch)
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if rowIdx&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if err := fn(rowIdx, row); err != nil {
+					return err
+				}
+				rowIdx++
+			}
 		}
-		row, err := seg.readEventLogV3Row(i)
-		if err != nil {
-			return err
+		if rowIdx != header.rowCount {
+			return errors.New("snapshots: V8 row frames do not cover row section")
 		}
+		return nil
+	}
+	if err := forEachRow(func(i uint64, row eventLogV3Row) error {
 		if payloads.loaded && row.payloadFrame != payloads.frameIndex {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -2246,11 +2336,11 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 			if row.blockID != 0 {
 				return errors.New("snapshots: V8 first row does not start at dictionary id zero")
 			}
-		} else if row.blockID > previousRow.blockID+1 {
+		} else if row.blockID > previousBlockID+1 {
 			return errors.New("snapshots: V8 row dictionary ids contain a gap")
 		}
 		havePrevious, previous = true, entry
-		previousRow = row
+		previousBlockID = row.blockID
 		if addressCounts[row.addressID] == math.MaxUint64 {
 			return errors.New("snapshots: V8 address posting count overflow")
 		}
@@ -2281,6 +2371,9 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 		if hook := testOnEventLogV3CheckRowHook; hook != nil {
 			hook(1, i)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2292,7 +2385,7 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 		if reader.blockCount != 0 || reader.addressCount != 0 || reader.topicCount != 0 {
 			return errors.New("snapshots: V8 empty event-log segment has non-empty dictionaries")
 		}
-	} else if previousRow.blockID+1 != reader.blockCount {
+	} else if previousBlockID+1 != reader.blockCount {
 		return errors.New("snapshots: V8 row dictionary ids do not cover block dictionary")
 	}
 	semanticDuration := time.Since(validationStarted)
@@ -2317,16 +2410,7 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 			unifiedTopicExtraCursors[k] = rng[0]
 		}
 	}
-	for i := uint64(0); i < header.rowCount; i++ {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		row, err := seg.readEventLogV3Row(i)
-		if err != nil {
-			return err
-		}
+	if err := forEachRow(func(i uint64, row eventLogV3Row) error {
 		if row.addressID >= expectedAddress.keyCount() {
 			return errors.New("snapshots: V8 address dictionary changed between validation passes")
 		}
@@ -2361,6 +2445,9 @@ func checkEventLogV3SegmentContext(ctx context.Context, file *os.File, ref Segme
 		if hook := testOnEventLogV3CheckRowHook; hook != nil {
 			hook(2, i)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err

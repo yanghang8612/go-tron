@@ -1,6 +1,7 @@
 package etl
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/bits"
@@ -14,8 +15,9 @@ import (
 func BenchmarkParallelRadixEntryOrder(b *testing.B) {
 	for _, shape := range []string{"random", "duplicates", "shared-prefix", "ordered"} {
 		entries := parallelRadixFixture(shape, 1<<18)
+		table := entryTableFromSlice(entries)
 		want := identityEntryOrder(len(entries))
-		sortEntryOrderComparison(want, entries)
+		sortEntryOrderComparison(want, table)
 		for _, workers := range []int{0, 1, 2, 4} {
 			label := fmt.Sprintf("workers=%d", workers)
 			if workers == 0 {
@@ -28,7 +30,7 @@ func BenchmarkParallelRadixEntryOrder(b *testing.B) {
 						legacyRadixSortEntryOrder(order, scratch, entries)
 						return 0, nil
 					}
-					return radixSortEntryOrderWorkers(order, scratch, entries, entryOrderRange{hi: len(entries)}, workers, nil)
+					return radixSortEntryOrderWorkers(order, scratch, table, entryOrderRange{hi: len(entries)}, workers, nil)
 				}
 				groups, err := sortOrder()
 				if err != nil || !slices.Equal(order, want) {
@@ -78,7 +80,7 @@ func legacyRadixSortEntryOrder(order, scratch []uint32, entries []entry) {
 				break
 			}
 			if length < radixEntryOrderMin {
-				sortEntryOrderComparison(order[current.lo:current.hi], entries)
+				legacySortEntryOrderComparison(order[current.lo:current.hi], entries)
 				break
 			}
 			var counts [257]int
@@ -185,6 +187,22 @@ func legacySharedEntryKeyPrefixDepth(order []uint32, entries []entry, start int)
 		}
 	}
 	return depth
+}
+
+func legacySortEntryOrderComparison(order []uint32, entries []entry) {
+	slices.SortFunc(order, func(left, right uint32) int {
+		a, b := &entries[left], &entries[right]
+		if cmp := bytes.Compare(a.key, b.key); cmp != 0 {
+			return cmp
+		}
+		if a.seq < b.seq {
+			return -1
+		}
+		if a.seq > b.seq {
+			return 1
+		}
+		return 0
+	})
 }
 
 func legacyCommonKeyPrefixDepth(left, right []byte, start, limit int) int {

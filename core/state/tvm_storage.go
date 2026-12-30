@@ -968,6 +968,9 @@ func (s *StateDB) definitelyAbsentSolidifiedContractStorage(obj *stateObject, ad
 	if s == nil || obj == nil || obj.deleted || obj.created || obj.overrideClearedStorage || hasFreshAccountKVGeneration(obj) {
 		return false
 	}
+	if s.storageReadScope != nil && s.storageReadScope.FilterUnavailable() {
+		return false
+	}
 	if len(obj.kvDirty) > 0 {
 		if _, ok := lookupKVEntry(obj.kvDirty, kvdomains.ContractStorage, logicalKey); ok {
 			return false

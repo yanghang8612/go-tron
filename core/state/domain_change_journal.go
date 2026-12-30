@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -65,6 +66,11 @@ func (a *domainChangeBlockArena) Release() {
 		clear(a.changeSlabs[domainChangeArenaRetainMaxSlabs:])
 		a.changeSlabs = a.changeSlabs[:domainChangeArenaRetainMaxSlabs]
 	}
+	if cap(a.changeSlabs) > domainChangeArenaRetainMaxSlabs {
+		compacted := make([][]rawdb.StateDomainChange, len(a.changeSlabs), domainChangeArenaRetainMaxSlabs)
+		copy(compacted, a.changeSlabs)
+		a.changeSlabs = compacted
+	}
 	keptBytes := 0
 	for i := range a.byteSlabs {
 		if cap(a.byteSlabs[i]) <= domainChangeArenaMaxSlabBytes && keptBytes < domainChangeArenaRetainMaxSlabs {
@@ -74,6 +80,11 @@ func (a *domainChangeBlockArena) Release() {
 	}
 	clear(a.byteSlabs[keptBytes:])
 	a.byteSlabs = a.byteSlabs[:keptBytes]
+	if cap(a.byteSlabs) > domainChangeArenaRetainMaxSlabs {
+		compacted := make([][]byte, len(a.byteSlabs), domainChangeArenaRetainMaxSlabs)
+		copy(compacted, a.byteSlabs)
+		a.byteSlabs = compacted
+	}
 	a.changeSlabIdx = 0
 	a.changeUsed = 0
 	a.changeIdx = 0
@@ -503,6 +514,7 @@ type domainChangeCollectScratch struct {
 	generationKeys        []tcommon.Address
 	kvKeys                []kvDomainTouchKey
 	storageKeys           []storageDomainTouchKey
+	storageExitRows       []cachedStorageExitRow
 	extraStorageRows      []storagePhysicalKey
 	clearedStorageSlots   []clearedStorageSlotTouch
 	overlayClears         []storageOverlayClearRecord
@@ -510,11 +522,11 @@ type domainChangeCollectScratch struct {
 	resetPrevGenSet       map[flushedAddrGenKey]struct{}
 	nilObjSynthCandidates []tcommon.Address
 	// Reusable per-emit scratch maps cleared by resetDomainChangeCollectScratch.
-	exitLayouts           map[tcommon.Address]storageLayoutSnapshot
-	legacyIndexes         map[tcommon.Address]map[tcommon.Hash]map[tcommon.Hash]struct{}
-	legacyObjIdx          map[tcommon.Address]*dirtyStoragePhysicalIndex
-	touchedSingle         map[storagePhysicalKey]tcommon.Hash
-	seenPhysical          map[storagePhysicalKey]struct{}
+	exitLayouts   map[tcommon.Address]storageLayoutSnapshot
+	legacyIndexes map[tcommon.Address]map[tcommon.Hash]map[tcommon.Hash]struct{}
+	legacyObjIdx  map[tcommon.Address]*dirtyStoragePhysicalIndex
+	touchedSingle map[storagePhysicalKey]tcommon.Hash
+	seenPhysical  map[storagePhysicalKey]struct{}
 }
 
 func lookupScratchStorage(scratch *domainChangeCollectScratch, id storageDomainTouchKey) (storageDomainJournalTouch, bool) {
@@ -561,6 +573,11 @@ func setScratchStorage(scratch *domainChangeCollectScratch, id storageDomainTouc
 	scratch.storageList = append(scratch.storageList, touch)
 	scratch.storageIndex[id] = idx
 	return false
+}
+
+type cachedStorageExitRow struct {
+	rowHash tcommon.Hash
+	valid   bool
 }
 
 type accountDomainJournalTouch struct {
@@ -801,8 +818,15 @@ func (s *StateDB) collectKVJournalTouch(scratch *domainChangeCollectScratch, e *
 	scratch.kvKeys = append(scratch.kvKeys, id)
 }
 
+func (s *StateDB) skipPendingLookupMaps() bool {
+	return s.domainCaptureSinglePassActive && !s.changeSet.inPreview
+}
+
 func (s *StateDB) recordPendingSyntheticOwner(item pendingSyntheticOwnerUpdate) {
 	s.changeSet.pendingSyntheticOwners = append(s.changeSet.pendingSyntheticOwners, item)
+	if s.skipPendingLookupMaps() {
+		return
+	}
 	if s.changeSet.pendingSyntheticOwnerMap == nil {
 		s.changeSet.pendingSyntheticOwnerMap = make(map[tcommon.Address]pendingSyntheticOwnerUpdate, 4)
 	}
@@ -811,6 +835,9 @@ func (s *StateDB) recordPendingSyntheticOwner(item pendingSyntheticOwnerUpdate) 
 
 func (s *StateDB) recordPendingLiveOwner(item pendingLiveOwnerUpdate) {
 	s.changeSet.pendingLiveOwners = append(s.changeSet.pendingLiveOwners, item)
+	if s.skipPendingLookupMaps() {
+		return
+	}
 	if s.changeSet.pendingLiveOwnerMap == nil {
 		s.changeSet.pendingLiveOwnerMap = make(map[tcommon.Address]pendingLiveOwnerUpdate, 4)
 	}
@@ -819,10 +846,35 @@ func (s *StateDB) recordPendingLiveOwner(item pendingLiveOwnerUpdate) {
 
 func (s *StateDB) recordPendingFlushedGen(item pendingFlushedKVGen) {
 	s.changeSet.pendingFlushedGenerations = append(s.changeSet.pendingFlushedGenerations, item)
+	if s.skipPendingLookupMaps() {
+		return
+	}
 	if s.changeSet.pendingFlushedGenMap == nil {
 		s.changeSet.pendingFlushedGenMap = make(map[tcommon.Address]pendingFlushedKVGen, 4)
 	}
 	s.changeSet.pendingFlushedGenMap[item.addr] = item
+}
+
+func (s *StateDB) hasEmptyPendingDomainChangeFlushState() bool {
+	if s == nil {
+		return true
+	}
+	return !s.changeSet.hasPendingCollected &&
+		!s.changeSet.pendingIsEarlierPreview &&
+		s.changeSet.pendingCollectEndSeq == 0 &&
+		s.changeSet.pendingCollectTxNum == 0 &&
+		!s.changeSet.hasPendingCollectTxNum &&
+		len(s.changeSet.pendingProcessedDirtySynth) == 0 &&
+		len(s.changeSet.pendingFlushedPhysicalKV) == 0 &&
+		len(s.changeSet.pendingFlushedSlots) == 0 &&
+		len(s.changeSet.pendingFlushedGenerations) == 0 &&
+		len(s.changeSet.pendingFlushedGenMap) == 0 &&
+		len(s.changeSet.pendingResetClears) == 0 &&
+		len(s.changeSet.pendingSyntheticOwners) == 0 &&
+		len(s.changeSet.pendingSyntheticOwnerMap) == 0 &&
+		len(s.changeSet.pendingLiveOwners) == 0 &&
+		len(s.changeSet.pendingLiveOwnerMap) == 0 &&
+		len(s.changeSet.pendingSinglePassAccountHashes) == 0
 }
 
 func (s *StateDB) clearPendingDomainChangeFlushState() {
@@ -910,6 +962,11 @@ func (s *StateDB) publishDomainChangesSince(publisher StateDomainChangePublisher
 	savedEndTxNum := s.changeSet.endTxNum
 	changes, err := s.appendDomainChangesSinceWithMode(nil, mark, txNum, false, true)
 	if err != nil {
+		s.changeSet.seq = savedSeq
+		s.changeSet.txNum = savedTxNum
+		s.changeSet.beginTxNum = savedBeginTxNum
+		s.changeSet.endTxNum = savedEndTxNum
+		s.clearPendingDomainChangeFlushState()
 		return err
 	}
 	if len(changes) == 0 {
@@ -3489,6 +3546,12 @@ func resetDomainChangeCollectScratch(scratch *domainChangeCollectScratch) {
 	if len(scratch.extraStorageRows) > 0 {
 		scratch.extraStorageRows = scratch.extraStorageRows[:0]
 	}
+	if cap(scratch.storageExitRows) > maxRetainedTouchScratch {
+		scratch.storageExitRows = nil
+	} else if len(scratch.storageExitRows) > 0 {
+		clear(scratch.storageExitRows)
+		scratch.storageExitRows = scratch.storageExitRows[:0]
+	}
 	if len(scratch.clearedStorageSlots) > 0 {
 		scratch.clearedStorageSlots = scratch.clearedStorageSlots[:0]
 	}
@@ -4101,8 +4164,20 @@ func (s *StateDB) emitSyntheticOwnerDisappearances(dst []*rawdb.StateDomainChang
 	return dst, nil
 }
 
-func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch, extraDirtySynth map[tcommon.Address]uint64) ([]*rawdb.StateDomainChange, error) {
-	s.clearPendingDomainChangeFlushState()
+var (
+	emitDomainChangeScratchEntryHook atomic.Pointer[func(*StateDB)]
+	emitDomainChangeScratchExitHook  atomic.Pointer[func(*StateDB)]
+)
+
+func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratch *domainChangeCollectScratch, extraDirtySynth map[tcommon.Address]uint64) (_ []*rawdb.StateDomainChange, retErr error) {
+	defer func() {
+		if retErr != nil {
+			s.clearPendingDomainChangeFlushState()
+		}
+	}()
+	if hook := emitDomainChangeScratchEntryHook.Load(); hook != nil && *hook != nil {
+		(*hook)(s)
+	}
 	s.filterDiscardedScratchTouches(scratch)
 	ov := scratch.overlay
 
@@ -4994,6 +5069,9 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 	}
 
 	if len(scratch.storageKeys) == 0 && len(scratch.extraStorageRows) == 0 {
+		if hook := emitDomainChangeScratchExitHook.Load(); hook != nil && *hook != nil {
+			(*hook)(s)
+		}
 		return dst, nil
 	}
 	if len(scratch.storageKeys) > 1 {
@@ -5039,7 +5117,13 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		if scratch.touchedSingle == nil {
 			scratch.touchedSingle = make(map[storagePhysicalKey]tcommon.Hash, len(scratch.storageKeys))
 		}
-		for _, id := range scratch.storageKeys {
+		if cap(scratch.storageExitRows) < len(scratch.storageKeys) {
+			scratch.storageExitRows = make([]cachedStorageExitRow, len(scratch.storageKeys))
+		} else {
+			scratch.storageExitRows = scratch.storageExitRows[:len(scratch.storageKeys)]
+			clear(scratch.storageExitRows)
+		}
+		for i, id := range scratch.storageKeys {
 			obj := s.stateObjects[id.addr]
 			if obj == nil || obj.deleted || obj.selfDestructed {
 				continue
@@ -5052,6 +5136,7 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 				return nil, err
 			}
 			rowHash := storageRowKeyWithLayout(id.slot, exitLayout.prefix, exitLayout.hashSlot)
+			scratch.storageExitRows[i] = cachedStorageExitRow{rowHash: rowHash, valid: true}
 			pk := storagePhysicalKey{addr: id.addr, rowKey: rowHash}
 			if touchedMulti != nil {
 				if existing, isMulti := touchedMulti[pk]; isMulti {
@@ -5123,30 +5208,32 @@ func (s *StateDB) emitDomainChangeScratch(dst []*rawdb.StateDomainChange, scratc
 		}
 		return nil
 	}
-	for _, id := range scratch.storageKeys {
-		obj := s.stateObjects[id.addr]
-		if obj == nil || obj.deleted || obj.selfDestructed {
-			continue
+	if len(scratch.storageKeys) == 1 {
+		if hasSingleTouchedPK {
+			touch, _ := lookupScratchStorage(scratch, scratch.storageKeys[0])
+			if err := emitPhysicalRow(singleTouchedPK.addr, singleTouchedPK.rowKey, &touch); err != nil {
+				return nil, err
+			}
 		}
-		if _, dirty := obj.dirtyStorage[id.slot]; !dirty {
-			// Superseded in the same transaction by a physical ContractStorage row
-			// write (kvDirty); kvJournalDomainChange emits the authoritative change.
-			continue
-		}
-		exitLayout, err := resolveExitLayout(id.addr, obj)
-		if err != nil {
-			return nil, err
-		}
-		rowHash := storageRowKeyWithLayout(id.slot, exitLayout.prefix, exitLayout.hashSlot)
-		touch, _ := lookupScratchStorage(scratch, id)
-		if err := emitPhysicalRow(id.addr, rowHash, &touch); err != nil {
-			return nil, err
+	} else {
+		for i, id := range scratch.storageKeys {
+			cached := scratch.storageExitRows[i]
+			if !cached.valid {
+				continue
+			}
+			touch, _ := lookupScratchStorage(scratch, id)
+			if err := emitPhysicalRow(id.addr, cached.rowHash, &touch); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, pk := range scratch.extraStorageRows {
 		if err := emitPhysicalRow(pk.addr, pk.rowKey, nil); err != nil {
 			return nil, err
 		}
+	}
+	if hook := emitDomainChangeScratchExitHook.Load(); hook != nil && *hook != nil {
+		(*hook)(s)
 	}
 	return dst, nil
 }

@@ -732,6 +732,100 @@ func TestEventLogV8CorruptionAndHeaderFailClosed(t *testing.T) {
 	})
 }
 
+func TestCheckEventLogV8SequentialLargeFramesAndCancel(t *testing.T) {
+	// 34 frames (> eventLogV3RowCacheSlots=32) exercises the sequential
+	// frame-by-frame scratch verifier path in checkEventLogV3SegmentContext.
+	const totalRows = 33*eventLogV8RowFrameRows + 17
+	dir := t.TempDir()
+	addr := common.BytesToAddress(eventLogTestAddress(0x71))
+	payloadAddr := eventLogV3PayloadAddress(addr)
+	dataTemplate := bytes.Repeat([]byte{0x2a}, 24)
+	rows := make([]EventLog, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		var topic0, topic1, txHash common.Hash
+		binary.BigEndian.PutUint64(topic0[24:], uint64(i%64))
+		binary.BigEndian.PutUint64(topic1[24:], uint64(i%19))
+		binary.BigEndian.PutUint64(txHash[24:], uint64(i+1))
+		topics := [][]byte{topic0[:]}
+		if i%3 == 0 {
+			topics = append(topics, topic1[:])
+		}
+		rows = append(rows, EventLog{
+			BlockNum:  uint64(i/4 + 1),
+			TxIndex:   uint64(i % 4),
+			LogIndex:  uint64(i % 4),
+			TxHash:    txHash,
+			BlockHash: common.Hash{0x44},
+			Address:   addr,
+			Log: &corepb.TransactionInfo_Log{
+				Address: payloadAddr,
+				Topics:  topics,
+				Data:    dataTemplate,
+			},
+		})
+	}
+	fromBlock, toBlock := rows[0].BlockNum, rows[len(rows)-1].BlockNum
+	ref, _, err := buildEventLogV8PairFromReaderWorkers(eventLogRowsReader{rows: rows}, dir, fromBlock, toBlock, 2)
+	if err != nil {
+		t.Fatalf("build large V8: %v", err)
+	}
+	if err := CheckEventLogSegment(dir, ref); err != nil {
+		t.Fatalf("CheckEventLogSegment large V8: %v", err)
+	}
+
+	// Verify mid-frame cancellation on both pass 1 and pass 2.
+	for _, cancelPass := range []int{1, 2} {
+		ctx, cancel := context.WithCancel(context.Background())
+		prevHook := testOnEventLogV3CheckRowHook
+		var lastSeen uint64
+		testOnEventLogV3CheckRowHook = func(pass int, row uint64) {
+			if pass == cancelPass {
+				lastSeen = row
+				if row == eventLogV8RowFrameRows+5 {
+					cancel()
+				}
+			}
+		}
+		err := CheckEventLogSegmentContext(ctx, dir, ref)
+		testOnEventLogV3CheckRowHook = prevHook
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pass %d cancel err = %v, want context.Canceled", cancelPass, err)
+		}
+		if lastSeen >= eventLogV8RowFrameRows+512 {
+			t.Fatalf("pass %d cancel scanned too far: row=%d", cancelPass, lastSeen)
+		}
+	}
+
+	// Verify row frame corruption in frame 33 (past cache size 32) is caught.
+	seg, err := OpenEventLogSegment(dir, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastFrameIdx := seg.v3.rowFrameCount - 1
+	frame, err := readEventLogV3FrameAt(seg.file, seg.v3.header.rowDirOffset, lastFrameIdx, seg.v3.rowFrameCount)
+	_ = seg.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig, err := os.ReadFile(filepath.Join(dir, ref.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Clone(orig)
+	corrupt[frame.dataOff] ^= 0xff
+	corruptRel := "corrupt-large-frame.seg"
+	if err := os.WriteFile(filepath.Join(dir, corruptRel), corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := ref
+	bad.Path = corruptRel
+	bad.Checksum = ""
+	if err := CheckEventLogSegment(dir, bad); err == nil {
+		t.Fatal("expected CheckEventLogSegment to reject corrupted frame 33")
+	}
+}
+
 func TestEventLogV8CompactionMerge(t *testing.T) {
 	ctx := context.Background()
 	addr := common.BytesToAddress(eventLogTestAddress(0x33))

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -14,9 +15,10 @@ import (
 )
 
 const (
+	maxPooledCommitmentItemBytes   = 1 << 20
 	maxPooledCommitmentUpdates     = 4096
-	maxPooledCommitmentKeyArena    = 1 << 20
-	maxPooledCommitmentBeforeArena = 1 << 20
+	maxPooledCommitmentKeyArena    = maxPooledCommitmentItemBytes - (8 << 10)
+	maxPooledCommitmentBeforeArena = maxPooledCommitmentItemBytes - (8 << 10)
 )
 
 // commitmentUpdateBatch owns the transient update descriptors, their packed
@@ -87,6 +89,24 @@ func borrowCommitmentUpdateBatch(updateCount, keyArenaSize int) *commitmentUpdat
 	return batch
 }
 
+func commitmentPoolPageRoundedBytes(n int) int {
+	const goHeapPageSize = 8 << 10
+	if n <= 0 {
+		return 0
+	}
+	return ((n + goHeapPageSize - 1) / goHeapPageSize) * goHeapPageSize
+}
+
+func (b *commitmentUpdateBatch) pooledHeapBytes() int {
+	if b == nil {
+		return 0
+	}
+	wrapperBytes := max(int(unsafe.Sizeof(*b)), 128)
+	return wrapperBytes +
+		commitmentPoolPageRoundedBytes(cap(b.updates)*int(unsafe.Sizeof(rawdb.StateCommitmentUpdate{}))) +
+		commitmentPoolPageRoundedBytes(cap(b.keyArena))
+}
+
 func (b *commitmentUpdateBatch) release() {
 	if b == nil {
 		return
@@ -99,7 +119,9 @@ func (b *commitmentUpdateBatch) release() {
 		releaseCommitmentBeforeArena(b.beforeArena)
 		b.beforeArena = nil
 	}
-	if cap(b.updates) > maxPooledCommitmentUpdates || cap(b.keyArena) > maxPooledCommitmentKeyArena {
+	if cap(b.updates) > maxPooledCommitmentUpdates ||
+		cap(b.keyArena) > maxPooledCommitmentKeyArena ||
+		b.pooledHeapBytes() > maxPooledCommitmentItemBytes {
 		b.updates = nil
 		b.keyArena = nil
 		return
@@ -540,9 +562,38 @@ func (d *DomainCommitmentState) iterateKVLatestPrefix(owner tcommon.Address, gen
 }
 
 func (d *DomainCommitmentState) recordAccountLatestTouch(owner tcommon.Address) {
-	d.recordTouch(domainCommitmentTouch{
+	if d == nil {
+		return
+	}
+	touch := domainCommitmentTouch{
 		flatDomain: rawdb.StateFlatDomainAccountLatest,
 		owner:      owner.AccountID(),
+	}
+	if index, exists := d.touches[touch]; exists {
+		d.markTouchIndexTouched(index)
+		entry := &d.touchValues[index]
+		entry.encodedValue = nil
+		entry.encodedBorrowed = false
+		entry.exists = false
+		entry.loaded = false
+		return
+	}
+	d.recordTouch(touch)
+}
+
+func (d *DomainCommitmentState) recordAccountLatestValue(owner tcommon.Address, encodedValue []byte, exists bool) {
+	if d == nil {
+		return
+	}
+	d.recordTouchWithValue(domainCommitmentTouch{
+		flatDomain: rawdb.StateFlatDomainAccountLatest,
+		owner:      owner.AccountID(),
+	}, domainCommitmentCapturedValue{
+		encodedValue:    encodedValue,
+		encodedBorrowed: exists && len(encodedValue) > 0,
+		exists:          exists,
+		loaded:          true,
+		touched:         true,
 	})
 }
 
@@ -633,6 +684,12 @@ func (d *DomainCommitmentState) latestUpdateFromTouch(reader domainCommitmentLat
 	case rawdb.StateFlatDomainAccountLatest:
 		if len(commitmentKey) == 0 {
 			commitmentKey = rawdb.StateAccountLatestCommitmentKey(owner)
+		}
+		if captured.loaded {
+			if captured.exists {
+				return rawdb.NewStateCommitmentPutOwned(commitmentKey, captured.encodedValue), nil
+			}
+			return rawdb.NewStateCommitmentDeleteOwned(commitmentKey), nil
 		}
 		var value []byte
 		var ok bool

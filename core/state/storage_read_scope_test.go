@@ -274,3 +274,83 @@ func TestCanonicalStorageScopeCopyDoesNotShareKVGenerationScope(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCanonicalStorageScopeCachesUnavailableFilterAndResets(t *testing.T) {
+	db, err := rawdb.NewPebbleDB(t.TempDir(), 16, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	contract := testAddr(0x88)
+	seedDB := NewDatabase(rawdb.WrapKeyValueStore(db))
+	seed, err := New(tcommon.Hash{}, seedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.CreateAccount(contract, corepb.AccountType_Contract)
+	if _, err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	buffer := blockbuffer.New(db)
+	s, err := New(tcommon.Hash{}, NewDatabase(rawdb.WrapKeyValueStore(db)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetAccountKVIndexStore(buffer)
+	commits := s.NewCommitScope()
+	defer commits.Discard()
+
+	// Block 1: no storage filter tracker attached -> FilterUnavailable cached true, resets on Close.
+	buffer.BeginBlock(tcommon.Hash{1}, 1)
+	closeScope, err := s.BeginCanonicalStorageReadScope(1)
+	if err != nil || s.storageReadScope == nil {
+		t.Fatalf("open scope 1: %v", err)
+	}
+	scopeRef := s.storageReadScope
+	if !scopeRef.FilterUnavailable() {
+		t.Fatal("expected FilterUnavailable()=true when no tracker is attached")
+	}
+	obj := s.getStateObject(contract)
+	if obj == nil {
+		t.Fatalf("expected existing contract object %s", contract.Hex())
+	}
+	if s.definitelyAbsentSolidifiedContractStorage(obj, contract, tcommon.Hash{31: 1}.Bytes()) {
+		t.Fatal("expected definitelyAbsentSolidifiedContractStorage=false when filter is unavailable")
+	}
+	if err := closeScope(); err != nil {
+		t.Fatal(err)
+	}
+	if scopeRef.FilterUnavailable() {
+		t.Fatal("expected FilterUnavailable()=false after scope Close")
+	}
+	buffer.CommitBlock()
+
+	// Block 2: attach an enrolled EmptySloadTracker to durable DB -> FilterUnavailable must be false
+	// and definitelyAbsentSolidifiedContractStorage can prove solidified absence.
+	tracker := rawdb.NewEmptySloadTracker(rawdb.NewSolidifiedStorageFilter(4096, 16), 0)
+	cdb := rawdb.NewChainDB(db, nil)
+	cdb.SetStorageFilterTracker(tracker)
+	defer cdb.SetStorageFilterTracker(nil)
+	if _, err := tracker.EnrollContract(cdb.KeyValueStore, contract, 0); err != nil {
+		t.Fatalf("EnrollContract: %v", err)
+	}
+	buffer2 := blockbuffer.New(cdb.KeyValueStore)
+	s.SetAccountKVIndexStore(buffer2)
+	commits2 := s.NewCommitScope()
+	defer commits2.Discard()
+
+	buffer2.BeginBlock(tcommon.Hash{2}, 2)
+	closeScope2, err := s.BeginCanonicalStorageReadScope(2)
+	if err != nil || s.storageReadScope == nil {
+		t.Fatalf("open scope 2: %v", err)
+	}
+	defer func() { _ = closeScope2() }()
+	if s.storageReadScope.FilterUnavailable() {
+		t.Fatal("expected FilterUnavailable()=false when tracker is attached")
+	}
+	if !s.definitelyAbsentSolidifiedContractStorage(obj, contract, tcommon.Hash{31: 2}.Bytes()) {
+		t.Fatal("expected definitelyAbsentSolidifiedContractStorage=true for enrolled empty slot")
+	}
+}

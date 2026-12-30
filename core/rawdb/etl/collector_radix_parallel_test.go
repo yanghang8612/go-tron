@@ -60,10 +60,11 @@ func TestParallelRadixMatchesKeySequenceOracle(t *testing.T) {
 				entries[2].key = []byte{0, 0xff}
 			}
 			want := identityEntryOrder(len(entries))
-			sortEntryOrderComparison(want, entries)
+			table := entryTableFromSlice(entries)
+			sortEntryOrderComparison(want, table)
 			for _, workers := range []int{1, 2, 4} {
 				order := identityEntryOrder(len(entries))
-				groups, err := radixSortEntryOrderWorkers(order, make([]uint32, len(order)), entries, entryOrderRange{hi: len(order)}, workers, nil)
+				groups, err := radixSortEntryOrderWorkers(order, make([]uint32, len(order)), table, entryOrderRange{hi: len(order)}, workers, nil)
 				if err != nil || !slices.Equal(order, want) {
 					t.Fatalf("workers=%d groups=%d differs from key/seq oracle: %v", workers, groups, err)
 				}
@@ -131,6 +132,7 @@ func TestParallelRadixGroupsBoundedAndDisjoint(t *testing.T) {
 
 func TestParallelRadixCancellationJoinsAndLeavesInputReusable(t *testing.T) {
 	entries := parallelRadixFixture("random", 1<<18)
+	table := entryTableFromSlice(entries)
 	order, scratch := identityEntryOrder(len(entries)), make([]uint32, len(entries))
 	groups := make([][]entryOrderRange, 4)
 	for i := range groups {
@@ -139,7 +141,7 @@ func TestParallelRadixCancellationJoinsAndLeavesInputReusable(t *testing.T) {
 	// Deliberately not atomic: cancellation callbacks are caller-owned and
 	// must never be invoked concurrently by the worker goroutines.
 	checks := 0
-	err := runParallelRadixEntryRanges(order, scratch, entries, groups, func() bool {
+	err := runParallelRadixEntryRanges(order, scratch, table, groups, func() bool {
 		checks++
 		return checks == 12
 	})
@@ -151,11 +153,12 @@ func TestParallelRadixCancellationJoinsAndLeavesInputReusable(t *testing.T) {
 	clear(scratch)
 	for i := range order {
 		order[i] = uint32(i)
-		if entries[i].seq != uint64(len(entries)-i) {
-			t.Fatal("sort mutated source metadata")
+		e := table.at(uint32(i))
+		if e.seq != uint64(len(entries)-i) || !bytes.Equal(e.key, entries[i].key) || !bytes.Equal(e.value, entries[i].value) {
+			t.Fatal("sort mutated source table metadata")
 		}
 	}
-	_, err = radixSortEntryOrderWorkers(order, scratch, entries, entryOrderRange{hi: len(entries)}, 4, nil)
+	_, err = radixSortEntryOrderWorkers(order, scratch, table, entryOrderRange{hi: len(entries)}, 4, nil)
 	if err != nil || !slices.IsSortedFunc(order, func(a, b uint32) int { return bytes.Compare(entries[a].key, entries[b].key) }) {
 		t.Fatalf("reusing joined scratch failed: %v", err)
 	}
@@ -176,7 +179,7 @@ func TestParallelRadixLongPrefixAndCancellation(t *testing.T) {
 		entries[i] = entry{key: keys[i%distinct], seq: uint64(len(entries) - i)}
 	}
 	order, scratch := identityEntryOrder(len(entries)), make([]uint32, len(entries))
-	groups, err := radixSortEntryOrderWorkers(order, scratch, entries, entryOrderRange{hi: len(entries)}, 4, nil)
+	groups, err := radixSortEntryOrderWorkers(order, scratch, entryTableFromSlice(entries), entryOrderRange{hi: len(entries)}, 4, nil)
 	if err != nil || groups != 4 {
 		t.Fatalf("long prefix did not reach four disjoint buckets: groups=%d err=%v", groups, err)
 	}
@@ -191,7 +194,7 @@ func TestParallelRadixLongPrefixAndCancellation(t *testing.T) {
 	// sentinel must propagate from the byte scan without becoming a key depth.
 	long := bytes.Repeat([]byte{0xa5}, 8<<20)
 	checks := 0
-	depth := sharedEntryKeyPrefixDepthInterruptible([]uint32{0, 1}, []entry{{key: long}, {key: long}}, 1, func() bool {
+	depth := sharedEntryKeyPrefixDepthInterruptible([]uint32{0, 1}, entryTableFromSlice([]entry{{key: long}, {key: long}}), 1, func() bool {
 		checks++
 		return checks == 3
 	})
@@ -210,7 +213,7 @@ func TestParallelRadixCallbackPanicJoinsWorkers(t *testing.T) {
 				t.Fatalf("caller panic not preserved: %v", got)
 			}
 		}()
-		_ = runParallelRadixEntryRanges(order, scratch, entries, groups, func() bool { panic("caller stopped") })
+		_ = runParallelRadixEntryRanges(order, scratch, entryTableFromSlice(entries), groups, func() bool { panic("caller stopped") })
 	}()
 	// A worker that still holds either array races with immediate reuse.
 	clear(order)
@@ -239,8 +242,8 @@ func TestParallelRadixCollectorInterruptedRetryPreservesLatestDelete(t *testing.
 	writer := newRecordingWriter()
 	checks := 0
 	_, err := c.LoadInterruptible(writer, func() bool { checks++; return checks >= 80 })
-	if !errors.Is(err, ErrLoadInterrupted) || c.loaded || len(c.rows) != radixEntryOrderParallelMin {
-		t.Fatalf("interrupted load lost retry state: %v rows=%d loaded=%t", err, len(c.rows), c.loaded)
+	if !errors.Is(err, ErrLoadInterrupted) || c.loaded || c.rows.count != radixEntryOrderParallelMin {
+		t.Fatalf("interrupted load lost retry state: %v rows=%d loaded=%t", err, c.rows.count, c.loaded)
 	}
 	if _, err := c.Load(writer); err != nil {
 		t.Fatal(err)
@@ -265,7 +268,7 @@ func TestParallelRadixCancelledSpillDoesNotPublishRun(t *testing.T) {
 	}
 	checks := 0
 	err := c.spillBufferInterruptible(func() bool { checks++; return checks > 50 })
-	if !errors.Is(err, ErrLoadInterrupted) || len(c.runFiles) != 0 || c.stats.SpilledRuns != 0 || len(c.rows) != radixEntryOrderParallelMin {
+	if !errors.Is(err, ErrLoadInterrupted) || len(c.runFiles) != 0 || c.stats.SpilledRuns != 0 || c.rows.count != radixEntryOrderParallelMin {
 		t.Fatalf("cancelled spill published or discarded input: %v", err)
 	}
 	files, err := os.ReadDir(c.dir)
@@ -297,8 +300,8 @@ func TestParallelRadixSpillWriteCancellationRemovesPartialFile(t *testing.T) {
 		return writeChecks == 2 // A full 4096 rows reached the temporary file.
 	})
 	files, readErr := os.ReadDir(c.dir)
-	if !errors.Is(err, ErrLoadInterrupted) || readErr != nil || len(files) != 0 || len(c.runFiles) != 0 || len(c.rows) != 8192 {
-		t.Fatalf("partial spill escaped cancellation: err=%v read=%v files=%v runs=%v rows=%d", err, readErr, files, c.runFiles, len(c.rows))
+	if !errors.Is(err, ErrLoadInterrupted) || readErr != nil || len(files) != 0 || len(c.runFiles) != 0 || c.rows.count != 8192 {
+		t.Fatalf("partial spill escaped cancellation: err=%v read=%v files=%v runs=%v rows=%d", err, readErr, files, c.runFiles, c.rows.count)
 	}
 	if err := c.spillBuffer(); err != nil {
 		t.Fatal(err)

@@ -61,7 +61,7 @@ func TestCollectorPutCopiesAndPutOwnedTransfers(t *testing.T) {
 	if err := collector.PutOwned(ownedKey, ownedValue); err != nil {
 		t.Fatal(err)
 	}
-	if &collector.rows[1].key[0] != &ownedKey[0] || &collector.rows[1].value[0] != &ownedValue[0] {
+	if &collector.rows.at(1).key[0] != &ownedKey[0] || &collector.rows.at(1).value[0] != &ownedValue[0] {
 		t.Fatal("PutOwned copied transferred slices")
 	}
 
@@ -84,7 +84,7 @@ func TestCollectorPutEncodedUsesStableArenaStorage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if &collector.rows[0].key[0] != &exactStorage[0] || &collector.rows[0].value[0] != &exactStorage[0] {
+	if &collector.rows.at(0).key[0] != &exactStorage[0] || &collector.rows.at(0).value[0] != &exactStorage[0] {
 		t.Fatal("PutEncodedKeyAsValue did not retain its single arena view")
 	}
 
@@ -96,7 +96,7 @@ func TestCollectorPutEncodedUsesStableArenaStorage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if &collector.rows[1].key[0] != &encodedKey[0] || &collector.rows[1].value[0] != &encodedValue[0] {
+	if &collector.rows.at(1).key[0] != &encodedKey[0] || &collector.rows.at(1).value[0] != &encodedValue[0] {
 		t.Fatal("PutEncoded did not retain its arena views")
 	}
 	writer := newRecordingWriter()
@@ -252,20 +252,21 @@ func TestCollectorSpilledTournamentMatchesInMemory(t *testing.T) {
 
 func TestCollectorRetainsEntryBufferAcrossSpills(t *testing.T) {
 	collector := newTestCollector(t, Options{BufferLimit: 1})
+	collector.disableRowPool = true
 	defer collector.Close()
 
 	mustPut(t, collector, "a", "value-a")
-	if collector.rowBuffer == nil || len(collector.rows) != 0 || cap(collector.rows) == 0 {
-		t.Fatalf("entry buffer after spill = ptr %p len %d cap %d", collector.rowBuffer, len(collector.rows), cap(collector.rows))
+	if !collector.rows.hasRetained() || collector.rows.count != 0 || collector.rows.retainedCapacity() == 0 {
+		t.Fatalf("entry buffer after spill = retained %v len %d cap %d", collector.rows.hasRetained(), collector.rows.count, collector.rows.retainedCapacity())
 	}
-	buffer := collector.rowBuffer
-	capacity := cap(collector.rows)
+	firstPtr := collector.rows.retainedFirstPtr()
+	capacity := collector.rows.retainedCapacity()
 	mustPut(t, collector, "b", "value-b")
-	if collector.rowBuffer != buffer {
+	if collector.rows.retainedFirstPtr() != firstPtr {
 		t.Fatal("collector replaced its entry buffer between spills")
 	}
-	if len(collector.rows) != 0 || cap(collector.rows) != capacity {
-		t.Fatalf("entry buffer after second spill = len %d cap %d, want len 0 cap %d", len(collector.rows), cap(collector.rows), capacity)
+	if collector.rows.count != 0 || collector.rows.retainedCapacity() != capacity {
+		t.Fatalf("entry buffer after second spill = len %d cap %d, want len 0 cap %d", collector.rows.count, collector.rows.retainedCapacity(), capacity)
 	}
 }
 
@@ -317,7 +318,7 @@ func TestSortedEntryOrderRadixMatchesComparisonOrder(t *testing.T) {
 	for i := range want {
 		want[i] = uint32(i)
 	}
-	sortEntryOrderComparison(want, entries)
+	sortEntryOrderComparison(want, entryTableFromSlice(entries))
 	got, err := sortedEntryOrder(entries)
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +366,7 @@ func TestSortedEntryOrderRadixLongSharedPrefixMatchesComparison(t *testing.T) {
 	for i := range want {
 		want[i] = uint32(i)
 	}
-	sortEntryOrderComparison(want, entries)
+	sortEntryOrderComparison(want, entryTableFromSlice(entries))
 	got, err := sortedEntryOrder(entries)
 	if err != nil {
 		t.Fatal(err)
@@ -387,12 +388,13 @@ func BenchmarkSortedEntryOrder(b *testing.B) {
 				copy(key[9:], bytes.Repeat([]byte{byte(i % 251)}, 40))
 				entries[i] = entry{key: key, seq: uint64(i + 1)}
 			}
+			table := entryTableFromSlice(entries)
 			for _, algorithm := range []string{"comparison", "radix"} {
 				b.Run(algorithm, func(b *testing.B) {
 					b.ReportAllocs()
 					for range b.N {
 						if algorithm == "radix" {
-							order, err := sortedEntryOrder(entries)
+							order, err := sortedEntryOrderInterruptible(table, nil)
 							if err != nil {
 								b.Fatal(err)
 							}
@@ -403,7 +405,7 @@ func BenchmarkSortedEntryOrder(b *testing.B) {
 						for i := range order {
 							order[i] = uint32(i)
 						}
-						sortEntryOrderComparison(order, entries)
+						sortEntryOrderComparison(order, table)
 					}
 				})
 			}
@@ -420,12 +422,13 @@ func BenchmarkSortedEntryOrderSharedPrefix(b *testing.B) {
 		key[48] = byte(i % 251)
 		entries[i] = entry{key: key, seq: uint64(i + 1)}
 	}
+	table := entryTableFromSlice(entries)
 	for _, algorithm := range []string{"comparison", "radix"} {
 		b.Run(algorithm, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
 				if algorithm == "radix" {
-					order, err := sortedEntryOrder(entries)
+					order, err := sortedEntryOrderInterruptible(table, nil)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -436,7 +439,7 @@ func BenchmarkSortedEntryOrderSharedPrefix(b *testing.B) {
 				for i := range order {
 					order[i] = uint32(i)
 				}
-				sortEntryOrderComparison(order, entries)
+				sortEntryOrderComparison(order, table)
 			}
 		})
 	}
@@ -517,23 +520,24 @@ func (discardWriter) Delete([]byte) error      { return nil }
 
 func TestCollectorSuccessfulLoadReleasesEntryBuffer(t *testing.T) {
 	collector := newTestCollector(t, Options{BufferLimit: 1 << 20})
+	collector.disableRowPool = true
 	defer collector.Close()
 
 	key, value := []byte("a"), []byte("value-a")
 	if err := collector.PutOwned(key, value); err != nil {
 		t.Fatal(err)
 	}
-	buffer := collector.rowBuffer
-	if buffer == nil {
-		t.Fatal("collector did not acquire an entry buffer")
+	small := collector.rows.small
+	if small == nil {
+		t.Fatal("collector did not acquire small row storage")
 	}
 	if _, err := collector.Load(newRecordingWriter()); err != nil {
 		t.Fatal(err)
 	}
-	if collector.rowBuffer != nil || collector.rows != nil {
-		t.Fatalf("loaded collector retained entry buffer: ptr %p rows %v", collector.rowBuffer, collector.rows)
+	if collector.rows.hasRetained() {
+		t.Fatalf("loaded collector retained row storage: %+v", collector.rows)
 	}
-	entries := (*buffer)[:cap(*buffer)]
+	entries := small[:cap(small)]
 	if entries[0].key != nil || entries[0].value != nil {
 		t.Fatal("released entry buffer retained key/value references")
 	}

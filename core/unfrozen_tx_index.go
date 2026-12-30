@@ -26,6 +26,8 @@ const (
 
 	unfrozenActiveResetEmptyPeakThreshold = 4096
 	unfrozenActiveShrinkPeakThreshold     = 65536
+	unfrozenActiveHashCapHintMax          = 262144
+	unfrozenActiveBlockCapHintMax         = 8192
 )
 
 // UnfrozenTxLocation identifies a transaction's canonical block height and
@@ -53,19 +55,19 @@ type unfrozenBlockEntry struct {
 	txIdx uint16
 }
 
-// unfrozenHashSlot avoids allocating a backing slice for the >99.9999% case
-// where a transaction hash appears once in the active mutable tail.
-type unfrozenHashSlot struct {
-	first UnfrozenTxLocation
-	extra []UnfrozenTxLocation
-	count uint32
-}
-
+// unfrozenActiveTail keeps the mutable unfrozen tail pointer-free in its
+// primary byHash map (tcommon.Hash -> UnfrozenTxLocation, zero pointers so Go's
+// GC skips scanning map buckets). Duplicate hashes across active blocks spill
+// lazily into extraHashes, which remains nil in the common unique-hash case.
 type unfrozenActiveTail struct {
-	byBlock       map[uint64][]unfrozenBlockEntry
-	byHash        map[tcommon.Hash]unfrozenHashSlot
-	txCount       uint64
-	peakHashCount int
+	byBlock            map[uint64][]unfrozenBlockEntry
+	byHash             map[tcommon.Hash]UnfrozenTxLocation
+	extraHashes        map[tcommon.Hash][]UnfrozenTxLocation
+	txCount            uint64
+	peakHashCount      int
+	peakBlockCount     int
+	recentPeakHashCap  int
+	recentPeakBlockCap int
 }
 
 // UnfrozenTxIndex provides an exact, bounded-RAM in-memory transaction lookup
@@ -218,8 +220,10 @@ func (idx *UnfrozenTxIndex) addBlockEntries(blockNum uint64, entries []unfrozenB
 	}
 
 	if idx.active.byBlock == nil {
-		idx.active.byBlock = make(map[uint64][]unfrozenBlockEntry)
-		idx.active.byHash = make(map[tcommon.Hash]unfrozenHashSlot, len(entries))
+		blockHint := min(max(1, idx.active.recentPeakBlockCap), unfrozenActiveBlockCapHintMax)
+		hashHint := min(max(len(entries), idx.active.recentPeakHashCap), unfrozenActiveHashCapHintMax)
+		idx.active.byBlock = make(map[uint64][]unfrozenBlockEntry, blockHint)
+		idx.active.byHash = make(map[tcommon.Hash]UnfrozenTxLocation, hashHint)
 	}
 	replaced := idx.removeActiveBlockLocked(blockNum)
 	idx.active.byBlock[blockNum] = entries
@@ -230,6 +234,9 @@ func (idx *UnfrozenTxIndex) addBlockEntries(blockNum uint64, entries []unfrozenB
 	if n := len(idx.active.byHash); n > idx.active.peakHashCount {
 		idx.active.peakHashCount = n
 	}
+	if nb := len(idx.active.byBlock); nb > idx.active.peakBlockCount {
+		idx.active.peakBlockCount = nb
+	}
 	idx.syncTxCountLocked()
 	if replaced {
 		idx.generation.Add(1)
@@ -237,41 +244,49 @@ func (idx *UnfrozenTxIndex) addBlockEntries(blockNum uint64, entries []unfrozenB
 }
 
 func (idx *UnfrozenTxIndex) addActiveHashLocked(h tcommon.Hash, loc UnfrozenTxLocation) {
-	slot := idx.active.byHash[h]
-	if slot.count == 0 {
-		idx.active.byHash[h] = unfrozenHashSlot{first: loc, count: 1}
+	first, ok := idx.active.byHash[h]
+	if !ok {
+		idx.active.byHash[h] = loc
 		return
 	}
-	if slot.first == loc {
+	if first == loc {
 		return
 	}
-	for _, ex := range slot.extra {
-		if ex == loc {
-			return
+	if idx.active.extraHashes != nil {
+		for _, ex := range idx.active.extraHashes[h] {
+			if ex == loc {
+				return
+			}
 		}
+		idx.active.extraHashes[h] = append(idx.active.extraHashes[h], loc)
+		return
 	}
-	slot.extra = append(slot.extra, loc)
-	slot.count++
-	idx.active.byHash[h] = slot
+	idx.active.extraHashes = map[tcommon.Hash][]UnfrozenTxLocation{
+		h: {loc},
+	}
 }
 
 func (idx *UnfrozenTxIndex) removeActiveHashBlockLocked(h tcommon.Hash, blockNum uint64) {
-	slot, ok := idx.active.byHash[h]
-	if !ok || slot.count == 0 {
+	first, ok := idx.active.byHash[h]
+	if !ok {
 		return
 	}
-	if slot.count == 1 {
-		if slot.first.BlockNum == blockNum {
+	var extra []UnfrozenTxLocation
+	if idx.active.extraHashes != nil {
+		extra = idx.active.extraHashes[h]
+	}
+	if len(extra) == 0 {
+		if first.BlockNum == blockNum {
 			delete(idx.active.byHash, h)
 		}
 		return
 	}
-	// Collect surviving locations.
+	// Collect surviving locations across [first, extra...].
 	var kept []UnfrozenTxLocation
-	if slot.first.BlockNum != blockNum {
-		kept = append(kept, slot.first)
+	if first.BlockNum != blockNum {
+		kept = append(kept, first)
 	}
-	for _, ex := range slot.extra {
+	for _, ex := range extra {
 		if ex.BlockNum != blockNum {
 			kept = append(kept, ex)
 		}
@@ -279,14 +294,19 @@ func (idx *UnfrozenTxIndex) removeActiveHashBlockLocked(h tcommon.Hash, blockNum
 	switch len(kept) {
 	case 0:
 		delete(idx.active.byHash, h)
-	case 1:
-		idx.active.byHash[h] = unfrozenHashSlot{first: kept[0], count: 1}
-	default:
-		idx.active.byHash[h] = unfrozenHashSlot{
-			first: kept[0],
-			extra: kept[1:],
-			count: uint32(len(kept)),
+		delete(idx.active.extraHashes, h)
+		if len(idx.active.extraHashes) == 0 {
+			idx.active.extraHashes = nil
 		}
+	case 1:
+		idx.active.byHash[h] = kept[0]
+		delete(idx.active.extraHashes, h)
+		if len(idx.active.extraHashes) == 0 {
+			idx.active.extraHashes = nil
+		}
+	default:
+		idx.active.byHash[h] = kept[0]
+		idx.active.extraHashes[h] = kept[1:]
 	}
 }
 
@@ -310,15 +330,23 @@ func (idx *UnfrozenTxIndex) removeActiveBlockLocked(blockNum uint64) bool {
 func (idx *UnfrozenTxIndex) maybeShrinkActiveMapsLocked() {
 	if len(idx.active.byBlock) == 0 {
 		if idx.active.peakHashCount >= unfrozenActiveResetEmptyPeakThreshold || len(idx.active.byHash) == 0 {
+			if idx.active.peakHashCount > 0 || idx.active.recentPeakHashCap > 0 {
+				idx.active.recentPeakHashCap = min(max(idx.active.peakHashCount, idx.active.recentPeakHashCap/2), unfrozenActiveHashCapHintMax)
+			}
+			if idx.active.peakBlockCount > 0 || idx.active.recentPeakBlockCap > 0 {
+				idx.active.recentPeakBlockCap = min(max(idx.active.peakBlockCount, idx.active.recentPeakBlockCap/2), unfrozenActiveBlockCapHintMax)
+			}
 			idx.active.byBlock = nil
 			idx.active.byHash = nil
+			idx.active.extraHashes = nil
 			idx.active.txCount = 0
 			idx.active.peakHashCount = 0
+			idx.active.peakBlockCount = 0
 		}
 		return
 	}
 	if idx.active.peakHashCount >= unfrozenActiveShrinkPeakThreshold && len(idx.active.byHash)*4 < idx.active.peakHashCount {
-		newByHash := make(map[tcommon.Hash]unfrozenHashSlot, len(idx.active.byHash))
+		newByHash := make(map[tcommon.Hash]UnfrozenTxLocation, len(idx.active.byHash))
 		for k, v := range idx.active.byHash {
 			newByHash[k] = v
 		}
@@ -328,7 +356,19 @@ func (idx *UnfrozenTxIndex) maybeShrinkActiveMapsLocked() {
 		}
 		idx.active.byHash = newByHash
 		idx.active.byBlock = newByBlock
+		if len(idx.active.extraHashes) == 0 {
+			idx.active.extraHashes = nil
+		} else {
+			newExtra := make(map[tcommon.Hash][]UnfrozenTxLocation, len(idx.active.extraHashes))
+			for k, v := range idx.active.extraHashes {
+				newExtra[k] = v
+			}
+			idx.active.extraHashes = newExtra
+		}
+		idx.active.recentPeakHashCap = min(max(len(newByHash)*2, idx.active.recentPeakHashCap/2), unfrozenActiveHashCapHintMax)
+		idx.active.recentPeakBlockCap = min(max(len(newByBlock)*2, idx.active.recentPeakBlockCap/2), unfrozenActiveBlockCapHintMax)
 		idx.active.peakHashCount = len(newByHash)
+		idx.active.peakBlockCount = len(newByBlock)
 	}
 }
 
@@ -758,13 +798,15 @@ func (idx *UnfrozenTxIndex) LookupCandidates(txHash tcommon.Hash, minBlock, maxB
 	}
 
 	// Probe the mutable active tail.
-	if slot, ok := idx.active.byHash[txHash]; ok && slot.count > 0 {
-		if slot.first.BlockNum >= minBlock && slot.first.BlockNum <= maxBlock {
-			dst = append(dst, slot.first)
+	if first, ok := idx.active.byHash[txHash]; ok {
+		if first.BlockNum >= minBlock && first.BlockNum <= maxBlock {
+			dst = append(dst, first)
 		}
-		for _, loc := range slot.extra {
-			if loc.BlockNum >= minBlock && loc.BlockNum <= maxBlock {
-				dst = append(dst, loc)
+		if idx.active.extraHashes != nil {
+			for _, loc := range idx.active.extraHashes[txHash] {
+				if loc.BlockNum >= minBlock && loc.BlockNum <= maxBlock {
+					dst = append(dst, loc)
+				}
 			}
 		}
 	}

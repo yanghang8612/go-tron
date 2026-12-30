@@ -12,15 +12,14 @@ func BenchmarkCollectorColdRows(b *testing.B) {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				buffer := []entry(nil)
-				c := Collector{opts: Options{BufferLimit: 1 << 30}, rowBuffer: &buffer}
+				c := Collector{opts: Options{BufferLimit: 1 << 30}, disableRowPool: true}
 				for row := 0; row < count; row++ {
 					if err := c.append(entry{op: opPut}); err != nil {
 						b.Fatal(err)
 					}
 				}
-				if len(c.rows) != count {
-					b.Fatal(len(c.rows))
+				if c.rows.count != count {
+					b.Fatal(c.rows.count)
 				}
 			}
 		})

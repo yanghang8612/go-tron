@@ -59,7 +59,7 @@ func groupRadixEntryRanges(ranges []entryOrderRange, workers int) [][]entryOrder
 // safe. Workers observe an internal atomic stop bit. Results never outlive this
 // call: even cancellation joins every worker before pooled scratch is returned
 // or the collector's arena may be reused. No worker performs any file/DB I/O.
-func runParallelRadixEntryRanges(order, scratch []uint32, entries []entry, groups [][]entryOrderRange, interrupted func() bool) error {
+func runParallelRadixEntryRanges(order, scratch []uint32, entries entryTable, groups [][]entryOrderRange, interrupted func() bool) error {
 	var stopped atomic.Bool
 	check := func() bool {
 		if stopped.Load() {

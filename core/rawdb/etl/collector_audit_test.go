@@ -60,7 +60,7 @@ func (w *inspectingWriter) Delete(key []byte) error {
 func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) {
 	c, err := NewCollector(Options{
 		TempDir:       t.TempDir(),
-		BufferLimit:   2048,
+		BufferLimit:   9216,
 		MaxMergeFanIn: 4,
 	})
 	if err != nil {
@@ -68,9 +68,10 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 	}
 	defer c.Close()
 
-	// Use >1024 entries so mergeRuns hits its merged&1023==0 interrupt check
-	// AFTER writer.Put has already been invoked.
-	const total = 1500
+	// Use >1024 entries with >= 128 rows per spilled run and final buffer so both
+	// sortOrderBuf and radix sortScratchBuf are allocated before LoadInterruptible,
+	// and mergeRuns hits its merged&1023==0 interrupt check AFTER writer.Put fires.
+	const total = 1600
 	expected := make(map[string][]byte, total)
 	for i := 0; i < total; i++ {
 		idx := (i * 73) % total
@@ -89,18 +90,19 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 	if len(c.runFiles) < 8 {
 		t.Fatalf("expected spilled runs >= 8, got %d", len(c.runFiles))
 	}
-	if c.arena == nil {
-		t.Fatal("expected arena allocated before Load")
+	if c.arena == nil || c.sortOrderBuf == nil || c.sortScratchBuf == nil {
+		t.Fatalf("expected arena and radix sort buffers allocated before Load: arena=%v order=%v scratch=%v",
+			c.arena != nil, c.sortOrderBuf != nil, c.sortScratchBuf != nil)
 	}
 
 	// First attempt: interrupt ONLY AFTER writer.Put has fired inside mergeRuns,
-	// proving rows/rowBuffer/arena were already released before emission and
+	// proving row storage, sort workspace, and arena were already released before emission and
 	// that an interrupted final merge remains retryable.
 	interruptNow := false
 	w1 := newInspectingWriter(func() {
-		if c.rows != nil || c.rowBuffer != nil || c.arena != nil {
-			t.Errorf("collection buffers still retained during mergeRuns: rows=%v rowBuffer=%v arena=%v",
-				c.rows != nil, c.rowBuffer != nil, c.arena != nil)
+		if c.rows.hasRetained() || c.sortOrderBuf != nil || c.sortScratchBuf != nil || c.arena != nil {
+			t.Errorf("collection buffers still retained during mergeRuns: rows=%v order=%v scratch=%v arena=%v",
+				c.rows.hasRetained(), c.sortOrderBuf != nil, c.sortScratchBuf != nil, c.arena != nil)
 		}
 		interruptNow = true
 	})
@@ -113,18 +115,18 @@ func TestCollectorReleasesBuffersBeforeMergeAndRetriesOnInterrupt(t *testing.T) 
 	if !w1.firstSeen {
 		t.Fatal("first LoadInterruptible interrupted before mergeRuns invoked writer.Put")
 	}
-	if c.rows != nil || c.rowBuffer != nil || c.arena != nil {
-		t.Fatalf("buffers not released after final spill: rows=%v rowBuffer=%v arena=%v",
-			c.rows != nil, c.rowBuffer != nil, c.arena != nil)
+	if c.rows.hasRetained() || c.sortOrderBuf != nil || c.sortScratchBuf != nil || c.arena != nil {
+		t.Fatalf("buffers not released after final spill: rows=%v order=%v scratch=%v arena=%v",
+			c.rows.hasRetained(), c.sortOrderBuf != nil, c.sortScratchBuf != nil, c.arena != nil)
 	}
 
 	// Retry LoadInterruptible to completion without interruption.
 	var checkedOnRetry bool
 	w2 := newInspectingWriter(func() {
 		checkedOnRetry = true
-		if c.rows != nil || c.rowBuffer != nil || c.arena != nil {
-			t.Errorf("collection buffers retained on retry: rows=%v rowBuffer=%v arena=%v",
-				c.rows != nil, c.rowBuffer != nil, c.arena != nil)
+		if c.rows.hasRetained() || c.sortOrderBuf != nil || c.sortScratchBuf != nil || c.arena != nil {
+			t.Errorf("collection buffers retained on retry: rows=%v order=%v scratch=%v arena=%v",
+				c.rows.hasRetained(), c.sortOrderBuf != nil, c.sortScratchBuf != nil, c.arena != nil)
 		}
 	})
 	stats, err := c.LoadInterruptible(w2, nil)

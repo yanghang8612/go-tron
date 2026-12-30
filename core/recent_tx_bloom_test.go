@@ -191,7 +191,10 @@ func TestBlockChainHasTransactionInChainDBBeforeUsesRecentTxBloom(t *testing.T) 
 
 	targetBlock := startHead + 70_001
 	hitsBefore := txDupBloomHitsCounter.Snapshot().Count()
+	fgHitsBefore := txDupBloomFgHitsCounter.Snapshot().Count()
+	precheckHitsBefore := txDupBloomPrecheckHitsCounter.Snapshot().Count()
 	fallBefore := txDupBloomFallthroughCounter.Snapshot().Count()
+	fgFallBefore := txDupBloomFgFallthroughCounter.Snapshot().Count()
 
 	fresh := makeBloomTestTx(999888777)
 	found, err := bc.hasTransactionInChainDBBefore(fresh.Hash(), targetBlock)
@@ -201,6 +204,12 @@ func TestBlockChainHasTransactionInChainDBBeforeUsesRecentTxBloom(t *testing.T) 
 	if txDupBloomHitsCounter.Snapshot().Count()-hitsBefore != 1 {
 		t.Fatal("expected foreground Bloom hit on fresh tx")
 	}
+	if txDupBloomFgHitsCounter.Snapshot().Count()-fgHitsBefore != 1 {
+		t.Fatal("expected foreground fg_hits +1 on fresh tx")
+	}
+	if txDupBloomPrecheckHitsCounter.Snapshot().Count() != precheckHitsBefore {
+		t.Fatal("unexpected precheck_hits increment on foreground lookup")
+	}
 
 	foundDup, err := bc.hasTransactionInChainDBBefore(dupTx.Hash(), targetBlock)
 	if err != nil || !foundDup {
@@ -208,6 +217,9 @@ func TestBlockChainHasTransactionInChainDBBeforeUsesRecentTxBloom(t *testing.T) 
 	}
 	if txDupBloomFallthroughCounter.Snapshot().Count()-fallBefore != 1 {
 		t.Fatal("expected foreground Bloom fallthrough on duplicate tx")
+	}
+	if txDupBloomFgFallthroughCounter.Snapshot().Count()-fgFallBefore != 1 {
+		t.Fatal("expected foreground fg_fallthroughs +1 on duplicate tx")
 	}
 
 	// Pre-coverage height falls through to chaindb directly without Bloom hit.
@@ -286,6 +298,9 @@ func TestRecentTxBloomConcurrentSigPrewarmAndFalseNegativeSafety(t *testing.T) {
 	}()
 
 	hitsBefore := txDupBloomHitsCounter.Snapshot().Count()
+	precheckHitsBefore := txDupBloomPrecheckHitsCounter.Snapshot().Count()
+	fgHitsBefore := txDupBloomFgHitsCounter.Snapshot().Count()
+	precheckFallBefore := txDupBloomPrecheckFallthroughCounter.Snapshot().Count()
 	run := startBlockSignaturePrewarmWithBloom([]*types.Block{blk}, nil, false, nil, chaindb, &pending, &bloom, &closed)
 	run.Wait()
 	writerWG.Wait()
@@ -296,6 +311,15 @@ func TestRecentTxBloomConcurrentSigPrewarmAndFalseNegativeSafety(t *testing.T) {
 	}
 	if got := txDupBloomHitsCounter.Snapshot().Count() - hitsBefore; got < 30 {
 		t.Fatalf("txDupBloomHits = %d, want >= 30 (out of 31 absent txs)", got)
+	}
+	if got := txDupBloomPrecheckHitsCounter.Snapshot().Count() - precheckHitsBefore; got < 30 {
+		t.Fatalf("txDupBloomPrecheckHits = %d, want >= 30", got)
+	}
+	if got := txDupBloomPrecheckFallthroughCounter.Snapshot().Count() - precheckFallBefore; got != 1 {
+		t.Fatalf("txDupBloomPrecheckFallthroughs = %d, want 1", got)
+	}
+	if txDupBloomFgHitsCounter.Snapshot().Count() != fgHitsBefore {
+		t.Fatal("unexpected fg_hits increment during worker precheck")
 	}
 
 	cursor := 0
@@ -371,5 +395,87 @@ func TestRecentTxBloom_CanonicalAndWireAliasInsertion(t *testing.T) {
 	fresh := makeBloomTestTx(987654321)
 	if covered, mayContain := bloom.MayContainInRange(fresh.Hash(), startHead+1, startHead+100); !covered || mayContain {
 		t.Fatalf("fresh tx MayContainInRange = (covered=%v, mayContain=%v), want (true, false)", covered, mayContain)
+	}
+}
+
+func TestRecentTxBloomCombinedPrecheckAndForegroundAccounting(t *testing.T) {
+	pdb, err := pebbledb.New(t.TempDir(), 16, 64, "sig-bloom-combined", false, pebbledb.Options{})
+	if err != nil {
+		t.Fatalf("pebbledb.New: %v", err)
+	}
+	defer pdb.Close()
+	chaindb := tronrawdb.NewChainDB(pdb, tronrawdb.NoopAncient{})
+
+	const baseBlock uint64 = 100_000
+	frozenCov := baseBlock + 69_990
+	idx := NewUnfrozenTxIndex(frozenCov)
+
+	bc := &BlockChain{chaindb: chaindb}
+	bc.recentTxBloom.ResetAfter(baseBlock)
+	for h := baseBlock + 1; h <= baseBlock+70_000; h++ {
+		bc.recentTxBloom.AddBlock(h, nil)
+	}
+	bc.unfrozenTxIndex.Store(idx)
+
+	targetBlock := baseBlock + 70_001
+	nTxs := defaultParallelSigVerifyMinTxs
+	if nTxs < 1 {
+		nTxs = 1
+	}
+	freshTxs := make([]*types.Transaction, nTxs)
+	txPBs := make([]*corepb.Transaction, nTxs)
+	for i := range freshTxs {
+		freshTxs[i] = makeBloomTestTx(555_666_777 + int64(i))
+		txPBs[i] = freshTxs[i].Proto()
+	}
+	blk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{Number: int64(targetBlock), Timestamp: 9001},
+		},
+		Transactions: txPBs,
+	})
+
+	hitsBefore := txDupBloomHitsCounter.Snapshot().Count()
+	precheckHitsBefore := txDupBloomPrecheckHitsCounter.Snapshot().Count()
+	fgHitsBefore := txDupBloomFgHitsCounter.Snapshot().Count()
+	slotHitsBefore := txDupPrecheckHitsCounter.Snapshot().Count()
+
+	run := bc.startSignaturePrewarmWithModeAndDupPrecheck([]*types.Block{blk}, false, true)
+	run.Wait()
+
+	wantPrecheck := int64(nTxs)
+	if d := txDupBloomPrecheckHitsCounter.Snapshot().Count() - precheckHitsBefore; d != wantPrecheck {
+		t.Fatalf("worker precheck_hits delta = %d, want %d", d, wantPrecheck)
+	}
+	if d := txDupBloomHitsCounter.Snapshot().Count() - hitsBefore; d != wantPrecheck {
+		t.Fatalf("worker hits delta = %d, want %d", d, wantPrecheck)
+	}
+	if d := txDupBloomFgHitsCounter.Snapshot().Count() - fgHitsBefore; d != 0 {
+		t.Fatalf("worker fg_hits delta = %d, want 0", d)
+	}
+
+	cursor := 0
+	slots, precheckGen := run.txDupForBlock(blk, &cursor)
+	if len(slots) != nTxs {
+		t.Fatalf("slots len = %d, want %d", len(slots), nTxs)
+	}
+
+	// Foreground lookup checks [frozenCov, targetBlock-1] via recentTxBloom (+1 fg_hits/+1 hits)
+	// before consuming the precheck miss slot (which skips durable Pebble lookup).
+	found, err := bc.hasTransactionForTxBeforeWithPrecheck(freshTxs[0], targetBlock, true, precheckGen, &slots[0])
+	if err != nil || found {
+		t.Fatalf("hasTransactionForTxBeforeWithPrecheck = (%v, %v), want (false, nil)", found, err)
+	}
+	if d := txDupBloomPrecheckHitsCounter.Snapshot().Count() - precheckHitsBefore; d != wantPrecheck {
+		t.Fatalf("combined precheck_hits delta = %d, want %d", d, wantPrecheck)
+	}
+	if d := txDupBloomFgHitsCounter.Snapshot().Count() - fgHitsBefore; d != 1 {
+		t.Fatalf("combined fg_hits delta = %d, want 1", d)
+	}
+	if d := txDupBloomHitsCounter.Snapshot().Count() - hitsBefore; d != wantPrecheck+1 {
+		t.Fatalf("combined total hits delta = %d, want %d", d, wantPrecheck+1)
+	}
+	if d := txDupPrecheckHitsCounter.Snapshot().Count() - slotHitsBefore; d != 1 {
+		t.Fatalf("txDupPrecheckHitsCounter delta = %d, want 1", d)
 	}
 }

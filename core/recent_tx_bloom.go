@@ -30,8 +30,12 @@ const (
 )
 
 var (
-	txDupBloomHitsCounter        = metrics.NewRegisteredCounter("core/tx_dup/bloom/hits", nil)
-	txDupBloomFallthroughCounter = metrics.NewRegisteredCounter("core/tx_dup/bloom/fallthroughs", nil)
+	txDupBloomHitsCounter                = metrics.NewRegisteredCounter("core/tx_dup/bloom/hits", nil)
+	txDupBloomFallthroughCounter         = metrics.NewRegisteredCounter("core/tx_dup/bloom/fallthroughs", nil)
+	txDupBloomPrecheckHitsCounter        = metrics.NewRegisteredCounter("core/tx_dup/bloom/precheck_hits", nil)
+	txDupBloomPrecheckFallthroughCounter = metrics.NewRegisteredCounter("core/tx_dup/bloom/precheck_fallthroughs", nil)
+	txDupBloomFgHitsCounter              = metrics.NewRegisteredCounter("core/tx_dup/bloom/fg_hits", nil)
+	txDupBloomFgFallthroughCounter       = metrics.NewRegisteredCounter("core/tx_dup/bloom/fg_fallthroughs", nil)
 )
 
 type recentTxBloomSegment struct {

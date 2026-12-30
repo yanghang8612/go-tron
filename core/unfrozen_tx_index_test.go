@@ -603,3 +603,218 @@ func TestUnfrozenTxIndex_FinalPrefixBucketFFFF(t *testing.T) {
 		}
 	})
 }
+
+func TestUnfrozenTxIndexGenesisZeroLocationAndDuplicatePromotion(t *testing.T) {
+	idx := NewUnfrozenTxIndex(0)
+	h0 := makeUnfrozenTestHash(0x0001, 0x1, 1)
+	hDup := makeUnfrozenTestHash(0x0002, 0x2, 2)
+
+	// Block 0, TxIndex 0 produces zero-value UnfrozenTxLocation{0, 0}; comma-ok
+	// map lookup must treat it as present and allow duplicate promotion/demotion.
+	// Include a same-block duplicate of hDup (TxIndex 1 and 2) in block 0.
+	idx.AddBlockHashes(0, []tcommon.Hash{h0, hDup, hDup})
+	if len(idx.active.extraHashes) != 1 || len(idx.active.extraHashes[hDup]) != 1 {
+		t.Fatalf("expected same-block duplicate in extraHashes, got %v", idx.active.extraHashes)
+	}
+	if got := idx.LookupCandidates(h0, 0, 10, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 0, TxIndex: 0}) {
+		t.Fatalf("genesis {0,0} lookup = %+v, want [{0 0}]", got)
+	}
+
+	// Add h0 again in block 1 and block 2, and hDup again in block 3.
+	idx.AddBlockHashes(1, []tcommon.Hash{h0})
+	idx.AddBlockHashes(2, []tcommon.Hash{h0})
+	idx.AddBlockHashes(3, []tcommon.Hash{hDup})
+	if len(idx.active.extraHashes) != 2 {
+		t.Fatalf("extraHashes len = %d, want 2", len(idx.active.extraHashes))
+	}
+	if got := idx.LookupCandidates(h0, 0, 10, nil); len(got) != 3 {
+		t.Fatalf("h0 3-way lookup = %+v, want 3 locations", got)
+	}
+	if got := idx.LookupCandidates(hDup, 0, 10, nil); len(got) != 3 {
+		t.Fatalf("hDup 3-way lookup (2 same-block + 1 cross-block) = %+v, want 3 locations", got)
+	}
+
+	// Remove genesis block 0: h0 promotes {1,0} to byHash and keeps {2,0} in extraHashes;
+	// hDup promotes {3,0} to byHash and deletes hDup from extraHashes.
+	idx.RemoveBlock(0)
+	if got := idx.LookupCandidates(h0, 0, 10, nil); len(got) != 2 {
+		t.Fatalf("h0 after RemoveBlock(0) = %+v, want 2 locations", got)
+	}
+	if got := idx.LookupCandidates(hDup, 0, 10, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 3, TxIndex: 0}) {
+		t.Fatalf("hDup after RemoveBlock(0) = %+v, want [{3 0}]", got)
+	}
+	if len(idx.active.extraHashes) != 1 {
+		t.Fatalf("extraHashes len after hDup demotion = %d, want 1", len(idx.active.extraHashes))
+	}
+
+	// Remove block 2: h0 demotes to single entry in byHash and drops extraHashes to nil.
+	idx.RemoveBlock(2)
+	if idx.active.extraHashes != nil {
+		t.Fatalf("expected extraHashes == nil after last duplicate demoted, got %v", idx.active.extraHashes)
+	}
+	if got := idx.LookupCandidates(h0, 0, 10, nil); len(got) != 1 || got[0] != (UnfrozenTxLocation{BlockNum: 1, TxIndex: 0}) {
+		t.Fatalf("h0 after RemoveBlock(2) = %+v, want [{1 0}]", got)
+	}
+
+	// Removing remaining blocks clears maps cleanly while keeping bounded decaying hints.
+	idx.RemoveBlock(1)
+	idx.RemoveBlock(3)
+	if idx.active.byHash != nil || idx.active.byBlock != nil || idx.active.extraHashes != nil {
+		t.Fatalf("active maps not cleared when empty: byHash=%v byBlock=%v extra=%v",
+			idx.active.byHash != nil, idx.active.byBlock != nil, idx.active.extraHashes != nil)
+	}
+	if idx.active.recentPeakHashCap <= 0 || idx.active.recentPeakHashCap > unfrozenActiveHashCapHintMax ||
+		idx.active.recentPeakBlockCap <= 0 || idx.active.recentPeakBlockCap > unfrozenActiveBlockCapHintMax {
+		t.Fatalf("unexpected decaying capacity hints: hash=%d block=%d",
+			idx.active.recentPeakHashCap, idx.active.recentPeakBlockCap)
+	}
+
+	// B5-01: Rewind shrinking a duplicate-heavy active set from >65536 to 1
+	// surviving duplicate must rebuild extraHashes alongside byHash/byBlock.
+	idx2 := NewUnfrozenTxIndex(0)
+	hKeep := makeUnfrozenTestHash(0x0010, 0x1, 1)
+	idx2.AddBlockHashes(0, []tcommon.Hash{hKeep})
+	idx2.AddBlockHashes(1, []tcommon.Hash{hKeep})
+	const batchSize = 512
+	for pair := 0; pair < 130; pair++ {
+		hashes := make([]tcommon.Hash, batchSize)
+		for j := 0; j < batchSize; j++ {
+			hashes[j] = makeUnfrozenTestHash(uint16(pair+100), uint64(j+1), uint64(pair*batchSize+j+10))
+		}
+		blk := uint64(2 + pair*2)
+		idx2.AddBlockHashes(blk, hashes)
+		idx2.AddBlockHashes(blk+1, hashes)
+	}
+	if len(idx2.active.extraHashes) < unfrozenActiveShrinkPeakThreshold {
+		t.Fatalf("expected >= %d duplicate hashes, got %d", unfrozenActiveShrinkPeakThreshold, len(idx2.active.extraHashes))
+	}
+	idx2.RewindAfter(1)
+	if len(idx2.active.extraHashes) != 1 {
+		t.Fatalf("extraHashes len after rewind = %d, want 1", len(idx2.active.extraHashes))
+	}
+	if got := idx2.LookupCandidates(hKeep, 0, 10, nil); len(got) != 2 {
+		t.Fatalf("hKeep after duplicate-heavy rewind = %+v, want 2 locations", got)
+	}
+}
+
+func BenchmarkUnfrozenTxIndex(b *testing.B) {
+	b.Run("AddBlockHashes_SlidingWindow", func(b *testing.B) {
+		const (
+			txsPerBlock   = 8
+			windowBlocks  = 256
+			sealInterval  = 4096
+			peakBurstBlks = 1024
+		)
+		// Pre-build deterministic hash batches so the benchmark times index work,
+		// not PRNG/hashing setup.
+		blockHashes := make([][]tcommon.Hash, 8192)
+		for blk := range blockHashes {
+			list := make([]tcommon.Hash, txsPerBlock)
+			for j := range list {
+				list[j] = makeUnfrozenTestHash(uint16(blk+j*31), uint64(blk)*17+uint64(j), uint64(blk*txsPerBlock+j))
+			}
+			blockHashes[blk] = list
+		}
+
+		idx := NewUnfrozenTxIndex(0)
+		// Warm up a realistic peak followed by SealUpTo + AdvanceFrozenCoverage
+		// shrink to model post-freeze steady state.
+		for blk := uint64(0); blk < peakBurstBlks; blk++ {
+			idx.AddBlockHashes(blk, blockHashes[int(blk)%len(blockHashes)])
+		}
+		idx.SealUpTo(4095)
+		idx.AdvanceFrozenCoverage(4096)
+
+		curBlock := uint64(4096)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			idx.AddBlockHashes(curBlock, blockHashes[int(curBlock)%len(blockHashes)])
+			if (curBlock+1)%sealInterval == 0 {
+				idx.SealUpTo(curBlock)
+				if curBlock > windowBlocks+sealInterval {
+					idx.AdvanceFrozenCoverage(curBlock - windowBlocks)
+				}
+			}
+			curBlock++
+		}
+	})
+
+	b.Run("LookupCandidates", func(b *testing.B) {
+		const (
+			sealedBlocks = 4096
+			activeBlocks = 512
+			txsPerBlock  = 8
+		)
+		idx := NewUnfrozenTxIndex(0)
+		var sealedHit, activeHit tcommon.Hash
+		for blk := uint64(0); blk < sealedBlocks+activeBlocks; blk++ {
+			hashes := make([]tcommon.Hash, txsPerBlock)
+			for j := range hashes {
+				hashes[j] = makeUnfrozenTestHash(uint16(blk*13+uint64(j)), blk+uint64(j)*97, blk*uint64(txsPerBlock)+uint64(j))
+			}
+			if blk == 2048 {
+				sealedHit = hashes[3]
+			}
+			if blk == sealedBlocks+256 {
+				activeHit = hashes[5]
+			}
+			idx.AddBlockHashes(blk, hashes)
+		}
+		idx.SealUpTo(sealedBlocks - 1)
+		missHash := makeUnfrozenTestHash(0xDEAD, 0xBEEF1234, 0x9999)
+		var dst []UnfrozenTxLocation
+
+		b.Run("ActiveHit", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				dst = idx.LookupCandidates(activeHit, 0, sealedBlocks+activeBlocks, dst[:0])
+				if len(dst) != 1 {
+					b.Fatalf("expected 1 hit, got %d", len(dst))
+				}
+			}
+		})
+		b.Run("SealedHit", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				dst = idx.LookupCandidates(sealedHit, 0, sealedBlocks+activeBlocks, dst[:0])
+				if len(dst) != 1 {
+					b.Fatalf("expected 1 hit, got %d", len(dst))
+				}
+			}
+		})
+		b.Run("Miss", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				dst = idx.LookupCandidates(missHash, 0, sealedBlocks+activeBlocks, dst[:0])
+				if len(dst) != 0 {
+					b.Fatalf("expected 0 hits, got %d", len(dst))
+				}
+			}
+		})
+	})
+
+	b.Run("SealUpTo_And_Advance", func(b *testing.B) {
+		const txsPerBlock = 8
+		templateHashes := make([][]tcommon.Hash, 4096)
+		for blk := range templateHashes {
+			list := make([]tcommon.Hash, txsPerBlock)
+			for j := range list {
+				list[j] = makeUnfrozenTestHash(uint16(blk*7+j), uint64(blk)+uint64(j)*11, uint64(blk*txsPerBlock+j))
+			}
+			templateHashes[blk] = list
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			idx := NewUnfrozenTxIndex(0)
+			for blk := uint64(0); blk < 4096; blk++ {
+				idx.AddBlockHashes(blk, templateHashes[blk])
+			}
+			b.StartTimer()
+			idx.SealUpTo(4095)
+			idx.AdvanceFrozenCoverage(4096)
+		}
+	})
+}

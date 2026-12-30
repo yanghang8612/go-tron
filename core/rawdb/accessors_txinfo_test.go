@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -1629,5 +1630,141 @@ func TestReadTransaction_AncientV4CanonicalHashAndWireAliasRejection(t *testing.
 				t.Fatalf("ReadTransactionIndexSinceStrict(wireAlias) = (%d, ok=%v, err=%v), want 0/false/nil", num, ok, err)
 			}
 		})
+	}
+}
+
+func TestCompactTxInfoScratchPoolCapClearAndNoRetain(t *testing.T) {
+	if compactTxInfoPoolMaxCap <= 0 || compactTxInfoPoolMaxCap > 2048 {
+		t.Fatalf("compactTxInfoPoolMaxCap = %d out of expected bounds", compactTxInfoPoolMaxCap)
+	}
+	if got := (&compactTxInfoScratch{}).backingBytes(); got > compactTxInfoScratchMaxBytes {
+		t.Fatalf("empty scratch bytes = %d > %d", got, compactTxInfoScratchMaxBytes)
+	}
+	maxSized := &compactTxInfoScratch{
+		compact: make([]*corepb.TransactionInfo, 0, compactTxInfoPoolMaxCap),
+		shallow: make([]corepb.TransactionInfo, 0, compactTxInfoPoolMaxCap),
+	}
+	computedBytes := int(unsafe.Sizeof(*maxSized)) +
+		cap(maxSized.compact)*int(unsafe.Sizeof((*corepb.TransactionInfo)(nil))) +
+		cap(maxSized.shallow)*int(unsafe.Sizeof(corepb.TransactionInfo{}))
+	if computedBytes > compactTxInfoScratchMaxBytes || maxSized.backingBytes() != computedBytes {
+		t.Fatalf("maxSized scratch bytes = %d (backing=%d) > %d (cap=%d)", computedBytes, maxSized.backingBytes(), compactTxInfoScratchMaxBytes, compactTxInfoPoolMaxCap)
+	}
+
+	// Oversized scratch (> max cap or > 1 MiB backing bytes, including len < cap) must be dropped without panicking or pooling.
+	overCap := &compactTxInfoScratch{
+		compact: make([]*corepb.TransactionInfo, 2, compactTxInfoPoolMaxCap+64),
+		shallow: make([]corepb.TransactionInfo, 2, compactTxInfoPoolMaxCap+64),
+	}
+	overCap.compact[:cap(overCap.compact)][cap(overCap.compact)-1] = &corepb.TransactionInfo{Fee: 1}
+	overCap.shallow[:cap(overCap.shallow)][cap(overCap.shallow)-1] = corepb.TransactionInfo{Fee: 2}
+	if cap(overCap.compact) <= compactTxInfoPoolMaxCap {
+		t.Fatalf("expected overCap > %d, got %d", compactTxInfoPoolMaxCap, cap(overCap.compact))
+	}
+	putCalls := 0
+	releaseCompactTxInfoScratchTo(overCap, func(any) { putCalls++ })
+	if putCalls != 0 {
+		t.Fatalf("oversized overCap scratch pooled %d times, want 0", putCalls)
+	}
+
+	overBytesCap := compactTxInfoScratchMaxBytes/compactTxInfoEntryBytes + 64
+	overBytes := &compactTxInfoScratch{
+		compact: make([]*corepb.TransactionInfo, 2, overBytesCap),
+		shallow: make([]corepb.TransactionInfo, 2, overBytesCap),
+	}
+	overBytes.compact[:cap(overBytes.compact)][cap(overBytes.compact)-1] = &corepb.TransactionInfo{Fee: 3}
+	overBytes.shallow[:cap(overBytes.shallow)][cap(overBytes.shallow)-1] = corepb.TransactionInfo{Fee: 4}
+	if overBytes.backingBytes() <= compactTxInfoScratchMaxBytes {
+		t.Fatalf("expected overBytes fixture > %d, got %d", compactTxInfoScratchMaxBytes, overBytes.backingBytes())
+	}
+	releaseCompactTxInfoScratchTo(overBytes, func(any) { putCalls++ })
+	if putCalls != 0 {
+		t.Fatalf("oversized overBytes scratch pooled %d times, want 0", putCalls)
+	}
+
+	// Releasable scratch must zero both compact pointers and shallow structs across full capacity before pooling.
+	s := acquireCompactTxInfoScratch(4)
+	if s == nil {
+		t.Fatal("expected non-nil scratch")
+	}
+	s.compact[0] = &corepb.TransactionInfo{Fee: 99}
+	s.compact[2] = &corepb.TransactionInfo{Fee: 95}
+	s.compact[:cap(s.compact)][cap(s.compact)-1] = &corepb.TransactionInfo{Fee: 88}
+	s.shallow[0] = corepb.TransactionInfo{Fee: 77, ContractResult: [][]byte{{1, 2}}}
+	s.shallow[2] = corepb.TransactionInfo{Fee: 75}
+	s.shallow[:cap(s.shallow)][cap(s.shallow)-1] = corepb.TransactionInfo{Fee: 66}
+	// Shrink slice len < cap so the test explicitly verifies full [:cap] clearing.
+	s.compact = s.compact[:2]
+	s.shallow = s.shallow[:2]
+	capCompact, capShallow := cap(s.compact), cap(s.shallow)
+	releaseCompactTxInfoScratchTo(s, func(v any) {
+		putCalls++
+		got, ok := v.(*compactTxInfoScratch)
+		if !ok || got == nil {
+			t.Fatalf("unexpected pooled scratch value %T", v)
+		}
+		if len(got.compact) != 0 || len(got.shallow) != 0 {
+			t.Fatalf("release left non-zero lens: compact=%d shallow=%d", len(got.compact), len(got.shallow))
+		}
+		if got.compact[:capCompact][0] != nil || got.compact[:capCompact][2] != nil || got.compact[:capCompact][capCompact-1] != nil {
+			t.Fatal("release did not clear compact pointers across full capacity")
+		}
+		if got.shallow[:capShallow][0].Fee != 0 || got.shallow[:capShallow][0].ContractResult != nil ||
+			got.shallow[:capShallow][2].Fee != 0 || got.shallow[:capShallow][capShallow-1].Fee != 0 {
+			t.Fatal("release did not clear shallow structs across full capacity")
+		}
+	})
+	if putCalls != 1 {
+		t.Fatalf("expected releasable scratch putCalls=1, got %d", putCalls)
+	}
+
+	// Sequential WriteCompactTransactionInfosByBlock reusing pooled scratch (after error too) must stay isolated and handle oversized blocks.
+	db := NewMemoryChainDB()
+	_ = WriteCompactTransactionInfosByBlock(db, 10, []*corepb.TransactionInfo{
+		{Id: bytes.Repeat([]byte{1}, common.HashLength), BlockNumber: 10, BlockTimeStamp: 1000, Fee: 1},
+		{Id: bytes.Repeat([]byte{2}, common.HashLength), BlockNumber: 10, BlockTimeStamp: 2000, Fee: 2},
+	})
+	info1 := &corepb.TransactionInfo{
+		Id:             bytes.Repeat([]byte{0xAA}, common.HashLength),
+		BlockNumber:    11,
+		BlockTimeStamp: 3000,
+		Fee:            123,
+		ContractResult: [][]byte{{0x01, 0x02}},
+	}
+	info2 := &corepb.TransactionInfo{
+		Id:             bytes.Repeat([]byte{0xBB}, common.HashLength),
+		BlockNumber:    11,
+		BlockTimeStamp: 3000,
+		Fee:            456,
+	}
+	if err := WriteCompactTransactionInfosByBlock(db, 11, []*corepb.TransactionInfo{info1, info2}); err != nil {
+		t.Fatalf("write block 11: %v", err)
+	}
+	// Trigger later pool reuse with smaller block to confirm no tail leakage.
+	if err := WriteCompactTransactionInfosByBlock(db, 12, []*corepb.TransactionInfo{
+		{Id: bytes.Repeat([]byte{0xCC}, common.HashLength), BlockNumber: 12, BlockTimeStamp: 4000, Fee: 789},
+	}); err != nil {
+		t.Fatalf("write block 12: %v", err)
+	}
+	got11, ok, err := ReadTransactionInfosByBlockStrict(db, 11)
+	if err != nil || !ok || len(got11) != 2 || got11[0].Fee != 123 || got11[1].Fee != 456 || len(got11[0].Id) != 0 {
+		t.Fatalf("block 11 mismatch: ok=%v err=%v got=%+v", ok, err, got11)
+	}
+	got12, ok, err := ReadTransactionInfosByBlockStrict(db, 12)
+	if err != nil || !ok || len(got12) != 1 || got12[0].Fee != 789 {
+		t.Fatalf("block 12 mismatch: ok=%v err=%v got=%+v", ok, err, got12)
+	}
+
+	// Giant block (> compactTxInfoPoolMaxCap) still writes cleanly without pooling oversized scratch.
+	giant := make([]*corepb.TransactionInfo, compactTxInfoPoolMaxCap+5)
+	for i := range giant {
+		giant[i] = &corepb.TransactionInfo{BlockNumber: 13, BlockTimeStamp: 5000, Fee: int64(i + 1)}
+	}
+	if err := WriteCompactTransactionInfosByBlock(db, 13, giant); err != nil {
+		t.Fatalf("write giant block 13: %v", err)
+	}
+	got13, ok, err := ReadTransactionInfosByBlockStrict(db, 13)
+	if err != nil || !ok || len(got13) != len(giant) || got13[len(giant)-1].Fee != int64(len(giant)) {
+		t.Fatalf("block 13 mismatch: ok=%v err=%v len=%d", ok, err, len(got13))
 	}
 }

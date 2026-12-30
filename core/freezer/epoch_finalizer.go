@@ -35,6 +35,8 @@ var ensureManifestDirSyncedFn = snapshots.EnsureManifestDirSynced
 const (
 	defaultEpochFinalizerWorkers = 4
 	maxEpochChunkBytes           = 16 << 20
+	epochChunkArenaInitSlabSize  = 256 << 10
+	epochChunkArenaSlabSize      = 1 << 20
 	reconcileTxIndexETLBufBytes  = 32 << 20
 )
 
@@ -1220,7 +1222,55 @@ func (c *numberedPrefixCursor) advance() {
 	c.err = c.iter.Error()
 }
 
-func (c *numberedPrefixCursor) readExact(target uint64) ([]byte, bool, error) {
+type epochChunkArena struct {
+	slabs   [][]byte
+	slabIdx int
+	off     int
+}
+
+func (a *epochChunkArena) cloneValue(val []byte) []byte {
+	if val == nil {
+		return nil
+	}
+	n := len(val)
+	if n == 0 {
+		return []byte{}
+	}
+	if n > epochChunkArenaSlabSize {
+		out := make([]byte, n)
+		copy(out, val)
+		return out
+	}
+	if a.slabIdx < len(a.slabs) && len(a.slabs[a.slabIdx])-a.off < n {
+		a.slabIdx++
+		a.off = 0
+	}
+	if a.slabIdx >= len(a.slabs) {
+		slabSize := epochChunkArenaSlabSize
+		if len(a.slabs) == 0 && n <= epochChunkArenaInitSlabSize {
+			slabSize = epochChunkArenaInitSlabSize
+		}
+		a.slabs = append(a.slabs, make([]byte, slabSize))
+	}
+	slab := a.slabs[a.slabIdx]
+	dst := slab[a.off : a.off+n : a.off+n]
+	copy(dst, val)
+	a.off += n
+	return dst
+}
+
+func (a *epochChunkArena) reset() {
+	a.slabIdx = 0
+	a.off = 0
+}
+
+func (a *epochChunkArena) release() {
+	a.slabs = nil
+	a.slabIdx = 0
+	a.off = 0
+}
+
+func (c *numberedPrefixCursor) readExactInto(target uint64, arena *epochChunkArena) ([]byte, bool, error) {
 	for c.valid && c.curNum < target {
 		c.advance()
 	}
@@ -1230,7 +1280,12 @@ func (c *numberedPrefixCursor) readExact(target uint64) ([]byte, bool, error) {
 	if !c.valid || c.curNum != target {
 		return nil, false, nil
 	}
-	val := bytes.Clone(c.iter.Value())
+	var val []byte
+	if arena != nil {
+		val = arena.cloneValue(c.iter.Value())
+	} else {
+		val = bytes.Clone(c.iter.Value())
+	}
 	c.advance()
 	if c.err != nil {
 		return nil, false, c.err
@@ -1259,24 +1314,29 @@ func scanAndFanoutEpoch(ctx context.Context, view *epochSnapshotView, p epochSca
 
 	rawChunk := make([]epochRawBlockItem, 0, chunkLimit)
 	prepChunk := make([]epochPreparedBlockItem, 0, chunkLimit)
+	var chunkArena epochChunkArena
+	defer chunkArena.release()
 
 	for cur := p.start; cur < p.end; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// 1. Sequentially read up to one frame (bounded to maxEpochChunkBytes)
-		// from the pinned Pebble snapshot iterators.
+		// from the pinned Pebble snapshot iterators into chunkArena. All
+		// prior-chunk workers and sequential V2/EventLog emissions have already
+		// finished and copied out their payloads before reset().
+		chunkArena.reset()
 		rawChunk = rawChunk[:0]
 		var chunkBytes int
 		for cur < p.end && len(rawChunk) < chunkLimit {
-			bodyRaw, ok, err := blockCur.readExact(cur)
+			bodyRaw, ok, err := blockCur.readExactInto(cur, &chunkArena)
 			if err != nil {
 				return fmt.Errorf("freezer: scan block %d: %w", cur, err)
 			}
 			if !ok || len(bodyRaw) == 0 {
 				return errMissingBlock(cur)
 			}
-			txInfoRaw, _, err := txInfoCur.readExact(cur)
+			txInfoRaw, _, err := txInfoCur.readExactInto(cur, &chunkArena)
 			if err != nil {
 				return fmt.Errorf("freezer: scan tx infos %d: %w", cur, err)
 			}
@@ -1523,6 +1583,23 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 	}
 
 	if wantEvents && len(raw.txInfoRaw) > 0 {
+		// Wire-only fast path for logless blocks: validates block numbers,
+		// tx hashes, and proto3 wire framing without allocating a TransactionRet
+		// graph. EventLogV8StreamWriter omits logless blocks and log
+		// externalization is an exact no-op.
+		if ok, hasIDField, hasLogField := rawdb.ValidateTransactionRetWireForHashes(raw.num, txHashes, raw.txInfoRaw); ok && !hasLogField {
+			if !hasIDField {
+				out.txInfoPrepared = raw.txInfoRaw
+				return out, txHashes
+			}
+			prepared, prepErr := rawdb.CompactAncientV2TxInfos(raw.num, raw.txInfoRaw, raw.bodyRaw)
+			if prepErr != nil {
+				out.err = prepErr
+				return out, txHashes
+			}
+			out.txInfoPrepared = prepared
+			return out, txHashes
+		}
 		var ret corepb.TransactionRet
 		if err := proto.Unmarshal(raw.txInfoRaw, &ret); err != nil {
 			out.err = fmt.Errorf("freezer: decode tx infos for block %d: %w", raw.num, err)
@@ -1550,7 +1627,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		}
 		if hasLogs {
 			out.eventInfos = ret.Transactioninfo
-			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosForHashes(raw.num, txHashes, raw.txInfoRaw, raw.bodyRaw, externalize)
+			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, &ret, txHashes, raw.txInfoRaw, raw.bodyRaw, externalize)
 			if prepErr != nil {
 				out.err = prepErr
 				return out, txHashes
@@ -1559,7 +1636,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		} else {
 			// Zero logs: EventLogV8StreamWriter omits empty blocks, and
 			// log externalization is an exact no-op returning ID-compacted wire bytes.
-			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosForHashes(raw.num, txHashes, raw.txInfoRaw, raw.bodyRaw, false)
+			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, &ret, txHashes, raw.txInfoRaw, raw.bodyRaw, false)
 			if prepErr != nil {
 				out.err = prepErr
 				return out, txHashes

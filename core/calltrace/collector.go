@@ -406,6 +406,9 @@ func (b *BlockCollector) FlushTx(txIndex uint32, txSuccess bool, tc *TxCollector
 	}
 
 	if len(tc.overflow) > 0 {
+		if b.Entries == nil && b.TxCount > 0 {
+			b.Entries = make([]rawdb.CallTraceBlockEntry, 0, min(uint64(b.TxCount)*2, 4096))
+		}
 		for _, id := range tc.overflowOrd {
 			role := tc.overflow[id]
 			if role&rawdb.CallTraceRolePrecompile != 0 {
@@ -420,6 +423,12 @@ func (b *BlockCollector) FlushTx(txIndex uint32, txSuccess bool, tc *TxCollector
 		return
 	}
 
+	if tc.inlineLen == 0 {
+		return
+	}
+	if b.Entries == nil && b.TxCount > 0 {
+		b.Entries = make([]rawdb.CallTraceBlockEntry, 0, min(uint64(b.TxCount)*2, 4096))
+	}
 	for i := 0; i < tc.inlineLen; i++ {
 		e := tc.inline[i]
 		if e.role&rawdb.CallTraceRolePrecompile != 0 {
@@ -447,15 +456,23 @@ func (b *BlockCollector) BuildRecord() *rawdb.CallTraceBlockRecord {
 }
 
 // TakeRawRecord transfers ownership of the collector's accumulated unnormalized
-// Entries slice into a CallTraceBlockRecord in O(1) and detaches b.Entries.
-// Callers must normalize Entries via rawdb.NormalizeCallTraceBlockEntries before
-// encoding with rawdb.EncodeNormalizedCallTraceBlock.
+// Entries slice into a CallTraceBlockRecord and detaches b.Entries.
+// Oversized reusable backing slices (cap > 2*len or empty after reuse) are
+// trimmed/dropped so retained LayerHistoryData records never pin slack capacity.
 func (b *BlockCollector) TakeRawRecord() *rawdb.CallTraceBlockRecord {
+	entries := b.Entries
+	if len(entries) == 0 {
+		entries = nil
+	} else if cap(entries) > 2*len(entries) {
+		trimmed := make([]rawdb.CallTraceBlockEntry, len(entries))
+		copy(trimmed, entries)
+		entries = trimmed
+	}
 	rec := &rawdb.CallTraceBlockRecord{
 		BlockNum:               b.BlockNum,
 		TxCount:                b.TxCount,
 		PrecompilePresenceMask: b.PrecompilePresenceMask,
-		Entries:                b.Entries,
+		Entries:                entries,
 	}
 	b.Entries = nil
 	return rec

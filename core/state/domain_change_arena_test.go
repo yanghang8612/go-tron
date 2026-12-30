@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -298,5 +299,246 @@ func BenchmarkDomainChangeStageFlushOrdinalHotLoop(b *testing.B) {
 		s.changeSet = s.changeSet.resetForReuse()
 		s.resetJournal()
 		txBase += txPerBlock + 1
+	}
+}
+
+func TestEmitDomainChangeScratchPendingEmptyAndSinglePassMapSkip(t *testing.T) {
+	contractA := testAddr(0x61)
+	synthB := testAddr(0x62)
+	synthC := testAddr(0x63)
+	contractD := testAddr(0x64)
+	b1Hash := tcommon.Hash{1: 0x01}
+	b2Hash := tcommon.Hash{1: 0x02}
+
+	seedArm := func() (*Database, ethdb.Database, tcommon.Hash) {
+		disk := ethrawdb.NewMemoryDatabase()
+		db := NewDatabase(disk)
+		seed, err := New(tcommon.Hash{}, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed.CreateAccount(contractA, corepb.AccountType_Contract)
+		seed.AddBalance(contractA, 1_000_000)
+		seed.SetState(contractA, tcommon.Hash{31: 1}, tcommon.Hash{31: 0x01})
+		seed.SetState(contractA, tcommon.Hash{31: 2}, tcommon.Hash{31: 0x02})
+		seed.SetState(contractA, tcommon.Hash{31: 3}, tcommon.Hash{31: 0x03})
+		seed.CreateAccount(contractD, corepb.AccountType_Contract)
+		seed.AddBalance(contractD, 500_000)
+		if err := seed.SetAccountKV(contractD, kvdomains.ContractStorage, []byte("k-d"), []byte("v-d")); err != nil {
+			t.Fatal(err)
+		}
+		root1, _, err := seed.CommitWithStatsOptions(CommitOptions{BlockNumber: 1, BlockHash: b1Hash, CommitmentTxNum: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, disk, root1
+	}
+
+	var (
+		entriesChecked      int
+		exitsChecked        int
+		expectSinglePass    bool
+		sawSingleSynthSkip  bool
+		sawSingleLiveSkip   bool
+		sawSingleGenSkip    bool
+		sawRefSynthMapPop   bool
+		sawRefLiveMapPop    bool
+		sawRefGenMapPop     bool
+		sawPreviewMapPop    bool
+		inPreviewInvocation bool
+	)
+	entryFn := func(st *StateDB) {
+		entriesChecked++
+		if !st.hasEmptyPendingDomainChangeFlushState() {
+			t.Fatalf("emitDomainChangeScratch entered with non-empty pending flush state")
+		}
+	}
+	exitFn := func(st *StateDB) {
+		exitsChecked++
+		cs := &st.changeSet
+		if expectSinglePass {
+			if len(cs.pendingSyntheticOwnerMap) != 0 ||
+				len(cs.pendingLiveOwnerMap) != 0 ||
+				len(cs.pendingFlushedGenMap) != 0 {
+				t.Fatalf("single-pass emitDomainChangeScratch populated pending lookup maps: synth=%d live=%d gen=%d",
+					len(cs.pendingSyntheticOwnerMap), len(cs.pendingLiveOwnerMap), len(cs.pendingFlushedGenMap))
+			}
+			if len(cs.pendingSyntheticOwners) > 0 {
+				sawSingleSynthSkip = true
+			}
+			if len(cs.pendingLiveOwners) > 0 {
+				sawSingleLiveSkip = true
+			}
+			if len(cs.pendingFlushedGenerations) > 0 {
+				sawSingleGenSkip = true
+			}
+			return
+		}
+		if len(cs.pendingSyntheticOwnerMap) > 0 {
+			sawRefSynthMapPop = true
+			if inPreviewInvocation {
+				sawPreviewMapPop = true
+			}
+		}
+		if len(cs.pendingLiveOwnerMap) > 0 {
+			sawRefLiveMapPop = true
+		}
+		if len(cs.pendingFlushedGenMap) > 0 {
+			sawRefGenMapPop = true
+		}
+	}
+	prevEntryHook := emitDomainChangeScratchEntryHook.Swap(&entryFn)
+	prevExitHook := emitDomainChangeScratchExitHook.Swap(&exitFn)
+	defer func() {
+		emitDomainChangeScratchEntryHook.Store(prevEntryHook)
+		emitDomainChangeScratchExitHook.Store(prevExitHook)
+	}()
+
+	runArm := func(singlePass bool) ([]*rawdb.StateDomainChange, tcommon.Hash, map[tcommon.Hash]tcommon.Hash) {
+		db, disk, root1 := seedArm()
+		defer func() { _ = db.Close() }()
+
+		s, err := New(root1, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultStateDomainChangePublicationConfig()
+		cfg.SinglePassCommit = singlePass
+		cfg.SkipPostingIndex = true
+		stage, err := s.BeginDomainChangeStageWithConfig(disk, &rawdb.StateTxRange{
+			BlockNum:   2,
+			BlockHash:  b2Hash,
+			BeginTxNum: 2,
+			EndTxNum:   6,
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		expectSinglePass = singlePass
+
+		// Tx 0 (txNum=2): multi-slot storage updates/zero/add + live account update + durable-absent synthetic KV creation.
+		synthObj := newRestoredLocalStateObject(synthB)
+		synthObj.dirtySet = s.dirtyObjects
+		s.stateObjects[synthB] = synthObj
+		s.dirtyObjects[synthB] = struct{}{}
+
+		m0 := stage.JournalMark()
+		s.AddBalance(contractD, 1)
+		s.SetState(contractA, tcommon.Hash{31: 1}, tcommon.Hash{31: 0x11})
+		s.SetState(contractA, tcommon.Hash{31: 2}, tcommon.Hash{})
+		s.SetState(contractA, tcommon.Hash{31: 3}, tcommon.Hash{31: 0x33})
+		s.SetState(contractA, tcommon.Hash{31: 4}, tcommon.Hash{31: 0x44})
+		if err := s.SetAccountKV(synthB, kvdomains.ContractStorage, []byte("k-synth"), []byte("v-synth")); err != nil {
+			t.Fatal(err)
+		}
+		s.FinalizeTransaction()
+		if !singlePass {
+			// Exercise standalone preview path before FlushOrdinal accepts Tx 0.
+			inPreviewInvocation = true
+			if _, err := s.collectDomainChangesSince(m0, 2); err != nil {
+				t.Fatal(err)
+			}
+			inPreviewInvocation = false
+			if len(s.changeSet.pendingSyntheticOwnerMap) == 0 || len(s.changeSet.pendingLiveOwnerMap) == 0 {
+				t.Fatalf("preview expected populated pending lookup maps: synth=%d live=%d",
+					len(s.changeSet.pendingSyntheticOwnerMap), len(s.changeSet.pendingLiveOwnerMap))
+			}
+		}
+		if err := stage.FlushOrdinal(m0, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tx 1 (txNum=3): aborted (reverted) transaction; tests scratch reuse across reverts.
+		m1 := stage.JournalMark()
+		snap := s.Snapshot()
+		s.SetState(contractA, tcommon.Hash{31: 1}, tcommon.Hash{31: 0xaa})
+		s.SetState(contractA, tcommon.Hash{31: 5}, tcommon.Hash{31: 0xbb})
+		if err := s.SetAccountKV(synthC, kvdomains.ContractStorage, []byte("k-reverted"), []byte("v-reverted")); err != nil {
+			t.Fatal(err)
+		}
+		s.RevertToSnapshot(snap)
+		s.FinalizeTransaction()
+		if err := stage.FlushOrdinal(m1, 1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tx 2 (txNum=4): actual synthetic owner deletion (disappearance), post-abort slot updates, and generation bump.
+		m2 := stage.JournalMark()
+		if err := s.DeleteAccountKV(synthB, kvdomains.ContractStorage, []byte("k-synth")); err != nil {
+			t.Fatal(err)
+		}
+		s.SetState(contractA, tcommon.Hash{31: 2}, tcommon.Hash{31: 0x29})
+		s.SetState(contractA, tcommon.Hash{31: 5}, tcommon.Hash{31: 0x55})
+		if err := s.ResetAccountKV(contractD); err != nil {
+			t.Fatal(err)
+		}
+		s.FinalizeTransaction()
+		if err := stage.FlushOrdinal(m2, 2); err != nil {
+			t.Fatal(err)
+		}
+
+		changes, _, release, ok, err := stage.CollectFinal()
+		if err != nil || !ok {
+			t.Fatalf("CollectFinal(singlePass=%v) failed: ok=%v err=%v", singlePass, ok, err)
+		}
+		out := cloneStateDomainChangesWithVisits(changes, nil)
+		if release != nil {
+			release()
+		}
+		root2, _, err := s.CommitWithStatsOptions(CommitOptions{BlockNumber: 2, BlockHash: b2Hash, ParentHash: b1Hash, CommitmentTxNum: 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		slots := make(map[tcommon.Hash]tcommon.Hash, 5)
+		for i := byte(1); i <= 5; i++ {
+			sl := tcommon.Hash{31: i}
+			slots[sl] = s.GetState(contractA, sl)
+		}
+		return out, root2, slots
+	}
+
+	singleChanges, singleRoot, singleSlots := runArm(true)
+	refChanges, refRoot, refSlots := runArm(false)
+
+	if entriesChecked < 4 || exitsChecked < 4 {
+		t.Fatalf("expected >=4 emitDomainChangeScratch checks, got entry=%d exit=%d", entriesChecked, exitsChecked)
+	}
+	if !sawSingleSynthSkip || !sawSingleLiveSkip || !sawSingleGenSkip {
+		t.Fatalf("single-pass did not exercise skip check for all pending classes: synth=%v live=%v gen=%v",
+			sawSingleSynthSkip, sawSingleLiveSkip, sawSingleGenSkip)
+	}
+	if !sawRefSynthMapPop || !sawRefLiveMapPop || !sawRefGenMapPop || !sawPreviewMapPop {
+		t.Fatalf("reference/preview did not populate pending lookup maps: synth=%v live=%v gen=%v preview=%v",
+			sawRefSynthMapPop, sawRefLiveMapPop, sawRefGenMapPop, sawPreviewMapPop)
+	}
+	if singleRoot != refRoot {
+		t.Fatalf("commit root mismatch: single=%x ref=%x", singleRoot, refRoot)
+	}
+	for sl, wantVal := range refSlots {
+		if gotVal := singleSlots[sl]; gotVal != wantVal {
+			t.Fatalf("slot %x mismatch: single=%x ref=%x", sl, gotVal, wantVal)
+		}
+	}
+	assertStateDomainChangesEqual(t, "singlePass_vs_reference", singleChanges, refChanges, true)
+
+	// Confirm synthetic owner synthB creation + disappearance rows and contractD generation bump were actually emitted.
+	var sawSynthCreate, sawSynthDelete, sawGenBump bool
+	for _, ch := range singleChanges {
+		if ch.FlatDomain == rawdb.StateFlatDomainAccountLatest && ch.Owner == synthB {
+			if !ch.PrevExists && ch.NextExists && ch.TxNum == 2 {
+				sawSynthCreate = true
+			}
+			if ch.PrevExists && !ch.NextExists && ch.TxNum == 4 {
+				sawSynthDelete = true
+			}
+		}
+		if ch.FlatDomain == rawdb.StateFlatDomainKVGeneration && ch.Owner == contractD && ch.TxNum == 4 {
+			sawGenBump = true
+		}
+	}
+	if !sawSynthCreate || !sawSynthDelete || !sawGenBump {
+		t.Fatalf("missing expected domain change events: create=%v delete=%v genBump=%v",
+			sawSynthCreate, sawSynthDelete, sawGenBump)
 	}
 }

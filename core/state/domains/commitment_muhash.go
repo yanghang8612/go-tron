@@ -192,12 +192,16 @@ type CommitmentIdentity struct {
 func ApplyMuHashCommitment(db CommitmentDB, updates []rawdb.StateCommitmentUpdate, id CommitmentIdentity) (common.Hash, error) {
 	// applyMuHashDeltas consumes deltas synchronously and never retains slices
 	// past return (db.Put copies per ethdb.KeyValueWriter contract), so borrow
-	// directly from updates instead of cloning into a transient blob.
-	deltas, err := rawdb.StateCommitmentDeltasFromUpdatesBorrowed(updates)
-	if err != nil {
+	// directly from pooled updates scratch instead of allocating per block.
+	var root common.Hash
+	if err := rawdb.WithBorrowedStateCommitmentDeltasFromUpdates(updates, func(deltas []rawdb.StateCommitmentDelta) error {
+		var applyErr error
+		root, applyErr = applyMuHashDeltas(db, deltas, id, common.Hash{}, true, true, false)
+		return applyErr
+	}); err != nil {
 		return common.Hash{}, err
 	}
-	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, true, false)
+	return root, nil
 }
 
 // ApplyMuHashCommitmentPreMaterialized folds MuHash3072 and updates HEAD and
@@ -205,11 +209,15 @@ func ApplyMuHashCommitment(db CommitmentDB, updates []rawdb.StateCommitmentUpdat
 // Callers must guarantee that the exact same updates cut has already been
 // flushed into the exact same db / active blockbuffer layer.
 func ApplyMuHashCommitmentPreMaterialized(db CommitmentDB, updates []rawdb.StateCommitmentUpdate, id CommitmentIdentity) (common.Hash, error) {
-	deltas, err := rawdb.StateCommitmentDeltasFromUpdatesBorrowed(updates)
-	if err != nil {
+	var root common.Hash
+	if err := rawdb.WithBorrowedStateCommitmentDeltasFromUpdates(updates, func(deltas []rawdb.StateCommitmentDelta) error {
+		var applyErr error
+		root, applyErr = applyMuHashDeltas(db, deltas, id, common.Hash{}, true, false, false)
+		return applyErr
+	}); err != nil {
 		return common.Hash{}, err
 	}
-	return applyMuHashDeltas(db, deltas, id, common.Hash{}, true, false, false)
+	return root, nil
 }
 
 func ApplyMuHashDeltas(db CommitmentDB, deltas []rawdb.StateCommitmentDelta, id CommitmentIdentity, expected common.Hash) (common.Hash, error) {

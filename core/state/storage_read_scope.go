@@ -38,6 +38,7 @@ func (s *StateDB) BeginCanonicalStorageReadScope(number uint64) (func() error, e
 	if scope == nil {
 		return noop, nil
 	}
+	scope.SetFilterUnavailable(rawdb.StorageFilterTrackerFor(buffer) == nil)
 	s.storageReadScope = scope
 	s.storageReadScopeReader = reader
 	return func() error {

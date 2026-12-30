@@ -665,7 +665,6 @@ func BuildV7HistoryFromJournalExtent(
 
 	dictHash := sha256.New()
 	var lenBuf [4]byte
-	internToKeyID := make([]uint32, keyCount)
 	keyOffsets := make([]uint32, keyCount+1)
 	var cursor uint32
 	for kID, internID := range sortedInternIDs {
@@ -679,9 +678,12 @@ func BuildV7HistoryFromJournalExtent(
 		_, _ = dictHash.Write(lenBuf[:])
 		_, _ = dictHash.Write(keyBytes)
 
-		internToKeyID[internID] = uint32(kID)
+		count := interner.entries[internID].count
 		keyOffsets[kID] = cursor
-		cursor += interner.entries[internID].count
+		// Reuse entry.count as the scatter write cursor after accumulating cursor:
+		// every internID is visited once and entry.count is never read again.
+		interner.entries[internID].count = cursor
+		cursor += count
 	}
 	keyOffsets[keyCount] = cursor
 	if uint64(cursor) != recordCount {
@@ -695,16 +697,12 @@ func BuildV7HistoryFromJournalExtent(
 	var descOrder []uint32
 	if len(descs) > 0 {
 		descOrder = make([]uint32, len(descs))
-		writeCursor := make([]uint32, keyCount)
-		copy(writeCursor, keyOffsets[:keyCount])
 		for i := range descs {
-			kID := internToKeyID[descs[i].keyID]
-			pos := writeCursor[kID]
+			pos := interner.entries[descs[i].keyID].count
 			descOrder[pos] = uint32(i)
-			writeCursor[kID] = pos + 1
+			interner.entries[descs[i].keyID].count = pos + 1
 		}
 	}
-	internToKeyID = nil
 
 	// Pass 3: Zero-seek streaming V7+V13 emission with parallel page compression.
 	baseAbs := filepath.Join(dir, relPath)

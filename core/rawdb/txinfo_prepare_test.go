@@ -166,9 +166,9 @@ func TestPreparedReceiptForHashesWireFastPathAndAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, hasID := validateTransactionRetWireForHashes(9, hashes, compactData)
-	if !ok || hasID {
-		t.Fatalf("validateTransactionRetWireForHashes(compact) = ok:%t hasID:%t, want true/false", ok, hasID)
+	ok, hasID, hasLog := validateTransactionRetWireForHashes(9, hashes, compactData)
+	if !ok || hasID || !hasLog {
+		t.Fatalf("validateTransactionRetWireForHashes(compact) = ok:%t hasID:%t hasLog:%t, want true/false/true", ok, hasID, hasLog)
 	}
 	want, we := prepareAncientV2ReceiptReference(9, block.Transactions(), compactData, body, false)
 	got, ge := PrepareAncientV2TransactionInfosForHashes(9, hashes, compactData, body, false)
@@ -199,8 +199,8 @@ func TestPreparedReceiptForHashesWireFastPathAndAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, hasID := validateTransactionRetWireForHashes(9, hashes, withIDData); !ok || !hasID {
-		t.Fatalf("validateTransactionRetWireForHashes(withID) = ok:%t hasID:%t, want true/true", ok, hasID)
+	if ok, hasID, hasLog := validateTransactionRetWireForHashes(9, hashes, withIDData); !ok || !hasID || hasLog {
+		t.Fatalf("validateTransactionRetWireForHashes(withID) = ok:%t hasID:%t hasLog:%t, want true/true/false", ok, hasID, hasLog)
 	}
 	badUTF8Info := &corepb.TransactionInfo{AssetIssueID: string([]byte{0xff, 0xfe})}
 	badUTF8Data, err := proto.Marshal(&corepb.TransactionRet{BlockNumber: 9, Transactioninfo: []*corepb.TransactionInfo{badUTF8Info, {}, {}, {}}})
@@ -228,6 +228,139 @@ func TestPreparedReceiptForHashesWireFastPathAndAllocs(t *testing.T) {
 			want, we := prepareAncientV2ReceiptReference(9, block.Transactions(), tcData, body, false)
 			got, ge := PrepareAncientV2TransactionInfosForHashes(9, hashes, tcData, body, false)
 			assertPreparedReceiptEquivalent(t, want, got, we, ge)
+		})
+	}
+}
+
+func TestPrepareAncientV2TransactionInfosDecodedNonMutatingAndParity(t *testing.T) {
+	block, hashes := testChainDBEventLogBlockWithTransactions(11, 3)
+	body, err := block.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeRet := func(withIDs, withLogs, withUnknown, withMap bool) *corepb.TransactionRet {
+		infos := make([]*corepb.TransactionInfo, len(hashes))
+		for i := range hashes {
+			info := &corepb.TransactionInfo{
+				Fee:             int64(200 + i),
+				BlockNumber:     11,
+				BlockTimeStamp:  11000,
+				ContractResult:  [][]byte{{0xaa, byte(i)}},
+				ContractAddress: bytes.Repeat([]byte{byte(i + 1)}, 21),
+				Receipt:         &corepb.ResourceReceipt{EnergyUsage: 900, Result: corepb.Transaction_Result_SUCCESS},
+				Result:          corepb.TransactionInfo_FAILED,
+				ResMessage:      []byte("revert"),
+				AssetIssueID:    "1000002",
+				WithdrawAmount:  1,
+				UnfreezeAmount:  2,
+				InternalTransactions: []*corepb.InternalTransaction{{
+					Hash:              bytes.Repeat([]byte{byte(i + 0x20)}, 32),
+					CallerAddress:     bytes.Repeat([]byte{0x41}, 21),
+					TransferToAddress: bytes.Repeat([]byte{0x42}, 21),
+					CallValueInfo:     []*corepb.InternalTransaction_CallValueInfo{{CallValue: 12, TokenId: "1000002"}},
+					Note:              []byte("call"),
+					Rejected:          i%2 == 1,
+					Extra:             "extra",
+				}},
+				ExchangeReceivedAmount:        3,
+				ExchangeInjectAnotherAmount:   4,
+				ExchangeWithdrawAnotherAmount: 5,
+				ExchangeId:                    6,
+				ShieldedTransactionFee:        7,
+				OrderId:                       []byte{0x09},
+				OrderDetails: []*corepb.MarketOrderDetail{{
+					MakerOrderId:     []byte{0x10},
+					TakerOrderId:     []byte{0x11},
+					FillSellQuantity: 100,
+					FillBuyQuantity:  200,
+				}},
+				PackingFee:           8,
+				WithdrawExpireAmount: 9,
+			}
+			if withIDs {
+				info.Id = bytes.Clone(hashes[i][:])
+			}
+			if withLogs {
+				info.Log = []*corepb.TransactionInfo_Log{{
+					Address: bytes.Repeat([]byte{0xee}, 20),
+					Topics:  [][]byte{bytes.Repeat([]byte{0xdd}, 32)},
+					Data:    bytes.Repeat([]byte{byte(i + 3)}, 128),
+				}}
+			}
+			if withMap {
+				info.CancelUnfreezeV2Amount = map[string]int64{"ENERGY": 13, "BANDWIDTH": 17}
+			}
+			if withUnknown && i == 0 {
+				info.ProtoReflect().SetUnknown(receiptReuseBytesField(1000, []byte{4, 5, 6}))
+			}
+			infos[i] = info
+		}
+		ret := &corepb.TransactionRet{BlockNumber: 11, BlockTimeStamp: 11000, Transactioninfo: infos}
+		if withUnknown {
+			ret.ProtoReflect().SetUnknown(receiptReuseBytesField(1001, []byte{7, 8, 9}))
+		}
+		return ret
+	}
+
+	for _, tc := range []struct {
+		name        string
+		withIDs     bool
+		withLogs    bool
+		withUnknown bool
+		withMap     bool
+		externalize bool
+	}{
+		{name: "logless_no_id_external", externalize: true},
+		{name: "logless_with_id_external", withIDs: true, externalize: true},
+		{name: "logs_no_id_external", withLogs: true, externalize: true},
+		{name: "logs_with_id_external", withIDs: true, withLogs: true, externalize: true},
+		{name: "logs_with_id_non_external", withIDs: true, withLogs: true, externalize: false},
+		{name: "logs_with_map_external", withIDs: true, withLogs: true, withMap: true, externalize: true},
+		{name: "logs_with_unknown_external", withIDs: true, withLogs: true, withUnknown: true, externalize: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ret := makeRet(tc.withIDs, tc.withLogs, tc.withUnknown, tc.withMap)
+			data, err := proto.Marshal(ret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded corepb.TransactionRet
+			if err := proto.Unmarshal(data, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			snapBefore := proto.Clone(&decoded).(*corepb.TransactionRet)
+
+			want, we := prepareAncientV2ReceiptReference(11, block.Transactions(), data, body, tc.externalize)
+			got, ge := PrepareAncientV2TransactionInfosDecoded(11, &decoded, hashes, data, body, tc.externalize)
+			if !tc.withMap {
+				if fmt.Sprint(we) != fmt.Sprint(ge) {
+					t.Fatalf("errors changed: %v/%v", we, ge)
+				}
+				if !bytes.Equal(want, got) {
+					t.Fatalf("map-free byte parity mismatch: len(want)=%d len(got)=%d", len(want), len(got))
+				}
+			} else {
+				assertPreparedReceiptEquivalent(t, want, got, we, ge)
+			}
+
+			// Decoded message MUST remain untouched for caller's EventLog emission.
+			if !proto.Equal(&decoded, snapBefore) {
+				t.Fatal("PrepareAncientV2TransactionInfosDecoded mutated caller TransactionRet")
+			}
+
+			// Wire-only fast path for logless externalize must allocate 0 when ID-less.
+			if !tc.withIDs && !tc.withLogs && !tc.withUnknown && !tc.withMap && tc.externalize {
+				allocs := testing.AllocsPerRun(50, func() {
+					out, err := PrepareAncientV2TransactionInfosForHashes(11, hashes, data, body, true)
+					if err != nil || len(out) != len(data) {
+						t.Fatalf("unexpected logless externalize fast path: len=%d err=%v", len(out), err)
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("logless externalize PrepareAncientV2TransactionInfosForHashes allocs = %v, want 0", allocs)
+				}
+			}
 		})
 	}
 }

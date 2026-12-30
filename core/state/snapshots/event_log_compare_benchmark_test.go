@@ -94,3 +94,45 @@ func BenchmarkCheckEventLogV4Segment(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkCheckEventLogV8LargeFrames(b *testing.B) {
+	// 36 frames (36 * 2048 = 73,728 rows > eventLogV3RowCacheSlots=32) exercises
+	// the B1 sequential frame verifier without falling back to the 32-slot cache.
+	const rowCount = 36 * eventLogV8RowFrameRows
+	dir := b.TempDir()
+	address := common.BytesToAddress(eventLogTestAddress(0x86))
+	payloadAddr := eventLogV3PayloadAddress(address)
+	dataTemplate := bytes.Repeat([]byte{0x42}, 32)
+	rows := make([]EventLog, 0, rowCount)
+	for i := 0; i < rowCount; i++ {
+		var topic, txHash common.Hash
+		binary.BigEndian.PutUint64(topic[24:], uint64(i%256))
+		binary.BigEndian.PutUint64(txHash[24:], uint64(i+1))
+		blockNum := uint64(i/8 + 1)
+		rows = append(rows, EventLog{
+			BlockNum:  blockNum,
+			TxIndex:   uint64(i % 8),
+			LogIndex:  uint64(i % 8),
+			TxHash:    txHash,
+			BlockHash: common.Hash{3},
+			Address:   address,
+			Log: &corepb.TransactionInfo_Log{
+				Address: payloadAddr,
+				Topics:  [][]byte{topic[:]},
+				Data:    dataTemplate,
+			},
+		})
+	}
+	ref, err := BuildEventLogSegmentFromReader(eventLogRowsReader{rows: rows}, dir, "", 1, rows[len(rows)-1].BlockNum)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(ref.Size))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := CheckEventLogSegment(dir, ref); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

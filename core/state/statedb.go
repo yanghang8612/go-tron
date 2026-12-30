@@ -10942,7 +10942,7 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 		if err := latestWriter.deleteAccountLatestByKey(addr, physicalKey); err != nil {
 			return err
 		}
-		commitment.recordAccountLatestTouch(addr)
+		commitment.recordAccountLatestValue(addr, nil, false)
 		if err := s.writeAccountKVGeneration(obj, commitment, latestWriter); err != nil {
 			return err
 		}
@@ -10982,7 +10982,7 @@ func (s *StateDB) writeFlatAccountLatestWithPlan(plan *accountCommitPlan, commit
 	plan.committedAccountLatest = accountLatestData
 	plan.committedAccountLatestExists = true
 	plan.committedAccountLatestWritten = true
-	commitment.recordAccountLatestTouch(addr)
+	commitment.recordAccountLatestValue(addr, accountLatestData, true)
 	return nil
 }
 

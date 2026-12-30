@@ -697,3 +697,71 @@ func BenchmarkStateDBCommitPreMaterialized(b *testing.B) {
 		parentHash = bh
 	}
 }
+
+func BenchmarkStateDBCommitAccountMutations(b *testing.B) {
+	disk := ethrawdb.NewMemoryDatabase()
+	db := NewDatabase(disk)
+	buf := blockbuffer.New(disk)
+	s, err := New(tcommon.Hash{}, db)
+	if err != nil {
+		_ = db.Close()
+		b.Fatal(err)
+	}
+	s.SetAccountKVIndexStore(buf)
+	scope := s.NewCommitScope()
+	b.Cleanup(func() {
+		_ = scope.Close()
+		_ = db.Close()
+	})
+
+	const numAccounts = 256
+	addrs := make([]tcommon.Address, numAccounts)
+	buf.BeginBlock(tcommon.Hash{31: 1}, 1)
+	for j := 0; j < numAccounts; j++ {
+		var addr tcommon.Address
+		addr[0] = 0x41
+		binary.BigEndian.PutUint64(addr[13:], uint64(j+1))
+		addrs[j] = addr
+		s.CreateAccount(addr, corepb.AccountType_Normal)
+		s.AddBalance(addr, 1_000_000)
+	}
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
+		BlockNumber:     1,
+		BlockHash:       tcommon.Hash{31: 1},
+		CommitmentTxNum: 1,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	buf.CommitBlock()
+	if err := buf.Flush(disk); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	parentHash := tcommon.Hash{31: 1}
+	for i := 0; i < b.N; i++ {
+		blockNum := uint64(i + 2)
+		var bh tcommon.Hash
+		binary.BigEndian.PutUint64(bh[24:], blockNum)
+		buf.BeginBlock(bh, blockNum)
+		for _, addr := range addrs {
+			s.AddBalance(addr, 1)
+		}
+		if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{
+			BlockNumber:     blockNum,
+			BlockHash:       bh,
+			ParentHash:      parentHash,
+			CommitmentTxNum: blockNum,
+		}); err != nil {
+			b.Fatal(err)
+		}
+		buf.CommitBlock()
+		if (i+1)%64 == 0 {
+			if err := buf.Flush(disk); err != nil {
+				b.Fatal(err)
+			}
+		}
+		parentHash = bh
+	}
+}

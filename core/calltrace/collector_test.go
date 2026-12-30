@@ -353,3 +353,52 @@ func TestBlockCollectorBuildRecordDefensiveCopyAndTakeRawRecord(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockCollectorLazyReservationAndTakeRawRecordTrim(t *testing.T) {
+	var bc BlockCollector
+	var tc TxCollector
+
+	// Empty transactions never allocate b.Entries eagerly.
+	bc.Reset(101, 500)
+	tc.Reset()
+	bc.FlushTx(0, true, &tc)
+	if bc.Entries != nil {
+		t.Fatalf("expected nil b.Entries on zero-participant tx, got cap=%d", cap(bc.Entries))
+	}
+	emptyRec := bc.TakeRawRecord()
+	if emptyRec.Entries != nil {
+		t.Fatalf("expected nil empty TakeRawRecord entries")
+	}
+
+	// First non-empty FlushTx allocates bounded initial capacity (min(2*TxCount, 4096)).
+	bc.Reset(102, 5000)
+	tc.Reset()
+	tc.Add(testAddr(0x01).AccountID(), rawdb.CallTraceRoleFrom)
+	bc.FlushTx(0, true, &tc)
+	if got := cap(bc.Entries); got != 4096 {
+		t.Fatalf("unexpected lazy reserved cap=%d for TxCount=5000, want 4096", got)
+	}
+	// Oversized cap (4096 for len=1) must be trimmed to exact len on TakeRawRecord.
+	trimmed := bc.TakeRawRecord()
+	if len(trimmed.Entries) != 1 || cap(trimmed.Entries) != 1 {
+		t.Fatalf("expected trimmed len=1 cap=1, got len=%d cap=%d", len(trimmed.Entries), cap(trimmed.Entries))
+	}
+	// Reuse bc and mutate Entries; trimmed must keep an independent value copy.
+	bc.Reset(102, 5)
+	tc.Reset()
+	tc.Add(testAddr(0x02).AccountID(), rawdb.CallTraceRoleTo)
+	bc.FlushTx(1, true, &tc)
+	if len(trimmed.Entries) != 1 ||
+		trimmed.Entries[0].Addr != testAddr(0x01).AccountID() ||
+		trimmed.Entries[0].TxIndex != 0 ||
+		trimmed.Entries[0].Role != rawdb.CallTraceRoleFrom {
+		t.Fatalf("trimmed.Entries[0] corrupted after bc reuse: got=%+v", trimmed.Entries)
+	}
+
+	// Empty reusable non-nil slice after Reset is dropped to nil on empty TakeRawRecord.
+	bc.Entries = make([]rawdb.CallTraceBlockEntry, 0, 128)
+	bc.Reset(103, 5)
+	if got := bc.TakeRawRecord(); got.Entries != nil {
+		t.Fatalf("expected nil Entries for empty block even with pre-warmed cap, got %+v", got.Entries)
+	}
+}

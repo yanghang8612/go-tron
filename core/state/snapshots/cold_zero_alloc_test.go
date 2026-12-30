@@ -735,6 +735,97 @@ func TestHistoryKeyClusteredWriter_GrowingArenaSeparatePrevKeyAndCleanup(t *test
 	}
 }
 
+func TestV13IndependentWireGoldenFixture(t *testing.T) {
+	// Independent hand-encoded V13 block wire fixture built strictly from spec:
+	//   flags = 0x00
+	//   stream lengths (uvarint): keys=19 (0x13), counts=2, pages=2, spans=2, minTx=2
+	//   keysStream:
+	//     entry 0: prefix=0, suffixLen=10, "acct-alpha"
+	//     entry 1: prefix=5 ("acct-"), suffixLen=5, "gamma"
+	//   countsStream (versionCount-1): 0 (count=1), 2 (count=3)
+	//   pagesStream  (firstSegPage delta): 2 (page=2), 3 (page=5)
+	//   spansStream  (segPageSpan-1): 0 (span=1), 1 (span=2)
+	//   minTxStream  (minTx-fromTxNum): 0 (100), 5 (105)
+	//   spanTxStream (maxTx-minTx for count>1): 7 (105+7=112)
+	goldenRaw := []byte{
+		0x00,                   // flags = 0 (uncompressed streams)
+		0x13, 0x02, 0x02, 0x02, 0x02, // stream lengths
+		// keysStream (19 bytes)
+		0x00, 0x0a, 'a', 'c', 'c', 't', '-', 'a', 'l', 'p', 'h', 'a',
+		0x05, 0x05, 'g', 'a', 'm', 'm', 'a',
+		// countsStream (2 bytes)
+		0x00, 0x02,
+		// pagesStream (2 bytes)
+		0x02, 0x03,
+		// spansStream (2 bytes)
+		0x00, 0x01,
+		// minTxStream (2 bytes)
+		0x00, 0x05,
+		// spanTxStream (1 byte)
+		0x07,
+	}
+
+	h := stateDomainChangeBinaryAccessorV6Header{
+		version:   stateDomainChangeBinaryAccessorVersionV13,
+		fromTxNum: 100,
+		toTxNum:   200,
+	}
+	blk := stateDomainChangeBinaryAccessorV6Block{
+		firstKey: []byte("acct-alpha"),
+		keyCount: 2,
+	}
+	wantRecs := []stateDomainChangeBinaryAccessorV6Record{
+		{
+			key:          []byte("acct-alpha"),
+			keyID:        10,
+			postings:     1,
+			firstSegPage: 2,
+			segPageSpan:  1,
+			minTxNum:     100,
+			maxTxNum:     100,
+		},
+		{
+			key:          []byte("acct-gamma"),
+			keyID:        11,
+			postings:     3,
+			firstSegPage: 5,
+			segPageSpan:  2,
+			minTxNum:     105,
+			maxTxNum:     112,
+		},
+	}
+
+	gotOwned, err := decodeStateDomainChangeBinaryAccessorV13Block(goldenRaw, h, blk, 10)
+	if err != nil {
+		t.Fatalf("decodeStateDomainChangeBinaryAccessorV13Block(golden): %v", err)
+	}
+	if !reflect.DeepEqual(gotOwned, wantRecs) {
+		t.Fatalf("owned decode mismatch:\n got =%+v\n want=%+v", gotOwned, wantRecs)
+	}
+
+	var decScratch v13BlockDecodeScratch
+	defer decScratch.reset()
+	gotScratch, err := decodeStateDomainChangeBinaryAccessorV13BlockInto(goldenRaw, h, blk, 10, &decScratch)
+	if err != nil {
+		t.Fatalf("decodeStateDomainChangeBinaryAccessorV13BlockInto(golden): %v", err)
+	}
+	if !reflect.DeepEqual(gotScratch, wantRecs) {
+		t.Fatalf("scratch decode mismatch:\n got =%+v\n want=%+v", gotScratch, wantRecs)
+	}
+
+	// Verify production encoder reproduces exact wire bytes independently specified above.
+	reencoded, err := encodeStateDomainChangeBinaryAccessorV13Block([]historyAccessorV13KeyEntry{
+		{key: []byte("acct-alpha"), versionCount: 1, firstSegPage: 2, segPageSpan: 1, minTxNum: 100, maxTxNum: 100},
+		{key: []byte("acct-gamma"), versionCount: 3, firstSegPage: 5, segPageSpan: 2, minTxNum: 105, maxTxNum: 112},
+	}, 100)
+	if err != nil {
+		t.Fatalf("encodeStateDomainChangeBinaryAccessorV13Block: %v", err)
+	}
+	if !bytes.Equal(reencoded, goldenRaw) {
+		t.Fatalf("reencoded V13 block differs from independent golden bytes:\n got =%x\n want=%x", reencoded, goldenRaw)
+	}
+}
+
 func TestAuxKVRouting_VisitKeyOwnedCopy(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

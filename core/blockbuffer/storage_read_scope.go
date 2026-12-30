@@ -35,9 +35,10 @@ type StorageReadScope struct {
 	active     *layer
 	callback   func([]byte) error
 	result     []byte
-	keyScratch [splitReadKeyStackSize]byte
-	valScratch [storageReadScopeInlineValSize]byte
-	valBuf     []byte
+	keyScratch        [splitReadKeyStackSize]byte
+	valScratch        [storageReadScopeInlineValSize]byte
+	valBuf            []byte
+	filterUnavailable bool
 }
 
 // TryStorageReadScope never queues behind a base flush. Absence of the optional
@@ -265,6 +266,17 @@ func (s *StorageReadScope) GetNoCopyCachedStateAccountLatest(prefix []byte, acco
 	return s.get(key)
 }
 
+func (s *StorageReadScope) SetFilterUnavailable(unavailable bool) {
+	if s == nil {
+		return
+	}
+	s.filterUnavailable = unavailable
+}
+
+func (s *StorageReadScope) FilterUnavailable() bool {
+	return s != nil && s.snapshot != nil && s.cursor != nil && s.filterUnavailable
+}
+
 func (s *StorageReadScope) Close() error {
 	if s == nil || s.snapshot == nil {
 		return nil
@@ -273,5 +285,6 @@ func (s *StorageReadScope) Close() error {
 	s.cursor, s.snapshot, s.buffer, s.active = nil, nil, nil, nil
 	s.result = nil
 	s.valBuf = nil
+	s.filterUnavailable = false
 	return errors.Join(cursor.Close(), snapshot.Close())
 }

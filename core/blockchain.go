@@ -5386,6 +5386,11 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 		return s != nil && s.hash == rawHash && s.hasCanon == hasCanon && (!hasCanon || s.canonHash == canonHash)
 	}
 	if bc.loadUnfrozenTxIndex() != nil {
+		// Check [frozenCov, blockNum-1] against recentTxBloom in foreground
+		// before consuming a durable precheck slot. Unfrozen bloom hits count
+		// as +1 fg_hits/+1 hits independently of any worker durable precheck hit
+		// (+1 precheck_hits/+1 hits) to preserve legacy aggregate hits while
+		// distinguishing per-stage savings.
 		found, bloomHit, err := bc.probeUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
 		if err != nil || found {
 			return found, err
@@ -5754,10 +5759,12 @@ func (bc *BlockChain) probeUnfrozenTransactionBeforeHashes(rawHash, canonHash tc
 	}
 	if !needRaw && !needCanon {
 		txDupBloomHitsCounter.Inc(1)
+		txDupBloomFgHitsCounter.Inc(1)
 		return false, true, nil
 	}
 	if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
 		txDupBloomFallthroughCounter.Inc(1)
+		txDupBloomFgFallthroughCounter.Inc(1)
 	}
 	if needRaw {
 		if found, err := bc.hasUnfrozenTransactionBefore(rawHash, blockNum); err != nil || found {
@@ -5926,11 +5933,13 @@ func (bc *BlockChain) hasTransactionInChainDBBeforeHashes(rawHash, canonHash tco
 		if !needRaw && !needCanon {
 			if !bloomHitCounted {
 				txDupBloomHitsCounter.Inc(1)
+				txDupBloomFgHitsCounter.Inc(1)
 			}
 			return false, nil
 		}
 		if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
 			txDupBloomFallthroughCounter.Inc(1)
+			txDupBloomFgFallthroughCounter.Inc(1)
 		}
 	}
 	if needRaw {
