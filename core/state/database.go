@@ -131,6 +131,14 @@ func (db *Database) DiskDB() ethdb.Database {
 	return db.disk
 }
 
+// ResetStoragePreimageCache invalidates preimage deduplication after a rewind
+// or reset wipes the physical preimage rows, including peer Database caches.
+func (db *Database) ResetStoragePreimageCache() {
+	if db != nil {
+		db.storagePreimages.reset()
+	}
+}
+
 // Close releases database-owned in-process caches. The underlying disk
 // database remains owned by the caller.
 func (db *Database) Close() error {

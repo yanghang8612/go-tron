@@ -552,8 +552,7 @@ func (s *StateDB) enforceCachedStorageBudget() {
 		before := len(victim.legacyStorageRows) + len(victim.storage)
 		s.resetObjectStorageCacheTier(victim)
 		s.trimCleanObjectToCurrentTier(victim)
-		after := len(victim.legacyStorageRows) + len(victim.storage)
-		activePromotedSlots = activePromotedSlots - before + after
+		activePromotedSlots -= before
 		s.storageObservability.budgetEvictions++
 	}
 	activeQueueLen := len(s.cleanStorageQueue) - s.cleanStorageHead

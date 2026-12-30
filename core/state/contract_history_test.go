@@ -266,6 +266,9 @@ func TestSetContractTypedPublishPreservesDeferredABIAndMuHash(t *testing.T) {
 func TestContractAtSurfacesCorruptMetadata(t *testing.T) {
 	db := ethrawdb.NewMemoryDatabase()
 	addr := testAddr(0x71)
+	if err := rawdb.WriteStateAccountLatest(db, addr, mustContractHistoryAccountEnvelope(t, 0)); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := rawdb.WriteStateTxRange(db, 1, tcommon.Hash{0x01}, 1, 1); err != nil {
 		t.Fatalf("write block 1 tx range: %v", err)

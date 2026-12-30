@@ -1,7 +1,9 @@
 package state
 
 import (
+	"bytes"
 	"errors"
+	"iter"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -104,28 +106,29 @@ func (r *PersistentHistoryReader) latestAtHead() (hotStateLatestReader, error) {
 	if r == nil || r.coldHistory == nil {
 		return hot, nil
 	}
+	txNum, ok, err := r.latestHeadTxNum()
+	if err != nil || !ok {
+		return hot, err
+	}
+	return r.latestAtTxNum(txNum), nil
+}
+
+func (r *PersistentHistoryReader) latestHeadTxNum() (uint64, bool, error) {
 	row, ok, err := r.stateTxRangeForBlock(r.headNum)
 	if err != nil {
-		return nil, err
+		return 0, false, err
 	}
 	if ok {
 		if row.EndTxNum < row.BeginTxNum {
-			return nil, errors.New("state history: invalid stored state tx range")
+			return 0, false, errors.New("state history: invalid stored state tx range")
 		}
-		return r.latestAtTxNum(row.EndTxNum), nil
+		return row.EndTxNum, true, nil
 	}
 	cold, ok := r.coldHistory.(StateLatestColdTxNum)
 	if !ok {
-		return hot, nil
+		return 0, false, nil
 	}
-	headTxNum, ok, err := cold.LatestStateTxNum()
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return hot, nil
-	}
-	return r.latestAtTxNum(headTxNum), nil
+	return cold.LatestStateTxNum()
 }
 
 func defaultHotLatest(db ethdb.KeyValueReader) hotStateLatestReader {
@@ -165,31 +168,64 @@ func (r coldFallbackStateLatestReader) KVLatest(owner tcommon.Address, generatio
 }
 
 func (r coldFallbackStateLatestReader) KVLatestPrefix(owner tcommon.Address, generation uint64, domain kvdomains.KVDomain, prefix []byte, fn func(key, value []byte) (bool, error)) error {
-	seen := make(map[string]struct{})
+	hot, ok := r.hot.(hotStateLatestPrefixReader)
+	if !ok {
+		if r.cold == nil {
+			return nil
+		}
+		return r.cold.IterateKVLatestPrefix(domain, owner, generation, prefix, r.txNum, fn)
+	}
+	if r.cold == nil {
+		return hot.KVLatestPrefix(owner, generation, domain, prefix, fn)
+	}
+
+	// Keep one borrowed hot row suspended until the cold cursor catches up.
+	// stop also releases the hot iterator on early termination or cold errors.
+	var hotErr error
+	next, stop := iter.Pull2(func(yield func([]byte, []byte) bool) {
+		hotErr = hot.KVLatestPrefix(owner, generation, domain, prefix, func(k, v []byte) (bool, error) {
+			return yield(k, v), nil
+		})
+	})
+	defer stop()
+	k, v, more := next()
+	if hotErr != nil {
+		return hotErr
+	}
 	stopped := false
-	if r.hot != nil {
-		if latest, ok := r.hot.(hotStateLatestPrefixReader); ok {
-			if err := latest.KVLatestPrefix(owner, generation, domain, prefix, func(key, value []byte) (bool, error) {
-				seen[string(key)] = struct{}{}
-				cont, err := fn(key, value)
-				if err != nil || !cont {
-					stopped = true
-				}
-				return cont, err
-			}); err != nil {
-				return err
+	err := r.cold.IterateKVLatestPrefix(domain, owner, generation, prefix, r.txNum, func(key, value []byte) (bool, error) {
+		for more {
+			cmp := bytes.Compare(k, key)
+			if cmp > 0 {
+				break
+			}
+			cont, err := fn(k, v)
+			if err != nil || !cont {
+				stopped = true
+				return false, err
+			}
+			k, v, more = next()
+			if hotErr != nil {
+				return false, hotErr
+			}
+			if cmp == 0 {
+				return true, nil // hot row shadowed the cold one
 			}
 		}
-	}
-	if stopped || r.cold == nil {
-		return nil
-	}
-	return r.cold.IterateKVLatestPrefix(domain, owner, generation, prefix, r.txNum, func(key, value []byte) (bool, error) {
-		if _, ok := seen[string(key)]; ok {
-			return true, nil
-		}
-		return fn(key, value)
+		cont, err := fn(key, value)
+		stopped = !cont
+		return cont, err
 	})
+	if err != nil || stopped {
+		return err
+	}
+	for more {
+		if cont, err := fn(k, v); err != nil || !cont {
+			return err
+		}
+		k, v, more = next()
+	}
+	return hotErr
 }
 
 func (r coldFallbackStateLatestReader) KVGeneration(owner tcommon.Address) (uint64, bool, error) {

@@ -32,6 +32,9 @@ var (
 // storage values, and backend errors instead of degrading them to a zero slot.
 func (s *StateDB) GetStateStrict(addr tcommon.Address, key tcommon.Hash) (tcommon.Hash, error) {
 	obj := s.getStateObject(addr)
+	if err := s.Error(); err != nil {
+		return tcommon.Hash{}, err
+	}
 	if obj == nil || obj.deleted {
 		return tcommon.Hash{}, nil
 	}
@@ -77,6 +80,9 @@ func (s *StateDB) GetCodeStrict(addr tcommon.Address) ([]byte, error) {
 }
 
 func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([]byte, error) {
+	if err := s.Error(); err != nil {
+		return nil, err
+	}
 	if obj == nil || obj.deleted {
 		return nil, nil
 	}
@@ -92,7 +98,7 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 				stateCodeCacheRejectCounter.Inc(1)
 				stateCodeStrictErrorCounter.Inc(1)
 				stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "strict_object"}.report(obj.codeHash, actual, len(obj.code))
-				return nil, fmt.Errorf("cached contract runtime code hash mismatch contract=%s codeHash=%s", addr.Hex(), obj.codeHash.Hex())
+				return nil, &StateCodeCorruptError{Hash: obj.codeHash, Actual: actual, detail: fmt.Sprintf("cached contract runtime code hash mismatch contract=%s codeHash=%s", addr.Hex(), obj.codeHash.Hex())}
 			}
 		}
 		stateCodeStrictObjectHitCounter.Inc(1)
@@ -101,7 +107,7 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 		}
 		return obj.code, nil
 	}
-	if obj.codeDirty || obj.codeHash == (tcommon.Hash{}) {
+	if obj.codeDirty || obj.codeHash == (tcommon.Hash{}) || obj.codeHash == emptyCodeHash {
 		return nil, nil
 	}
 	if len(obj.codeReadOnly) > 0 && obj.codeReadOnlyHash == obj.codeHash {
@@ -131,7 +137,7 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 				stateCodeCacheRejectCounter.Inc(1)
 				stateCodeStrictErrorCounter.Inc(1)
 				stateCodeDiagnosticContext{state: s, address: addr, addressKnown: true, source: "strict_cold"}.report(obj.codeHash, actual, len(code))
-				return nil, fmt.Errorf("cold contract runtime code hash mismatch contract=%s codeHash=%s", addr.Hex(), obj.codeHash.Hex())
+				return nil, &StateCodeCorruptError{Hash: obj.codeHash, Actual: actual, detail: fmt.Sprintf("cold contract runtime code hash mismatch contract=%s codeHash=%s", addr.Hex(), obj.codeHash.Hex())}
 			}
 			stateCodeStrictColdHitCounter.Inc(1)
 			obj.code = append([]byte(nil), code...)
@@ -142,7 +148,7 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 		}
 	}
 	stateCodeStrictFinalMissCounter.Inc(1)
-	return nil, nil
+	return nil, &StateCodeMissingError{Address: addr, Hash: obj.codeHash}
 }
 
 // GetCodeReadOnlyStrict returns verified live bytecode and its hash for
@@ -153,6 +159,9 @@ func (s *StateDB) getCodeStrictLoaded(addr tcommon.Address, obj *stateObject) ([
 // Callers MUST treat the returned slice as immutable.
 func (s *StateDB) GetCodeReadOnlyStrict(addr tcommon.Address) ([]byte, tcommon.Hash, error) {
 	obj := s.getStateObject(addr)
+	if err := s.Error(); err != nil {
+		return nil, tcommon.Hash{}, err
+	}
 	if obj == nil || obj.deleted {
 		return nil, tcommon.Hash{}, nil
 	}
@@ -245,7 +254,7 @@ func (s *StateDB) ReadContractStateStrict(addr tcommon.Address) (*types.Contract
 func (s *StateDB) ReadContractABIStrict(addr tcommon.Address) (*contractpb.SmartContract_ABI, bool, error) {
 	obj := s.getStateObject(addr)
 	if obj == nil || obj.deleted {
-		return nil, false, nil
+		return nil, false, s.Error()
 	}
 	data, ok, err := s.GetAccountKV(addr, kvdomains.ContractABI, contractABIKVKey)
 	if err != nil || !ok {
@@ -254,6 +263,9 @@ func (s *StateDB) ReadContractABIStrict(addr tcommon.Address) (*contractpb.Smart
 	var abi contractpb.SmartContract_ABI
 	if err := statecodec.Unmarshal(data, &abi); err != nil {
 		return nil, true, fmt.Errorf("decode contract abi %s: %w", addr.Hex(), err)
+	}
+	if err := s.Error(); err != nil {
+		return nil, true, err
 	}
 	return &abi, true, nil
 }

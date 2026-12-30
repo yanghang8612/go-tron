@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/ethdb"
+
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -356,5 +358,108 @@ func TestMuHashBatchSessionFailedRecordStepAndTruncateAtLenRestoresAccumulator(t
 	}
 	if len(roots) != 3 || roots[0] != r1 || roots[1] != r2 || roots[2] != r3Good {
 		t.Fatalf("roots = %x, want [%x %x %x]", roots, r1, r2, r3Good)
+	}
+}
+
+type nonComparableCommitmentDB struct {
+	CommitmentDB
+	marker []byte
+}
+
+type countedCommitmentStore struct {
+	ethdb.KeyValueStore
+	writes int
+	fail   bool
+}
+
+type countedCommitmentBatch struct {
+	ethdb.Batch
+	store *countedCommitmentStore
+}
+
+func (s *countedCommitmentStore) NewBatch() ethdb.Batch {
+	return &countedCommitmentBatch{Batch: s.KeyValueStore.NewBatch(), store: s}
+}
+func (b *countedCommitmentBatch) Write() error {
+	b.store.writes++
+	if b.store.fail {
+		return errors.New("injected batch failure")
+	}
+	return b.Batch.Write()
+}
+
+func TestMuHashSharedBatchDefersPublication(t *testing.T) {
+	store := &countedCommitmentStore{KeyValueStore: rawdb.NewMemoryDatabase()}
+	defer store.Close()
+	genesis := common.Hash{1}
+	root := seedGenesisCommitmentDB(t, store, genesis)
+	k1, k2 := makeTestAccountCommitmentKey(1), makeTestAccountCommitmentKey(2)
+	steps := []MuHashBatchStep{
+		{DB: store, Identity: CommitmentIdentity{BlockNum: 1, BlockHash: common.Hash{2}, ParentHash: genesis, TxNum: 1}, Updates: []rawdb.StateCommitmentUpdate{{Key: k1, BeforeKnown: true, Value: []byte{1}}}},
+		{DB: store, Identity: CommitmentIdentity{BlockNum: 2, BlockHash: common.Hash{3}, ParentHash: common.Hash{2}, TxNum: 2}, Updates: []rawdb.StateCommitmentUpdate{{Key: k2, BeforeKnown: true, Value: []byte{2}}}},
+	}
+	unchanged := func() {
+		t.Helper()
+		for _, key := range [][]byte{k1, k2} {
+			if ok, err := store.Has(key); err != nil || ok {
+				t.Fatalf("leaked materialization %x: %v/%v", key, ok, err)
+			}
+		}
+		if head, ok, err := rawdb.ReadStateCommitmentHead(store); err != nil || !ok || head.BlockHash != genesis || head.Root != root {
+			t.Fatalf("head changed %v/%v", ok, err)
+		}
+		if mirror, ok, err := rawdb.ReadLatestDomainCommitmentRoot(store); err != nil || !ok || mirror != root {
+			t.Fatalf("mirror changed %v/%v", ok, err)
+		}
+	}
+	steps[1].Updates[0].BeforeKnown = false
+	if _, err := ApplyMuHashCommitmentBatch(steps); err == nil {
+		t.Fatal("accepted malformed step")
+	}
+	unchanged()
+	steps[1].Updates[0].BeforeKnown = true
+	steps[1].Identity.ParentHash = genesis
+	if _, err := ApplyMuHashCommitmentBatch(steps); err == nil {
+		t.Fatal("accepted disconnected step")
+	}
+	unchanged()
+	steps[1].Identity.ParentHash = steps[0].Identity.BlockHash
+	if store.writes != 0 {
+		t.Fatal("wrote before finalization")
+	}
+	store.fail = true
+	if _, err := ApplyMuHashCommitmentBatch(steps); err == nil {
+		t.Fatal("lost write error")
+	}
+	unchanged()
+	store.fail = false
+	roots, err := ApplyMuHashCommitmentBatch(steps)
+	if err != nil || len(roots) != 2 || store.writes != 2 {
+		t.Fatalf("batch roots=%d writes=%d err=%v", len(roots), store.writes, err)
+	}
+	if result, err := VerifyMuHashCommitment(store); err != nil || !result.Match || result.ComputedRoot != roots[1] {
+		t.Fatalf("verification=%+v/%v", result, err)
+	}
+}
+
+func TestMuHashNonComparableBatchTarget(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	defer disk.Close()
+	db := nonComparableCommitmentDB{CommitmentDB: disk}
+	seedGenesisCommitmentDB(t, db, common.Hash{1})
+	s := BeginMuHashBatch(db, disk, nil)
+	defer s.Close()
+	if lookupMuHashBatchSession(db) != nil || lookupMuHashBatchSession(disk) != s {
+		t.Fatal("unexpected registration")
+	}
+	steps := []MuHashBatchStep{
+		{DB: db, Identity: CommitmentIdentity{BlockNum: 1, BlockHash: common.Hash{2}, ParentHash: common.Hash{1}}, Updates: []rawdb.StateCommitmentUpdate{{Key: makeTestAccountCommitmentKey(9), BeforeKnown: true, Value: []byte{3}}}},
+		{DB: db, Identity: CommitmentIdentity{BlockNum: 2, BlockHash: common.Hash{3}, ParentHash: common.Hash{2}}},
+	}
+	if roots, err := ApplyMuHashCommitmentBatch(steps); err != nil || len(roots) != 2 {
+		t.Fatalf("batch = %x/%v", roots, err)
+	}
+	if result, err := VerifyMuHashCommitment(db); err != nil || !result.Match {
+		t.Fatalf("verification=%+v/%v", result, err)
 	}
 }

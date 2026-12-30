@@ -2179,6 +2179,9 @@ func TestPersistentHistoryReaderKeyedHotHistoryUsesInverseIndex(t *testing.T) {
 func TestPersistentHistoryReaderReadsAccountKVWithKeyedColdHistory(t *testing.T) {
 	owner := tcommon.BytesToAddress(append([]byte{tcommon.AddressPrefixMainnet}, bytes.Repeat([]byte{0x92}, tcommon.AccountIDLength)...))
 	db := rawdb.NewMemoryDatabase()
+	if err := rawdb.WriteStateAccountLatest(db, owner, mustContractHistoryAccountEnvelope(t, 7)); err != nil {
+		t.Fatal(err)
+	}
 	if err := rawdb.WriteStateKVGeneration(db, owner, 7); err != nil {
 		t.Fatalf("write generation: %v", err)
 	}
@@ -2216,7 +2219,7 @@ func TestPersistentHistoryReaderReadsAccountKVWithKeyedColdHistory(t *testing.T)
 	if len(cold.keyedCalls) != 2 {
 		t.Fatalf("keyed calls = %d, want 2", len(cold.keyedCalls))
 	}
-	if cold.keyedCalls[0].flatDomain != rawdb.StateFlatDomainKVLatest || cold.keyedCalls[1].flatDomain != rawdb.StateFlatDomainKVGeneration {
+	if cold.keyedCalls[0].flatDomain != rawdb.StateFlatDomainAccountLatest || cold.keyedCalls[1].flatDomain != rawdb.StateFlatDomainKVLatest {
 		t.Fatalf("keyed calls = %+v", cold.keyedCalls)
 	}
 }
@@ -2227,7 +2230,7 @@ func TestPersistentHistoryReaderColdMergeUsesHotLatestReader(t *testing.T) {
 	if err := rawdb.WriteStateTxRange(db, 2, tcommon.Hash{0x02}, 2, 2); err != nil {
 		t.Fatalf("write tx range: %v", err)
 	}
-	accountLatest := []byte("typed-account-latest")
+	accountLatest := mustContractHistoryAccountEnvelope(t, 7)
 	kvKey := []byte("reward/typed-latest")
 	kvValue := []byte("typed-kv")
 	code := []byte{0x60, 0x02, 0x00}

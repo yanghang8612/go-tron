@@ -3431,13 +3431,12 @@ func TestStoragePreimageCoordinatorLateRegCloseAndConcurrentReordering(t *testin
 			t.Fatal(err)
 		}
 		// Verify db1 cached slotA (dedup hit!).
-		if toW, hits := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
+		if toW, hits := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
 			t.Fatalf("expected db1 cache hit before db2 write, got toW=%d hits=%d", len(toW), hits)
 		}
 
 		// db2 prepares & writes slotB, CLOSES before recordFlushed, then completes recordFlushed!
-		toW2, hits2 := db2.storagePreimages.prepareFlush([]StoragePreimageRecord{recB}, true)
-		coord2, seq2 := db2.storagePreimages.beginWrite()
+		toW2, hits2, coord2, seq2 := db2.storagePreimages.prepareFlush([]StoragePreimageRecord{recB}, true)
 		if err := writeStoragePreimageRecords(disk, []StoragePreimageRecord{recB}, toW2); err != nil {
 			db2.storagePreimages.abortWrite(coord2, toW2)
 			t.Fatal(err)
@@ -3500,7 +3499,7 @@ func TestStoragePreimageCoordinatorLateRegCloseAndConcurrentReordering(t *testin
 			t.Fatalf("after concurrent race disk preimage=(%x,%v,%v), want slotB", got, ok, err)
 		}
 		// db1 MUST NOT have admitted stale slotA during the race: flushing slotA now must ACTUALLY write slotA!
-		if toW, _ := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
+		if toW, _ := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
 			t.Fatalf("db1 poisoned its cache with stale slotA during concurrent race (toWrite=%d, want 1)", len(toW))
 		}
 		if err := db1.storagePreimages.flushRecords(disk, []StoragePreimageRecord{recA}, true); err != nil {
@@ -3522,7 +3521,7 @@ func TestStoragePreimageCoordinatorLateRegCloseAndConcurrentReordering(t *testin
 		if err := db.storagePreimages.flushRecords(disk, []StoragePreimageRecord{recA}, true); err != nil {
 			t.Fatal(err)
 		}
-		toW, hits := db.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true)
+		toW, hits := db.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true)
 		if len(toW) != 0 || hits != 1 {
 			t.Fatalf("expected active dedup hit on second flush, got toWrite=%d hits=%d", len(toW), hits)
 		}
@@ -4172,13 +4171,11 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		recA, _ := makeStoragePreimageRecord(addr, 0, physKey[:], slotA)
 		recB, _ := makeStoragePreimageRecord(addr, 0, physKey[:], slotB)
 
-		toW1, hits1 := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true)
-		toW2, hits2 := db2.storagePreimages.prepareFlush([]StoragePreimageRecord{recB}, true)
+		toW1, hits1, coord1, seq1 := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true)
+		toW2, hits2, coord2, seq2 := db2.storagePreimages.prepareFlush([]StoragePreimageRecord{recB}, true)
 
 		// Exact adversarial interleaving: D1 begin -> D2 begin -> D2 writes B ->
 		// D1 writes A (disk now holds A) -> D1 finishes recordFlushed -> D2 finishes recordFlushed!
-		coord1, seq1 := db1.storagePreimages.beginWrite()
-		coord2, seq2 := db2.storagePreimages.beginWrite()
 		if err := writeStoragePreimageRecords(disk, []StoragePreimageRecord{recB}, toW2); err != nil {
 			t.Fatal(err)
 		}
@@ -4192,7 +4189,7 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKey[:]); err != nil || !ok || got != slotA {
 			t.Fatalf("disk preimage=(%x,%v,%v), want slotA", got, ok, err)
 		}
-		if toWCheck, _ := db2.storagePreimages.prepareFlush([]StoragePreimageRecord{recB}, true); len(toWCheck) != 1 {
+		if toWCheck, _ := db2.storagePreimages.previewFlush([]StoragePreimageRecord{recB}, true); len(toWCheck) != 1 {
 			t.Fatalf("D2 admitted stale slotB during reverse-order overlap (toWrite=%d, want 1)", len(toWCheck))
 		}
 		if err := db2.storagePreimages.flushRecords(disk, []StoragePreimageRecord{recB}, true); err != nil {
@@ -4258,7 +4255,7 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		if err := lateDB.storagePreimages.flushRecords(firstDisk, []StoragePreimageRecord{recA}, true); err != nil {
 			t.Fatal(err)
 		}
-		if toW, _ := lateDB.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
+		if toW, _ := lateDB.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
 			t.Fatalf("lateDB after retired overflow deduplicated instead of bypassing (toWrite=%d, want 1)", len(toW))
 		}
 	})
@@ -4281,7 +4278,7 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		if err := db1.storagePreimages.flushRecords(disk, []StoragePreimageRecord{recA}, true); err != nil {
 			t.Fatal(err)
 		}
-		if toW, hits := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
+		if toW, hits := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
 			t.Fatalf("expected db1 cache hit before detached flush, got toW=%d hits=%d", len(toW), hits)
 		}
 
@@ -4289,7 +4286,7 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		if err := detachedCache.flushRecords(disk, []StoragePreimageRecord{recB}, true); err != nil {
 			t.Fatal(err)
 		}
-		if toW, _ := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
+		if toW, _ := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
 			t.Fatalf("post-close detached flush failed to evict reopened db1 cache (toWrite=%d, want 1)", len(toW))
 		}
 	})
@@ -4324,7 +4321,7 @@ func TestStoragePreimageReverseOrderBarrierOverflowLatchPostCloseAndPanicSafety(
 		if err := db.storagePreimages.flushRecords(disk, []StoragePreimageRecord{recA}, true); err != nil {
 			t.Fatal(err)
 		}
-		if toW, hits := db.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
+		if toW, hits := db.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
 			t.Fatalf("post-panic flush failed to cache-dedup: toW=%d hits=%d", len(toW), hits)
 		}
 	})
@@ -5497,7 +5494,7 @@ func TestRound7_R6P302_RemainingDiscriminationGaps(t *testing.T) {
 			t.Fatal(err)
 		}
 		recA, _ := makeStoragePreimageRecord(addr, 0, physKey[:], slotA)
-		if toW, hits := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
+		if toW, hits := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 0 || hits != 1 {
 			t.Fatalf("expected db1 cache hit for slotA before Fold, got toW=%d hits=%d", len(toW), hits)
 		}
 
@@ -5508,7 +5505,7 @@ func TestRound7_R6P302_RemainingDiscriminationGaps(t *testing.T) {
 		if got, ok, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, physKey[:]); err != nil || !ok || got != slotB {
 			t.Fatalf("disk preimage after CapturedCommit.Fold=(%x,%v,%v), want slotB", got, ok, err)
 		}
-		if toW, _ := db1.storagePreimages.prepareFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
+		if toW, _ := db1.storagePreimages.previewFlush([]StoragePreimageRecord{recA}, true); len(toW) != 1 {
 			t.Fatalf("real CapturedCommit.Fold failed to evict reopened db1 cache (toWrite=%d, want 1)", len(toW))
 		}
 	})
@@ -5569,7 +5566,7 @@ func TestRound7_R6P302_RemainingDiscriminationGaps(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec, _ := makeStoragePreimageRecord(addr, 0, physKey[:], slot)
-		if toW, hits := db.storagePreimages.prepareFlush([]StoragePreimageRecord{rec}, true); len(toW) != 0 || hits != 1 {
+		if toW, hits := db.storagePreimages.previewFlush([]StoragePreimageRecord{rec}, true); len(toW) != 0 || hits != 1 {
 			t.Fatalf("post-panic healthy commit failed to admit dedup cache: toW=%d hits=%d", len(toW), hits)
 		}
 	})
@@ -23321,4 +23318,11 @@ func TestRound11_R10P301_P302_P303_NonQuadraticSecondarySlotsV0AliasesBatchDelet
 		}
 	})
 
+}
+
+// previewFlush inspects deduplication without leaving an outstanding writer.
+func (c *storagePreimageCache) previewFlush(records []StoragePreimageRecord, checkCache bool) ([]pendingStoragePreimageWrite, int) {
+	rows, hits, coord, _ := c.prepareFlush(records, checkCache)
+	c.abortWrite(coord, nil)
+	return rows, hits
 }

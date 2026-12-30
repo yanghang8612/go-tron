@@ -61,8 +61,8 @@ func mergeKVBefore(base kvBeforeFunc, overlay map[string]kvBeforeEntry, prefix, 
 }
 func iterateKVBefore(iterate func([]byte, func([]byte, []byte) (bool, error)) error, prefix, upper []byte) (key, value []byte, ok bool, err error) {
 	err = iterate(prefix, func(k, v []byte) (bool, error) {
-		if upper != nil && bytes.Compare(k, upper) >= 0 {
-			return false, nil
+		if (upper != nil && bytes.Compare(k, upper) >= 0) || (ok && bytes.Compare(k, key) <= 0) {
+			return true, nil
 		}
 		key = bytes.Clone(k)
 		value = bytes.Clone(v)

@@ -603,6 +603,7 @@ type learnedSlotEntry struct {
 // millions of blocks, coldest entries by lastUsed are evicted so newly deployed
 // high-height contracts are never permanently locked out.
 type contractSlotLearner struct {
+	epoch        uint64
 	mu           sync.RWMutex
 	learnedSize  atomic.Int32
 	useClock     atomic.Uint64
@@ -684,6 +685,7 @@ func (l *contractSlotLearner) reset() {
 		return
 	}
 	l.mu.Lock()
+	l.epoch++
 	clear(l.learned)
 	clear(l.tracking)
 	clear(l.trackingPrev)
@@ -793,6 +795,7 @@ func (l *contractSlotLearner) observeWords(addr tcommon.Address, generation uint
 	selector := call.Selector
 	key := slotLearnerKey{address: addr, generation: generation, selector: selector}
 	l.mu.RLock()
+	epoch := l.epoch
 	if _, learned := l.learned[key]; learned {
 		l.mu.RUnlock()
 		return false
@@ -994,8 +997,16 @@ func (l *contractSlotLearner) observeWords(addr tcommon.Address, generation uint
 		rejectLimit = maxLearnerRejectedSamples
 	}
 
+	return l.publishObservation(epoch, key, singleSpecs, nested, constMask, rejectLimit)
+}
+
+// Candidate matching runs unlocked. Only publish into the same fork's learner.
+func (l *contractSlotLearner) publishObservation(epoch uint64, key slotLearnerKey, singleSpecs []singleMapSlotSpec, nested []nestedMapSlotSpec, constMask uint32, rejectLimit uint8) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if epoch != l.epoch {
+		return false
+	}
 	if _, learned := l.learned[key]; learned {
 		return false
 	}

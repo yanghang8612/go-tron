@@ -433,9 +433,28 @@ func TestPersistentHistoryReaderFourTierZeroPebbleHotReads(t *testing.T) {
 		t.Fatalf("SetHotHistoryBlockRange: %v", err)
 	}
 
+	state := newTestStateDB(t)
+	state.SetHistoricalLatestView(reader, 30)
+	tx := state.TemporalDomains(30)
+	defer tx.Close()
+	// An earlier bound view still unwinds from the physical head.
+	older := newTestStateDB(t)
+	older.SetHistoricalLatestView(reader, 20)
+	olderTx := older.TemporalDomains(20)
+	defer olderTx.Close()
+	if raw, found, err := olderTx.GetAsOf(addr, kvdomains.ContractStorage, slotA, 14); err != nil || !found || !bytes.Equal(raw, wantSlotA[14]) {
+		t.Fatalf("earlier view historical slot = %x/%v/%v, want %x", raw, found, err, wantSlotA[14])
+	}
+
 	// Verify EVERY SINGLE block across all 4 tiers (1..10 cold, 11..20 journal,
 	// 21..30 unsolidified blockbuffer, 30 latest)!
 	for b := uint64(1); b <= 30; b++ {
+		if b < 30 {
+			raw, found, err := tx.GetAsOf(addr, kvdomains.ContractStorage, slotA, b)
+			if err != nil || !found || !bytes.Equal(raw, wantSlotA[b]) {
+				t.Fatalf("temporal slot at %d = %x/%v/%v, want %x", b, raw, found, err, wantSlotA[b])
+			}
+		}
 		bal, err := reader.BalanceAt(addr, b)
 		if err != nil {
 			t.Fatalf("BalanceAt(block=%d): %v", b, err)

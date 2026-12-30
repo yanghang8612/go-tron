@@ -150,8 +150,8 @@ func TestStateDBCodeUsesTypedStoreBoundary(t *testing.T) {
 	if got := reloaded.GetCode(addr); !bytes.Equal(got, code) {
 		t.Fatalf("typed store code reload = %x, want %x", got, code)
 	}
-	if &reloaded.GetCode(addr)[0] != &store.lastRead[0] {
-		t.Fatal("StateDB copied caller-owned code returned by typed store")
+	if &reloaded.GetCode(addr)[0] == &store.lastRead[0] {
+		t.Fatal("StateDB retained borrowed code returned by typed store")
 	}
 	if len(store.reads) != 1 || store.reads[0] != hash {
 		t.Fatalf("typed code reads = %x, want [%x]", store.reads, hash)

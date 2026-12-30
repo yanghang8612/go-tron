@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"sort"
 	"sync"
@@ -210,8 +211,8 @@ func shardOf(key []byte) uint8 {
 // makeMapKey builds the per-shard map key. Domain is prepended so two
 // identical raw keys in different domains stay separate.
 func makeMapKey(domain kvdomains.KVDomain, key []byte) string {
-	var hdr [1]byte
-	hdr[0] = byte(domain)
+	var hdr [2]byte
+	binary.BigEndian.PutUint16(hdr[:], uint16(domain))
 	// Single string concat to keep this inexpensive; the alloc here is the
 	// per-Record cost we already budgeted for.
 	return string(hdr[:]) + string(key)

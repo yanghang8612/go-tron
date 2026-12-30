@@ -175,7 +175,10 @@ func storageRowKeyFromFlatLatest(latest accountKVLatestGenerationReader, addr tc
 	}
 	if data, ok, err := latest.KVLatest(addr, generation, kvdomains.ContractMetadata, contractMetaKVKey); err != nil {
 		return tcommon.Hash{}, err
-	} else if ok && len(data) > 0 {
+	} else if ok {
+		if len(data) == 0 {
+			return tcommon.Hash{}, fmt.Errorf("decode contract metadata for storage key %s generation %d: empty value", addr.Hex(), generation)
+		}
 		var sc contractpb.SmartContract
 		if err := statecodec.Unmarshal(data, &sc); err != nil {
 			return tcommon.Hash{}, fmt.Errorf("decode contract metadata for storage key %s generation %d: %w", addr.Hex(), generation, err)

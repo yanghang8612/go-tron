@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -8,6 +9,19 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
+
+// StateCodeCorruptError reports bytecode that does not match its content hash.
+type StateCodeCorruptError struct {
+	Hash, Actual tcommon.Hash
+	detail       string
+}
+
+func (e *StateCodeCorruptError) Error() string {
+	if e.detail != "" {
+		return e.detail
+	}
+	return fmt.Sprintf("state code hash mismatch codeHash=%s", e.Hash.Hex())
+}
 
 type stateCodeReader interface {
 	// ReadStateCode returns immutable bytecode that remains valid after return.
@@ -122,8 +136,18 @@ func (s *StateDB) readStateCodeWithContext(hash tcommon.Hash, diagnostic stateCo
 		return code
 	}
 	code := store.ReadStateCode(hash)
-	s.admitStateCode(hash, code, store, diagnostic)
-	return code
+	if len(code) == 0 {
+		return nil
+	}
+	// Admission can also fail for valid code (disabled, full or bypassed
+	// cache). Verify those bytes independently before returning an owned copy.
+	if !s.admitStateCode(hash, code, store, diagnostic) {
+		if actual := tcommon.Keccak256(code); actual != hash {
+			s.recordStateError("read state code", &StateCodeCorruptError{Hash: hash, Actual: actual})
+			return nil
+		}
+	}
+	return bytes.Clone(code)
 }
 
 func (s *StateDB) readStateCodeStrict(hash tcommon.Hash) ([]byte, bool, error) {
@@ -145,10 +169,13 @@ func (s *StateDB) readStateCodeStrictWithContext(hash tcommon.Hash, diagnostic s
 			if actual := tcommon.Keccak256(code); actual != hash {
 				stateCodeCacheRejectCounter.Inc(1)
 				diagnostic.report(hash, actual, len(code))
-				return nil, false, fmt.Errorf("state code hash mismatch codeHash=%s", hash.Hex())
+				return nil, false, &StateCodeCorruptError{Hash: hash, Actual: actual}
 			}
 			stateCodeStrictHotHitCounter.Inc(1)
 			s.admitVerifiedStateCode(hash, code, store)
+			if _, owned := store.(rawDBStateCodeStore); !owned {
+				code = bytes.Clone(code)
+			}
 		} else if err == nil {
 			stateCodeStrictHotMissCounter.Inc(1)
 		}
@@ -162,11 +189,11 @@ func (s *StateDB) readStateCodeStrictWithContext(hash tcommon.Hash, diagnostic s
 	if actual := tcommon.Keccak256(code); actual != hash {
 		stateCodeCacheRejectCounter.Inc(1)
 		diagnostic.report(hash, actual, len(code))
-		return nil, false, fmt.Errorf("state code hash mismatch codeHash=%s", hash.Hex())
+		return nil, false, &StateCodeCorruptError{Hash: hash, Actual: actual}
 	}
 	stateCodeStrictHotHitCounter.Inc(1)
 	s.admitVerifiedStateCode(hash, code, store)
-	return code, true, nil
+	return bytes.Clone(code), true, nil
 }
 
 func (s *StateDB) writeStateCode(hash tcommon.Hash, code []byte) error {

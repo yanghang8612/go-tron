@@ -29,14 +29,18 @@ var (
 	stateHistoryLog                  = gtronlog.NewModule("state/history")
 )
 
-// StateCodeMissingError identifies a missing historical contract bytecode row
+// StateCodeMissingError identifies missing live or historical bytecode
 // while matching errors.Is(err, ErrStateCodeMissing).
 type StateCodeMissingError struct {
+	Address  tcommon.Address
 	Hash     tcommon.Hash
 	BlockNum uint64
 }
 
 func (e *StateCodeMissingError) Error() string {
+	if e.Address != (tcommon.Address{}) {
+		return fmt.Sprintf("state code %x for %s is missing", e.Hash, e.Address.Hex())
+	}
 	return fmt.Sprintf("state code %x at block %d is missing", e.Hash, e.BlockNum)
 }
 
@@ -573,7 +577,7 @@ func (r *PersistentHistoryReader) AccountAt(addr tcommon.Address, blockNum uint6
 	if err != nil {
 		return nil, err
 	}
-	return entry.account, nil
+	return entry.account.Copy(), nil
 }
 
 // AccountAtDomains returns the core account at addr at the end of blockNum,
@@ -623,7 +627,7 @@ func (r *PersistentHistoryReader) AccountAtDomains(addr tcommon.Address, blockNu
 		if err != nil {
 			return nil, fmt.Errorf("decode live account proto %s: %w", addr.Hex(), err)
 		}
-		if err := r.materializeHistoricalAccountAuxDomains(acc.Proto(), addr, envelope.AccountKVGeneration, r.headNum, domains); err != nil {
+		if err := r.materializeHeadAccountAuxFromLatest(latest, acc.Proto(), addr, envelope.AccountKVGeneration, domains); err != nil {
 			return nil, err
 		}
 		return acc, nil
@@ -661,14 +665,35 @@ func (r *PersistentHistoryReader) BalanceAt(addr tcommon.Address, blockNum uint6
 	if r == nil {
 		return 0, nil
 	}
-	if blockNum >= r.headNum && r.live != nil {
-		account := r.live.GetAccount(addr)
-		if account == nil {
-			return 0, nil
-		}
-		return account.Balance(), nil
+	if err := r.contextError(); err != nil {
+		return 0, err
 	}
-	if blockNum < r.headNum {
+	var envelope *StateAccountV3
+	if blockNum >= r.headNum {
+		if r.live != nil {
+			var balance int64
+			if scalar, ok := r.live.(interface{ GetBalance(tcommon.Address) int64 }); ok {
+				balance = scalar.GetBalance(addr)
+			} else if account := r.live.GetAccount(addr); account != nil {
+				balance = account.Balance()
+			}
+			if source, ok := r.live.(interface{ Error() error }); ok {
+				if err := source.Error(); err != nil {
+					return 0, err
+				}
+			}
+			return balance, nil
+		}
+		latest, err := r.latestAtHead()
+		if err != nil {
+			return 0, err
+		}
+		var exists bool
+		envelope, exists, err = decodeHotAccountEnvelope(latest, addr)
+		if err != nil || !exists {
+			return 0, err
+		}
+	} else {
 		available, err := r.stateDomainHistoryAvailable()
 		if err != nil {
 			return 0, err
@@ -676,14 +701,14 @@ func (r *PersistentHistoryReader) BalanceAt(addr tcommon.Address, blockNum uint6
 		if !available {
 			return 0, ErrStateDomainHistoryUnavailable
 		}
-	}
-	data, exists, err := r.readStateAccountLatestAsOf(addr, blockNum, r.headNum)
-	if err != nil || !exists {
-		return 0, err
-	}
-	envelope, err := DecodeStateAccountV3(data)
-	if err != nil {
-		return 0, err
+		data, exists, err := r.readStateAccountLatestAsOf(addr, blockNum, r.headNum)
+		if err != nil || !exists {
+			return 0, err
+		}
+		envelope, err = DecodeStateAccountV3(data)
+		if err != nil {
+			return 0, err
+		}
 	}
 	account, err := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr)
 	if err != nil {
@@ -699,7 +724,7 @@ func (r *PersistentHistoryReader) BalanceAt(addr tcommon.Address, blockNum uint6
 func (r *PersistentHistoryReader) CodeAt(addr tcommon.Address, blockNum uint64) ([]byte, error) {
 	key := reqCacheKey{kind: cacheKindCode, addr: addr, blockNum: blockNum}
 	if v, ok := r.cache[key]; ok {
-		return v.([]byte), nil
+		return bytes.Clone(v.([]byte)), nil
 	}
 	// AccountAt still resolves code alongside the account, so preserve the
 	// zero-work AccountAt -> CodeAt cache hit without forcing the reverse order
@@ -708,15 +733,15 @@ func (r *PersistentHistoryReader) CodeAt(addr tcommon.Address, blockNum uint64) 
 	if v, ok := r.cache[accountKey]; ok {
 		code := v.(accountCacheEntry).code
 		r.cache[key] = code
-		return code, nil
+		return bytes.Clone(code), nil
 	}
 	if blockNum >= r.headNum {
-		entry, err := r.readAccountAndCodeLive(addr)
+		code, err := r.readCodeLive(addr)
 		if err != nil {
 			return nil, err
 		}
-		r.cache[key] = entry.code
-		return entry.code, nil
+		r.cache[key] = code
+		return bytes.Clone(code), nil
 	}
 	code, ok, err := r.codeFromStateDomain(addr, blockNum)
 	if err != nil {
@@ -726,7 +751,7 @@ func (r *PersistentHistoryReader) CodeAt(addr tcommon.Address, blockNum uint64) 
 		return nil, ErrStateDomainHistoryUnavailable
 	}
 	r.cache[key] = code
-	return code, nil
+	return bytes.Clone(code), nil
 }
 
 // StorageAt returns the storage slot value at (addr, slot) at the end of
@@ -756,6 +781,37 @@ func (r *PersistentHistoryReader) StorageAt(addr tcommon.Address, slot tcommon.H
 	return tcommon.Hash{}, ErrStateDomainHistoryUnavailable
 }
 
+// A generation row survives DeleteAccount. Only the account envelope proves
+// liveness and selects the generation until the next recreation. System rows
+// can exist independently of an account envelope.
+func liveKVGeneration(latest hotStateLatestReader, owner tcommon.Address) (uint64, bool, error) {
+	if owner == tcommon.SystemAccountAddress {
+		gen, _, err := latest.KVGeneration(owner)
+		return gen, err == nil, err
+	}
+	env, exists, err := decodeHotAccountEnvelope(latest, owner)
+	if err != nil || !exists {
+		return 0, false, err
+	}
+	return env.AccountKVGeneration, true, nil
+}
+
+func (r *PersistentHistoryReader) liveKVGenerationAtTxNum(owner tcommon.Address, target, head uint64) (uint64, bool, error) {
+	if owner == tcommon.SystemAccountAddress {
+		gen, err := r.accountKVGenerationAsOfTxNum(owner, target, head)
+		return gen, err == nil, err
+	}
+	data, exists, err := r.readStateAccountLatestAsOfTxNum(owner, target, head)
+	if err != nil || !exists {
+		return 0, false, err
+	}
+	env, err := DecodeStateAccountV3(data)
+	if err != nil {
+		return 0, false, err
+	}
+	return env.AccountKVGeneration, true, nil
+}
+
 // AccountKVAt returns an account-owned domain value at the end of blockNum.
 // It is the generic-KV companion to AccountAt/StorageAt for callers that need a
 // rooted system-domain value, such as historical DynamicProperties reads.
@@ -771,15 +827,18 @@ func (r *PersistentHistoryReader) AccountKVAt(owner tcommon.Address, domain kvdo
 		if err != nil {
 			return nil, false, err
 		}
-		generation, _, err := latest.KVGeneration(owner)
-		if err != nil {
+		generation, live, err := liveKVGeneration(latest, owner)
+		if err != nil || !live {
 			return nil, false, err
 		}
 		return latest.KVLatest(owner, generation, domain, key)
 	}
 	ok, err := r.stateDomainHistoryAvailable()
-	if err != nil || !ok {
+	if err != nil {
 		return nil, false, err
+	}
+	if !ok {
+		return nil, false, ErrStateDomainHistoryUnavailable
 	}
 	return r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
 }
@@ -791,7 +850,7 @@ const historyKVBatchChunkSize = 512
 // passes across the batch. Map presence distinguishes an existing (possibly
 // empty) value from an absent key, matching AccountKVAt's (value, ok, err).
 func (r *PersistentHistoryReader) AccountKVBatchAt(owner tcommon.Address, domain kvdomains.KVDomain, keys [][]byte, blockNum uint64) (map[string][]byte, error) {
-	if r == nil || len(keys) == 0 {
+	if r == nil || (len(keys) == 0 && blockNum >= r.headNum) {
 		return map[string][]byte{}, nil
 	}
 	if err := r.contextError(); err != nil {
@@ -805,9 +864,12 @@ func (r *PersistentHistoryReader) AccountKVBatchAt(owner tcommon.Address, domain
 		if err != nil {
 			return nil, err
 		}
-		generation, _, err := latest.KVGeneration(owner)
+		generation, live, err := liveKVGeneration(latest, owner)
 		if err != nil {
 			return nil, err
+		}
+		if !live {
+			return map[string][]byte{}, nil
 		}
 		out := make(map[string][]byte, len(keys))
 		for _, key := range keys {
@@ -825,63 +887,31 @@ func (r *PersistentHistoryReader) AccountKVBatchAt(owner tcommon.Address, domain
 		return out, nil
 	}
 	ok, err := r.stateDomainHistoryAvailable()
-	if err != nil || !ok {
-		return nil, err
-	}
-	if r.coldHistory == nil && !r.hotHistoryBounded {
-		out := make(map[string][]byte, len(keys))
-		for _, key := range keys {
-			if err := r.contextError(); err != nil {
-				return nil, err
-			}
-			val, exists, err := r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
-			if err != nil {
-				return nil, err
-			}
-			if exists {
-				out[string(key)] = val
-			}
-		}
-		return out, nil
-	}
-	targetTxNum, err := r.stateTxNumAtBlockEnd(blockNum)
 	if err != nil {
 		return nil, err
 	}
-	headTxNum, err := r.stateTxNumAtBlockEnd(r.headNum)
+	if !ok {
+		return nil, ErrStateDomainHistoryUnavailable
+	}
+	if len(keys) == 0 {
+		return map[string][]byte{}, nil
+	}
+	target, err := r.stateTxNumAtBlockEnd(blockNum)
 	if err != nil {
 		return nil, err
 	}
-	_, batched := r.coldHistory.(StateDomainChangeColdKeyBatchHistory)
-	_, mixed := r.coldHistory.(stateDomainChangeColdMixedHistory)
-	headGen, _, err := r.latestAtTxNum(headTxNum).KVGeneration(owner)
+	head, err := r.stateTxNumAtBlockEnd(r.headNum)
 	if err != nil {
 		return nil, err
 	}
-	if headGen == 0 || batched || mixed {
-		var gen uint64
-		if headGen > 0 {
-			gen, err = r.accountKVGenerationAsOfTxNum(owner, targetTxNum, headTxNum)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return r.readStateKVBatchAsOfTxNum(owner, gen, domain, keys, blockNum, r.headNum, targetTxNum, headTxNum)
+	gen, live, err := r.liveKVGenerationAtTxNum(owner, target, head)
+	if err != nil {
+		return nil, err
 	}
-	out := make(map[string][]byte, len(keys))
-	for _, key := range keys {
-		if err := r.contextError(); err != nil {
-			return nil, err
-		}
-		val, exists, err := r.readStateAccountKVAsOf(owner, domain, key, blockNum, r.headNum)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			out[string(key)] = val
-		}
+	if !live {
+		return map[string][]byte{}, nil
 	}
-	return out, nil
+	return r.readStateKVBatchAsOfTxNum(owner, gen, domain, keys, blockNum, r.headNum, target, head)
 }
 
 // PrefetchAccountKVAt speculatively batch-warms first-change entries for many
@@ -912,8 +942,8 @@ func (r *PersistentHistoryReader) PrefetchAccountKVAt(owner tcommon.Address, dom
 	if !r.coldHistoryOverlapsRange(target, head) {
 		return nil
 	}
-	gen, err := r.accountKVGenerationAsOfTxNum(owner, target, head)
-	if err != nil {
+	gen, live, err := r.liveKVGenerationAtTxNum(owner, target, head)
+	if err != nil || !live {
 		return r.contextError()
 	}
 	for start := 0; start < len(keys); start += historyKVBatchChunkSize {
@@ -1324,8 +1354,8 @@ func (r *PersistentHistoryReader) AccountKVPrefixAtTxNum(owner tcommon.Address, 
 		if err != nil {
 			return err
 		}
-		generation, _, err := latest.KVGeneration(owner)
-		if err != nil {
+		generation, live, err := liveKVGeneration(latest, owner)
+		if err != nil || !live {
 			return err
 		}
 		return r.readStateKVLatestPrefixWithReader(latest, owner, generation, domain, prefix, fn)
@@ -1380,8 +1410,8 @@ func (r *PersistentHistoryReader) AccountKVPrefixAt(owner tcommon.Address, domai
 		if err != nil {
 			return err
 		}
-		generation, _, err := latest.KVGeneration(owner)
-		if err != nil {
+		generation, live, err := liveKVGeneration(latest, owner)
+		if err != nil || !live {
 			return err
 		}
 		return r.readStateKVLatestPrefixWithReader(latest, owner, generation, domain, prefix, fn)
@@ -1549,23 +1579,19 @@ func (r *PersistentHistoryReader) storageOptimizationPossiblyEnabledAt(blockNum 
 		if err != nil {
 			return false, err
 		}
-		r.headStorageOptKnown = true
-		r.headStorageOptHasChainDP = hasChainDP
-		if !hasChainDP {
-			r.headStorageOptEnabled = true
-		} else {
-			optStorage, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage"))
-			if err != nil {
-				return false, err
-			}
-			optKey, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"))
-			if err != nil {
-				return false, err
-			}
-			r.headOptStorageEnabled = dpIntFlagEnabled(optStorage)
-			r.headOptKeyEnabled = dpIntFlagEnabled(optKey)
-			r.headStorageOptEnabled = r.headOptStorageEnabled || r.headOptKeyEnabled
+		optStorage, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage"))
+		if err != nil {
+			return false, err
 		}
+		optKey, _, err := latest.KVLatest(tcommon.SystemAccountAddress, sysGen, kvdomains.SystemDynamicProperty, []byte("allow_optimize_tvm_storage_key"))
+		if err != nil {
+			return false, err
+		}
+		r.headStorageOptHasChainDP = hasChainDP
+		r.headOptStorageEnabled = dpIntFlagEnabled(optStorage)
+		r.headOptKeyEnabled = dpIntFlagEnabled(optKey)
+		r.headStorageOptEnabled = !hasChainDP || r.headOptStorageEnabled || r.headOptKeyEnabled
+		r.headStorageOptKnown = true
 	}
 	if !r.headStorageOptEnabled {
 		return false, nil
@@ -1712,7 +1738,10 @@ func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, gene
 				if metaErr != nil {
 					return contractStorageLayoutInfo{}, false, metaErr
 				}
-				if headMetaOK && len(headMetaBytes) > 0 {
+				if headMetaOK && len(headMetaBytes) == 0 {
+					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): empty value", addr.Hex(), ctxDesc)
+				}
+				if headMetaOK {
 					info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
 					if err == nil {
 						r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, isContract: isContract, info: info, exists: true}
@@ -1736,7 +1765,7 @@ func (r *PersistentHistoryReader) storageLayoutInfoAt(addr tcommon.Address, gene
 	if err != nil {
 		return contractStorageLayoutInfo{}, false, err
 	}
-	if !metaOK || len(metaBytes) == 0 {
+	if !metaOK {
 		r.cache[cacheKey] = contractLayoutCacheEntry{generation: generation, isContract: isContract, exists: false}
 		return contractStorageLayoutInfo{}, false, nil
 	}
@@ -1772,7 +1801,10 @@ func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address,
 				if metaErr != nil {
 					return contractStorageLayoutInfo{}, false, metaErr
 				}
-				if headMetaOK && len(headMetaBytes) > 0 {
+				if headMetaOK && len(headMetaBytes) == 0 {
+					return contractStorageLayoutInfo{}, false, fmt.Errorf("decode contract metadata for storage key %s (%s): empty value", addr.Hex(), ctxDesc)
+				}
+				if headMetaOK {
 					info, err := decodeContractStorageLayoutInfo(addr, headMetaBytes)
 					if err == nil {
 						return info, true, nil
@@ -1804,7 +1836,7 @@ func (r *PersistentHistoryReader) storageLayoutInfoAtTxNum(addr tcommon.Address,
 	if err != nil {
 		return contractStorageLayoutInfo{}, false, err
 	}
-	if !metaOK || len(metaBytes) == 0 {
+	if !metaOK {
 		return contractStorageLayoutInfo{}, false, nil
 	}
 	info, err := decodeContractStorageLayoutInfo(addr, metaBytes)
@@ -2369,40 +2401,49 @@ func (r *PersistentHistoryReader) readStateKVAsOfTxNum(owner tcommon.Address, ge
 }
 
 func (r *PersistentHistoryReader) readCodeByHashAtBlock(hash tcommon.Hash, blockNum uint64) ([]byte, error) {
-	if hash == (tcommon.Hash{}) {
+	if hash == (tcommon.Hash{}) || hash == emptyCodeHash {
 		return nil, nil
 	}
-	if code, ok, err := r.hotLatest().Code(hash); err != nil {
-		return nil, err
-	} else if ok && len(code) > 0 {
-		return code, nil
-	}
-	cold, ok := r.coldHistory.(StateCodeColdHistory)
-	if !ok {
-		return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
-	}
-	txNum, err := r.stateTxNumAtBlockEnd(blockNum)
+	code, found, err := r.hotLatest().Code(hash)
 	if err != nil {
 		return nil, err
 	}
-	if contentAddressed, ok := r.coldHistory.(StateCodeColdHistoryAtOrBefore); ok {
-		code, ok, err := contentAddressed.GetCodeAtOrBefore(hash, txNum)
+	if !found {
+		cold, exact := r.coldHistory.(StateCodeColdHistory)
+		content, before := r.coldHistory.(StateCodeColdHistoryAtOrBefore)
+		if !exact && !before {
+			return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
+		}
+		var txNum uint64
+		if blockNum >= r.headNum {
+			var ok bool
+			txNum, ok, err = r.latestHeadTxNum()
+			if err == nil && !ok {
+				txNum, err = r.stateTxNumAtBlockEnd(r.headNum)
+			}
+		} else {
+			txNum, err = r.stateTxNumAtBlockEnd(blockNum)
+		}
 		if err != nil {
 			return nil, err
 		}
-		if !ok || len(code) == 0 {
+		if before {
+			code, found, err = content.GetCodeAtOrBefore(hash, txNum)
+		} else {
+			code, found, err = cold.GetCode(hash, txNum)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !found {
 			return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
 		}
-		return append([]byte(nil), code...), nil
+		code = bytes.Clone(code)
 	}
-	code, ok, err := cold.GetCode(hash, txNum)
-	if err != nil {
-		return nil, err
+	if actual := tcommon.Keccak256(code); actual != hash {
+		return nil, &StateCodeCorruptError{Hash: hash, Actual: actual}
 	}
-	if !ok || len(code) == 0 {
-		return nil, &StateCodeMissingError{Hash: hash, BlockNum: blockNum}
-	}
-	return append([]byte(nil), code...), nil
+	return code, nil
 }
 
 func (r *PersistentHistoryReader) readStateKVGenerationAsOfTxNum(owner tcommon.Address, targetTxNum, headTxNum uint64) (uint64, bool, error) {
@@ -2443,6 +2484,13 @@ func (r *PersistentHistoryReader) readStateAccountKVAsOf(owner tcommon.Address, 
 	headTxNum, err := r.stateTxNumAtBlockEnd(headBlock)
 	if err != nil {
 		return nil, false, err
+	}
+	if owner != tcommon.SystemAccountAddress {
+		gen, live, err := r.liveKVGenerationAtTxNum(owner, targetTxNum, headTxNum)
+		if err != nil || !live {
+			return nil, false, err
+		}
+		return r.readStateKVAsOfTxNumWithBlock(owner, gen, domain, key, targetBlock, headBlock, targetTxNum, headTxNum)
 	}
 	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
@@ -2561,6 +2609,13 @@ func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOf(owner tcommon.Add
 }
 
 func (r *PersistentHistoryReader) readStateAccountKVPrefixAsOfTxNum(owner tcommon.Address, domain kvdomains.KVDomain, prefix []byte, targetTxNum, headTxNum uint64, fn func(key, value []byte) (bool, error)) error {
+	if owner != tcommon.SystemAccountAddress {
+		gen, live, err := r.liveKVGenerationAtTxNum(owner, targetTxNum, headTxNum)
+		if err != nil || !live {
+			return err
+		}
+		return r.readStateKVPrefixAsOfTxNum(owner, gen, domain, prefix, targetTxNum, headTxNum, fn)
+	}
 	if r.coldHistory == nil && !r.hotHistoryBounded && r.hotHistory == nil {
 		cfg, err := stateDomainHistoryConfig()
 		if err != nil {
@@ -3389,9 +3444,30 @@ func (r *PersistentHistoryReader) stateTxRangeForBlock(blockNum uint64) (*rawdb.
 	return nil, false, nil
 }
 
-// readAccountAndCodeLive reads the current account + code for addr from
-// the chain's live view. Code resolution goes through the account envelope's
-// CodeHash; there is no canonical address-keyed flat code fallback.
+// readCodeLive avoids hydrating split account domains for code-only lookups.
+func (r *PersistentHistoryReader) readCodeLive(addr tcommon.Address) ([]byte, error) {
+	if live, ok := r.live.(LiveContractCodeReader); ok {
+		return live.GetCodeStrict(addr)
+	}
+	if r.live != nil {
+		entry, err := r.readAccountAndCodeLive(addr)
+		return entry.code, err
+	}
+	latest, err := r.latestAtHead()
+	if err != nil {
+		return nil, err
+	}
+	envelope, ok, err := decodeHotAccountEnvelope(latest, addr)
+	if err != nil || !ok {
+		return nil, err
+	}
+	code, err := r.readCodeByHashAtBlock(envelope.CodeHash, r.headNum)
+	if err != nil {
+		return nil, fmt.Errorf("read live code %x for %s: %w", envelope.CodeHash, addr.Hex(), err)
+	}
+	return code, nil
+}
+
 func (r *PersistentHistoryReader) readAccountAndCodeLive(addr tcommon.Address) (accountCacheEntry, error) {
 	if r.live != nil {
 		acc := r.live.GetAccount(addr)
@@ -3436,6 +3512,9 @@ func (r *PersistentHistoryReader) readAccountAndCodeLive(addr tcommon.Address) (
 	acc, err := types.UnmarshalAccountStorageCoreV4(envelope.AccountProto, addr)
 	if err != nil {
 		return accountCacheEntry{}, fmt.Errorf("decode live account proto %s: %w", addr.Hex(), err)
+	}
+	if err := r.materializeHeadAccountAuxFromLatest(latest, acc.Proto(), addr, envelope.AccountKVGeneration, accountSplitDomains[:]); err != nil {
+		return accountCacheEntry{}, err
 	}
 	var code []byte
 	if envelope.CodeHash != (tcommon.Hash{}) {
@@ -3492,7 +3571,10 @@ func readStorageRows(addr tcommon.Address, slot tcommon.Hash, context string, re
 	if err != nil {
 		return tcommon.Hash{}, err
 	}
-	if ok && len(data) > 0 {
+	if ok {
+		if len(data) == 0 {
+			return tcommon.Hash{}, fmt.Errorf("decode contract metadata for storage key %s (%s): empty value", addr.Hex(), context)
+		}
 		meta = new(contractpb.SmartContract)
 		if err := statecodec.Unmarshal(data, meta); err != nil {
 			return tcommon.Hash{}, fmt.Errorf("decode contract metadata for storage key %s (%s): %w", addr.Hex(), context, err)

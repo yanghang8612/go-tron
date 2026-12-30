@@ -299,7 +299,7 @@ func TestStoragePreimagePrepareFlushDeduplicatesKeyBeforeValDigest(t *testing.T)
 	}
 	defer func() { storagePreimageDigestHook = nil }()
 
-	toWrite, dedupHits := cache.prepareFlush(records, true)
+	toWrite, dedupHits, coord, seq := cache.prepareFlush(records, true)
 	if len(toWrite) != 1 || dedupHits != 2 {
 		t.Fatalf("prepareFlush got len=%d dedupHits=%d, want 1 and 2", len(toWrite), dedupHits)
 	}
@@ -311,7 +311,6 @@ func TestStoragePreimagePrepareFlushDeduplicatesKeyBeforeValDigest(t *testing.T)
 	}
 
 	disk := ethrawdb.NewMemoryDatabase()
-	coord, seq := cache.beginWrite()
 	if err := writeStoragePreimageRecords(disk, records, toWrite); err != nil {
 		cache.abortWrite(coord, toWrite)
 		t.Fatal(err)
@@ -324,7 +323,7 @@ func TestStoragePreimagePrepareFlushDeduplicatesKeyBeforeValDigest(t *testing.T)
 	}
 
 	// Subsequent identical batch should be 100% cache-deduplicated.
-	toWrite2, dedupHits2 := cache.prepareFlush(records, true)
+	toWrite2, dedupHits2 := cache.previewFlush(records, true)
 	if len(toWrite2) != 0 || dedupHits2 != len(records) {
 		t.Fatalf("second prepareFlush got len=%d dedupHits=%d, want 0 and %d", len(toWrite2), dedupHits2, len(records))
 	}

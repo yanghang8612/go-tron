@@ -3,12 +3,14 @@ package state
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"unsafe"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statedomains "github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
@@ -219,7 +221,155 @@ func (d *DomainHistoryState) GetAsOf(owner tcommon.Address, domain kvdomains.KVD
 	if d == nil || d.state == nil {
 		return nil, false, nil
 	}
-	return d.state.GetAccountKVAsOfTxNum(owner, domain, key, txNum, d.headTxNum)
+	if !kvdomains.IsRegistered(domain) {
+		return nil, false, fmt.Errorf("account kv: unregistered domain %#04x", uint16(domain))
+	}
+	s := d.state
+	if txNum >= d.headTxNum {
+		return s.GetAccountKV(owner, domain, key)
+	}
+	if view, ok := s.flatLatestReader.(historicalLatestView); ok && view.reader != nil {
+		// The bound view may itself be historical. Its physical latest rows
+		// are still anchored at the reader's head, not the view's txNum.
+		head, err := view.reader.stateTxNumAtBlockEnd(view.reader.headNum)
+		if err != nil {
+			return nil, false, err
+		}
+		if head < d.headTxNum {
+			return nil, false, ErrStateDomainHistoryUnavailable
+		}
+		return view.reader.temporalAccountKV(owner, domain, key, txNum, head)
+	}
+	index := s.accountKVIndex()
+	if index == nil {
+		return nil, false, ErrStateDomainHistoryUnavailable
+	}
+	cold, _ := s.codeColdHistory.(StateDomainChangeColdHistory)
+	reader := NewPersistentHistoryReaderWithColdHistory(index, nil, 0, cold)
+	switch source := index.(type) {
+	case interface {
+		HotHistory() *blockbuffer.HotHistoryView
+	}:
+		if hot := source.HotHistory(); hot != nil {
+			reader.SetHotHistoryReader(hot)
+		}
+	case interface {
+		NewHotHistoryView(uint64) (*blockbuffer.HotHistoryView, func())
+	}:
+		// Each block consumes at least one txNum, including empty blocks.
+		hot, release := source.NewHotHistoryView(d.headTxNum)
+		defer release()
+		if hot != nil {
+			reader.SetHotHistoryReader(hot)
+		}
+	case HotStateHistoryReader:
+		reader.SetHotHistoryReader(source)
+	}
+	if reader.hotHistory == nil {
+		_, capturing := s.changeSet.writer.(*noopHistoryKVWriter)
+		_, published := s.domainPublishCheckpoint.writer.(*noopHistoryKVWriter)
+		if capturing || published {
+			// Only a complete cold interval is usable without the journal.
+			if cold == nil {
+				return nil, false, ErrStateDomainHistoryUnavailable
+			}
+			if err := reader.SetHotHistoryBlockRange(0, 0); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return reader.temporalAccountKV(owner, domain, key, txNum, d.headTxNum)
+}
+
+// temporalAccountKV must prove coverage before treating a missing change as
+// "unchanged since target". ArchiveJournal keeps its changes outside chaindata.
+func (r *PersistentHistoryReader) temporalAccountKV(owner tcommon.Address, domain kvdomains.KVDomain, key []byte, target, head uint64) ([]byte, bool, error) {
+	covered := target
+	if cold, ok := r.coldHistory.(StateDomainChangeColdCoverage); ok {
+		end, present, err := cold.CoveredStateDomainChangeTxRange(target+1, head)
+		if err != nil {
+			return nil, false, err
+		}
+		if present && end > covered {
+			covered = end
+		}
+	}
+	if covered < head {
+		if r.hotHistory != nil {
+			first, last, ok := r.hotHistory.Bounds()
+			if !ok {
+				return nil, false, ErrStateDomainHistoryUnavailable
+			}
+			if r.hotHistoryBounded {
+				first = max(first, r.hotHistoryFromBlock+1)
+				last = min(last, r.hotHistoryToBlock)
+			}
+			// Check the pinned tail back to the cold frontier. A gap cannot
+			// be repaired by reading the corresponding latest row.
+			need := head
+			for block := last; block >= first && need > covered; block-- {
+				row, found, err := r.hotHistory.ReadStateTxRange(block)
+				if err != nil {
+					return nil, false, err
+				}
+				if !found || row == nil || row.EndTxNum != need || row.BeginTxNum == 0 || row.BeginTxNum > need {
+					return nil, false, ErrStateDomainHistoryUnavailable
+				}
+				need = row.BeginTxNum - 1
+				if block == 0 {
+					break
+				}
+			}
+			if need > covered {
+				return nil, false, ErrStateDomainHistoryUnavailable
+			}
+		} else {
+			if r.hotHistoryBounded && r.hotHistoryFromBlock >= r.hotHistoryToBlock {
+				return nil, false, ErrStateDomainHistoryUnavailable
+			}
+			if err := verifyTemporalChangesets(r.db, covered, head); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	gen, live, err := r.liveKVGenerationAtTxNum(owner, target, head)
+	if err != nil || !live {
+		return nil, false, err
+	}
+	return r.readStateKVAsOfTxNum(owner, gen, domain, key, target, head)
+}
+
+// Legacy standalone stores have no journal coverage manifest. Require a
+// contiguous run of ranges with actual changesets, including the head block.
+func verifyTemporalChangesets(db readerDB, covered, head uint64) error {
+	err := rawdb.IterateStateTxRanges(db, func(row *rawdb.StateTxRange) (bool, error) {
+		if row.EndTxNum <= covered {
+			return true, nil
+		}
+		if row.BeginTxNum > covered+1 || row.EndTxNum > head {
+			return false, ErrStateDomainHistoryUnavailable
+		}
+		found := false
+		err := rawdb.IterateStateDomainChangesByBlockRange(db, row.BlockNum, row.BlockNum, func(ch *rawdb.StateDomainChange) (bool, error) {
+			found = ch.BlockNum == row.BlockNum && ch.TxNum >= row.BeginTxNum && ch.TxNum <= row.EndTxNum
+			return false, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, ErrStateDomainHistoryUnavailable
+		}
+		covered = row.EndTxNum
+		return covered < head, nil
+	})
+	if err != nil {
+		return err
+	}
+	if covered != head {
+		return ErrStateDomainHistoryUnavailable
+	}
+	return nil
 }
 
 type DomainCommitmentState struct {

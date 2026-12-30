@@ -7430,12 +7430,8 @@ func (s *StateDB) GetCode(addr tcommon.Address) []byte {
 		return nil
 	}
 	if obj.code == nil && !obj.codeDirty && obj.codeHash != (tcommon.Hash{}) && obj.codeHash != emptyCodeHash {
-		code, err := s.getCodeStrictLoaded(addr, obj)
-		if err == nil && len(code) == 0 {
-			err = fmt.Errorf("missing runtime code %s", obj.codeHash.Hex())
-		}
-		if err != nil {
-			s.recordStateError("load contract code", err)
+		if _, err := s.getCodeStrictLoaded(addr, obj); err != nil {
+			s.recordStateError("read state code", err)
 			return nil
 		}
 	}
@@ -9134,6 +9130,7 @@ func (s *StateDB) DeleteAccount(addr tcommon.Address) {
 	s.resetObjectStorageCacheTier(obj)
 	obj.storageCacheHits = 0
 	s.markContractMetaDirty(addr)
+	s.storageOverlayEpoch++
 	obj.deleted = true
 	delete(s.contractRuntimeCache, addr)
 	s.invalidateDefaultPermissionMissCache(addr)
@@ -11835,9 +11832,10 @@ func (s *StateDB) commitWithStatsOptions(opts CommitOptions, scope *CommitScope)
 		directCanonicalDisk := (scope == nil || scope.atomicBuffer == nil) &&
 			sameLatestStore(commitTarget, s.db.DiskDB())
 		usePreimageCache = immediateFlushToCanonicalDisk || directCanonicalDisk
-		preimageToWrite, preimageDedupHits = s.db.storagePreimages.prepareFlush(commitPreimages, usePreimageCache)
-		if len(preimageToWrite) > 0 {
-			preimageCoord, preimageSeq = s.db.storagePreimages.beginWrite()
+		preimageToWrite, preimageDedupHits, preimageCoord, preimageSeq = s.db.storagePreimages.prepareFlush(commitPreimages, usePreimageCache)
+		if len(preimageToWrite) == 0 {
+			s.db.storagePreimages.abortWrite(preimageCoord, nil)
+		} else {
 			preimageWriteBegun = true
 			if err = writeStoragePreimageRecords(commitTarget, commitPreimages, preimageToWrite); err != nil {
 				if scope != nil {

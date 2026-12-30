@@ -3,6 +3,7 @@ package domains
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
@@ -514,6 +515,12 @@ type MuHashBatchSession struct {
 	finalized    bool
 }
 
+// Interface members of an otherwise comparable struct may themselves hold
+// slices or maps. Check the dynamic value before using it as a registry key.
+func comparableMuHashTarget(db CommitmentDB) bool {
+	return db != nil && reflect.TypeOf(db).Comparable() && reflect.ValueOf(db).Comparable()
+}
+
 // BeginMuHashBatch registers targets for deferred Montgomery batch commitment
 // finalization. Callers must always defer session.Close().
 func BeginMuHashBatch(targets ...CommitmentDB) *MuHashBatchSession {
@@ -529,7 +536,7 @@ func BeginMuHashBatch(targets ...CommitmentDB) *MuHashBatchSession {
 		}
 		registered := false
 		for _, t := range targets {
-			if t != nil {
+			if comparableMuHashTarget(t) {
 				muhashBatchByTarget[t] = s
 				registered = true
 			}
@@ -547,7 +554,7 @@ func BeginMuHashBatch(targets ...CommitmentDB) *MuHashBatchSession {
 }
 
 func lookupMuHashBatchSession(db CommitmentDB) *MuHashBatchSession {
-	if activeMuHashBatchCount.Load() == 0 || db == nil {
+	if activeMuHashBatchCount.Load() == 0 || !comparableMuHashTarget(db) {
 		return nil
 	}
 	muhashBatchMu.RLock()
@@ -564,7 +571,7 @@ func (s *MuHashBatchSession) unregister() {
 	if !s.unregistered {
 		s.unregistered = true
 		for _, t := range s.targets {
-			if t != nil && muhashBatchByTarget[t] == s {
+			if comparableMuHashTarget(t) && muhashBatchByTarget[t] == s {
 				delete(muhashBatchByTarget, t)
 			}
 		}
@@ -750,6 +757,12 @@ func (s *MuHashBatchSession) recordStep(db CommitmentDB, deltas []rawdb.StateCom
 // captured block snapshots and writes each block's canonical StateCommitmentHead
 // and LatestDomainCommitmentRoot into its target CommitmentDB.
 func (s *MuHashBatchSession) Finalize() ([]common.Hash, error) {
+	return s.finalize(nil)
+}
+
+// The synchronous batch API owns staged rows until this call returns.
+// Explicit LayerView sessions already materialized rows in disposable layers.
+func (s *MuHashBatchSession) finalize(staged [][]rawdb.StateCommitmentDelta) ([]common.Hash, error) {
 	if s == nil {
 		return nil, nil
 	}
@@ -775,6 +788,18 @@ func (s *MuHashBatchSession) Finalize() ([]common.Hash, error) {
 		muhashBatchFinalizeBlocks.Add(uint64(len(s.entries)))
 	}
 
+	// A shared store must publish all its rows and both commitment mirrors
+	// in one batch. LayerViews instead provide their own publication boundary.
+	var batches []ethdb.Batch
+	var byTarget map[CommitmentDB]ethdb.Batch
+	if staged != nil {
+		byTarget = make(map[CommitmentDB]ethdb.Batch)
+		defer func() {
+			for _, b := range batches {
+				b.Close()
+			}
+		}()
+	}
 	roots := make([]common.Hash, len(s.entries))
 	for i, entry := range s.entries {
 		if entry.retryNoOp {
@@ -790,13 +815,39 @@ func (s *MuHashBatchSession) Finalize() ([]common.Hash, error) {
 		next.BlockHash = entry.id.BlockHash
 		next.ParentHash = entry.id.ParentHash
 		next.TxNum = entry.id.TxNum
-		if err := rawdb.WriteStateCommitmentHead(entry.db, next); err != nil {
+		var writer ethdb.KeyValueWriter = entry.db
+		if staged != nil {
+			if batcher, ok := entry.db.(ethdb.Batcher); ok {
+				var batch ethdb.Batch
+				comparable := comparableMuHashTarget(entry.db)
+				if comparable {
+					batch = byTarget[entry.db]
+				}
+				if batch == nil {
+					batch = batcher.NewBatch()
+					batches = append(batches, batch)
+					if comparable {
+						byTarget[entry.db] = batch
+					}
+				}
+				writer = batch
+			}
+			if err := materializeMuHashDeltas(writer, staged[i]); err != nil {
+				return nil, err
+			}
+		}
+		if err := rawdb.WriteStateCommitmentHead(writer, next); err != nil {
 			return nil, err
 		}
-		if err := rawdb.WriteLatestDomainCommitmentRoot(entry.db, root); err != nil {
+		if err := rawdb.WriteLatestDomainCommitmentRoot(writer, root); err != nil {
 			return nil, err
 		}
 		roots[i] = root
+	}
+	for _, batch := range batches {
+		if err := batch.Write(); err != nil {
+			return nil, err
+		}
 	}
 	return roots, nil
 }
@@ -831,22 +882,25 @@ func ApplyMuHashCommitmentBatch(steps []MuHashBatchStep) ([]common.Hash, error) 
 		}
 		return []common.Hash{root}, nil
 	}
-	targets := make([]CommitmentDB, len(steps))
-	for i := range steps {
-		targets[i] = steps[i].DB
-	}
-	sess := BeginMuHashBatch(targets...)
+	// Use a private session instead of routing through the global target
+	// registry. This also supports non-comparable DB implementations.
+	sess := BeginMuHashBatch()
 	defer sess.Close()
-	for _, st := range steps {
-		var err error
-		if st.PreMaterialized {
-			_, err = ApplyMuHashCommitmentPreMaterialized(st.DB, st.Updates, st.Identity)
-		} else {
-			_, err = ApplyMuHashCommitment(st.DB, st.Updates, st.Identity)
+	staged := make([][]rawdb.StateCommitmentDelta, len(steps))
+	for i, st := range steps {
+		if st.DB == nil {
+			return nil, errors.New("nil commitment batch target")
 		}
+		deltas, err := rawdb.StateCommitmentDeltasFromUpdatesBorrowed(st.Updates)
 		if err != nil {
 			return nil, err
 		}
+		if _, err := sess.recordStep(st.DB, deltas, st.Identity, common.Hash{}, true, false); err != nil {
+			return nil, err
+		}
+		if !st.PreMaterialized {
+			staged[i] = deltas
+		}
 	}
-	return sess.Finalize()
+	return sess.finalize(staged)
 }

@@ -429,6 +429,9 @@ func TestWitnessHistoryBatched_PrefetchAndPendingVoteDeltas(t *testing.T) {
 	for i := 0; i < numWitnesses; i++ {
 		addr := makeTrackB2Addr(1000 + i)
 		witnessAddrs[i] = addr
+		if err := rawdb.WriteStateAccountLatest(db, addr, mustContractHistoryAccountEnvelope(t, 0)); err != nil {
+			t.Fatal(err)
+		}
 		pbHead, err := statecodec.Marshal(&corepb.Witness{Address: addr[:], VoteCount: int64(9000 + i), Url: "head"})
 		if err != nil {
 			t.Fatal(err)

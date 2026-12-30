@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
-	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/statecodec"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -13,8 +12,11 @@ import (
 // ContractAt reconstructs contract metadata at addr at the end of blockNum.
 func (r *PersistentHistoryReader) ContractAt(addr tcommon.Address, blockNum uint64) (*contractpb.SmartContract, error) {
 	raw, ok, err := r.contractMetadataAt(addr, blockNum)
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("decode contract metadata at block %d: empty value", blockNum)
 	}
 	sc := &contractpb.SmartContract{}
 	if err := statecodec.Unmarshal(raw, sc); err != nil {
@@ -44,8 +46,11 @@ func (r *PersistentHistoryReader) contractMetadataAt(addr tcommon.Address, block
 		}
 	} else {
 		ok, err := r.stateDomainHistoryAvailable()
-		if err != nil || !ok {
+		if err != nil {
 			return nil, false, err
+		}
+		if !ok {
+			return nil, false, ErrStateDomainHistoryUnavailable
 		}
 		accountData, accountExists, err = r.readStateAccountLatestAsOf(addr, blockNum, r.headNum)
 		if err != nil {
@@ -53,25 +58,10 @@ func (r *PersistentHistoryReader) contractMetadataAt(addr tcommon.Address, block
 		}
 	}
 	if !accountExists {
-		if headLatest == nil {
-			headLatest, err = r.latestAtHead()
-			if err != nil {
-				return nil, false, err
-			}
-		}
-		if _, headExists, hErr := headLatest.AccountLatest(addr); hErr != nil {
-			return nil, false, hErr
-		} else if headExists {
-			return nil, false, nil
-		}
-		if headTxNum, txErr := r.stateTxNumAtBlockEnd(r.headNum); txErr == nil && headTxNum > 0 {
-			if ch, cErr := r.firstStateDomainChangeByKey(0, headTxNum, rawdb.StateFlatDomainAccountLatest, addr, 0, 0, nil); cErr != nil {
-				return nil, false, cErr
-			} else if ch != nil {
-				return nil, false, nil
-			}
-		}
-		return r.AccountKVAt(addr, kvdomains.ContractMetadata, contractMetaKVKey, blockNum)
+		// A missing envelope never authorizes a physical metadata lookup.
+		// Preserve head range errors for an incomplete archive view.
+		_, txErr := r.stateTxNumAtBlockEnd(r.headNum)
+		return nil, false, txErr
 	}
 	envelope, err := DecodeStateAccountV3(accountData)
 	if err != nil {

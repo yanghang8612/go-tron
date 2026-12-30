@@ -56,6 +56,13 @@ func (v historicalLatestView) AccountLatest(owner tcommon.Address) ([]byte, bool
 		}
 		return v.reader.readStateAccountLatestAsOfTxNum(owner, v.targetTxNum, headTxNum)
 	}
+	if v.blockNum >= v.reader.headNum {
+		latest, err := v.reader.latestAtHead()
+		if err != nil {
+			return nil, false, err
+		}
+		return latest.AccountLatest(owner)
+	}
 	return v.reader.readStateAccountLatestAsOf(owner, v.blockNum, v.reader.headNum)
 }
 
@@ -79,8 +86,18 @@ func (v historicalLatestView) KVGeneration(owner tcommon.Address) (uint64, bool,
 }
 
 func (v historicalLatestView) GetLatest(owner tcommon.Address, domain kvdomains.KVDomain, key []byte) ([]byte, bool, error) {
-	generation, _, err := v.KVGeneration(owner)
+	if v.reader == nil {
+		return nil, false, nil
+	}
+	if !v.useTxNum {
+		return v.reader.AccountKVAt(owner, domain, key, v.blockNum)
+	}
+	head, err := v.reader.stateTxNumAtBlockEnd(v.reader.headNum)
 	if err != nil {
+		return nil, false, err
+	}
+	generation, live, err := v.reader.liveKVGenerationAtTxNum(owner, v.targetTxNum, head)
+	if err != nil || !live {
 		return nil, false, err
 	}
 	return v.KVLatest(owner, generation, domain, key)

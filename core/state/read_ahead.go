@@ -346,7 +346,10 @@ func (p *StateReadAhead) MarkApplying(blockNumber uint64) {
 // Wait joins every block accepted before the call.
 func (p *StateReadAhead) Wait() {
 	if p != nil {
+		// Exclude enqueueBlock's first Add of the next group until Wait returns.
+		p.mu.Lock()
 		p.pendingWG.Wait()
+		p.mu.Unlock()
 	}
 }
 

@@ -497,6 +497,40 @@ func (r *PersistentHistoryReader) materializeHistoricalAccountAuxDomains(pb *cor
 		return cfg.IterateHotAccountKVPrefixAsOf(r.db, owner, domain, nil, targetTxNum, headTxNum, load)
 	}
 
+	return materializeAccountAuxRows(pb, wantDomain, loadDomain)
+}
+
+// Head snapshots can provide latest rows without retaining block tx ranges.
+func (r *PersistentHistoryReader) materializeHeadAccountAuxFromLatest(latest hotStateLatestReader, pb *corepb.Account, owner tcommon.Address, generation uint64, domains []kvdomains.KVDomain) error {
+	want := make(map[kvdomains.KVDomain]struct{}, len(domains))
+	for _, d := range domains {
+		want[d] = struct{}{}
+	}
+	clearAccountAuxProto(pb)
+	return materializeAccountAuxRows(pb, want, func(domain kvdomains.KVDomain, load func([]byte, []byte) (bool, error)) error {
+		if _, ok := want[domain]; !ok {
+			return nil
+		}
+		keys := accountSplitFixedKeys(domain)
+		if len(keys) == 0 {
+			return r.readStateKVLatestPrefixWithReader(latest, owner, generation, domain, nil, load)
+		}
+		for _, key := range keys {
+			value, ok, err := latest.KVLatest(owner, generation, domain, key)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if cont, err := load(key, value); err != nil || !cont {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func materializeAccountAuxRows(pb *corepb.Account, wantDomain map[kvdomains.KVDomain]struct{}, loadDomain func(kvdomains.KVDomain, func([]byte, []byte) (bool, error)) error) error {
 	for _, domain := range accountAuxDomains {
 		if _, wanted := wantDomain[domain]; !wanted {
 			continue

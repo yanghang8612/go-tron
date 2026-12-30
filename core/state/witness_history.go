@@ -54,53 +54,24 @@ func (r *PersistentHistoryReader) PrefetchWitnessesAt(addrs []tcommon.Address, b
 		return r.contextError()
 	}
 
-	// Fast path: almost every witness has headGen == 0, which proves historical
-	// generation == 0 with zero cold queries. Batch any rare headGen > 0
-	// generation lookups first.
-	var genQueries []snapshots.StateHistoryQuery
-	headGens := make([]uint64, len(addrs))
-	for i, addr := range addrs {
-		if err := r.contextError(); err != nil {
-			return err
-		}
-		hg, _, gerr := latest.KVGeneration(addr)
-		if gerr != nil {
-			return r.contextError()
-		}
-		headGens[i] = hg
-		if hg > 0 {
-			genQueries = append(genQueries, snapshots.StateHistoryQuery{
-				FlatDomain: rawdb.StateFlatDomainKVGeneration,
-				Owner:      addr,
-			})
-		}
-	}
-	for start := 0; start < len(genQueries); start += historyKVBatchChunkSize {
-		if err := r.contextError(); err != nil {
-			return err
-		}
-		end := min(len(genQueries), start+historyKVBatchChunkSize)
-		if err := r.prefetchFirstWithLimit(target, head, genQueries[start:end], end-start); err != nil {
-			return r.contextError()
-		}
-	}
-
+	// Warm the liveness proof alongside the likely capsule generation.
+	// A recreated witness can still fall back to its historical generation
+	// on demand. Neither speculative read decides liveness.
 	for start := 0; start < len(addrs); start += historyKVBatchChunkSize {
 		if err := r.contextError(); err != nil {
 			return err
 		}
-		end := min(len(addrs), start+historyKVBatchChunkSize)
-		chunk := addrs[start:end]
-		queries := make([]snapshots.StateHistoryQuery, 0, len(chunk))
-		for i, addr := range chunk {
-			var gen uint64
-			if headGens[start+i] > 0 {
-				var gerr error
-				gen, gerr = r.accountKVGenerationAsOfTxNum(addr, target, head)
-				if gerr != nil {
-					return r.contextError()
-				}
+		chunk := addrs[start:min(len(addrs), start+historyKVBatchChunkSize)]
+		queries := make([]snapshots.StateHistoryQuery, 0, 2*len(chunk))
+		for _, addr := range chunk {
+			gen, _, err := latest.KVGeneration(addr)
+			if err != nil {
+				return r.contextError()
 			}
+			queries = append(queries, snapshots.StateHistoryQuery{
+				FlatDomain: rawdb.StateFlatDomainAccountLatest,
+				Owner:      addr,
+			})
 			queries = append(queries, snapshots.StateHistoryQuery{
 				FlatDomain: rawdb.StateFlatDomainKVLatest,
 				Owner:      addr,

@@ -78,6 +78,9 @@ func contractStorageLayoutFromProto(addr tcommon.Address, meta *contractpb.Smart
 }
 
 func decodeContractStorageLayoutInfo(addr tcommon.Address, data []byte) (contractStorageLayoutInfo, error) {
+	if len(data) == 0 {
+		return contractStorageLayoutInfo{}, fmt.Errorf("%w: empty value", errContractLayoutDecode)
+	}
 	if statecodec.IsNative(data) {
 		fields, err := statecodec.ReadContractRuntime(data)
 		if err != nil {
