@@ -205,7 +205,7 @@ func (l *layer) buildBloom() {
 
 // markKeyClass records one or more physical key family bits on l and on any
 // published bloom segment containing l. It must run unconditionally under the
-// mutator lock before clearEmpty, addBloomString, and any map/range-delete
+// mutator lock before addBloomString and any map or range-delete
 // mutation. Bits are monotonically additive and never cleared.
 func (l *layer) markKeyClass(bit uint32) {
 	if l == nil || bit == 0 {

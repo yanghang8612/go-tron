@@ -47,6 +47,7 @@ type txDupPrecheckSlot struct {
 	hash       tcommon.Hash
 	canonHash  tcommon.Hash
 	hasCanon   bool
+	source     txDupPrecheckSource
 	foundBlock uint64
 	state      atomic.Int32
 }
@@ -233,6 +234,11 @@ func (r *SignaturePrewarmRun) Cancel() {
 	}
 }
 
+// Canceled reports whether cancellation was requested, even after Wait.
+func (r *SignaturePrewarmRun) Canceled() bool {
+	return r != nil && r.canceled.Load()
+}
+
 // Ready reports whether every preprocessing job has completed. A nil handle is
 // ready by definition: the batch was below the parallel-preprocessing threshold.
 func (r *SignaturePrewarmRun) Ready() bool {
@@ -254,7 +260,7 @@ func (r *SignaturePrewarmRun) StrictECDSA() bool {
 }
 
 // WallTime returns the elapsed preprocessing wall time. For an in-flight run it
-// returns the elapsed time so far; after completion it is stable.
+// returns the elapsed time so far. It is stable after Wait, including on cancellation.
 func (r *SignaturePrewarmRun) WallTime() time.Duration {
 	if r == nil || r.started.IsZero() {
 		return 0
@@ -368,8 +374,8 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 		return nil
 	}
 
-	// Capture pendingTxIndex's prune generation BEFORE reading chaindb in
-	// background workers. If the generation stays unchanged until serial
+	// Capture the index source and generation BEFORE reading chaindb in
+	// background workers. If both stay unchanged until serial
 	// execution checks a tx, every block removed from pendingTxIndex was
 	// already durable in chaindb before the precheck read, while every newer
 	// unpruned block remains visible in pendingTxIndex.
@@ -382,9 +388,10 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 	)
 	enableDupPrecheck := chaindb != nil && genSrc != nil && (closed == nil || !closed.Load())
 	if enableDupPrecheck {
-		if _, ok := genSrc.(chainTxDupGenReader); ok {
+		switch genSrc.(type) {
+		case chainTxDupGenReader, *UnfrozenTxIndex:
 			txDupSource = txDupPrecheckSourceUnfrozen
-		} else {
+		default:
 			txDupSource = txDupPrecheckSourcePending
 		}
 		txDupGen = genSrc.txDupGeneration()
@@ -430,6 +437,7 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 			var dupSlot *txDupPrecheckSlot
 			if i < len(blockSlots) {
 				dupSlot = &blockSlots[i]
+				dupSlot.source = txDupSource
 			}
 			jobs = append(jobs, signaturePrewarmJob{
 				tx:          tx,
@@ -493,6 +501,11 @@ func startBlockSignaturePrewarmWithGenSource(blocks []*types.Block, engine heade
 					_ = txCursor.Close()
 				}
 				if activeWorkers.Add(-1) == 0 {
+					// Cancellation can leave jobs unstarted. Freeze the handle's
+					// time without counting these as completed runs or jobs.
+					if run.wallNanos.Load() == 0 {
+						run.wallNanos.CompareAndSwap(0, time.Since(run.started).Nanoseconds())
+					}
 					if chainIndexView != nil {
 						_ = chainIndexView.Close()
 					}
@@ -599,7 +612,9 @@ func (bc *BlockChain) signaturePrewarmForBlocksWithDupPrecheck(blocks []*types.B
 	strictEcdsa := bc.strictEcdsaForPrewarm()
 	wantDupSource, wantDupGen := bc.currentTxDupPrecheckGen(enableDupPrecheck)
 	if reusable != nil {
-		dupCompatible := wantDupSource == txDupPrecheckSourceNone ||
+		// Only signature-only callers can ignore the source. A temporarily
+		// unavailable index must not let stale slots into a live executor.
+		dupCompatible := !enableDupPrecheck ||
 			(reusable.txDupSource == wantDupSource && reusable.txDupGen == wantDupGen)
 		if reusable.Matches(blocks) && reusable.strictEcdsa == strictEcdsa && dupCompatible {
 			blockPreprocessReusedRunsCounter.Inc(1)

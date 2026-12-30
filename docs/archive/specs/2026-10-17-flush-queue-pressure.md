@@ -1,5 +1,7 @@
 # Async flush 队列容量实验
 
+> 后续提交 `08e91a84e` 将 `flushQueueCap` 调整为 `1024`；默认/高内存（`GOMEMLIMIT >= 8 GiB` 或未限制）字节背压阈值为 256/512 MiB，更小堆限制按比例缩降至最低 32/64 MiB。
+
 2026-10-17，基于 `462da0cbd04643d3ffa0ea4f86d08d6b54bc5dbf`。实验只在忽略目录 harness 中构造容量8/64的实际 BlockChain flushQueue，没有修改生产常量。证据位于 `build/benchmarks/20261017-flush-queue/`。
 
 ## 范围与语义

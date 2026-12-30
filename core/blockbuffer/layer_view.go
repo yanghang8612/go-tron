@@ -277,7 +277,6 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 		s := &l.shards[shard]
 		s.mu.Lock()
 		l.markKeyClass(shardClassMasks[shard])
-		l.clearEmpty()
 		s.markFlag(layerShardFlagNonEmpty)
 		// The packed branch writer can introduce many generic keys at once.
 		// Invalidate a previously built sorted iterator index once per shard,
@@ -417,7 +416,6 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 		s := &l.shards[shard]
 		s.mu.Lock()
 		l.markKeyClass(shardClassMasks[shard])
-		l.clearEmpty()
 		s.markFlag(layerShardFlagNonEmpty)
 		if putCounts[shard] > 0 && s.writes == nil {
 			s.writes = make(map[string][]byte, putCounts[shard])
@@ -465,7 +463,6 @@ func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	s := l.shardForString(key)
 	s.mu.Lock()
 	l.markKeyClass(layerKeyClassBitString(key))
-	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
@@ -496,7 +493,6 @@ func (b *Buffer) deleteIntoString(l *layer, key string) {
 	s := l.shardForString(key)
 	s.mu.Lock()
 	l.markKeyClass(layerKeyClassBitString(key))
-	l.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
@@ -547,7 +543,6 @@ func (b *Buffer) deleteRangeInto(l *layer, start, end []byte) error {
 		seg.keyClassMask.Or(layerSegmentHasRangeDeletes | layerKeyClassAll)
 	}
 	l.markKeyClass(layerKeyClassAll)
-	l.clearEmpty()
 	l.rangeDeletes.Store(&published)
 	if seg := l.segment.Load(); seg != nil {
 		seg.keyClassMask.Or(layerSegmentHasRangeDeletes | layerKeyClassAll)

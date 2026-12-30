@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -300,6 +301,75 @@ func TestReadPageRawInto_BypassCachesAndOversizedPoolCap(t *testing.T) {
 	}
 }
 
+func TestV13ScratchDropsOversizedDecodeBuffers(t *testing.T) {
+	// Vary the first slot byte so prefix compression leaves >1 MiB of suffixes.
+	keys := make([]historyAccessorV13KeyEntry, 32)
+	for i := range keys {
+		slot := bytes.Repeat([]byte{byte(i)}, 36<<10)
+		keys[i] = historyAccessorV13KeyEntry{
+			key: appendStateDomainChangeBinaryAccessorLookupKey(nil, rawdb.StateFlatDomainKVLatest,
+				makeV7TestAddress(1), 1, kvdomains.ContractStorage, slot),
+			versionCount: 1, segPageSpan: 1,
+		}
+	}
+	raw, err := encodeStateDomainChangeBinaryAccessorV13Block(keys, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, _, err := cbCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := enc.EncodeAll(raw, nil)
+	if len(raw) <= v13BlockDecodeScratchMaxCap || len(compressed) >= len(raw) {
+		t.Fatalf("unexpected fixture sizes: raw=%d compressed=%d", len(raw), len(compressed))
+	}
+	for _, tc := range []struct {
+		name   string
+		stored []byte
+		flags  uint32
+	}{
+		{"raw", raw, stateDomainChangeBinaryAccessorV6StoredRaw},
+		{"compressed", compressed, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := stateDomainChangeBinaryAccessorV6Header{
+				version: stateDomainChangeBinaryAccessorVersionV13, keyDataLen: uint64(len(tc.stored)),
+				blockCount: 1, keyCount: uint64(len(keys)), recordCount: uint64(len(keys)),
+			}
+			block := stateDomainChangeBinaryAccessorV6Block{
+				firstKey: keys[0].key, keyCount: uint32(len(keys)), checksum: crc32.ChecksumIEEE(raw),
+				dataLen: uint32(len(tc.stored)) | tc.flags, rawLen: uint32(len(raw)),
+			}
+			var scratch v13BlockDecodeScratch
+			read := func() ([]stateDomainChangeBinaryAccessorV6Record, error) {
+				t.Helper()
+				records, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(bytes.NewReader(tc.stored), h.keyDataLen, h, block, 0, &scratch)
+				if cap(scratch.stored) > v13BlockDecodeScratchMaxCap || cap(scratch.decoded) > v13BlockDecodeScratchMaxCap {
+					t.Fatalf("retained oversized buffers: stored=%d decoded=%d err=%v", cap(scratch.stored), cap(scratch.decoded), err)
+				}
+				return records, err
+			}
+			records, err := read()
+			if err != nil || len(records) != len(keys) {
+				t.Fatalf("got %d records, want %d: %v", len(records), len(keys), err)
+			}
+			if len(scratch.records) != len(records) || len(scratch.keyArena) == 0 {
+				t.Fatal("scratch released the borrowed records or key arena")
+			}
+			for i, rec := range records {
+				if !bytes.Equal(rec.key, keys[i].key) {
+					t.Fatalf("key %d changed after decode", i)
+				}
+			}
+			block.checksum ^= 1
+			if _, err := read(); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("expected checksum mismatch, got %v", err)
+			}
+		})
+	}
+}
+
 func TestV13Scratch_RawCompressedIndependenceAndCrossBlockAndLazyErrors(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -410,19 +480,24 @@ func TestV13Scratch_RawCompressedIndependenceAndCrossBlockAndLazyErrors(t *testi
 	}
 	var scratch v13BlockDecodeScratch
 	defer scratch.reset()
+	assertDisjointScratch := func(stage string, round int) {
+		t.Helper()
+		if cap(scratch.stored) > 0 && cap(scratch.decoded) > 0 && &scratch.stored[:1][0] == &scratch.decoded[:1][0] {
+			t.Fatalf("round %d (%s) scratch.stored aliased scratch.decoded!", round, stage)
+		}
+	}
 	for round := 0; round < 3; round++ {
 		got0, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(bytes.NewReader(synthBuf), synthSize, synthH, rawBlk0, 0, &scratch)
 		if err != nil || !reflect.DeepEqual(got0, want0) {
 			t.Fatalf("round %d rawBlk0 mismatch err=%v", round, err)
 		}
+		assertDisjointScratch("raw", round)
 		got1, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(bytes.NewReader(synthBuf), synthSize, synthH, cmpBlk1, stateDomainChangeBinaryAccessorV13BlockKeys, &scratch)
 		if err != nil || !reflect.DeepEqual(got1, want1) {
 			t.Fatalf("round %d cmpBlk1 mismatch err=%v", round, err)
 		}
 		// Ensure scratch.stored and scratch.decoded never share backing storage.
-		if len(scratch.stored) > 0 && len(scratch.decoded) > 0 && &scratch.stored[0] == &scratch.decoded[0] {
-			t.Fatalf("round %d scratch.stored aliased scratch.decoded!", round)
-		}
+		assertDisjointScratch("compressed", round)
 	}
 
 	// 3. Test lazy keyByID error latching: corrupt V13 block 1 payload in a copy
@@ -498,21 +573,42 @@ func TestV13Scratch_RawCompressedIndependenceAndCrossBlockAndLazyErrors(t *testi
 	//    corrupt metadata trailing byte.
 	metaCorruptRaw := append([]byte(nil), raw0...)
 	metaCorruptRaw = append(metaCorruptRaw, 0x00) // trailing byte in spanTxStream!
-	metaBuf := make([]byte, v13H.headerSize+v13H.blockDirLen)
-	metaOff := uint64(len(metaBuf))
-	metaBuf = append(metaBuf, metaCorruptRaw...)
 	metaH := v13H
 	metaH.blockCount = 1
 	metaH.keyCount = uint64(rawBlk0.keyCount)
 	metaH.keyDataLen = uint64(len(metaCorruptRaw))
+	metaH.sparseLen = 0
+	metaH.blockDirLen = 8 + 2 + uint64(len(rawBlk0.firstKey)) + stateDomainChangeBinaryAccessorV6BlockTail
 	metaBlk := rawBlk0
-	metaBlk.dataOff = metaOff
+	metaBlk.dataOff = metaH.headerSize + metaH.blockDirLen
 	metaBlk.dataLen = uint32(len(metaCorruptRaw)) | stateDomainChangeBinaryAccessorV6StoredRaw
 	metaBlk.rawLen = uint32(len(metaCorruptRaw))
 	metaBlk.checksum = crc32.ChecksumIEEE(metaCorruptRaw)
+	// Give the routing scan a valid one-block directory, including both CRCs.
+	metaBuf := make([]byte, metaH.headerSize)
+	metaBuf = binary.BigEndian.AppendUint64(metaBuf, metaH.headerSize+8)
+	metaBuf = binary.BigEndian.AppendUint16(metaBuf, uint16(len(metaBlk.firstKey)))
+	keyOff := len(metaBuf)
+	metaBuf = append(metaBuf, metaBlk.firstKey...)
+	metaBuf = binary.BigEndian.AppendUint64(metaBuf, metaBlk.dataOff)
+	metaBuf = binary.BigEndian.AppendUint32(metaBuf, metaBlk.dataLen)
+	metaBuf = binary.BigEndian.AppendUint32(metaBuf, metaBlk.rawLen)
+	metaBuf = binary.BigEndian.AppendUint32(metaBuf, metaBlk.checksum)
+	metaBuf = binary.BigEndian.AppendUint32(metaBuf, metaBlk.keyCount)
+	metaBuf = binary.BigEndian.AppendUint32(metaBuf, crc32.ChecksumIEEE(metaBuf[keyOff:]))
+	metaBuf = append(metaBuf, metaCorruptRaw...)
 	var metaScratch v13BlockDecodeScratch
-	if _, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(bytes.NewReader(metaBuf), uint64(len(metaBuf)), metaH, metaBlk, 0, &metaScratch); err == nil {
-		t.Fatal("full V13 decoder accepted corrupt metadata trailing byte")
+	const wantErr = "metadata trailing bytes"
+	if _, err := stateDomainChangeBinaryAccessorV6ReadBlockInto(bytes.NewReader(metaBuf), uint64(len(metaBuf)), metaH, metaBlk, 0, &metaScratch); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("full V13 decoder: expected %q, got %v", wantErr, err)
+	}
+	err = iterateHistoryRoutingDictionaryKeysForRanges(ctx, bytes.NewReader(metaBuf), uint64(len(metaBuf)), metaH,
+		[]historyRoutingKeyRange{{}}, nil, func([]byte) error {
+			t.Fatal("routing scan yielded a key from a corrupt V13 block")
+			return nil
+		})
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("routing scan: expected %q, got %v", wantErr, err)
 	}
 }
 

@@ -388,7 +388,9 @@ func decompressCallTraceBlockBody(blockNum uint64, flags uint8, body []byte, scr
 	}
 	rawLen := int(rawLenU64)
 	if scratch != nil {
-		scratch.trimOversized()
+		// The returned slice keeps the body alive through validation. Drop
+		// oversized scratch even if DecodeAll or the length check fails.
+		defer scratch.trimOversized()
 		if cap(scratch.decodeBuf) < rawLen {
 			scratch.decodeBuf = make([]byte, 0, rawLen)
 		}
@@ -512,13 +514,9 @@ func VisitCallTraceBlock(
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() {
-		if poolBuf != nil {
-			putCallTraceDecodeBuf(poolBuf, body)
-		} else if scratch != nil && cap(scratch.decodeBuf) > callTraceDecodeBufPoolMaxCap {
-			scratch.decodeBuf = nil
-		}
-	}()
+	if poolBuf != nil {
+		defer putCallTraceDecodeBuf(poolBuf, body)
+	}
 
 	if err := validateCallTraceBlockBody(blockNum, txCount, body); err != nil {
 		return 0, 0, err

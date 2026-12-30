@@ -442,6 +442,36 @@ func TestCallTraceBlockFrameCodecAndCorruption(t *testing.T) {
 	}
 }
 
+type stalledVarintReader struct{ reads int }
+
+func (r *stalledVarintReader) Read([]byte) (int, error) {
+	r.reads++
+	if r.reads > 100 {
+		return 0, io.EOF // bound the test even if the progress guard regresses
+	}
+	return 0, nil
+}
+
+func TestReadLimitedStreamUvarintNoProgress(t *testing.T) {
+	lim := &io.LimitedReader{R: io.MultiReader(bytes.NewReader([]byte{0x80}), &stalledVarintReader{}), N: 2}
+	var pos uint64
+	if _, err := readLimitedStreamUvarint(lim, &[1]byte{}, &pos); !errors.Is(err, io.ErrNoProgress) || pos != 1 || lim.N != 1 {
+		t.Fatalf("stalled varint: pos=%d remaining=%d err=%v", pos, lim.N, err)
+	}
+
+	frame, err := EncodeStateBlockFrame(&rawdb.StateTxRange{BlockNum: 7, BeginTxNum: 1, EndTxNum: 2}, []*rawdb.StateDomainChange{{
+		BlockNum: 7, TxNum: 1, Seq: 1, FlatDomain: rawdb.StateFlatDomainAccountLatest, Owner: testAddr(1),
+	}})
+	if err != nil {
+		t.Fatalf("EncodeStateBlockFrame: %v", err)
+	}
+	stream := io.MultiReader(bytes.NewReader(frame[:StateFrameHeaderSize]), bytes.NewReader([]byte{0x80}), &stalledVarintReader{})
+	err = ScanStateExtentFrames(stream, 0, uint64(len(frame)), nil, nil)
+	if !errors.Is(err, ErrCorruptFrame) || !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("ScanStateExtentFrames stalled varint err = %v, want ErrCorruptFrame wrapping io.ErrNoProgress", err)
+	}
+}
+
 func TestUvarintLenExactMatchesStdlib(t *testing.T) {
 	vals := []uint64{
 		0, 1, 0x7f, 0x80,
@@ -684,6 +714,16 @@ func TestVisitAndValidateCallTraceBlockFrame_ZeroSideEffects(t *testing.T) {
 	if err != nil || hdr.BlockNum != 555 || hdr.TxCount != 8 || hdr.PrecompilePresenceMask != 0x1234 {
 		t.Fatalf("ValidateCallTraceBlockFrame mismatch: hdr=%+v err=%v", hdr, err)
 	}
+	// This uncompressed frame needs no buffers for validation. A second
+	// entry walk would allocate txIdxBuf on every fresh scratch.
+	if allocs := testing.AllocsPerRun(100, func() {
+		scratch.Reset()
+		if _, err := ValidateCallTraceBlockFrame(frame, true, &scratch); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("validate-only allocations with fresh scratch: %v", allocs)
+	}
 
 	var got []rawdb.CallTraceBlockEntry
 	hdrCalls := 0
@@ -699,6 +739,18 @@ func TestVisitAndValidateCallTraceBlockFrame_ZeroSideEffects(t *testing.T) {
 	)
 	if err != nil || hdrCalls != 1 || len(got) != 2 || got[0] != rec.Entries[0] || got[1] != rec.Entries[1] {
 		t.Fatalf("VisitCallTraceBlockFrame mismatch: hdrCalls=%d got=%+v err=%v", hdrCalls, got, err)
+	}
+
+	callbackErr := errors.New("stop visiting")
+	if _, err := VisitCallTraceBlockFrame(frame, true, &scratch,
+		func(CallTraceFrameHeader) error { return callbackErr }, nil,
+	); err != callbackErr {
+		t.Fatalf("header callback error = %v, want original error", err)
+	}
+	if _, err := VisitCallTraceBlockFrame(frame, true, &scratch, nil,
+		func(common.AccountID, uint32, rawdb.CallTraceRole) error { return callbackErr },
+	); err != callbackErr {
+		t.Fatalf("entry callback error = %v, want original error", err)
 	}
 
 	// Build a valid-CRC frame whose body has valid addr 0 + truncated addr 1:

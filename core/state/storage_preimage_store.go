@@ -839,8 +839,10 @@ func makeStoragePreimageRecord(addr tcommon.Address, generation uint64, physical
 }
 
 // storagePreimageSlicePool recycles []StoragePreimageRecord buffers handed off
-// from StateDB to CapturedCommit on the async deferFold path. Synchronous
-// commits never draw from this pool. Retained capacity is strictly capped at
+// from StateDB to CapturedCommit on the async deferFold path. A handoff
+// primes the next block with preimages to borrow a buffer. If that block
+// commits synchronously, resetStoragePreimages returns the loan instead.
+// Retained capacity is strictly capped at
 // storagePreimageMaxRetainedCap (4096 records * ~120 B ≈ 480 KiB <= 1 MiB).
 var storagePreimageSlicePool = sync.Pool{
 	New: func() any {
@@ -870,6 +872,7 @@ func (s *StateDB) ensureStoragePreimagePoolBuf() {
 		return
 	}
 	ptr := storagePreimageSlicePool.Get().(*[]StoragePreimageRecord)
+	s.storagePreimagesPreferPool = false
 	s.storagePreimages = (*ptr)[:0]
 	s.storagePreimagesPoolPtr = ptr
 }
@@ -999,16 +1002,20 @@ func (s *StateDB) RecordStoragePreimages(records []StoragePreimageRecord) {
 }
 
 func (s *StateDB) resetStoragePreimages() {
+	if ptr := s.storagePreimagesPoolPtr; ptr != nil {
+		// A borrowed slice that wasn't handed off may have grown on append.
+		*ptr = s.storagePreimages
+		s.storagePreimages = nil
+		s.storagePreimagesPoolPtr = nil
+		releaseStoragePreimageSlice(ptr)
+		return
+	}
 	if len(s.storagePreimages) > 0 {
 		clear(s.storagePreimages)
 	}
 	if cap(s.storagePreimages) > storagePreimageMaxRetainedCap {
 		s.storagePreimages = nil
-		s.storagePreimagesPoolPtr = nil
 	} else {
 		s.storagePreimages = s.storagePreimages[:0]
-		if s.storagePreimagesPoolPtr != nil {
-			*s.storagePreimagesPoolPtr = s.storagePreimages
-		}
 	}
 }

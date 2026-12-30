@@ -288,11 +288,8 @@ func TestAsyncFlush_CloseStopsWorker(t *testing.T) {
 //     (channel full, no consumer), select hits `default`, and the
 //     inline path runs.
 //
-// We verify the inline path ran by injecting a sentinel error into
-// flushErr just before the call: runFlushCutoff's CompareAndSwap leaves
-// the existing error in place, but the inline branch in postFlush
-// returns the loaded error to the caller — only the inline branch does
-// this. The async-send branch returns nil unconditionally.
+// The queue-full counter distinguishes this fallback from other inline
+// paths. A sentinel in flushErr also verifies that postFlush returns it.
 func TestAsyncFlush_InlineFallbackOnQueueFull(t *testing.T) {
 	witnessAddr := testInsertAddr(1)
 	bc, _ := newAsyncFlushChain(t, witnessAddr)
@@ -329,7 +326,11 @@ func TestAsyncFlush_InlineFallbackOnQueueFull(t *testing.T) {
 	bc.chainmu.Unlock()
 
 	// postFlush MUST hit the default branch and return the sentinel.
+	before := flushInlineFull.Snapshot().Count()
 	err := bc.postFlush(int64(b1.Number()))
+	if delta := flushInlineFull.Snapshot().Count() - before; delta != 1 {
+		t.Errorf("flushInlineFull delta = %d, want 1", delta)
+	}
 	if err == nil {
 		t.Fatal("postFlush returned nil; expected sentinel from inline path")
 	}

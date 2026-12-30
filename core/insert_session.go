@@ -154,16 +154,17 @@ func (s *InsertSession) InsertBlocksWithStageHookPrewarmed(blocks []*types.Block
 	// first block. Workers stay ahead on later blocks while state execution runs;
 	// sync.Once makes an early serial read wait for only its own recovery. Join
 	// before returning so no worker retains the caller's batch.
+	enableDupPrecheck := s.executor.deferTransactionLookup || s.bc.loadUnfrozenTxIndex() != nil
 	var sigPrewarm *SignaturePrewarmRun
 	if s.bc.engine != nil {
-		sigPrewarm = s.bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, prewarm, s.executor.deferTransactionLookup)
+		sigPrewarm = s.bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, prewarm, enableDupPrecheck)
 	} else {
 		prewarm.Wait()
 	}
 	defer sigPrewarm.Wait()
 	prevPrewarm := s.executor.txDupPrewarm
 	prevPrewarmCursor := s.executor.txDupPrewarmCursor
-	if s.executor.deferTransactionLookup || s.bc.loadUnfrozenTxIndex() != nil {
+	if enableDupPrecheck {
 		s.executor.txDupPrewarm = sigPrewarm
 	} else {
 		s.executor.txDupPrewarm = nil

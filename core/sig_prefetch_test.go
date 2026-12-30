@@ -484,6 +484,35 @@ func TestStartBlockSignaturePrewarmReturnsBeforeWorkersFinish(t *testing.T) {
 	}
 }
 
+func TestSignaturePrewarmCancelFreezesWallTime(t *testing.T) {
+	prevMin, prevMax, prevHook := ParallelSigVerifyMinTxs, ParallelSigVerifyMaxWorkers, sigPrewarmJobHook
+	defer func() {
+		ParallelSigVerifyMinTxs, ParallelSigVerifyMaxWorkers, sigPrewarmJobHook = prevMin, prevMax, prevHook
+	}()
+	// With a single worker blocked on its first job, the transaction job
+	// cannot start before cancellation, even on a fast machine.
+	ParallelSigVerifyMinTxs, ParallelSigVerifyMaxWorkers = 1, 1
+	release := make(chan struct{})
+	sigPrewarmJobHook = func() { <-release }
+	block := types.NewBlockFromPB(&corepb.Block{Transactions: []*corepb.Transaction{makeBloomTestTx(1).Proto()}})
+	before := blockPreprocessWallNanosCounter.Snapshot().Count()
+	run := startBlockSignaturePrewarm([]*types.Block{block}, nil)
+	run.Cancel()
+	close(release)
+	run.Wait()
+	if !run.Canceled() || run.Ready() {
+		t.Fatalf("canceled = %v, ready = %v, want true, false", run.Canceled(), run.Ready())
+	}
+	elapsed := run.WallTime()
+	time.Sleep(time.Millisecond)
+	if now := run.WallTime(); elapsed <= 0 || now != elapsed {
+		t.Fatalf("wall time after cancellation = %v then %v, want stable positive duration", elapsed, now)
+	}
+	if delta := blockPreprocessWallNanosCounter.Snapshot().Count() - before; delta != 0 {
+		t.Fatalf("incomplete run added %d ns to completed preprocessing", delta)
+	}
+}
+
 func TestSignaturePrewarmForBlocksReusesMatchingRun(t *testing.T) {
 	blocks := []*types.Block{types.NewBlockFromPB(&corepb.Block{
 		Transactions: []*corepb.Transaction{{
@@ -966,6 +995,167 @@ func setTestBlockTransactionMerkleRoot(t *testing.T, block *corepb.Block) {
 		t.Fatalf("transaction merkle root: %v", err)
 	}
 	block.BlockHeader.RawData.TxTrieRoot = root.Bytes()
+}
+
+func TestSignaturePrewarmRejectsDifferentSourceAtSameGeneration(t *testing.T) {
+	prevMin := ParallelSigVerifyMinTxs
+	ParallelSigVerifyMinTxs = 1
+	defer func() { ParallelSigVerifyMinTxs = prevMin }()
+
+	for _, tc := range []struct {
+		name     string
+		from, to txDupPrecheckSource
+	}{
+		{"pending_to_unfrozen", txDupPrecheckSourcePending, txDupPrecheckSourceUnfrozen},
+		{"unfrozen_to_pending", txDupPrecheckSourceUnfrozen, txDupPrecheckSourcePending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := rawdb.NewMemoryDatabase()
+			defer mem.Close()
+			bc := &BlockChain{chaindb: rawdb.NewChainDB(mem, rawdb.NoopAncient{})}
+			// Deliberately bypass the epoch bump to force a numerical collision.
+			setSource := func(source txDupPrecheckSource) {
+				if source == txDupPrecheckSourceUnfrozen {
+					bc.unfrozenTxIndex.Store(NewUnfrozenTxIndex(6))
+				} else {
+					bc.unfrozenTxIndex.Store(nil)
+				}
+			}
+			setSource(tc.from)
+			tx := makeBloomTestTx(123)
+			block := types.NewBlockFromPB(&corepb.Block{
+				BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 10}},
+				Transactions: []*corepb.Transaction{tx.Proto()},
+			})
+			blocks := []*types.Block{block}
+			run := bc.StartSignaturePrewarm(blocks)
+			run.Wait()
+			slots, gen := run.txDupForBlock(block, nil)
+			if len(slots) != 1 || slots[0].source != tc.from || slots[0].state.Load() != txDupPrecheckMiss {
+				t.Fatalf("expected a prechecked miss from source %d", tc.from)
+			}
+			setSource(tc.to)
+			if source, current := bc.currentTxDupPrecheckGen(true); source != tc.to || current != gen {
+				t.Fatalf("source/gen = %d/%d, want %d/%d", source, current, tc.to, gen)
+			}
+			if err := rawdb.WriteTransactionIndex(mem, tx.Hash().Bytes(), 5); err != nil {
+				t.Fatal(err)
+			}
+			before := txDupPrecheckFallbacksCounter.Snapshot().Count()
+			if dup, err := bc.hasTransactionBeforeWithPrecheck(tx.Hash(), 10, true, gen, &slots[0]); err != nil || !dup {
+				t.Fatalf("durable lookup after source change = (%v, %v), want (true, nil)", dup, err)
+			}
+			if delta := txDupPrecheckFallbacksCounter.Snapshot().Count() - before; delta != 1 {
+				t.Fatalf("fallback count = %d, want 1", delta)
+			}
+			replacement := bc.signaturePrewarmForBlocksWithDupPrecheck(blocks, run, true)
+			replacement.Wait()
+			if !run.Canceled() || replacement == nil || replacement.txDupSource != tc.to {
+				t.Fatalf("expected replacement with source %d", tc.to)
+			}
+		})
+	}
+}
+
+func TestRecentTxBloomCountsOneHitAcrossUnfrozenAndDurableLookups(t *testing.T) {
+	mem := rawdb.NewMemoryDatabase()
+	defer mem.Close()
+	bc := &BlockChain{chaindb: rawdb.NewChainDB(mem, rawdb.NoopAncient{})}
+	const blockNum = recentTxWindowBlocks + 1
+	bc.setUnfrozenTxIndex(NewUnfrozenTxIndex(blockNum - 2))
+	for h := uint64(1); h < blockNum; h++ {
+		bc.recentTxBloom.AddBlock(h, nil)
+	}
+	tx := makeDistinctRawCanonTx(t, 999)
+	raw, canon := tx.Hash(), types.CanonicalJavaTransactionHash(tx)
+	for _, lookup := range []func() (bool, error){
+		func() (bool, error) { return bc.hasTransactionBeforeHashes(raw, canon, true, blockNum) },
+		func() (bool, error) {
+			// Exercise foreground deduplication with an unmatched fallback slot;
+			// a real prewarm worker may still record its own ChainDB Bloom skip in runSigJob.
+			return bc.hasTransactionBeforeWithPrecheckHashes(raw, canon, true, blockNum, true, 0, &txDupPrecheckSlot{})
+		},
+	} {
+		before := txDupBloomHitsCounter.Snapshot().Count()
+		if found, err := lookup(); err != nil || found {
+			t.Fatalf("absent transaction = (%v, %v), want (false, nil)", found, err)
+		}
+		if delta := txDupBloomHitsCounter.Snapshot().Count() - before; delta != 1 {
+			t.Fatalf("Bloom hits = %d, want 1", delta)
+		}
+	}
+	// A negative in just the unfrozen tail must still probe older durable rows.
+	bc.recentTxBloom.ResetAfter(blockNum - 3)
+	bc.recentTxBloom.AddBlock(blockNum-2, nil)
+	bc.recentTxBloom.AddBlock(blockNum-1, nil)
+	if err := rawdb.WriteTransactionIndex(mem, canon.Bytes(), 5); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := bc.hasTransactionBeforeHashes(raw, canon, true, blockNum); err != nil || !found {
+		t.Fatalf("older canonical duplicate = (%v, %v), want (true, nil)", found, err)
+	}
+}
+
+func TestSignaturePrewarmPrecheckInvalidatedOnAdvanceFrozenCoverage(t *testing.T) {
+	prevMin := ParallelSigVerifyMinTxs
+	ParallelSigVerifyMinTxs = 1
+	defer func() { ParallelSigVerifyMinTxs = prevMin }()
+
+	mem := rawdb.NewMemoryDatabase()
+	defer mem.Close()
+	bc := &BlockChain{chaindb: rawdb.NewChainDB(mem, rawdb.NoopAncient{})}
+	idx := NewUnfrozenTxIndex(0)
+	bc.setUnfrozenTxIndex(idx)
+
+	oldTx := makeBloomTestTx(505)
+	idx.AddBlock(5, []*types.Transaction{oldTx})
+	for h := uint64(1); h < 4100; h++ {
+		if h == 5 {
+			bc.recentTxBloom.AddBlock(h, []*types.Transaction{oldTx})
+		} else {
+			bc.recentTxBloom.AddBlock(h, nil)
+		}
+	}
+
+	probeBlock := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 4100}},
+		Transactions: []*corepb.Transaction{oldTx.Proto()},
+	})
+	// Capture prewarm before block 5's tx index is durable in chaindb.
+	run := bc.StartSignaturePrewarm([]*types.Block{probeBlock})
+	run.Wait()
+	slots, precheckGen := run.txDupForBlock(probeBlock, nil)
+	if len(slots) != 1 || slots[0].source != txDupPrecheckSourceUnfrozen || slots[0].state.Load() != txDupPrecheckMiss {
+		t.Fatalf("expected unfrozen precheck miss before freeze, got %+v", slots)
+	}
+
+	// Ancient/durable publication precedes OnEpochFrozen -> AdvanceFrozenCoverage.
+	if err := rawdb.WriteTransactionIndex(mem, oldTx.Hash().Bytes(), 5); err != nil {
+		t.Fatal(err)
+	}
+	idx.AdvanceFrozenCoverage(recentTxBloomSegmentBlocks)
+	covered, may := bc.recentTxBloom.MayContainInRange(oldTx.Hash(), idx.FrozenCoverage(), probeBlock.Number()-1)
+	if !covered || may {
+		t.Fatalf("expected Bloom negative over unfrozen tail [%d, %d], got covered=%v may=%v",
+			idx.FrozenCoverage(), probeBlock.Number()-1, covered, may)
+	}
+
+	bloomHitsBefore := txDupBloomHitsCounter.Snapshot().Count()
+	hitsBefore := txDupPrecheckHitsCounter.Snapshot().Count()
+	fbBefore := txDupPrecheckFallbacksCounter.Snapshot().Count()
+	dup, err := bc.hasTransactionBeforeWithPrecheck(oldTx.Hash(), probeBlock.Number(), false, precheckGen, &slots[0])
+	if err != nil || !dup {
+		t.Fatalf("duplicate tx missed across AdvanceFrozenCoverage: dup=%v err=%v", dup, err)
+	}
+	if bloomDelta := txDupBloomHitsCounter.Snapshot().Count() - bloomHitsBefore; bloomDelta != 1 {
+		t.Fatalf("expected unfrozen Bloom negative short-circuit hit, got delta=%d", bloomDelta)
+	}
+	if hitDelta := txDupPrecheckHitsCounter.Snapshot().Count() - hitsBefore; hitDelta != 0 {
+		t.Fatalf("stale precheck slot unexpectedly hit (%d)", hitDelta)
+	}
+	if fbDelta := txDupPrecheckFallbacksCounter.Snapshot().Count() - fbBefore; fbDelta != 1 {
+		t.Fatalf("expected 1 fallback to durable index, got %d", fbDelta)
+	}
 }
 
 func TestTxDupPrecheckFastPathAndGenerationInvalidation(t *testing.T) {
@@ -2235,6 +2425,16 @@ func TestSignaturePrewarmPrefixMatchTxDupGenAndCancelRace(t *testing.T) {
 		t.Fatal("non-dup prewarm run was unexpectedly reused when dup precheck is enabled")
 	}
 	dupReplacement.Wait()
+
+	// A caller that consumes slots still needs source compatibility when
+	// non-deferred writes temporarily disable the pending precheck.
+	bc.nonDeferredTxLookupMaxBlock.Store(10)
+	disabled := bc.signaturePrewarmForBlocksWithDupPrecheck([]*types.Block{b0, b1}, dupReplacement, true)
+	disabled.Wait()
+	if !dupReplacement.Canceled() || disabled == nil || len(disabled.txDupBlocks) != 0 {
+		t.Fatal("reused pending slots while the precheck source was unavailable")
+	}
+	bc.nonDeferredTxLookupMaxBlock.Store(0)
 
 	// 5. Divergent batch cleanly cancels an in-flight prewarm run under -race,
 	// skipping queued unstarted jobs and joining all workers before returning.

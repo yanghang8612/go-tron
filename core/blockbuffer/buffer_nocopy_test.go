@@ -685,7 +685,7 @@ func BenchmarkBufferGetNoCopy(b *testing.B) {
 }
 
 func BenchmarkBufferGetNoCopyCachedStateAccountLatestHit(b *testing.B) {
-	prefix := []byte("state-account-latest/")
+	prefix := rawdb.StateCommitmentSourcePrefixes()[0]
 	var accountID common.AccountID
 	for i := range accountID {
 		accountID[i] = byte(i + 1)
@@ -708,6 +708,7 @@ func BenchmarkBufferGetNoCopyCachedStateAccountLatestHit(b *testing.B) {
 }
 
 func BenchmarkBufferGetNoCopyCachedStateKVLatestDurableMiss(b *testing.B) {
+	prefix := rawdb.StateCommitmentSourcePrefixes()[2]
 	base := &directValueViewReader{value: []byte("durable-state-value")}
 	buf := New(base)
 	owner := common.BytesToAddress(bytes.Repeat([]byte{0x42}, common.AddressLength)).AccountID()
@@ -716,11 +717,44 @@ func BenchmarkBufferGetNoCopyCachedStateKVLatestDurableMiss(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		got, err := buf.GetNoCopyCachedStateKVLatest(
-			[]byte("state-kv-latest/"), owner, 17, uint16(kvdomains.ContractStorage), logicalKey,
+			prefix, owner, 17, uint16(kvdomains.ContractStorage), logicalKey,
 		)
 		if err != nil || len(got) != len(base.value) {
 			b.Fatalf("structured durable read = %d bytes, %v", len(got), err)
 		}
+	}
+}
+
+func BenchmarkClassifyPhysicalKey(b *testing.B) {
+	hash := common.Hash{0x41}
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"sp1-", rawdb.StateStoragePreimageKey(common.Address{0x41}, 1, hash[:])},
+		{"state-code-v1-", rawdb.StateCodeKey(hash)},
+		{"b-", rawdb.BlockStorageKey(1)},
+	} {
+		b.Run(tc.name+"/classify", func(b *testing.B) {
+			key := string(tc.key)
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = rawdb.ClassifyPhysicalKeyString(key)
+			}
+		})
+		b.Run(tc.name+"/lookup", func(b *testing.B) {
+			buf := New(nil)
+			buf.BeginBlock(hash, 1)
+			if err := buf.Put(tc.key, hash[:]); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got, err := buf.GetNoCopy(tc.key); err != nil || len(got) != len(hash) {
+					b.Fatalf("overlay lookup = %d bytes, %v", len(got), err)
+				}
+			}
+		})
 	}
 }
 

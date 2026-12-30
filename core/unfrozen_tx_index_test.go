@@ -170,8 +170,8 @@ func TestUnfrozenTxIndex_AdvanceFrozenCoverageAndBounds(t *testing.T) {
 	// Unaligned AdvanceFrozenCoverage(2500): compacts leading sealed sub-epoch [0,4096) in place.
 	genBefore := idx.Generation()
 	idx.AdvanceFrozenCoverage(2500)
-	if idx.FrozenCoverage() != 2500 || idx.Generation() <= genBefore {
-		t.Fatalf("after AdvanceFrozenCoverage(2500): cov=%d gen=%d (before=%d)", idx.FrozenCoverage(), idx.Generation(), genBefore)
+	if idx.FrozenCoverage() != 2500 || idx.Generation() != genBefore+1 {
+		t.Fatalf("after AdvanceFrozenCoverage(2500): cov=%d gen=%d (want %d)", idx.FrozenCoverage(), idx.Generation(), genBefore+1)
 	}
 	if idx.UnfrozenTxCount() != 4 {
 		t.Fatalf("count after AdvanceFrozenCoverage(2500) = %d, want 4", idx.UnfrozenTxCount())
@@ -184,7 +184,11 @@ func TestUnfrozenTxIndex_AdvanceFrozenCoverageAndBounds(t *testing.T) {
 	}
 
 	// Aligned AdvanceFrozenCoverage(8192): drops both sealed sub-epochs completely, keeps active 9000.
+	genBefore8192 := idx.Generation()
 	idx.AdvanceFrozenCoverage(8192)
+	if gotGen := idx.Generation(); gotGen != genBefore8192+1 {
+		t.Fatalf("single AdvanceFrozenCoverage(8192) bumped generation by %d, want 1", gotGen-genBefore8192)
+	}
 	if idx.UnfrozenTxCount() != 1 {
 		t.Fatalf("count after AdvanceFrozenCoverage(8192) = %d, want 1", idx.UnfrozenTxCount())
 	}
@@ -196,7 +200,11 @@ func TestUnfrozenTxIndex_AdvanceFrozenCoverageAndBounds(t *testing.T) {
 	}
 
 	// AdvanceFrozenCoverage past active tail drops active block too.
+	genBefore65536 := idx.Generation()
 	idx.AdvanceFrozenCoverage(65536)
+	if gotGen := idx.Generation(); gotGen != genBefore65536+1 {
+		t.Fatalf("single AdvanceFrozenCoverage(65536) bumped generation by %d, want 1", gotGen-genBefore65536)
+	}
 	if idx.UnfrozenTxCount() != 0 || idx.FrozenCoverage() != 65536 {
 		t.Fatalf("after AdvanceFrozenCoverage(65536): count=%d cov=%d", idx.UnfrozenTxCount(), idx.FrozenCoverage())
 	}
@@ -205,6 +213,48 @@ func TestUnfrozenTxIndex_AdvanceFrozenCoverageAndBounds(t *testing.T) {
 	idx.AdvanceFrozenCoverage(10000)
 	if idx.FrozenCoverage() != 65536 || idx.Generation() != genNow {
 		t.Fatalf("retreating AdvanceFrozenCoverage mutated state: cov=%d gen=%d", idx.FrozenCoverage(), idx.Generation())
+	}
+}
+
+func TestUnfrozenTxIndex_AdvanceFrozenCoverageGenerationBeforeNarrowing(t *testing.T) {
+	// Any reader observing the narrowed FrozenCoverage() MUST subsequently
+	// observe a bumped Generation() (never newCoverage paired with pre-freeze gen).
+	const rounds = 200
+	for round := 0; round < rounds; round++ {
+		idx := NewUnfrozenTxIndex(0)
+		idx.AddBlockHashes(5, []tcommon.Hash{makeUnfrozenTestHash(0x0005, 5, uint64(round))})
+		gen0 := idx.Generation()
+		start := make(chan struct{})
+		errCh := make(chan uint64, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			for idx.FrozenCoverage() == 0 {
+				if g := idx.Generation(); g > gen0 {
+					// Once generation advances first, loop until coverage moves or stop.
+					if idx.FrozenCoverage() >= 65536 {
+						break
+					}
+				}
+			}
+			// Re-check the exact consumer order: FrozenCoverage() followed by Generation().
+			cov := idx.FrozenCoverage()
+			gen := idx.Generation()
+			if cov >= 65536 && gen <= gen0 {
+				errCh <- gen
+			}
+		})
+		wg.Go(func() {
+			<-start
+			idx.AdvanceFrozenCoverage(65536)
+		})
+		close(start)
+		wg.Wait()
+		select {
+		case badGen := <-errCh:
+			t.Fatalf("round %d observed new FrozenCoverage with stale generation %d == gen0 %d", round, badGen, gen0)
+		default:
+		}
 	}
 }
 

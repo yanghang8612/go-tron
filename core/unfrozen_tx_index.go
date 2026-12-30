@@ -504,8 +504,13 @@ func (idx *UnfrozenTxIndex) AdvanceFrozenCoverage(newCoverage uint64) {
 	if newCoverage <= idx.frozenCov {
 		return
 	}
+	// Advance generation ONCE before dropping entries or narrowing frozenCovAtomic
+	// so any concurrent precheck consumer observing the narrowed unfrozen tail
+	// rejects pre-freeze precheck slots and falls back to durable lookup, while
+	// 2-attempt RPC readers (lookupPendingTransaction) do not exhaust both tries
+	// on a single AdvanceFrozenCoverage call.
+	idx.generation.Add(1)
 	idx.frozenCov = newCoverage
-	idx.frozenCovAtomic.Store(newCoverage)
 
 	// Drop sealed sub-epochs wholly covered by ancient tx-index (< newCoverage).
 	drop := 0
@@ -551,7 +556,7 @@ func (idx *UnfrozenTxIndex) AdvanceFrozenCoverage(newCoverage uint64) {
 
 	idx.maybeShrinkActiveMapsLocked()
 	idx.syncTxCountLocked()
-	idx.generation.Add(1)
+	idx.frozenCovAtomic.Store(newCoverage)
 }
 
 // RemoveBlock removes a single uncommitted/failed in-flight block from the

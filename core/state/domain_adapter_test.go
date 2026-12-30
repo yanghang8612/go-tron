@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"sync"
 	"testing"
 	"unsafe"
 
@@ -1076,6 +1075,72 @@ func BenchmarkAppendJournalDomainChanges(b *testing.B) {
 	}
 }
 
+// startTestFoldWorker queues captured commits in block order. Callers defer
+// finish before producing any blocks and may also call it before reading roots.
+func startTestFoldWorker(t *testing.T, buf *blockbuffer.Buffer, roots []tcommon.Hash) (submit func(uint64, *CapturedCommit), finish func()) {
+	t.Helper()
+	type job struct {
+		num    uint64
+		commit *CapturedCommit
+		layer  blockbuffer.InflightHandle
+		view   blockbuffer.LayerView
+	}
+	jobs := make(chan job, 4)
+	done := make(chan struct{})
+	var workerErr error // Read only after done closes.
+	go func() {
+		defer close(done)
+		for j := range jobs {
+			root, err := j.commit.Fold(&j.view)
+			if err == nil {
+				err = buf.CommitInflight(j.layer)
+			}
+			if err != nil {
+				workerErr = err
+				return
+			}
+			roots[j.num-1] = root
+		}
+	}()
+	finish = func() {
+		t.Helper()
+		if jobs == nil {
+			return
+		}
+		close(jobs)
+		<-done
+		// After a failure there may be queued captures, a failed layer and
+		// a foreground layer whose commit was never submitted.
+		for j := range jobs {
+			j.commit.Release()
+		}
+		jobs = nil
+		for layer, ok := buf.NewestInflight(); ok; layer, ok = buf.NewestInflight() {
+			buf.DiscardInflight(layer)
+		}
+		if workerErr != nil && !t.Failed() {
+			t.Fatalf("async fold: %v", workerErr)
+		}
+	}
+	submit = func(num uint64, commit *CapturedCommit) {
+		t.Helper()
+		layer, active := buf.NewestInflight()
+		if !active || layer.Number() != num || commit == nil {
+			commit.Release()
+			t.Fatalf("block %d missing capture or inflight layer", num)
+		}
+		j := job{num: num, commit: commit, layer: layer}
+		buf.ViewLayerInto(layer, &j.view)
+		select {
+		case jobs <- j:
+		case <-done:
+			commit.Release()
+			t.Fatalf("async fold before submitting block %d: %v", num, workerErr)
+		}
+	}
+	return submit, finish
+}
+
 func TestCommitmentBeforeArenaLifecycleAndOversizedRelease(t *testing.T) {
 	// 1. Oversized updates/keyArena early return in commitmentUpdateBatch.release()
 	//    MUST still recycle a bounded beforeArena back to commitmentBeforeArenaPool.
@@ -1191,44 +1256,14 @@ func TestCommitmentBeforeArenaLifecycleAndOversizedRelease(t *testing.T) {
 		sc := s.NewCommitScope()
 		defer sc.Close()
 
-		type job struct {
-			blockNum uint64
-			cap      *CapturedCommit
-			layer    blockbuffer.InflightHandle
-			view     blockbuffer.LayerView
-		}
 		const blocks = 16
 		roots := make([]tcommon.Hash, blocks)
-		var (
-			jobs  chan job
-			wg    sync.WaitGroup
-			errCh = make(chan error, 1)
-			addrs = [4]tcommon.Address{testAddr(0x91), testAddr(0x92), testAddr(0x93), testAddr(0x94)}
-		)
+		addrs := [4]tcommon.Address{testAddr(0x91), testAddr(0x92), testAddr(0x93), testAddr(0x94)}
+		var submit func(uint64, *CapturedCommit)
 		if async {
-			jobs = make(chan job, 4)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range jobs {
-					r, foldErr := j.cap.Fold(&j.view)
-					if foldErr != nil {
-						select {
-						case errCh <- foldErr:
-						default:
-						}
-						return
-					}
-					if commitErr := buf.CommitInflight(j.layer); commitErr != nil {
-						select {
-						case errCh <- commitErr:
-						default:
-						}
-						return
-					}
-					roots[j.blockNum-1] = r
-				}
-			}()
+			var finish func()
+			submit, finish = startTestFoldWorker(t, buf, roots)
+			defer finish()
 		}
 
 		for i := uint64(1); i <= blocks; i++ {
@@ -1265,26 +1300,10 @@ func TestCommitmentBeforeArenaLifecycleAndOversizedRelease(t *testing.T) {
 				t.Fatalf("block %d commit: %v", i, err)
 			}
 			if async {
-				capCommit := s.TakeCapturedFold()
-				layer, active := buf.NewestInflight()
-				if !active {
-					t.Fatalf("block %d missing inflight layer", i)
-				}
-				var view blockbuffer.LayerView
-				buf.ViewLayerInto(layer, &view)
-				jobs <- job{blockNum: i, cap: capCommit, layer: layer, view: view}
+				submit(i, s.TakeCapturedFold())
 			} else {
 				buf.CommitBlock()
 				roots[i-1] = root
-			}
-		}
-		if async {
-			close(jobs)
-			wg.Wait()
-			select {
-			case foldErr := <-errCh:
-				t.Fatalf("async fold error: %v", foldErr)
-			default:
 			}
 		}
 		return roots

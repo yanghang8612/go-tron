@@ -221,21 +221,23 @@ func (s *v13BlockDecodeScratch) reset() {
 	s.records = nil
 }
 
-func (s *v13BlockDecodeScratch) trimOversized() {
-	if s == nil {
-		return
-	}
+// trimDecodeBuffers leaves the returned records and their keyArena intact.
+func (s *v13BlockDecodeScratch) trimDecodeBuffers() {
 	if cap(s.stored) > v13BlockDecodeScratchMaxCap {
 		s.stored = nil
 	}
 	if cap(s.decoded) > v13BlockDecodeScratchMaxCap {
 		s.decoded = nil
 	}
+}
+
+func (s *v13BlockDecodeScratch) prepareRecords() {
+	clear(s.records)
+	s.records = s.records[:0]
 	if cap(s.keyArena) > v13BlockDecodeScratchMaxCap {
 		s.keyArena = nil
 	}
 	if cap(s.records) > int(stateDomainChangeBinaryAccessorV13BlockKeys) {
-		clear(s.records)
 		s.records = nil
 	}
 }
@@ -244,6 +246,9 @@ func stateDomainChangeBinaryAccessorV6ReadBlock(r io.ReaderAt, fileSize uint64, 
 	return stateDomainChangeBinaryAccessorV6ReadBlockInto(r, fileSize, h, block, firstKeyID, nil)
 }
 
+// stateDomainChangeBinaryAccessorV6ReadBlockInto reads and validates a V13 block.
+// With non-nil scratch, the records and their keys borrow scratch.records and
+// scratch.keyArena until the next block decode or reset on the same scratch.
 func stateDomainChangeBinaryAccessorV6ReadBlockInto(
 	r io.ReaderAt,
 	fileSize uint64,
@@ -252,6 +257,9 @@ func stateDomainChangeBinaryAccessorV6ReadBlockInto(
 	firstKeyID uint32,
 	scratch *v13BlockDecodeScratch,
 ) ([]stateDomainChangeBinaryAccessorV6Record, error) {
+	if scratch != nil {
+		defer scratch.trimDecodeBuffers()
+	}
 	if !isHistoryKeyClusteredAccessor(h.version) {
 		return nil, unsupportedLegacyHistoryAccessorError(h.version)
 	}
@@ -270,14 +278,9 @@ func stateDomainChangeBinaryAccessorV6ReadBlockInto(
 	if storedLen == 0 || storedLen > uint64(block.rawLen) || (block.dataLen&stateDomainChangeBinaryAccessorV6StoredRaw != 0 && storedLen != uint64(block.rawLen)) {
 		return nil, errors.New("snapshots: V13 accessor key block stored length exceeds raw length")
 	}
-	if scratch != nil {
-		// Clear stale record slices before mutating scratch backing arrays.
-		clear(scratch.records)
-		scratch.records = scratch.records[:0]
-		scratch.trimOversized()
-	}
 	var stored []byte
 	if scratch != nil {
+		scratch.prepareRecords()
 		if cap(scratch.stored) < int(storedLen) {
 			scratch.stored = make([]byte, storedLen)
 		} else {

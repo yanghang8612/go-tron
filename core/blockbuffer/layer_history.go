@@ -395,9 +395,6 @@ func setLayerHistoryData(target *layer, h *LayerHistoryData) {
 	if delta != 0 {
 		target.approxBytes.Add(delta)
 	}
-	if h != nil {
-		target.clearEmpty()
-	}
 }
 
 // SetActiveHistoryData attaches pre-encoded ArchiveJournal frames and

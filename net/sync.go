@@ -8863,7 +8863,7 @@ func (a syncImportBatchRunApplier) ExecuteImportBatch(attempt syncdl.ImportBatch
 		prewarm: a.prewarm,
 	}
 	result := syncdl.RunImportBatchExecutionAttemptWithStageHook(attempt, executor, time.Now)
-	if a.prewarmedAhead && a.prewarm != nil {
+	if a.prewarmedAhead && a.prewarm != nil && !a.prewarm.Canceled() {
 		// Canonical insertion joins the run before returning. This records how
 		// long preprocessing remained in flight after ordered import began; it
 		// is an upper bound on possible validation-side waiting, not a claim that

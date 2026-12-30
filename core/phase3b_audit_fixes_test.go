@@ -291,6 +291,7 @@ func TestCrossEpochFreezeWireAliasDuplicateDetection(t *testing.T) {
 			t.Fatalf("hasTransactionForTxBeforeWithPrecheck(%s, nil slot) = (%v, %v), want (true, nil)", tc.name, dup, err)
 		}
 		var slot txDupPrecheckSlot
+		slot.source = txDupPrecheckSourceUnfrozen
 		gen := bc.txIndexGeneration()
 		runSigJob(signaturePrewarmJob{
 			tx:       tc.tx,
@@ -300,9 +301,17 @@ func TestCrossEpochFreezeWireAliasDuplicateDetection(t *testing.T) {
 		if gotState := slot.state.Load(); gotState != txDupPrecheckHit {
 			t.Fatalf("sig_prefetch precheck state(%s) = %d, want txDupPrecheckHit (%d)", tc.name, gotState, txDupPrecheckHit)
 		}
+		hitsBefore := txDupPrecheckHitsCounter.Snapshot().Count()
+		fallbacksBefore := txDupPrecheckFallbacksCounter.Snapshot().Count()
 		dupPre, err := bc.hasTransactionForTxBeforeWithPrecheck(tc.tx, 7, true, gen, &slot)
 		if err != nil || !dupPre {
 			t.Fatalf("hasTransactionForTxBeforeWithPrecheck(%s, prewarmed slot) = (%v, %v), want (true, nil)", tc.name, dupPre, err)
+		}
+		if hitDelta := txDupPrecheckHitsCounter.Snapshot().Count() - hitsBefore; hitDelta != 1 {
+			t.Fatalf("hasTransactionForTxBeforeWithPrecheck(%s) precheck hit delta = %d, want 1", tc.name, hitDelta)
+		}
+		if fbDelta := txDupPrecheckFallbacksCounter.Snapshot().Count() - fallbacksBefore; fbDelta != 0 {
+			t.Fatalf("hasTransactionForTxBeforeWithPrecheck(%s) precheck fallback delta = %d, want 0", tc.name, fbDelta)
 		}
 	}
 

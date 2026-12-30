@@ -243,14 +243,10 @@ type layer struct {
 	// key ranges deleted by this layer. Kept next to bloom/segment so hot
 	// lookupHash reads stay on the same read-mostly cache line.
 	rangeDeletes atomic.Pointer[[]layerRangeDelete]
-	// emptyLayer is set only by BeginBlock on a newly created inflight layer
-	// and cleared before any shard or range-delete mutation becomes visible.
-	// Zero value is false so hand-built test layers are never skipped.
-	emptyLayer atomic.Bool
 	// keyClassMask tracks which rawdb.PhysicalKeyFamily bits have ever been
 	// mutated in this layer (bit 31 = layerKeyClassTracked, set only by
-	// BeginBlock). Kept next to emptyLayer/bloom/segment on the same hot
-	// read-mostly cache line; bits are monotonically additive and never cleared.
+	// BeginBlock). A tracked layer with no family bits is empty for key
+	// lookups. Bits are monotonically additive and never cleared.
 	keyClassMask atomic.Uint32
 	// ownedKeyArena packs commitment physical keys across sibling batches.
 	// Reservations are disjoint before the caller copies bytes, so the lock is
@@ -273,12 +269,6 @@ type layer struct {
 	history     atomic.Pointer[LayerHistoryData]
 	approxBytes atomic.Int64
 	shards      [layerShardCount]layerShard
-}
-
-func (l *layer) clearEmpty() {
-	if l.emptyLayer.Load() {
-		l.emptyLayer.Store(false)
-	}
 }
 
 type layerPrefixBucketEntry struct {
@@ -2117,7 +2107,6 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	target.markKeyClass(layerKeyClassBitString(k))
-	target.clearEmpty()
 	s.markFlag(layerShardFlagNonEmpty)
 	if op.reservedOwnedPut {
 		if s.pendingOwnedPuts == 0 {
@@ -2615,7 +2604,6 @@ func (b *Buffer) BeginBlock(hash common.Hash, number uint64) {
 	l := newLayer(hash, number)
 	l.owner = b
 	l.state = layerInflight
-	l.emptyLayer.Store(true)
 	l.keyClassMask.Store(layerKeyClassTracked)
 	b.inflight = append(b.inflight, l)
 	b.publishReadViewLocked()

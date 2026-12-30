@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 
@@ -264,6 +265,39 @@ func TestCallTraceBlock_UnsignedDeltaUnderflowRejected(t *testing.T) {
 			}
 			if validatedCalls != 0 || entryCalls != 0 {
 				t.Fatalf("malformed block invoked callbacks: validated=%d entries=%d", validatedCalls, entryCalls)
+			}
+		})
+	}
+}
+
+func TestVisitCallTraceBlockDropsOversizedScratchOnDecodeError(t *testing.T) {
+	enc, _, err := callTraceZstdCodecs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := enc.EncodeAll([]byte{0}, nil) // valid body with no addresses
+	corrupt := bytes.Clone(compressed)
+	corrupt[0] ^= 0xff // corrupt Zstd magic
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr string
+	}{
+		{"corrupt", corrupt, "decompress call-trace block"},
+		{"length mismatch", compressed, "decoded size 1 !="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := makeRawUncompressedCallTraceBlock(0, 0, nil)
+			data[1] = callTraceBlockFlagCompressed
+			data = binary.AppendUvarint(data, callTraceDecodeBufPoolMaxCap+1)
+			data = append(data, tc.payload...)
+			var scratch CallTraceDecodeScratch
+			_, _, err := VisitCallTraceBlock(91, data, &scratch, nil, nil, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q, got %v", tc.wantErr, err)
+			}
+			if got := cap(scratch.decodeBuf); got > callTraceDecodeBufPoolMaxCap {
+				t.Fatalf("retained oversized decodeBuf capacity %d", got)
 			}
 		})
 	}

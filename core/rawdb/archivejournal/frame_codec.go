@@ -489,7 +489,10 @@ func EncodeStateBlockFrame(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainC
 		prevTx = c.TxNum
 		prevSeq = c.Seq
 	}
-	if payloadOverflow || exactPayload > MaxFramePayloadBytes {
+	if payloadOverflow {
+		return nil, fmt.Errorf("archivejournal: state block %d payload size overflows uint64", tr.BlockNum)
+	}
+	if exactPayload > MaxFramePayloadBytes {
 		return nil, fmt.Errorf("archivejournal: state block %d payload %d exceeds max %d", tr.BlockNum, exactPayload, MaxFramePayloadBytes)
 	}
 
@@ -755,7 +758,7 @@ func readLimitedStreamUvarint(lim *io.LimitedReader, byteBuf *[1]byte, payloadPo
 	var s uint
 	for i := 0; i < binary.MaxVarintLen64; i++ {
 		var b byte
-		for {
+		for emptyReads := 0; ; {
 			n, err := lim.Read(byteBuf[:])
 			if n == 1 {
 				b = byteBuf[0]
@@ -764,6 +767,10 @@ func readLimitedStreamUvarint(lim *io.LimitedReader, byteBuf *[1]byte, payloadPo
 			}
 			if err != nil {
 				return 0, err
+			}
+			emptyReads++
+			if emptyReads >= 100 {
+				return 0, io.ErrNoProgress
 			}
 		}
 		if b < 0x80 {
@@ -845,14 +852,17 @@ func ScanStateExtentFrames(
 
 		for i := uint32(0); i < hdr.RowCount; i++ {
 			txDelta, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
-			if err != nil || txDelta > hdr.EndTxNum-hdr.BeginTxNum {
+			if err != nil {
+				return fmt.Errorf("%w: bad stream txDelta at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
+			}
+			if txDelta > hdr.EndTxNum-hdr.BeginTxNum {
 				return fmt.Errorf("%w: bad stream txDelta at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
 			txNum := hdr.BeginTxNum + txDelta
 
 			seqDelta, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil {
-				return fmt.Errorf("%w: bad stream seqDelta at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
+				return fmt.Errorf("%w: bad stream seqDelta at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
 			}
 			var seq uint64
 			if i == 0 {
@@ -865,12 +875,15 @@ func ScanStateExtentFrames(
 			}
 
 			keyLenU64, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
-			if err != nil || keyLenU64 == 0 || keyLenU64 > math.MaxUint16 || keyLenU64 > uint64(payloadLimit.N) {
+			if err != nil {
+				return fmt.Errorf("%w: bad stream keyLen at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
+			}
+			if keyLenU64 == 0 || keyLenU64 > math.MaxUint16 || keyLenU64 > uint64(payloadLimit.N) {
 				return fmt.Errorf("%w: bad stream keyLen at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
 			}
 			prevLenFlag, err := readLimitedStreamUvarint(&payloadLimit, &byteBuf, &payloadPos)
 			if err != nil {
-				return fmt.Errorf("%w: bad stream prevLenFlag at block %d row %d", ErrCorruptFrame, hdr.BlockNum, i)
+				return fmt.Errorf("%w: bad stream prevLenFlag at block %d row %d: %w", ErrCorruptFrame, hdr.BlockNum, i, err)
 			}
 			prevExists := (prevLenFlag & 1) != 0
 			prevLenU64 := prevLenFlag >> 1
@@ -1163,6 +1176,20 @@ func VisitCallTraceBlockFrame(
 		return CallTraceFrameHeader{}, fmt.Errorf("%w: calltrace payload crc32c mismatch at block %d", ErrCorruptFrame, hdr.BlockNum)
 	}
 	var callbackErr error
+	var onValidated func(uint32, uint64) error
+	if onHeader != nil {
+		onValidated = func(uint32, uint64) error {
+			callbackErr = onHeader(hdr)
+			return callbackErr
+		}
+	}
+	var visitEntry func(common.AccountID, uint32, rawdb.CallTraceRole) error
+	if onEntry != nil {
+		visitEntry = func(addr common.AccountID, txIndex uint32, role rawdb.CallTraceRole) error {
+			callbackErr = onEntry(addr, txIndex, role)
+			return callbackErr
+		}
+	}
 	_, _, err = rawdb.VisitCallTraceBlock(
 		hdr.BlockNum,
 		payload,
@@ -1173,24 +1200,8 @@ func VisitCallTraceBlockFrame(
 			}
 			return nil
 		},
-		func(_ uint32, _ uint64) error {
-			if onHeader != nil {
-				if herr := onHeader(hdr); herr != nil {
-					callbackErr = herr
-					return herr
-				}
-			}
-			return nil
-		},
-		func(addr common.AccountID, txIndex uint32, role rawdb.CallTraceRole) error {
-			if onEntry != nil {
-				if eerr := onEntry(addr, txIndex, role); eerr != nil {
-					callbackErr = eerr
-					return eerr
-				}
-			}
-			return nil
-		},
+		onValidated,
+		visitEntry,
 	)
 	if err != nil {
 		if callbackErr != nil {

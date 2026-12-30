@@ -91,6 +91,7 @@ func (b *commitmentUpdateBatch) release() {
 	if b == nil {
 		return
 	}
+	clear(b.updates)
 	// Release beforeArena unconditionally BEFORE the oversized early-return
 	// check on updates/keyArena so a large key/update batch never strands a
 	// normal-sized pooled before-image buffer.
@@ -98,7 +99,6 @@ func (b *commitmentUpdateBatch) release() {
 		releaseCommitmentBeforeArena(b.beforeArena)
 		b.beforeArena = nil
 	}
-	clear(b.updates)
 	if cap(b.updates) > maxPooledCommitmentUpdates || cap(b.keyArena) > maxPooledCommitmentKeyArena {
 		b.updates = nil
 		b.keyArena = nil

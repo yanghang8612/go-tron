@@ -45,14 +45,15 @@ func TestAccountHydrationScopePendingTombstonePrecedence(t *testing.T) {
 	addrUpdated := testAddr(0x51)
 	addrDeleted := testAddr(0x52)
 	addrDurable := testAddr(0x53)
-	root, database := seedAccountsForHydrationTest(t, disk, addrUpdated, addrDeleted, addrDurable)
+	addrOther := testAddr(0x54)
+	root, database := seedAccountsForHydrationTest(t, disk, addrUpdated, addrDeleted, addrDurable, addrOther)
 
 	s, err := New(root, database)
 	if err != nil {
 		t.Fatal(err)
 	}
 	buffer := blockbuffer.New(disk)
-	buffer.SetBaseReadCacheSize(1 << 20)
+	buffer.SetBaseReadCacheSize(0) // Force durable hits to reuse the scope's scratch.
 	s.SetAccountKVIndexStore(buffer)
 	commits := s.NewCommitScope()
 	defer commits.Discard()
@@ -79,6 +80,7 @@ func TestAccountHydrationScopePendingTombstonePrecedence(t *testing.T) {
 	if durableCounter.Snapshot().Count()-before == 0 {
 		t.Fatal("expected uncached durable account-latest hydration to route through StorageReadScope")
 	}
+	wantEnvelope := bytes.Clone(durableVal)
 
 	// 2. Pending update in accountPending takes precedence over durable Pebble row
 	// without hitting the durable cursor.
@@ -118,9 +120,15 @@ func TestAccountHydrationScopePendingTombstonePrecedence(t *testing.T) {
 	if got := s.GetBalance(addrDurable); got != 1200 {
 		t.Fatalf("GetBalance(addrDurable) = %d, want 1200", got)
 	}
-	// Trigger another durable read on the same scope to overwrite valScratch.
-	if _, _, err := s.readStateAccountLatestForHydration(testAddr(0x54)); err != nil {
-		t.Fatal(err)
+	otherVal, found, err := s.readStateAccountLatestForHydration(addrOther)
+	if err != nil || !found || len(otherVal) != len(wantEnvelope) {
+		t.Fatalf("second durable read = (len=%d,%v,%v), want %d bytes", len(otherVal), found, err, len(wantEnvelope))
+	}
+	if &otherVal[0] != &durableVal[0] || bytes.Equal(otherVal, wantEnvelope) {
+		t.Fatal("second account did not overwrite the original envelope in scope scratch")
+	}
+	if obj := s.stateObjects[addrDurable]; obj == nil || !bytes.Equal(obj.blockStartLatest, wantEnvelope) {
+		t.Fatal("hydrated account envelope changed after scope scratch reuse")
 	}
 	if got := s.GetBalance(addrDurable); got != 1200 {
 		t.Fatalf("GetBalance(addrDurable) after subsequent scope read = %d, want 1200", got)

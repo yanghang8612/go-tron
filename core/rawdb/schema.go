@@ -121,49 +121,74 @@ func DiskSpaceObservationRanges() []PhysicalSpaceRange {
 // String input lets blockbuffer classify its already-owned immutable map keys
 // without allocating []byte wrappers on the flush path.
 func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
-	switch {
-	case key == string(stateGenesisRecipeKey), key == string(stateMuHashCommitmentHeadKey),
-		key == string(stateCommitmentRestoreMarkerKey), key == string(stateCommitmentUnwindCleanupKey),
-		strings.HasPrefix(key, "state-commitment-domain-v1-"):
-		return PhysicalKeyFamilyCommitment
-	case strings.HasPrefix(key, "state-account-latest-v1-"):
-		return PhysicalKeyFamilyAccountLatest
-	case len(key) != common.HashLength && strings.HasPrefix(key, string(stateKVLatestPrefix)):
-		return PhysicalKeyFamilyKVLatest
-	case strings.HasPrefix(key, "state-kv-generation-v2-"):
-		return PhysicalKeyFamilyKVGeneration
-	case strings.HasPrefix(key, "state-code-v1-"):
-		return PhysicalKeyFamilyStateCode
-	case strings.HasPrefix(key, "sp1-"):
-		return PhysicalKeyFamilyStoragePreimage
-	case strings.HasPrefix(key, "state-tx-range-v1-"):
-		return PhysicalKeyFamilyStateTxRange
-	case strings.HasPrefix(key, "state-changeset-v2-"):
-		return PhysicalKeyFamilyStateChangeSet
-	case strings.HasPrefix(key, "state-change-posting-v4-"),
-		strings.HasPrefix(key, "state-change-keys-v3-"),
-		strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)),
-		strings.HasPrefix(key, string(callTraceBlockPrefix)),
-		strings.HasPrefix(key, string(callTracePostingPrefix)),
-		strings.HasPrefix(key, string(callTraceMetaPrefix)):
-		return PhysicalKeyFamilyStateChangeIndex
-	case strings.HasPrefix(key, "sync-staged-block-v1-"):
-		return PhysicalKeyFamilyStagedBody
-	case strings.HasPrefix(key, "b-"):
-		return PhysicalKeyFamilyBlockBody
-	case strings.HasPrefix(key, "tx-"):
-		return PhysicalKeyFamilyTransactionIndex
-	case strings.HasPrefix(key, "ti-"), strings.HasPrefix(key, "tib-"):
-		return PhysicalKeyFamilyTransactionHistory
-	case key == "LastBlock", key == "LastSolidBlock", key == "total-tx-count",
-		key == "execution-safety-incident-v1", key == "execution-safety-qualified-v1",
-		strings.HasPrefix(key, "bh-"), strings.HasPrefix(key, "bnh-"),
-		strings.HasPrefix(key, "bsr-"), strings.HasPrefix(key, "tps-"),
-		strings.HasPrefix(key, stageProgressPrefixString):
-		return PhysicalKeyFamilyChainMetadata
-	default:
+	if len(key) == 0 {
 		return PhysicalKeyFamilyOther
 	}
+	switch key[0] {
+	case 'b':
+		if strings.HasPrefix(key, "b-") {
+			return PhysicalKeyFamilyBlockBody
+		}
+		if strings.HasPrefix(key, "bh-") || strings.HasPrefix(key, "bnh-") || strings.HasPrefix(key, "bsr-") {
+			return PhysicalKeyFamilyChainMetadata
+		}
+	case 't':
+		switch {
+		case strings.HasPrefix(key, "tx-"):
+			return PhysicalKeyFamilyTransactionIndex
+		case strings.HasPrefix(key, "ti-"), strings.HasPrefix(key, "tib-"):
+			return PhysicalKeyFamilyTransactionHistory
+		case strings.HasPrefix(key, "tps-"), key == "total-tx-count":
+			return PhysicalKeyFamilyChainMetadata
+		}
+	case 'k':
+		if len(key) != common.HashLength && strings.HasPrefix(key, string(stateKVLatestPrefix)) {
+			return PhysicalKeyFamilyKVLatest
+		}
+	case 's':
+		switch {
+		case strings.HasPrefix(key, "sp1-"):
+			return PhysicalKeyFamilyStoragePreimage
+		case strings.HasPrefix(key, "state-code-v1-"):
+			return PhysicalKeyFamilyStateCode
+		case strings.HasPrefix(key, "state-account-latest-v1-"):
+			return PhysicalKeyFamilyAccountLatest
+		case strings.HasPrefix(key, "state-kv-generation-v2-"):
+			return PhysicalKeyFamilyKVGeneration
+		case strings.HasPrefix(key, "state-commitment-domain-v1-"):
+			return PhysicalKeyFamilyCommitment
+		case strings.HasPrefix(key, "state-tx-range-v1-"):
+			return PhysicalKeyFamilyStateTxRange
+		case strings.HasPrefix(key, "state-changeset-v2-"):
+			return PhysicalKeyFamilyStateChangeSet
+		case strings.HasPrefix(key, "state-change-posting-v4-"),
+			strings.HasPrefix(key, "state-change-keys-v3-"),
+			strings.HasPrefix(key, string(stateHistoryIndexMetaPrefix)):
+			return PhysicalKeyFamilyStateChangeIndex
+		case strings.HasPrefix(key, "sync-staged-block-v1-"):
+			return PhysicalKeyFamilyStagedBody
+		case strings.HasPrefix(key, stageProgressPrefixString):
+			return PhysicalKeyFamilyChainMetadata
+		case key == string(stateGenesisRecipeKey), key == string(stateMuHashCommitmentHeadKey),
+			key == string(stateCommitmentRestoreMarkerKey), key == string(stateCommitmentUnwindCleanupKey):
+			return PhysicalKeyFamilyCommitment
+		}
+	case 'c':
+		if strings.HasPrefix(key, string(callTraceBlockPrefix)) ||
+			strings.HasPrefix(key, string(callTracePostingPrefix)) ||
+			strings.HasPrefix(key, string(callTraceMetaPrefix)) {
+			return PhysicalKeyFamilyStateChangeIndex
+		}
+	case 'L':
+		if key == "LastBlock" || key == "LastSolidBlock" {
+			return PhysicalKeyFamilyChainMetadata
+		}
+	case 'e':
+		if key == "execution-safety-incident-v1" || key == "execution-safety-qualified-v1" {
+			return PhysicalKeyFamilyChainMetadata
+		}
+	}
+	return PhysicalKeyFamilyOther
 }
 
 const (

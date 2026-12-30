@@ -11820,6 +11820,8 @@ type CapturedCommit struct {
 // A CapturedCommit is single-use; Fold releases its transient update/key
 // storage on both success and failure.
 func (c *CapturedCommit) Fold(index statedomains.CommitmentDB) (tcommon.Hash, error) {
+	// Every unconsumed capture owns a batch, even for zero touches. A nil
+	// batch means Release already ran, so there's no cleanup to defer.
 	if c == nil || c.batch == nil {
 		return tcommon.Hash{}, errors.New("state: captured commitment already consumed")
 	}

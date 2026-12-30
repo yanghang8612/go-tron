@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
@@ -327,29 +327,6 @@ func TestLayerKeyClassMaskSkipsAbsentFamiliesAndLazyHashZero(t *testing.T) {
 		t.Fatalf("acct base hit = (%q,%v)", got, err)
 	}
 
-	// Verify fast-path layerKeyClassBitString agrees with rawdb.ClassifyPhysicalKeyString
-	// across every prefix including the 32-byte kv3- edge case.
-	for _, sample := range []string{
-		"",
-		"kv3-short",
-		"kv3-" + string(bytes.Repeat([]byte{'a'}, 28)), // exactly 32 bytes -> Other
-		"kv3-" + string(bytes.Repeat([]byte{'a'}, 40)),
-		"state-account-latest-v1-01234567890123456789",
-		"state-kv-generation-v2-01234567890123456789",
-		"state-commitment-domain-v1-abc",
-		"b-12345",
-		"tx-12345",
-		"state-account-latest/custom",
-	} {
-		want := uint32(1) << uint32(rawdb.ClassifyPhysicalKeyString(sample))
-		if got := layerKeyClassBitString(sample); got != want {
-			t.Fatalf("layerKeyClassBitString(%q) = %08x, want %08x", sample, got, want)
-		}
-		if got := layerKeyClassBitBytes([]byte(sample)); got != want {
-			t.Fatalf("layerKeyClassBitBytes(%q) = %08x, want %08x", sample, got, want)
-		}
-	}
-
 	// Exercise explicit hash=0 with hashComputed=false vs hashComputed=true:
 	// writing kvKey to an inflight layer, promoting it (building bloom), and
 	// verifying lookupWithClass with (keyHash=0, hashComputed=false) computes
@@ -394,222 +371,315 @@ func TestLayerKeyClassMaskSkipsAbsentFamiliesAndLazyHashZero(t *testing.T) {
 	}
 }
 
-// TestKeyClassMaskAndSegmentBuildConcurrentRace hammers concurrent point puts,
-// deletes, applyMutationBatchInto, deleteRangeInto, buildLayerBloomSegment,
-// and concurrent Buffer / StorageReadScope readers under -race to verify zero
-// data races and zero false negatives.
+func TestLayerKeyClassPhysicalKeyParity(t *testing.T) {
+	// Independent, linear reference for the pre-dispatch schema. Singletons
+	// cannot match a longer key, and a bare 32-byte hash is never a KV row.
+	exact := map[string]rawdb.PhysicalKeyFamily{
+		"state-muhash3072-genesis-recipe-v1":      rawdb.PhysicalKeyFamilyCommitment,
+		"state-muhash3072-head-v1":                rawdb.PhysicalKeyFamilyCommitment,
+		"state-muhash3072-restore-in-progress-v1": rawdb.PhysicalKeyFamilyCommitment,
+		"state-muhash3072-unwind-cleanup-v1":      rawdb.PhysicalKeyFamilyCommitment,
+		"LastBlock":                               rawdb.PhysicalKeyFamilyChainMetadata,
+		"LastSolidBlock":                          rawdb.PhysicalKeyFamilyChainMetadata,
+		"total-tx-count":                          rawdb.PhysicalKeyFamilyChainMetadata,
+		"execution-safety-incident-v1":            rawdb.PhysicalKeyFamilyChainMetadata,
+		"execution-safety-qualified-v1":           rawdb.PhysicalKeyFamilyChainMetadata,
+	}
+	prefixes := map[string]rawdb.PhysicalKeyFamily{
+		"state-commitment-domain-v1-":  rawdb.PhysicalKeyFamilyCommitment,
+		"state-account-latest-v1-":     rawdb.PhysicalKeyFamilyAccountLatest,
+		"kv3-":                         rawdb.PhysicalKeyFamilyKVLatest,
+		"state-kv-generation-v2-":      rawdb.PhysicalKeyFamilyKVGeneration,
+		"state-code-v1-":               rawdb.PhysicalKeyFamilyStateCode,
+		"sp1-":                         rawdb.PhysicalKeyFamilyStoragePreimage,
+		"state-tx-range-v1-":           rawdb.PhysicalKeyFamilyStateTxRange,
+		"state-changeset-v2-":          rawdb.PhysicalKeyFamilyStateChangeSet,
+		"state-change-posting-v4-":     rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"state-change-keys-v3-":        rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"state-history-index-meta-v1-": rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"call-trace-block-v1-":         rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"call-trace-posting-v1-":       rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"call-trace-meta-v1-":          rawdb.PhysicalKeyFamilyStateChangeIndex,
+		"sync-staged-block-v1-":        rawdb.PhysicalKeyFamilyStagedBody,
+		"b-":                           rawdb.PhysicalKeyFamilyBlockBody,
+		"tx-":                          rawdb.PhysicalKeyFamilyTransactionIndex,
+		"ti-":                          rawdb.PhysicalKeyFamilyTransactionHistory,
+		"tib-":                         rawdb.PhysicalKeyFamilyTransactionHistory,
+		"bh-":                          rawdb.PhysicalKeyFamilyChainMetadata,
+		"bnh-":                         rawdb.PhysicalKeyFamilyChainMetadata,
+		"bsr-":                         rawdb.PhysicalKeyFamilyChainMetadata,
+		"tps-":                         rawdb.PhysicalKeyFamilyChainMetadata,
+		"stage-progress-v1-":           rawdb.PhysicalKeyFamilyChainMetadata,
+	}
+	reference := func(key string) rawdb.PhysicalKeyFamily {
+		if family, ok := exact[key]; ok {
+			return family
+		}
+		for prefix, family := range prefixes {
+			if strings.HasPrefix(key, prefix) && !(family == rawdb.PhysicalKeyFamilyKVLatest && len(key) == common.HashLength) {
+				return family
+			}
+		}
+		return rawdb.PhysicalKeyFamilyOther
+	}
+	var seen [rawdb.PhysicalKeyFamilyCount]bool
+	check := func(key string) {
+		want := reference(key)
+		seen[want] = true
+		if got := rawdb.ClassifyPhysicalKeyString(key); got != want {
+			t.Fatalf("ClassifyPhysicalKeyString(%q) = %d, want %d", key, got, want)
+		}
+		bit := uint32(1) << want
+		if layerKeyClassBitString(key) != bit || layerKeyClassBitBytes([]byte(key)) != bit {
+			t.Fatalf("layer class for %q does not match family %d", key, want)
+		}
+	}
+	for _, rules := range []map[string]rawdb.PhysicalKeyFamily{exact, prefixes} {
+		for key := range rules {
+			check(key)
+			check(key + "\x00\xff")
+			for i := range len(key) {
+				check(key[:i])
+				check(key[:i] + "\xff" + key[i+1:])
+			}
+		}
+	}
+	for n := common.HashLength - 1; n <= common.HashLength+1; n++ {
+		check("kv3-" + strings.Repeat("x", n-len("kv3-")))
+	}
+	check("dp-energy_fee")
+	check("state-account-latest/custom")
+	for i := range 256 {
+		check(string([]byte{byte(i), 0, 0xff, '-'}))
+	}
+	for family, ok := range seen {
+		if !ok {
+			t.Fatalf("missing reference case for family %d", family)
+		}
+	}
+}
+
+type segmentTestPhase int
+
+const (
+	segmentCountBlocked segmentTestPhase = iota
+	segmentScanning
+	segmentPublished
+)
+
+// Each round promotes the eighth layer exactly once. Vary the range-delete
+// timing so both scan-time detection and late invalidation are required.
 func TestKeyClassMaskAndSegmentBuildConcurrentRace(t *testing.T) {
+	for round := range 3 {
+		for phase, name := range []string{"before-scan", "race-scan", "after-publish"} {
+			t.Run(fmt.Sprintf("round-%d/%s", round, name), func(t *testing.T) {
+				testKeyClassSegmentBuild(t, segmentTestPhase(phase))
+			})
+		}
+	}
+}
+
+func testKeyClassSegmentBuild(t *testing.T, deleteAt segmentTestPhase) {
 	disk := &storageFastpathMemoryStore{KeyValueStore: memorydb.New()}
 	defer disk.Close()
 	buf := New(disk)
-	buf.SetMaxInflight(4)
+	buf.SetMaxInflight(2)
 	buf.SetBaseReadCacheSize(1 << 20)
 
-	// Build an 8-layer committed stack + 1 active inflight layer.
+	// Leave the last member inflight, with a newer active layer above it.
 	for i := 1; i <= layerBloomSegmentSize; i++ {
 		buf.BeginBlock(bufHash(byte(i)), uint64(i))
 		if err := buf.Put([]byte(fmt.Sprintf("b-init-%02d", i)), []byte("init")); err != nil {
 			t.Fatal(err)
 		}
-		buf.CommitBlock()
+		if i < layerBloomSegmentSize {
+			buf.CommitBlock()
+		}
 	}
 	buf.BeginBlock(bufHash(50), 50)
-	layers := buf.loadReadView().layers
-	if len(layers) != layerBloomSegmentSize {
-		t.Fatalf("committed layers = %d, want %d", len(layers), layerBloomSegmentSize)
-	}
-
-	kvPrefix := []byte("kv3-")
-	acctPrefix := []byte("state-account-latest-v1-")
-	const keysPerWorker = 48
-
-	// Track keys whose writes have completed so readers can assert zero false
-	// negatives for every already-published write.
-	var publishedMu sync.RWMutex
-	type publishedExpect struct {
-		key        []byte
-		val        []byte
-		isKV       bool
-		isAcct     bool
-		owner      common.AccountID
-		logicalKey []byte
-	}
-	var published []publishedExpect
-
-	var stop atomic.Bool
-	var writerWG sync.WaitGroup
-	var bgWG sync.WaitGroup
-	errCh := make(chan error, 16)
-	reportErr := func(err error) {
-		select {
-		case errCh <- err:
-		default:
+	view := buf.loadReadView()
+	layers := append(view.layers[:len(view.layers):len(view.layers)], view.inflight[0])
+	active := view.inflight[1]
+	for _, l := range layers {
+		if l.segment.Load() != nil {
+			t.Fatal("expected unsegmented layers before promotion")
 		}
 	}
 
-	// Concurrent segment rebuilder racing against delayed writers on committed layers.
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
-		for !stop.Load() {
-			buildLayerBloomSegment(layers)
+	prefixes := rawdb.StateCommitmentSourcePrefixes()
+	acctPrefix, kvPrefix := prefixes[0], prefixes[2]
+	rangeKey := []byte("sp1-range-m")
+	if err := disk.Put(rangeKey, []byte("masked")); err != nil {
+		t.Fatal(err)
+	}
+	type sample struct {
+		owner                       common.AccountID
+		slot                        common.Hash
+		kv, acct, cm, tx, ti, value []byte
+	}
+	var samples [48]sample
+	for i := range samples {
+		s := &samples[i]
+		s.owner[19], s.slot[31] = byte(i), byte(i)
+		s.kv = appendStateKVLatestKey(nil, kvPrefix, s.owner, 1, 2, s.slot[:])
+		s.acct = append(bytes.Clone(acctPrefix), s.owner[:]...)
+		s.cm = []byte(fmt.Sprintf("state-commitment-domain-v1-race-%03d", i))
+		s.tx = []byte(fmt.Sprintf("tx-del-%03d", i))
+		s.ti = []byte(fmt.Sprintf("ti-active-%03d", i))
+		s.value = []byte(fmt.Sprintf("val-%03d", i))
+		if err := disk.Put(s.tx, []byte("masked")); err != nil {
+			t.Fatal(err)
 		}
-	}()
+	}
 
-	// Writer 1: Put / Delete across multiple key families on interior committed layers.
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		for i := 0; i < keysPerWorker; i++ {
-			target := layers[i%layerBloomSegmentSize]
-			owner := common.AccountID{18: 1, 19: byte(i)}
-			logical := make([]byte, 32)
-			logical[31] = byte(i)
-			kvKey := appendStateKVLatestKey(nil, kvPrefix, owner, 1, 2, logical)
-			val := []byte(fmt.Sprintf("kv-val-%03d", i))
-			buf.putIntoString(target, string(kvKey), val)
-			publishedMu.Lock()
-			published = append(published, publishedExpect{
-				key: kvKey, val: val, isKV: true, owner: owner, logicalKey: logical,
-			})
-			publishedMu.Unlock()
-
-			// Delete a distinct key on another layer to exercise deleteIntoString.
-			delKey := []byte(fmt.Sprintf("tx-del-%03d", i))
-			buf.deleteIntoString(layers[(i+1)%layerBloomSegmentSize], string(delKey))
-		}
-	}()
-
-	// Writer 2: applyMutationBatchInto mixing AccountLatest, Commitment, and BlockBody.
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		for i := 0; i < keysPerWorker; i++ {
-			target := layers[(i+2)%layerBloomSegmentSize]
-			owner := common.AccountID{18: 2, 19: byte(i)}
-			acctKey := append(append([]byte(nil), acctPrefix...), owner[:]...)
-			acctVal := []byte(fmt.Sprintf("acct-val-%03d", i))
-			cmKey := []byte(fmt.Sprintf("state-commitment-domain-v1-race-%03d", i))
-			cmVal := []byte("cm")
-			keys := [][]byte{acctKey, cmKey}
-			vals := [][]byte{acctVal, cmVal}
-			totalK := len(acctKey) + len(cmKey)
-			totalV := len(acctVal) + len(cmVal)
-			if err := buf.applyMutationBatchInto(target, 2, totalK, totalV, func(idx int) ([]byte, []byte, bool) {
-				return keys[idx], vals[idx], false
-			}); err != nil {
-				reportErr(err)
-				return
+	type reader interface {
+		Get([]byte) ([]byte, error)
+		GetNoCopyCachedStateKVLatest([]byte, common.AccountID, uint64, uint16, []byte) ([]byte, error)
+		GetNoCopyCachedStateAccountLatest([]byte, common.AccountID) ([]byte, error)
+	}
+	check := func(r reader, n int, rangeDeleted bool) {
+		for _, s := range samples[:n] {
+			for _, key := range [][]byte{s.kv, s.acct, s.cm, s.ti} {
+				if got, err := r.Get(key); err != nil || !bytes.Equal(got, s.value) {
+					t.Errorf("%T.Get(%q) = (%q,%v), want %q", r, key, got, err, s.value)
+				}
 			}
-			publishedMu.Lock()
-			published = append(published, publishedExpect{
-				key: acctKey, val: acctVal, isAcct: true, owner: owner,
-			})
-			publishedMu.Unlock()
-		}
-	}()
-
-	// Writer 3: Put into active inflight layer + deleteRangeInto on a disjoint range.
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		for i := 0; i < keysPerWorker; i++ {
-			k := []byte(fmt.Sprintf("ti-active-%03d", i))
-			v := []byte(fmt.Sprintf("ti-%03d", i))
-			if err := buf.Put(k, v); err != nil {
-				reportErr(err)
-				return
+			if _, err := r.Get(s.tx); !errors.Is(err, ErrNotFound) {
+				t.Errorf("%T.Get(%q) = %v, want point tombstone", r, s.tx, err)
 			}
-			publishedMu.Lock()
-			published = append(published, publishedExpect{key: k, val: v})
-			publishedMu.Unlock()
-			if i == keysPerWorker/2 {
-				if err := buf.deleteRangeInto(layers[3], []byte("sp1-range-a"), []byte("sp1-range-z")); err != nil {
-					reportErr(err)
+			if got, err := r.GetNoCopyCachedStateKVLatest(kvPrefix, s.owner, 1, 2, s.slot[:]); err != nil || !bytes.Equal(got, s.value) {
+				t.Errorf("%T KVLatest = (%q,%v), want %q", r, got, err, s.value)
+			}
+			if got, err := r.GetNoCopyCachedStateAccountLatest(acctPrefix, s.owner); err != nil || !bytes.Equal(got, s.value) {
+				t.Errorf("%T AccountLatest = (%q,%v), want %q", r, got, err, s.value)
+			}
+		}
+		if rangeDeleted {
+			if _, err := r.Get(rangeKey); !errors.Is(err, ErrNotFound) {
+				t.Errorf("%T.Get(%q) = %v, want range tombstone", r, rangeKey, err)
+			}
+		}
+	}
+
+	// Hold the count pass on a committed shard. Once the eighth layer has a
+	// Bloom, CommitBlock owns Buffer.mu and cannot publish a segment yet.
+	gate := &layers[layerBloomSegmentSize-2].shards[0].mu
+	gate.Lock()
+	committed := make(chan struct{})
+	go func() {
+		buf.CommitBlock()
+		close(committed)
+	}()
+	locked := true
+	defer func() {
+		if locked {
+			gate.Unlock()
+		}
+		<-committed
+	}()
+	storageWaitFor(t, "last layer promotion", func() bool {
+		return layers[len(layers)-1].bloom.Load() != nil
+	})
+
+	// Synchronize the writers and reader at each phase. The reader checks
+	// all previously completed writes while the next disjoint set lands.
+	run := func(phase segmentTestPhase, from, to int) {
+		var ready, done sync.WaitGroup
+		start := make(chan struct{})
+		launch := func(fn func()) {
+			ready.Add(1)
+			done.Go(func() {
+				ready.Done()
+				<-start
+				fn()
+			})
+		}
+		launch(func() {
+			for i := from; i < to; i++ {
+				s := &samples[i]
+				buf.putIntoString(layers[i%len(layers)], string(s.kv), s.value)
+				buf.deleteIntoString(layers[(i+1)%len(layers)], string(s.tx))
+			}
+		})
+		launch(func() {
+			for i := from; i < to; i++ {
+				s := &samples[i]
+				keys := [2][]byte{s.acct, s.cm}
+				if err := buf.applyMutationBatchInto(layers[(i+2)%len(layers)], 2, len(s.acct)+len(s.cm), 2*len(s.value), func(idx int) ([]byte, []byte, bool) {
+					return keys[idx], s.value, false
+				}); err != nil {
+					t.Error(err)
 					return
 				}
 			}
-		}
-	}()
-
-	// Readers: concurrently validate every published key has ZERO false negatives.
-	for r := 0; r < 3; r++ {
-		bgWG.Add(1)
-		go func(id int) {
-			defer bgWG.Done()
-			for !stop.Load() {
-				publishedMu.RLock()
-				n := len(published)
-				var sample publishedExpect
-				if n > 0 {
-					sample = published[(n-1+id)%n]
-				}
-				publishedMu.RUnlock()
-				if n == 0 {
-					continue
-				}
-				if sample.isKV {
-					got, err := buf.GetNoCopyCachedStateKVLatest(kvPrefix, sample.owner, 1, 2, sample.logicalKey)
-					if err != nil || !bytes.Equal(got, sample.val) {
-						reportErr(fmt.Errorf("false negative KVLatest: got=(%q,%v) want=%q", got, err, sample.val))
-						return
-					}
-				} else if sample.isAcct {
-					got, err := buf.GetNoCopyCachedStateAccountLatest(acctPrefix, sample.owner)
-					if err != nil || !bytes.Equal(got, sample.val) {
-						reportErr(fmt.Errorf("false negative AccountLatest: got=(%q,%v) want=%q", got, err, sample.val))
-						return
-					}
-				} else {
-					got, err := buf.Get(sample.key)
-					if err != nil || !bytes.Equal(got, sample.val) {
-						reportErr(fmt.Errorf("false negative Get(%q): got=(%q,%v) want=%q", sample.key, got, err, sample.val))
-						return
-					}
-				}
+		})
+		launch(func() {
+			for i := from; i < to; i++ {
+				buf.putIntoString(active, string(samples[i].ti), samples[i].value)
 			}
-		}(r)
+		})
+		if deleteAt == phase {
+			launch(func() {
+				if err := buf.deleteRangeInto(layers[3], []byte("sp1-range-a"), []byte("sp1-range-z")); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		launch(func() { check(buf, from, deleteAt < phase) })
+		if phase == segmentScanning {
+			// Release the scanner from the same barrier as the delayed writers.
+			launch(gate.Unlock)
+			locked = false
+		}
+		ready.Wait()
+		close(start)
+		done.Wait()
 	}
-
-	writerWG.Wait()
-	stop.Store(true)
-	bgWG.Wait()
-	select {
-	case err := <-errCh:
-		t.Fatal(err)
-	default:
+	// Only touch layers 0..3 while the scanner is blocked on layer 6.
+	run(segmentCountBlocked, 0, 1)
+	check(buf, 1, deleteAt == segmentCountBlocked)
+	run(segmentScanning, 1, len(samples)/2)
+	<-committed
+	seg := layers[len(layers)-1].segment.Load()
+	rangeDeleted := deleteAt != segmentPublished
+	if !seg.isReady() || seg.hasRangeDelete() != rangeDeleted {
+		t.Fatalf("segment ready=%v, range delete=%v, want true/%v", seg.isReady(), seg.hasRangeDelete(), rangeDeleted)
 	}
+	check(buf, len(samples)/2, rangeDeleted)
+	var lateCodeKey, lateCodeVal []byte
+	if !rangeDeleted {
+		// Propagate a previously absent key family while the ready segment still
+		// uses its keyClassMask fast filter (before deleteRangeInto disables skipping).
+		codeBit := uint32(1) << rawdb.PhysicalKeyFamilyStateCode
+		if seg.keyClassMask.Load()&codeBit != 0 {
+			t.Fatal("segment unexpectedly marked StateCode before any StateCode write")
+		}
+		lateCodeKey = rawdb.StateCodeKey(bufHash(0xee))
+		lateCodeVal = []byte("late-code-val")
+		buf.putIntoString(layers[2], string(lateCodeKey), lateCodeVal)
+		if seg.keyClassMask.Load()&codeBit == 0 {
+			t.Fatal("post-publication Put did not propagate StateCode bit to ready segment")
+		}
+		if got, err := buf.Get(lateCodeKey); err != nil || !bytes.Equal(got, lateCodeVal) {
+			t.Fatalf("post-publication StateCode lookup before range delete = (%q, %v), want %q", got, err, lateCodeVal)
+		}
+	}
+	run(segmentPublished, len(samples)/2, len(samples))
+	if !seg.hasRangeDelete() {
+		t.Fatal("range delete did not invalidate segment")
+	}
+	check(buf, len(samples), true)
 
-	// Exhaustive post-race check through Buffer AND StorageReadScope.
 	scope, err := buf.TryStorageReadScope(50)
 	if err != nil || scope == nil {
 		t.Fatalf("TryStorageReadScope = (%v,%v)", scope, err)
 	}
 	defer scope.Close()
-	for _, exp := range published {
-		got, err := scope.Get(exp.key)
-		if err != nil || !bytes.Equal(got, exp.val) {
-			t.Fatalf("post-race StorageReadScope.Get(%q) = (%q,%v), want %q", exp.key, got, err, exp.val)
+	check(scope, len(samples), true)
+	if lateCodeKey != nil {
+		if got, err := scope.Get(lateCodeKey); err != nil || !bytes.Equal(got, lateCodeVal) {
+			t.Fatalf("StorageReadScope post-publication StateCode lookup = (%q, %v), want %q", got, err, lateCodeVal)
 		}
-		if exp.isKV {
-			gotKV, err := scope.GetNoCopyCachedStateKVLatest(kvPrefix, exp.owner, 1, 2, exp.logicalKey)
-			if err != nil || !bytes.Equal(gotKV, exp.val) {
-				t.Fatalf("post-race StorageReadScope KVLatest = (%q,%v), want %q", gotKV, err, exp.val)
-			}
-		}
-		if exp.isAcct {
-			gotAcct, err := scope.GetNoCopyCachedStateAccountLatest(acctPrefix, exp.owner)
-			if err != nil || !bytes.Equal(gotAcct, exp.val) {
-				t.Fatalf("post-race StorageReadScope AccountLatest = (%q,%v), want %q", gotAcct, err, exp.val)
-			}
-		}
-	}
-	// Verify range delete on layers[3] masked sp1-range-m in base.
-	if err := disk.Put([]byte("sp1-range-m"), []byte("masked")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := scope.Get([]byte("sp1-range-m")); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("post-race range-deleted key err = %v, want ErrNotFound", err)
 	}
 }
 

@@ -5366,25 +5366,7 @@ func (bc *BlockChain) hasTransactionBefore(txHash tcommon.Hash, blockNum uint64)
 }
 
 func (bc *BlockChain) hasTransactionBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64) (bool, error) {
-	if bc == nil || blockNum == 0 {
-		return false, nil
-	}
-	if bc.loadUnfrozenTxIndex() != nil {
-		if found, err := bc.hasUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum); err != nil || found {
-			return found, err
-		}
-	} else {
-		if bc.pendingTxIndex.HasBefore(rawHash, blockNum) {
-			return true, nil
-		}
-		if hasCanon && bc.pendingTxIndex.HasBefore(canonHash, blockNum) {
-			return true, nil
-		}
-	}
-	if bc.chaindb == nil {
-		return false, nil
-	}
-	return bc.hasTransactionInChainDBBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
+	return bc.hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash, hasCanon, blockNum, false, 0, nil)
 }
 
 func (bc *BlockChain) hasTransactionBeforeWithPrecheck(txHash tcommon.Hash, blockNum uint64, deferTxLookup bool, precheckGen uint64, slot *txDupPrecheckSlot) (bool, error) {
@@ -5404,13 +5386,14 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 		return s != nil && s.hash == rawHash && s.hasCanon == hasCanon && (!hasCanon || s.canonHash == canonHash)
 	}
 	if bc.loadUnfrozenTxIndex() != nil {
-		if found, err := bc.hasUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum); err != nil || found {
+		found, bloomHit, err := bc.probeUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
+		if err != nil || found {
 			return found, err
 		}
 		if bc.chaindb == nil {
 			return false, nil
 		}
-		if slot != nil && bc.txIndexGeneration() == precheckGen {
+		if slot != nil && slot.source == txDupPrecheckSourceUnfrozen && bc.txIndexGeneration() == precheckGen {
 			switch slot.state.Load() {
 			case txDupPrecheckMiss:
 				if slotMatches(slot) {
@@ -5427,7 +5410,7 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 		if slot != nil {
 			txDupPrecheckFallbacksCounter.Inc(1)
 		}
-		return bc.hasTransactionInChainDBBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
+		return bc.hasTransactionInChainDBBeforeHashes(rawHash, canonHash, hasCanon, blockNum, bloomHit)
 	}
 	if bc.pendingTxIndex.HasBefore(rawHash, blockNum) || (hasCanon && bc.pendingTxIndex.HasBefore(canonHash, blockNum)) {
 		return true, nil
@@ -5435,7 +5418,8 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 	if bc.chaindb == nil {
 		return false, nil
 	}
-	if deferTxLookup && slot != nil && bc.nonDeferredTxLookupMaxBlock.Load() == 0 && bc.pendingTxIndex.PruneGeneration() == precheckGen {
+	if deferTxLookup && slot != nil && slot.source == txDupPrecheckSourcePending &&
+		bc.nonDeferredTxLookupMaxBlock.Load() == 0 && bc.pendingTxIndex.PruneGeneration() == precheckGen {
 		switch slot.state.Load() {
 		case txDupPrecheckMiss:
 			if slotMatches(slot) {
@@ -5452,7 +5436,7 @@ func (bc *BlockChain) hasTransactionBeforeWithPrecheckHashes(rawHash, canonHash 
 	if deferTxLookup && slot != nil {
 		txDupPrecheckFallbacksCounter.Inc(1)
 	}
-	return bc.hasTransactionInChainDBBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
+	return bc.hasTransactionInChainDBBeforeHashes(rawHash, canonHash, hasCanon, blockNum, false)
 }
 
 // ArchiveJournal returns the attached dual-stream ArchiveJournal, or nil in
@@ -5730,16 +5714,23 @@ func (bc *BlockChain) readBlockForTxVerify(blockNum uint64) (*types.Block, bool,
 }
 
 func (bc *BlockChain) hasUnfrozenTransactionBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64) (bool, error) {
+	found, _, err := bc.probeUnfrozenTransactionBeforeHashes(rawHash, canonHash, hasCanon, blockNum)
+	return found, err
+}
+
+// bloomHit records a skipped unfrozen lookup. The durable lookup still needs
+// its own coverage check over a potentially different block range.
+func (bc *BlockChain) probeUnfrozenTransactionBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64) (found, bloomHit bool, err error) {
 	if bc == nil || blockNum == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	idx := bc.loadUnfrozenTxIndex()
 	if idx == nil {
-		return false, nil
+		return false, false, nil
 	}
 	frozenCov := idx.FrozenCoverage()
 	if frozenCov >= blockNum {
-		return false, nil
+		return false, false, nil
 	}
 	// Dual-hash live recentTxBloom short-circuit (ported from
 	// hasTransactionInChainDBBeforeHashes) over exact inclusive
@@ -5763,22 +5754,22 @@ func (bc *BlockChain) hasUnfrozenTransactionBeforeHashes(rawHash, canonHash tcom
 	}
 	if !needRaw && !needCanon {
 		txDupBloomHitsCounter.Inc(1)
-		return false, nil
+		return false, true, nil
 	}
 	if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {
 		txDupBloomFallthroughCounter.Inc(1)
 	}
 	if needRaw {
 		if found, err := bc.hasUnfrozenTransactionBefore(rawHash, blockNum); err != nil || found {
-			return found, err
+			return found, false, err
 		}
 	}
 	if needCanon {
 		if found, err := bc.hasUnfrozenTransactionBefore(canonHash, blockNum); err != nil || found {
-			return found, err
+			return found, false, err
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func (bc *BlockChain) hasUnfrozenTransactionBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {
@@ -5905,10 +5896,10 @@ func buildLayerHistoryData(
 }
 
 func (bc *BlockChain) hasTransactionInChainDBBefore(txHash tcommon.Hash, blockNum uint64) (bool, error) {
-	return bc.hasTransactionInChainDBBeforeHashes(txHash, tcommon.Hash{}, false, blockNum)
+	return bc.hasTransactionInChainDBBeforeHashes(txHash, tcommon.Hash{}, false, blockNum, false)
 }
 
-func (bc *BlockChain) hasTransactionInChainDBBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64) (bool, error) {
+func (bc *BlockChain) hasTransactionInChainDBBeforeHashes(rawHash, canonHash tcommon.Hash, hasCanon bool, blockNum uint64, bloomHitCounted bool) (bool, error) {
 	// A non-expired transaction cannot originate from blocks older than the
 	// 24h expiration / 65,536-block TAPOS window. Bound ancient tx-index and
 	// cold chain-index lookups to [blockNum-recentTxWindowBlocks, coverage) so
@@ -5933,7 +5924,9 @@ func (bc *BlockChain) hasTransactionInChainDBBeforeHashes(rawHash, canonHash tco
 		}
 		// Never short-circuit on a bloom miss unless EVERY candidate hash misses.
 		if !needRaw && !needCanon {
-			txDupBloomHitsCounter.Inc(1)
+			if !bloomHitCounted {
+				txDupBloomHitsCounter.Inc(1)
+			}
 			return false, nil
 		}
 		if (rawCovered && rawMay) || (hasCanon && canonCovered && canonMay) {

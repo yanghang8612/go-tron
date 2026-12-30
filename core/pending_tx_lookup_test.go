@@ -3,7 +3,10 @@ package core
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -394,4 +397,150 @@ func TestSyncedTailTxLookupPruneHandoverRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLookupPendingTransaction_SingleAdvanceFrozenCoverageConcurrent(t *testing.T) {
+	diskdb := ethrawdb.NewMemoryDatabase()
+	t.Cleanup(func() { _ = diskdb.Close() })
+	bc := &BlockChain{chaindb: rawdb.NewChainDB(diskdb, rawdb.NoopAncient{})}
+	backend := NewTronBackend(bc, nil)
+
+	transfer, err := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: testInsertAddr(1).Bytes(),
+		ToAddress:    testInsertAddr(2).Bytes(),
+		Amount:       42,
+	})
+	if err != nil {
+		t.Fatalf("wrap transfer: %v", err)
+	}
+	rawKeepTx := &corepb.Transaction{RawData: &corepb.TransactionRaw{
+		Expiration: 65536*3000 + 60_000,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_TransferContract,
+			Parameter: transfer,
+		}},
+	}}
+	keepBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 65536, Timestamp: 65536 * 3000}},
+		Transactions: []*corepb.Transaction{rawKeepTx},
+	})
+	if err := rawdb.WriteBlock(diskdb, keepBlk); err != nil {
+		t.Fatalf("WriteBlock(65536): %v", err)
+	}
+	bc.currentBlock.Store(keepBlk)
+	keepTx := keepBlk.Transactions()[0]
+	keepHash := keepTx.Hash()
+
+	rawOldTx := &corepb.Transaction{RawData: &corepb.TransactionRaw{
+		Expiration: 5*3000 + 60_000,
+		Contract: []*corepb.Transaction_Contract{{
+			Type:      corepb.Transaction_Contract_TransferContract,
+			Parameter: transfer,
+		}},
+	}}
+	oldBlk := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader:  &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 5, Timestamp: 5 * 3000}},
+		Transactions: []*corepb.Transaction{rawOldTx},
+	})
+	oldTx := oldBlk.Transactions()[0]
+
+	const rounds = 200
+	for round := 0; round < rounds; round++ {
+		idx := NewUnfrozenTxIndex(0)
+		idx.AddBlock(5, []*types.Transaction{oldTx})
+		idx.AddBlock(65536, []*types.Transaction{keepTx})
+		bc.setUnfrozenTxIndex(idx)
+
+		var (
+			done    atomic.Bool
+			lookups atomic.Int64
+		)
+		readerReady := make(chan struct{})
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			var signaled bool
+			for lookups.Load() == 0 || !done.Load() {
+				if !signaled && lookups.Load() >= 1 {
+					signaled = true
+					close(readerReady)
+				}
+				gotTx, gotBlk, _, found, lookupErr := backend.lookupPendingTransaction(keepHash)
+				lookups.Add(1)
+				if lookupErr != nil || !found || gotTx == nil || gotBlk == nil || gotBlk.Number() != 65536 {
+					if !signaled {
+						signaled = true
+						close(readerReady)
+					}
+					select {
+					case errCh <- fmt.Errorf("round %d lookupPendingTransaction across single freeze: found=%v err=%v", round, found, lookupErr):
+					default:
+					}
+					return
+				}
+			}
+			if !signaled {
+				close(readerReady)
+			}
+		})
+		wg.Go(func() {
+			<-readerReady
+			idx.AdvanceFrozenCoverage(65536)
+			done.Store(true)
+		})
+		wg.Wait()
+		select {
+		case lookupErr := <-errCh:
+			t.Fatal(lookupErr)
+		default:
+		}
+		if lookups.Load() < 2 {
+			t.Fatalf("round %d performed only %d lookups across freeze", round, lookups.Load())
+		}
+	}
+
+	// Deterministic retry check: trigger AdvanceFrozenCoverage inside attempt 0's
+	// durable block read so attempt 0 MUST see the generation change and retry,
+	// succeeding on attempt 1 with exactly +1 total generation advance.
+	retryIdx := NewUnfrozenTxIndex(0)
+	retryIdx.AddBlock(5, []*types.Transaction{oldTx})
+	retryIdx.AddBlock(65536, []*types.Transaction{keepTx})
+	hookedDB := &freezeOnBlockReadDB{
+		Database: diskdb,
+		target:   rawdb.BlockStorageKey(65536),
+		onRead:   func() { retryIdx.AdvanceFrozenCoverage(65536) },
+	}
+	retryBC := &BlockChain{chaindb: rawdb.NewChainDB(hookedDB, rawdb.NoopAncient{})}
+	retryBC.currentBlock.Store(keepBlk)
+	retryBC.setUnfrozenTxIndex(retryIdx)
+	retryBackend := NewTronBackend(retryBC, nil)
+	genBefore := retryIdx.Generation()
+	gotTx, gotBlk, _, found, lookupErr := retryBackend.lookupPendingTransaction(keepHash)
+	if lookupErr != nil || !found || gotTx == nil || gotBlk == nil || gotBlk.Number() != 65536 {
+		t.Fatalf("deterministic retry lookup across AdvanceFrozenCoverage failed: found=%v err=%v", found, lookupErr)
+	}
+	if hookedDB.calls.Load() != 2 {
+		t.Fatalf("expected attempt 0 + retry attempt 1 (2 block reads), got %d", hookedDB.calls.Load())
+	}
+	if gotGen := retryIdx.Generation(); gotGen != genBefore+1 {
+		t.Fatalf("single AdvanceFrozenCoverage incremented generation by %d, want 1", gotGen-genBefore)
+	}
+}
+
+type freezeOnBlockReadDB struct {
+	ethdb.Database
+	target []byte
+	onRead func()
+	fired  atomic.Bool
+	calls  atomic.Int64
+}
+
+func (db *freezeOnBlockReadDB) Get(key []byte) ([]byte, error) {
+	if bytes.Equal(key, db.target) {
+		db.calls.Add(1)
+		if db.fired.CompareAndSwap(false, true) && db.onRead != nil {
+			db.onRead()
+		}
+	}
+	return db.Database.Get(key)
 }

@@ -1814,6 +1814,9 @@ func decodeStateDomainChangeBinaryAccessorV13Block(decoded []byte, h stateDomain
 	return decodeStateDomainChangeBinaryAccessorV13BlockInto(decoded, h, block, firstKeyID, nil)
 }
 
+// decodeStateDomainChangeBinaryAccessorV13BlockInto reconstructs keys in a key arena.
+// With non-nil scratch, the records and keys borrow scratch.records and
+// scratch.keyArena until the next block decode or reset on the same scratch.
 func decodeStateDomainChangeBinaryAccessorV13BlockInto(decoded []byte, h stateDomainChangeBinaryAccessorV6Header, block stateDomainChangeBinaryAccessorV6Block, firstKeyID uint32, scratch *v13BlockDecodeScratch) (retRecords []stateDomainChangeBinaryAccessorV6Record, retErr error) {
 	keysStream, countsStream, pagesStream, spansStream, minTxStream, spanTxStream, err := parseV13KeyBlockStreams(decoded)
 	if err != nil {
@@ -3745,6 +3748,8 @@ func (s *historyKeyClusteredStream) Close() error {
 	return err
 }
 
+// keyByID returns a key borrowed from the stream's keyArena until the next
+// dictionary block decode or stream reset.
 func (s *historyKeyClusteredStream) keyByID(keyID uint32) ([]byte, error) {
 	if uint64(keyID) >= s.v13Header.keyCount {
 		return nil, errors.New("snapshots: V7 stream keyID outside V13 dictionary")

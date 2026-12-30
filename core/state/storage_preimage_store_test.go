@@ -2,7 +2,7 @@ package state
 
 import (
 	"errors"
-	"sync"
+	"slices"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
@@ -593,6 +593,27 @@ func TestStoragePreimageDeferFoldAsyncCommit(t *testing.T) {
 	if err != nil || !ok || got != slot {
 		t.Fatalf("deferFold disk preimage after FlushLatest: got (%s, ok=%v, err=%v), want %s", got.Hex(), ok, err, slot.Hex())
 	}
+
+	// A synchronous block following a handoff borrows once, then returns the
+	// buffer itself because there is no CapturedCommit to release it.
+	slot2 := tcommon.Hash{31: 0x12}
+	s.SetState(addr, slot2, tcommon.Hash{31: 1})
+	if s.storagePreimagesPoolPtr == nil {
+		t.Fatal("expected the next block to borrow a preimage buffer")
+	}
+	if _, _, err := s.CommitWithStatsOptionsInScope(scope, CommitOptions{BlockNumber: 2}); err != nil {
+		t.Fatalf("synchronous commit after handoff: %v", err)
+	}
+	if s.storagePreimages != nil || s.storagePreimagesPoolPtr != nil || s.storagePreimagesPreferPool {
+		t.Fatal("synchronous commit retained the borrowed buffer or pool preference")
+	}
+	if err := scope.FlushLatest(); err != nil {
+		t.Fatalf("scope.FlushLatest synchronous block 2: %v", err)
+	}
+	phys2 := LegacyStorageRowKey(addr, slot2, nil)
+	if got2, ok2, err := rawdb.ReadStateStoragePreimage(disk, addr, 0, phys2[:]); err != nil || !ok2 || got2 != slot2 {
+		t.Fatalf("synchronous disk preimage after FlushLatest: got (%s, ok=%v, err=%v), want %s", got2.Hex(), ok2, err, slot2.Hex())
+	}
 }
 
 func TestStoragePreimageHistoricalViewNeverCaptures(t *testing.T) {
@@ -929,15 +950,24 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 		addr := testAddr(81)
 		slotKeep := tcommon.Hash{31: 0x11}
 		slotZero := tcommon.Hash{31: 0x22}
+		slotRollbackOnly := tcommon.Hash{31: 0x33}
 		buf.BeginBlock(tcommon.Hash{31: 1}, 1)
 		s.CreateAccount(addr, corepb.AccountType_Contract)
 		s.SetState(addr, slotKeep, tcommon.Hash{31: 9})
-		// Create + delete in same block marks a terminalDeleteRollbackOnly record (R15/R16).
+		// Put a rollback-only record between survivors so premature in-place
+		// compaction would overwrite it even if rollback restores the length.
+		physRO := LegacyStorageRowKey(addr, slotRollbackOnly, nil)
+		recRO, ok := makeStoragePreimageRecord(addr, 0, physRO[:], slotRollbackOnly)
+		if !ok {
+			t.Fatal("makeStoragePreimageRecord failed")
+		}
+		recRO.terminalDeleteRollbackOnly = true
+		s.RecordStoragePreimages([]StoragePreimageRecord{recRO})
 		s.SetState(addr, slotZero, tcommon.Hash{31: 8})
 		s.SetState(addr, slotZero, tcommon.Hash{})
-		preLen := len(s.storagePreimages)
-		if preLen == 0 {
-			t.Fatal("expected buffered storage preimages before failing commit")
+		before := slices.Clone(s.storagePreimages)
+		if len(before) < 3 || before[0].RawSlot != slotKeep || before[1] != recRO || before[2].RawSlot != slotZero {
+			t.Fatalf("missing interleaved rollback-only fixture: %+v", before)
 		}
 
 		injected := errors.New("injected deferFold flush failure")
@@ -950,10 +980,8 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 		if !errors.Is(err, injected) {
 			t.Fatalf("failing deferFold commit err = %v, want %v", err, injected)
 		}
-		// P0 Guard 1: terminalDeleteRollbackOnly compaction must NOT have run before
-		// the error return, so s.storagePreimages rolls back cleanly to preLen.
-		if len(s.storagePreimages) != preLen {
-			t.Fatalf("post-error storagePreimages len = %d, want preserved %d", len(s.storagePreimages), preLen)
+		if !slices.Equal(s.storagePreimages, before) {
+			t.Fatalf("post-error storagePreimages = %+v, want %+v", s.storagePreimages, before)
 		}
 		if failedLayer, ok := buf.NewestInflight(); ok {
 			buf.DiscardInflight(failedLayer)
@@ -969,6 +997,12 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 			t.Fatalf("retry deferFold commit: %v", err)
 		}
 		capCommit := s.TakeCapturedFold()
+		defer capCommit.Release()
+		// Commit-time records may follow the original survivors.
+		want := slices.Concat(before[:1], before[2:])
+		if got := capCommit.storagePreimages; len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			t.Fatalf("retry preimages = %+v, want prefix %+v", got, want)
+		}
 		layer, active := buf.NewestInflight()
 		if !active {
 			t.Fatal("missing inflight view on retry")
@@ -984,6 +1018,9 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 		physKeep := LegacyStorageRowKey(addr, slotKeep, nil)
 		if got, ok, err := rawdb.ReadStateStoragePreimage(buf, addr, 0, physKeep[:]); err != nil || !ok || got != slotKeep {
 			t.Fatalf("slotKeep after retry = (%s, %v, %v), want %s", got.Hex(), ok, err, slotKeep.Hex())
+		}
+		if _, ok, err := rawdb.ReadStateStoragePreimage(buf, addr, 0, physRO[:]); err != nil || ok {
+			t.Fatalf("rollback-only preimage after retry: found=%v err=%v", ok, err)
 		}
 	})
 
@@ -1129,41 +1166,11 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 			const blocks = 32
 			roots := make([]tcommon.Hash, blocks)
 			addr := testAddr(83)
-			type job struct {
-				num   uint64
-				cap   *CapturedCommit
-				layer blockbuffer.InflightHandle
-				view  blockbuffer.LayerView
-			}
-			var (
-				jobs  chan job
-				wg    sync.WaitGroup
-				errCh = make(chan error, 1)
-			)
+			var submit func(uint64, *CapturedCommit)
+			var finish func()
 			if async {
-				jobs = make(chan job, 4)
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for j := range jobs {
-						r, foldErr := j.cap.Fold(&j.view)
-						if foldErr != nil {
-							select {
-							case errCh <- foldErr:
-							default:
-							}
-							return
-						}
-						if commitErr := bb.CommitInflight(j.layer); commitErr != nil {
-							select {
-							case errCh <- commitErr:
-							default:
-							}
-							return
-						}
-						roots[j.num-1] = r
-					}
-				}()
+				submit, finish = startTestFoldWorker(t, bb, roots)
+				defer finish()
 			}
 
 			for i := uint64(1); i <= blocks; i++ {
@@ -1194,27 +1201,14 @@ func TestStoragePreimageDeferredHandoffGuardsAndRace(t *testing.T) {
 					t.Fatalf("block %d commit: %v", i, err)
 				}
 				if async {
-					capCommit := s.TakeCapturedFold()
-					layer, active := bb.NewestInflight()
-					if !active {
-						t.Fatalf("block %d missing inflight view", i)
-					}
-					var view blockbuffer.LayerView
-					bb.ViewLayerInto(layer, &view)
-					jobs <- job{num: i, cap: capCommit, layer: layer, view: view}
+					submit(i, s.TakeCapturedFold())
 				} else {
 					bb.CommitBlock()
 					roots[i-1] = r
 				}
 			}
 			if async {
-				close(jobs)
-				wg.Wait()
-				select {
-				case foldErr := <-errCh:
-					t.Fatalf("async fold error: %v", foldErr)
-				default:
-				}
+				finish()
 			}
 			if err := bb.FlushUpTo(blocks, mem); err != nil {
 				t.Fatalf("FlushUpTo: %v", err)

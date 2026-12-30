@@ -401,6 +401,9 @@ func iterateHistoryRoutingSourceKeysForRangesWithStats(
 	})
 }
 
+// iterateHistoryRoutingDictionaryKeysForRanges visits matching dictionary keys
+// in order. Each key borrows the scan's reusable keyArena until fn returns.
+// Copy keys that need to outlive the callback.
 func iterateHistoryRoutingDictionaryKeysForRanges(
 	ctx context.Context,
 	r io.ReaderAt,
