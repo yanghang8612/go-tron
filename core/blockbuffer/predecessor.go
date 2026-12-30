@@ -2,7 +2,7 @@ package blockbuffer
 
 import (
 	"bytes"
-	"errors"
+
 	"sort"
 	"strings"
 	"unsafe"
@@ -288,9 +288,10 @@ func (v *LayerView) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool
 	return p.seekBase(v.b.base, prefix, upper)
 }
 func (s *ReadSnapshot) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return nil, nil, false, errors.New("blockbuffer: closed predecessor snapshot")
+	if !s.retain() {
+		return nil, nil, false, ErrSnapshotClosed
 	}
+	defer s.release()
 	p := newPredecessorState(prefix, upper)
 	if p.schema == "" {
 		o := newOverlayState()

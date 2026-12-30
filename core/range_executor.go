@@ -390,7 +390,7 @@ func newCanonicalRangeExecutorWithOptions(bc *BlockChain, allowSharedCommit bool
 		allowSharedCommit:      allowSharedCommit,
 		stageHook:              hook,
 		deferTransactionLookup: deferTransactionLookup,
-		deferStateHistoryIndex: deferTransactionLookup && bc != nil && bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil,
+		deferStateHistoryIndex: deferTransactionLookup && bc != nil && bc.loadUnfrozenTxIndex() != nil && bc.config != nil && bc.config.HistoryEnabled && bc.archiveJournal == nil,
 		txInfoBatches:          txInfoBatches,
 	}
 }

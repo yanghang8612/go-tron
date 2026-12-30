@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/params"
-	"io"
 )
 
 // materializeForkLCA repairs only the part already flushed past the LCA. The
@@ -36,6 +37,12 @@ func (bc *BlockChain) materializeForkLCA(target *types.Block) error {
 	savedKhaos := bc.khaosDB.snapshot()
 	defer bc.khaosDB.restore(savedKhaos)
 	if bc.config != nil && bc.config.HistoryEnabled && bc.canIncrementalUnwind(target.Number(), bc.CurrentBlock().Number()) {
+		resume := bc.acquireColdWorkersPause()
+		defer resume()
+		// Recheck after pausing in case a reclaimer advanced during planning.
+		if err := bc.preflightColdRewind(target.Number(), nil); err != nil {
+			return err
+		}
 		return bc.incrementalUnwindTo(target, bc.CurrentBlock().Number(), nil, func(string, uint64) {})
 	}
 	return bc.replayForkLCALocked(target, root)
@@ -87,6 +94,9 @@ func (bc *BlockChain) replayForkLCALocked(target *types.Block, expectedRoot [32]
 	}
 	resumeCold := bc.acquireColdWorkersPause()
 	defer resumeCold()
+	if err := bc.preflightColdRewind(target.Number(), nil); err != nil {
+		return err
+	}
 	// Only the small genesis construction is off-store. The full chain state is
 	// reconstructed in-place using the existing bounded stored-replay batches.
 	scratch := rawdb.NewMemoryDatabase()

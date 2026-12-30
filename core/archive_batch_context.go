@@ -308,12 +308,99 @@ func (readOnlySnapshotKVStore) NewBatchWithSize(int) ethdb.Batch { return nil }
 func (readOnlySnapshotKVStore) Compact([]byte, []byte) error     { return errReadOnlyArchiveSnapshot }
 func (readOnlySnapshotKVStore) Close() error                     { return nil }
 
+func (r chainDBBlockHashReader) SnapshotAncientCoverage() (uint64, bool) {
+	if v, ok := r.db.AncientReader.(interface{ V2Coverage() uint64 }); ok {
+		return v.V2Coverage(), true
+	}
+	return 0, false
+}
+
+type boundedAncient struct {
+	rawdb.AncientReader
+	end uint64
+}
+
+func (a boundedAncient) V2Coverage() uint64 { return a.end }
+func (a boundedAncient) Ancient(k string, n uint64) ([]byte, error) {
+	if n >= a.end {
+		return nil, rawdb.ErrNotInAncient
+	}
+	return a.AncientReader.Ancient(k, n)
+}
+func (a boundedAncient) HasAncient(k string, n uint64) (bool, error) {
+	if n >= a.end {
+		return false, nil
+	}
+	return a.AncientReader.HasAncient(k, n)
+}
+func (a boundedAncient) AncientCount(k string) (uint64, error) {
+	n, e := a.AncientReader.AncientCount(k)
+	return min(n, a.end), e
+}
+func (a boundedAncient) AncientRange(k string, start, count, size uint64) ([][]byte, error) {
+	if start >= a.end {
+		return nil, rawdb.ErrNotInAncient
+	}
+	return a.AncientReader.AncientRange(k, start, min(count, a.end-start), size)
+}
+func (a boundedAncient) Tail() (uint64, error) {
+	if r, ok := a.AncientReader.(rawdb.AncientTailReader); ok {
+		return r.Tail()
+	}
+	return 0, nil
+}
+
+// Preserve lookup acceleration within the pinned prefix. A live index may
+// already include candidates in a later, invisible freezer generation.
+type boundedAncientIndex struct {
+	boundedAncient
+	index rawdb.AncientTransactionIndexReader
+}
+
+func (a boundedAncientIndex) TransactionIndexCoverage() uint64 {
+	return min(a.end, a.index.TransactionIndexCoverage())
+}
+
+func (a boundedAncientIndex) TransactionIndexCandidates(h [32]byte) ([]uint64, error) {
+	return a.TransactionIndexCandidatesSince(h, 0)
+}
+
+func (a boundedAncientIndex) TransactionIndexCandidatesSince(h [32]byte, from uint64) ([]uint64, error) {
+	if from >= a.end {
+		return nil, nil
+	}
+	var numbers []uint64
+	var err error
+	if fast, ok := a.index.(rawdb.AncientTransactionIndexSinceReader); ok {
+		numbers, err = fast.TransactionIndexCandidatesSince(h, from)
+	} else {
+		numbers, err = a.index.TransactionIndexCandidates(h)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var visible []uint64
+	for _, n := range numbers {
+		if n >= from && n < a.end {
+			visible = append(visible, n)
+		}
+	}
+	return visible, nil
+}
+
 func (b *TronBackend) newPinnedChainView(snapshot *blockbuffer.ReadSnapshot, coldHistory state.StateDomainChangeColdHistory) *rawdb.ChainDB {
 	var base *rawdb.ChainDB
 	if b != nil && b.chain != nil {
 		base = b.chain.chaindb
 	}
 	view := base.CloneWithKeyValueStore(readOnlySnapshotKVStore{snapshot})
+	if end, ok := snapshot.AncientCoverage(); ok && view.AncientReader != nil {
+		bounded := boundedAncient{view.AncientReader, end}
+		view.AncientReader = bounded
+		if idx, ok := bounded.AncientReader.(rawdb.AncientTransactionIndexReader); ok {
+			view.AncientReader = boundedAncientIndex{bounded, idx}
+		}
+	}
 	if ci, ok := coldHistory.(rawdb.ChainIndexReader); ok && ci != nil {
 		view.SetChainIndexReader(ci)
 	}

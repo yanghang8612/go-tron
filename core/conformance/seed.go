@@ -1,22 +1,28 @@
 package conformance
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"google.golang.org/protobuf/proto"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // Loaded bundles the artifacts LoadSeed produces. DiskDB is exposed because
@@ -45,18 +51,34 @@ func LoadSeed(path string) (*Loaded, error) {
 		return nil, fmt.Errorf("seed schema %d != %d", seed.Schema, SchemaVersion)
 	}
 
-	diskdb := ethrawdb.NewMemoryDatabase()
+	return loadSeed(&seed)
+}
+
+func loadSeed(seed *Seed) (*Loaded, error) {
+	diskdb := &fixtureDB{Database: ethrawdb.NewMemoryDatabase()}
+	for n, v := range seed.BlockHashes {
+		b, err := hex.DecodeString(v)
+		if err != nil || len(b) != 32 {
+			return nil, fmt.Errorf("block hash at %d: expected 32 bytes", n)
+		}
+		if diskdb.hashes == nil {
+			diskdb.hashes = make(map[uint64]tcommon.Hash)
+		}
+		diskdb.hashes[n] = tcommon.BytesToHash(b)
+	}
 	sdb, err := state.New(tcommon.Hash(ethtypes.EmptyRootHash), state.NewDatabase(diskdb))
 	if err != nil {
 		return nil, fmt.Errorf("new statedb: %w", err)
 	}
 
 	dp := state.NewDynamicProperties()
-	for k, v := range seed.DynamicProps {
+	for _, k := range slices.Sorted(maps.Keys(seed.DynamicProps)) {
+		v := seed.DynamicProps[k]
 		goKey := normalizeDPKey(k)
 		dp.Set(goKey, v)
 	}
-	for k, hexVal := range seed.DynamicPropsHex {
+	for _, k := range slices.Sorted(maps.Keys(seed.DynamicPropsHex)) {
+		hexVal := seed.DynamicPropsHex[k]
 		rawBytes, err := hex.DecodeString(hexVal)
 		if err != nil {
 			return nil, fmt.Errorf("dynamicPropertiesBytes %q: hex decode: %w", k, err)
@@ -95,6 +117,9 @@ func LoadSeed(path string) (*Loaded, error) {
 	}
 
 	for _, w := range seed.Witnesses {
+		if w.Address == "" {
+			w.Address = w.OwnerAddress
+		}
 		addr, err := ParseAddress(w.Address)
 		if err != nil {
 			return nil, fmt.Errorf("witness address %q: %w", w.Address, err)
@@ -104,12 +129,18 @@ func LoadSeed(path string) (*Loaded, error) {
 		}
 	}
 
+	if err := applyExtras(sdb, seed.ContractStates, seed.ContractStorage); err != nil {
+		return nil, err
+	}
+	if err := sdb.Error(); err != nil {
+		return nil, err
+	}
 	return &Loaded{
 		StateDB:  sdb,
 		DynProps: dp,
 		Closure:  closure,
 		DiskDB:   diskdb,
-		Meta:     &seed,
+		Meta:     seed,
 	}, nil
 }
 
@@ -169,7 +200,7 @@ func applySeedAccount(sdb *state.StateDB, addr tcommon.Address, a SeedAccount) e
 		sdb.AddBalance(addr, a.Balance)
 	}
 	if a.FrozenV1Net != 0 {
-		return fmt.Errorf("account %s: frozenV1Net seeding not yet wired — use raw field instead", a.Address)
+		sdb.FreezeV1Bandwidth(addr, a.FrozenV1Net, 0)
 	}
 	return nil
 }
@@ -191,13 +222,86 @@ func applyRawAccount(sdb *state.StateDB, addr tcommon.Address, raw json.RawMessa
 	if err := proto.Unmarshal(bs, &pb); err != nil {
 		return fmt.Errorf("account raw: proto: %w", err)
 	}
-	sdb.CreateAccount(addr, pb.Type)
-	if obj := sdb.GetAccount(addr); obj != nil {
-		dst := obj.Proto()
-		proto.Reset(dst)
-		proto.Merge(dst, &pb)
+	if len(pb.Address) > 0 && !bytes.Equal(pb.Address, addr[:]) {
+		return fmt.Errorf("account address mismatch")
 	}
-	return nil
+	pb.Address = addr.Bytes()
+	sdb.CreateAccount(addr, pb.Type)
+	// A protobuf by itself does not populate the point-readable split domains.
+	// Materialize once, then use the production writers for each auxiliary row.
+	if sdb.GetAccount(addr) == nil {
+		return fmt.Errorf("missing account %s", addr)
+	}
+	for k, v := range pb.Asset {
+		sdb.SetTRC10BalanceByName(addr, []byte(k), v)
+	}
+	for k, v := range pb.AssetV2 {
+		id, err := strconv.ParseInt(k, 10, 64)
+		if err != nil {
+			return err
+		}
+		sdb.SetTRC10Balance(addr, id, v)
+	}
+	for k, v := range pb.FreeAssetNetUsage {
+		sdb.SetFreeAssetNetUsage(addr, k, v)
+	}
+	for k, v := range pb.FreeAssetNetUsageV2 {
+		sdb.SetFreeAssetNetUsageV2(addr, k, v)
+	}
+	for k, v := range pb.LatestAssetOperationTime {
+		sdb.SetLatestAssetOperationTime(addr, k, v)
+	}
+	for k, v := range pb.LatestAssetOperationTimeV2 {
+		sdb.SetLatestAssetOperationTimeV2(addr, k, v)
+	}
+	for _, v := range pb.FrozenV2 {
+		sdb.AddFreezeV2(addr, v.Type, v.Amount)
+	}
+	for _, v := range pb.UnfrozenV2 {
+		sdb.AddUnfreezeV2(addr, v.Type, v.UnfreezeAmount, v.UnfreezeExpireTime)
+	}
+	if len(pb.Frozen) == 1 {
+		v := pb.Frozen[0]
+		sdb.FreezeV1Bandwidth(addr, v.FrozenBalance, v.ExpireTime)
+	} else if len(pb.Frozen) > 1 {
+		// Both V1 lists use the same indexed Account_Frozen row codec.
+		tmp, err := sdb.Copy()
+		if err != nil {
+			return err
+		}
+		tmp.AddFrozenSupply(addr, pb.Frozen)
+		if err := tmp.IterateAccountKV(addr, kvdomains.AccountFrozenSupplyAux, nil, func(k, v []byte) (bool, error) {
+			return true, sdb.SetAccountKV(addr, kvdomains.AccountFrozenBandwidthAux, k, v)
+		}); err != nil {
+			return err
+		}
+		if err := tmp.Error(); err != nil {
+			return err
+		}
+	}
+	if v := pb.TronPower; v != nil {
+		sdb.FreezeV1TronPower(addr, v.FrozenBalance, v.ExpireTime)
+	}
+	if len(pb.FrozenSupply) != 0 {
+		sdb.AddFrozenSupply(addr, pb.FrozenSupply)
+	}
+	if len(pb.Votes) != 0 {
+		sdb.SetVotes(addr, pb.Votes)
+	}
+	if pb.OwnerPermission != nil || pb.WitnessPermission != nil || len(pb.ActivePermission) != 0 {
+		sdb.SetPermissions(addr, pb.OwnerPermission, pb.WitnessPermission, pb.ActivePermission)
+	}
+	obj := sdb.GetAccount(addr)
+	if obj == nil {
+		return fmt.Errorf("materialize account %s: %v", addr, sdb.Error())
+	}
+	dst := obj.Proto()
+	proto.Reset(dst)
+	proto.Merge(dst, &pb)
+	if r := pb.AccountResource; r != nil {
+		sdb.SetEnergyUsage(addr, r.EnergyUsage)
+	}
+	return sdb.Error()
 }
 
 func applySeedWitness(sdb *state.StateDB, addr tcommon.Address, w SeedWitness) error {
@@ -209,19 +313,40 @@ func applySeedWitness(sdb *state.StateDB, addr tcommon.Address, w SeedWitness) e
 	if err != nil {
 		return fmt.Errorf("witness %s: proto: %w", w.Address, err)
 	}
+	if (w.Address != "" && !strings.EqualFold(w.Address, addr.Hex())) || witness.Address() != addr || (w.OwnerAddress != "" && !strings.EqualFold(w.OwnerAddress, addr.Hex())) {
+		return fmt.Errorf("witness %s: proto address mismatch", w.Address)
+	}
 	return sdb.SetWitnessCapsule(witness)
 }
 
 func applySeedContract(sdb *state.StateDB, addr tcommon.Address, c SeedContract) error {
-	if c.Raw != nil {
-		return fmt.Errorf("contract %s: raw proto-json not yet supported", c.Address)
+	var contract contractpb.SmartContract
+	if len(c.Raw) > 0 {
+		if c.Raw[0] == '"' {
+			var b []byte
+			if err := json.Unmarshal(c.Raw, &b); err != nil {
+				return err
+			}
+			if err := proto.Unmarshal(b, &contract); err != nil {
+				return err
+			}
+		} else if err := protojson.Unmarshal(c.Raw, &contract); err != nil {
+			return err
+		}
 	}
+	if len(contract.ContractAddress) > 0 && !bytes.Equal(contract.ContractAddress, addr[:]) {
+		return fmt.Errorf("contract address mismatch")
+	}
+	contract.ContractAddress = addr.Bytes()
+	if !sdb.AccountExists(addr) {
+		sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	}
+	sdb.SetContract(addr, &contract)
 	if c.CodeHex != "" {
 		code, err := hex.DecodeString(c.CodeHex)
 		if err != nil {
 			return fmt.Errorf("contract %s: decode code: %w", c.Address, err)
 		}
-		sdb.CreateAccount(addr, corepb.AccountType_Contract)
 		sdb.SetCode(addr, code)
 	}
 	return nil
@@ -241,4 +366,50 @@ func LoadFixtureMeta(path string) (*FixtureMeta, error) {
 		return nil, fmt.Errorf("fixture meta schema %d != %d", m.Schema, SchemaVersion)
 	}
 	return &m, nil
+}
+
+func applyExtras(sdb *state.StateDB, states []SnapshotContractState, storage []SnapshotStorage) error {
+	for _, cs := range states {
+		addr, err := ParseAddress(cs.Address)
+		if err != nil {
+			return fmt.Errorf("contractState %q: %w", cs.Address, err)
+		}
+		csBytes, err := base64.StdEncoding.DecodeString(cs.ContractStateProto)
+		if err != nil {
+			return fmt.Errorf("contractState %s: base64 decode: %w", cs.Address, err)
+		}
+		csState, err := types.NewContractStateFromBytes(csBytes)
+		if err != nil {
+			return fmt.Errorf("contractState %s: decode: %w", cs.Address, err)
+		}
+		if err := sdb.WriteContractState(addr, csState); err != nil {
+			return fmt.Errorf("contractState %s: write: %w", cs.Address, err)
+		}
+	}
+
+	for _, row := range storage {
+		addr, err := ParseAddress(row.Address)
+		if err != nil {
+			return err
+		}
+		k, err := hex.DecodeString(row.Key)
+		if err != nil || (len(k) != 32 && !(row.Physical && len(k) == state.OptimizedStorageRowKeyLength)) {
+			return fmt.Errorf("invalid storage key %q", row.Key)
+		}
+		v, err := hex.DecodeString(row.Value)
+		if err != nil || len(v) != 32 {
+			return fmt.Errorf("invalid storage value %q", row.Value)
+		}
+		if !sdb.AccountExists(addr) {
+			sdb.CreateAccount(addr, corepb.AccountType_Contract)
+		}
+		if !row.Physical {
+			key := sdb.LegacyTVMStorageRowKey(addr, tcommon.BytesToHash(k))
+			k = key[:]
+		}
+		if err := sdb.SetAccountKV(addr, kvdomains.ContractStorage, k, v); err != nil {
+			return err
+		}
+	}
+	return sdb.Error()
 }

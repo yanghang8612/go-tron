@@ -317,6 +317,9 @@ func (b *Buffer) putIntoKeyPartsStringsOwnedValuesFromKeyArena(l *layer, first [
 			// writer. It cannot match the account-KV schema prefix, so avoid an
 			// index-prefix check on every branch emitted by the hot fold path.
 			delete(s.deletes, key)
+			if len(s.durableWrites) > 0 {
+				delete(s.durableWrites, key)
+			}
 			s.writes[key] = values[i]
 		}
 		l.invalidatePrefixSnapForKeyPrefix(first)
@@ -471,6 +474,9 @@ func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	if s.writes == nil {
 		s.writes = make(map[string][]byte)
 	}
+	if len(s.durableWrites) > 0 {
+		delete(s.durableWrites, key)
+	}
 	s.writes[key] = value
 	l.invalidatePrefixSnapForKey(key)
 	s.mu.Unlock()
@@ -497,6 +503,9 @@ func (b *Buffer) deleteIntoString(l *layer, key string) {
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
 	s.trackIteratorKeyBeforeMutation(key)
+	if len(s.durableWrites) > 0 {
+		delete(s.durableWrites, key)
+	}
 	delete(s.writes, key)
 	if s.deletes == nil {
 		s.deletes = make(map[string]struct{})

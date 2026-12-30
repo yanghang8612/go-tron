@@ -159,10 +159,10 @@ func (idx *UnfrozenTxIndex) AddBlock(blockNum uint64, txs []*types.Transaction) 
 	}
 	entries := make([]unfrozenBlockEntry, 0, len(txs))
 	for i, tx := range txs {
-		if tx == nil || i > math.MaxUint16 {
+		if tx == nil {
 			continue
 		}
-		txIdx := uint16(i)
+		txIdx := uint16(min(i, math.MaxUint16))
 		h := tx.Hash()
 		entries = append(entries, unfrozenBlockEntry{hash: h, txIdx: txIdx})
 		if canon := types.CanonicalJavaTransactionHash(tx); canon != (tcommon.Hash{}) && canon != h {
@@ -186,10 +186,7 @@ func (idx *UnfrozenTxIndex) AddBlockHashes(blockNum uint64, txHashes []tcommon.H
 	}
 	entries := make([]unfrozenBlockEntry, 0, len(txHashes))
 	for i, h := range txHashes {
-		if i > math.MaxUint16 {
-			break
-		}
-		entries = append(entries, unfrozenBlockEntry{hash: h, txIdx: uint16(i)})
+		entries = append(entries, unfrozenBlockEntry{hash: h, txIdx: uint16(min(i, math.MaxUint16))})
 	}
 	idx.addBlockEntries(blockNum, entries)
 }

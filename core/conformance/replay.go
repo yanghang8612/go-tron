@@ -20,17 +20,21 @@ import (
 
 // ReplayConfig configures a single ReplayRange call.
 type ReplayConfig struct {
-	RangeName           string
-	SeedPath            string
-	BlocksPath          string
-	OraclePath          string
-	AllowlistPath       string
-	StartBlock          uint64       // optional; when > 0, enforces exact first block and contiguous range
-	EndBlock            uint64       // optional; when > 0, enforces exact terminal block (rejects truncated streams)
-	GenesisTime         int64        // ms; forwarded to ProcessBlock
-	GenesisHash         tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
-	ActiveWitnesses     []tcommon.Address
-	AdvanceBlockContext bool // when true, update LatestBlockHeaderNumber/Timestamp/Hash per block across multi-block ranges
+	RangeName       string
+	SeedPath        string
+	BlocksPath      string
+	OraclePath      string
+	AllowlistPath   string
+	StartBlock      uint64       // optional; when > 0, enforces exact first block and contiguous range
+	EndBlock        uint64       // optional; when > 0, enforces exact terminal block (rejects truncated streams)
+	GenesisTime     int64        // ms; forwarded to ProcessBlock
+	GenesisHash     tcommon.Hash // optional; forwarded to ProcessBlock when non-zero (e.g. Nile fork gates)
+	ActiveWitnesses []tcommon.Address
+	// AdvanceBlockContext publishes the successfully processed block's
+	// number, timestamp and hash to DP before digesting and executing the
+	// next block. When the seed includes block hashes it also extends that
+	// lookup table. Leave false for legacy oracles with a fixed seed context.
+	AdvanceBlockContext bool
 }
 
 // ReplayRange drives ProcessBlock over every block in BlocksPath, compares
@@ -126,9 +130,15 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 			dp.SetLatestBlockHeaderNumber(int64(blk.Number()))
 			dp.SetLatestBlockHeaderTimestamp(blk.Timestamp())
 			dp.SetLatestBlockHeaderHash(blk.Hash())
+			if f, ok := db.(*fixtureDB); ok && f.hashes != nil {
+				f.hashes[blk.Number()] = blk.Hash()
+			}
 		}
 
-		gotB := DigestB(sdb, db, closure, dp)
+		gotB, err := DigestBStrict(sdb, db, closure, dp)
+		if err != nil {
+			return nil, fmt.Errorf("block %d digest B: %w", blk.Number(), err)
+		}
 		wantBytes, err := hex.DecodeString(ent.DigestB)
 		if err != nil {
 			return nil, fmt.Errorf("oracle digestB at block %d: %w", blk.Number(), err)
@@ -142,7 +152,10 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 			continue
 		}
 
-		gotC := DigestC(sdb, db, closure, dp)
+		gotC, err := DigestCStrict(sdb, db, closure, dp)
+		if err != nil {
+			return nil, fmt.Errorf("block %d digest C: %w", blk.Number(), err)
+		}
 		diffs := diffC(gotC, ent.DiagC)
 
 		// DigestB mismatch with no structural diffs means DigestC can't see
@@ -159,7 +172,7 @@ func ReplayRange(ctx context.Context, cfg ReplayConfig) (*Report, error) {
 
 		unhandled := make([]FieldDiff, 0, len(diffs))
 		for _, d := range diffs {
-			if !allowlist.IsWhitelisted(blk.Number(), d.Field) {
+			if strings.HasPrefix(d.Field, "_") || !allowlist.isAllowedAt(blk.Number(), d.Field, blk.Timestamp()) {
 				unhandled = append(unhandled, d)
 			}
 		}
@@ -345,8 +358,9 @@ func WriteOracle(path string, entries []OracleEntry) error {
 // Payload shape: { "accounts": {<hex>: {<field>: value}}, "dp": {<key>: v} }
 func diffC(got, want json.RawMessage) []FieldDiff {
 	var gotM, wantM map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotM)
-	_ = json.Unmarshal(want, &wantM)
+	if (len(got) > 0 && json.Unmarshal(got, &gotM) != nil) || (len(want) > 0 && json.Unmarshal(want, &wantM) != nil) {
+		return []FieldDiff{{Field: "_invalidDiagnostic", Got: string(got), Want: string(want)}}
+	}
 	if gotM == nil {
 		gotM = map[string]json.RawMessage{}
 	}
@@ -355,6 +369,9 @@ func diffC(got, want json.RawMessage) []FieldDiff {
 	}
 
 	var out []FieldDiff
+	for _, k := range []string{"contractStorage", "contracts", "blockHashes"} {
+		out = append(out, diffMap(k, gotM[k], wantM[k])...)
+	}
 	out = append(out, diffSubtree("account", gotM["accounts"], wantM["accounts"])...)
 	out = append(out, diffMap("dp", gotM["dp"], wantM["dp"])...)
 	out = append(out, diffDPStrings(gotM["dpStrings"], wantM["dpStrings"],
@@ -388,8 +405,9 @@ func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff
 		return diffMap("dpStrings", got, want)
 	}
 	var gotM, wantM map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotM)
-	_ = json.Unmarshal(want, &wantM)
+	if (len(got) > 0 && json.Unmarshal(got, &gotM) != nil) || (len(want) > 0 && json.Unmarshal(want, &wantM) != nil) {
+		return []FieldDiff{{Field: "_invalidDiagnostic", Got: string(got), Want: string(want)}}
+	}
 	if gotM == nil {
 		gotM = map[string]json.RawMessage{}
 	}
@@ -410,8 +428,9 @@ func diffDPStrings(got, want, gotEncRaw, wantEncRaw json.RawMessage) []FieldDiff
 
 func diffDPStringsFailClosedAll(got, want json.RawMessage) []FieldDiff {
 	var gotM, wantM map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotM)
-	_ = json.Unmarshal(want, &wantM)
+	if (len(got) > 0 && json.Unmarshal(got, &gotM) != nil) || (len(want) > 0 && json.Unmarshal(want, &wantM) != nil) {
+		return []FieldDiff{{Field: "_invalidDiagnostic", Got: string(got), Want: string(want)}}
+	}
 	if gotM == nil {
 		gotM = map[string]json.RawMessage{}
 	}
@@ -458,8 +477,9 @@ func isCrossVersionAmbiguousDPString(raw json.RawMessage) bool {
 // diffSubtree compares a "accounts" subtree: { <hex>: { <field>: v } }.
 func diffSubtree(prefix string, got, want json.RawMessage) []FieldDiff {
 	var gotAccs, wantAccs map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotAccs)
-	_ = json.Unmarshal(want, &wantAccs)
+	if (len(got) > 0 && json.Unmarshal(got, &gotAccs) != nil) || (len(want) > 0 && json.Unmarshal(want, &wantAccs) != nil) {
+		return []FieldDiff{{Field: "_invalidDiagnostic", Got: string(got), Want: string(want)}}
+	}
 	if gotAccs == nil {
 		gotAccs = map[string]json.RawMessage{}
 	}
@@ -477,8 +497,9 @@ func diffSubtree(prefix string, got, want json.RawMessage) []FieldDiff {
 // diffMap compares two flat {k: v} JSON maps under a field prefix.
 func diffMap(prefix string, got, want json.RawMessage) []FieldDiff {
 	var gotM, wantM map[string]json.RawMessage
-	_ = json.Unmarshal(got, &gotM)
-	_ = json.Unmarshal(want, &wantM)
+	if (len(got) > 0 && json.Unmarshal(got, &gotM) != nil) || (len(want) > 0 && json.Unmarshal(want, &wantM) != nil) {
+		return []FieldDiff{{Field: "_invalidDiagnostic", Got: string(got), Want: string(want)}}
+	}
 	if gotM == nil {
 		gotM = map[string]json.RawMessage{}
 	}
@@ -491,7 +512,7 @@ func diffMap(prefix string, got, want json.RawMessage) []FieldDiff {
 		g := string(gotM[k])
 		w := string(wantM[k])
 		if g != w {
-			out = append(out, FieldDiff{Field: prefix + ":" + k, Got: g, Want: w})
+			out = append(out, diffLeaf(prefix+":"+k, gotM[k], wantM[k])...)
 		}
 	}
 	return out
@@ -511,4 +532,34 @@ func unionKeys(a, b map[string]json.RawMessage) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Compare repeated fields positionally and maps by key. A permission to
+// differ at one leaf cannot cover a sibling change in the same container.
+func diffLeaf(path string, g, w json.RawMessage) []FieldDiff {
+	if bytes.Equal(g, w) {
+		return nil
+	}
+	if len(g) > 0 && len(w) > 0 && g[0] == '{' && w[0] == '{' {
+		return diffMap(path, g, w)
+	}
+	if len(g) > 0 && len(w) > 0 && g[0] == '[' && w[0] == '[' {
+		var a, b []json.RawMessage
+		if json.Unmarshal(g, &a) != nil || json.Unmarshal(w, &b) != nil {
+			return []FieldDiff{{Field: "_invalidDiagnostic"}}
+		}
+		var out []FieldDiff
+		for i := range max(len(a), len(b)) {
+			var x, y json.RawMessage
+			if i < len(a) {
+				x = a[i]
+			}
+			if i < len(b) {
+				y = b[i]
+			}
+			out = append(out, diffLeaf(fmt.Sprintf("%s:%d", path, i), x, y)...)
+		}
+		return out
+	}
+	return []FieldDiff{{Field: path, Got: string(g), Want: string(w)}}
 }

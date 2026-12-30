@@ -166,6 +166,10 @@ func (c *TxCollector) HandleVMCallTrace(ev vm.CallTraceEvent) {
 			c.frameMarks = c.frameMarks[:len(c.frameMarks)-1]
 		}
 		if ev.Failed {
+			// A frame may fail before the precompile dispatcher is reached.
+			if ev.IsPrecompile {
+				c.addAddr(ev.To, rawdb.CallTraceRoleTo|rawdb.CallTraceRolePrecompile|rawdb.CallTraceRolePrecompileFail)
+			}
 			// Rewind only creates and precompile calls recorded inside this
 			// failed frame and its descendants, preserving succeeded siblings.
 			if hasMark {

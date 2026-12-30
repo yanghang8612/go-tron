@@ -1,6 +1,8 @@
 package core
 
 import (
+	"sync/atomic"
+
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/jsonrpc"
@@ -9,12 +11,21 @@ import (
 type filterEventSubscriber struct {
 	ch        chan<- []jsonrpc.FilterBlockEvent
 	logDemand func() bool
+	overflow  *atomic.Bool
 }
 
 func (b *TronBackend) SubscribeFilterEvents(ch chan<- []jsonrpc.FilterBlockEvent, logDemand func() bool) {
+	b.SubscribeFilterEventsWithOverflow(ch, logDemand)
+}
+
+// SubscribeFilterEventsWithOverflow returns a sticky loss indicator. Consumers
+// may Swap(false) before reconciling their cursor with the canonical chain.
+func (b *TronBackend) SubscribeFilterEventsWithOverflow(ch chan<- []jsonrpc.FilterBlockEvent, logDemand func() bool) *atomic.Bool {
+	overflow := new(atomic.Bool)
 	b.subsMu.Lock()
 	defer b.subsMu.Unlock()
-	b.filterSubs = append(b.filterSubs, filterEventSubscriber{ch, logDemand})
+	b.filterSubs = append(b.filterSubs, filterEventSubscriber{ch, logDemand, overflow})
+	return overflow
 }
 
 func (b *TronBackend) UnsubscribeFilterEvents(ch chan<- []jsonrpc.FilterBlockEvent) {
@@ -22,7 +33,10 @@ func (b *TronBackend) UnsubscribeFilterEvents(ch chan<- []jsonrpc.FilterBlockEve
 	defer b.subsMu.Unlock()
 	for i, sub := range b.filterSubs {
 		if sub.ch == ch {
-			b.filterSubs = append(b.filterSubs[:i], b.filterSubs[i+1:]...)
+			copy(b.filterSubs[i:], b.filterSubs[i+1:])
+			last := len(b.filterSubs) - 1
+			b.filterSubs[last] = filterEventSubscriber{}
+			b.filterSubs = b.filterSubs[:last]
 			return
 		}
 	}
@@ -41,7 +55,10 @@ func (b *TronBackend) notifyFilterSubscribersLocked(batch []jsonrpc.FilterBlockE
 	for _, sub := range b.filterSubs {
 		select {
 		case sub.ch <- batch:
-		default: // drop the whole batch if the subscriber is slow
+		default:
+			if sub.overflow != nil {
+				sub.overflow.Store(true)
+			}
 		}
 	}
 }

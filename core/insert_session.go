@@ -66,17 +66,15 @@ type InsertSession struct {
 // range executor. Finish must be called once the batch sequence is done (drains
 // the commit worker and converges the on-disk image).
 func (bc *BlockChain) BeginInsertSession() *InsertSession {
-	bc.insertSessionGate.RLock()
+	bc.insertSessionGate.Lock()
 	return &InsertSession{bc: bc, executor: newCanonicalRangeExecutor(bc, true), gateHeld: true}
 }
 
-// BeginSyncInsertSession starts a bulk-sync session whose tx-hash lookup and
-// state-history posting rows are emitted by recoverable sorted stages after
-// canonical execution has finished. Per-block TransactionRet and authoritative
-// changeset rows remain on the normal canonical path.
+// BeginSyncInsertSession uses deferred indexes with an unfrozen index.
+// Standalone callers without that index maintain lookup and postings inline.
 func (bc *BlockChain) BeginSyncInsertSession() *InsertSession {
-	bc.insertSessionGate.RLock()
-	deferTxLookup := !(bc.loadUnfrozenTxIndex() == nil && (bc.archiveJournal != nil || bc.disableUnfrozenTxIndex))
+	bc.insertSessionGate.Lock()
+	deferTxLookup := bc.loadUnfrozenTxIndex() != nil
 	executor := newCanonicalRangeExecutorWithOptions(bc, true, nil, deferTxLookup)
 	executor.enableStateReadAhead()
 	return &InsertSession{bc: bc, executor: executor, yieldChainLock: true, gateHeld: true}
@@ -278,13 +276,13 @@ func (s *InsertSession) Finish() error {
 		s.lifecycleMu.Lock()
 		defer s.lifecycleMu.Unlock()
 		s.finished = true
-		// Release the read side only after the executor has closed and chainmu
-		// has been dropped. A waiting rotation can then acquire the write side,
+		// Release the gate only after the executor has closed and chainmu
+		// has been dropped. A waiting rotation can then acquire the gate,
 		// followed by chainmu, without observing a detached live scope.
 		if s.gateHeld {
 			defer func() {
 				s.gateHeld = false
-				s.bc.insertSessionGate.RUnlock()
+				s.bc.insertSessionGate.Unlock()
 			}()
 		}
 		s.finishErr = s.finishLocked()
@@ -299,11 +297,16 @@ func (s *InsertSession) finishLocked() (err error) {
 	s.bc.chainmu.Lock()
 	defer s.bc.chainmu.Unlock()
 	s.bc.WaitForCommitSettled()
+	defer func() {
+		if e := s.bc.settleFlush(); e != nil {
+			err = errors.Join(err, e)
+		}
+	}()
 	if errPtr := s.bc.commitErr.Load(); errPtr != nil {
 		if cur := s.bc.CurrentBlock(); cur != nil {
 			s.bc.rewindTxIndexAfter(cur.Number())
 			s.bc.recentTxBloom.RewindAfter(cur.Number())
-			s.bc.khaosDB.SetCanonicalHead(cur)
+			s.bc.alignKhaosHead()
 		}
 		if err == nil {
 			err = fmt.Errorf("async commit failed: %w", *errPtr)

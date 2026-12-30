@@ -1,20 +1,21 @@
 package conformance
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/known/anypb"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func TestComputeClosure_Smoke_WitnessOnly(t *testing.T) {
-	// Smoke corpus: 5 empty blocks with the same witness → closure = {witness}.
+	// Smoke corpus: 5 empty blocks with the same witness → closure = {witness, blackhole}.
 	rdr, err := openBlocksReader("../../test/fixtures/mainnet-blocks/smoke/blocks.bin")
 	if err != nil {
 		t.Skipf("smoke corpus not present: %v", err)
@@ -40,16 +41,14 @@ func TestComputeClosure_Smoke_WitnessOnly(t *testing.T) {
 	if len(unhandled) != 0 {
 		t.Fatalf("unexpected unhandled types: %+v", unhandled)
 	}
-	if len(addrs) != 1 {
-		t.Fatalf("want 1 addr, got %d: %v", len(addrs), addrs)
-	}
-	hex := ""
-	for _, b := range addrs[0] {
-		hex += string(b)
-		_ = hex
+	if len(addrs) != 2 || !slices.Contains(addrs, params.BlackholeAddress) {
+		t.Fatalf("including blackhole want 2 addr, got %d: %v", len(addrs), addrs)
 	}
 	wantHex := strings.Repeat("a", 40)
 	got := addrs[0]
+	if got == params.BlackholeAddress {
+		got = addrs[1]
+	}
 	for _, b := range got[1:] {
 		if b != 0xaa {
 			t.Fatalf("expected witness 41aaaa…, got %x (want …%s)", got[:], wantHex)
@@ -103,8 +102,8 @@ func TestComputeClosure_TransferContract(t *testing.T) {
 	if len(unhandled) != 0 {
 		t.Fatalf("unhandled: %+v", unhandled)
 	}
-	if len(addrs) != 3 {
-		t.Fatalf("want 3 addrs (witness,owner,to), got %d: %v", len(addrs), addrs)
+	if len(addrs) != 4 || !slices.Contains(addrs, params.BlackholeAddress) {
+		t.Fatalf("including blackhole want 4 addrs (witness,owner,to), got %d: %v", len(addrs), addrs)
 	}
 	seen := map[string]bool{}
 	for _, a := range addrs {
@@ -134,8 +133,8 @@ func TestComputeClosure_ExtrasMergeIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(addrs) != 4 {
-		t.Fatalf("want 4 addrs (witness+3 extras), got %d", len(addrs))
+	if len(addrs) != 5 || !slices.Contains(addrs, params.BlackholeAddress) {
+		t.Fatalf("including blackhole want 5 addrs (witness+3 extras), got %d", len(addrs))
 	}
 }
 
@@ -207,8 +206,8 @@ func TestComputeClosure_ExtendedContractTypes(t *testing.T) {
 		t.Fatalf("unhandled must be empty, got %+v", unhandled)
 	}
 	// Expect witness, owner, contractAddr, fromShielded, toShielded (5 unique).
-	if len(addrs) != 5 {
-		t.Fatalf("want 5 addrs, got %d: %v", len(addrs), addrs)
+	if len(addrs) != 6 || !slices.Contains(addrs, params.BlackholeAddress) {
+		t.Fatalf("including blackhole want 6 addrs, got %d: %v", len(addrs), addrs)
 	}
 	seen := map[string]bool{}
 	for _, a := range addrs {

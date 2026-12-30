@@ -340,7 +340,7 @@ func (bc *BlockChain) commitAsync(
 	}
 	bc.permUpdatedOwners.RecordBlock(block.Number(), block.Transactions())
 	bc.invalidateReadAheadForBlock(block.Number(), block.Transactions(), plan.commit != nil)
-	bc.updateKhaosWindow(block.Number(), dynProps.LatestSolidifiedBlockNum())
+
 	plan.txInfoBatchHandedOff = true
 	capturedHandedOff = true
 	historyHandedOff = true
@@ -354,7 +354,9 @@ func (bc *BlockChain) commitAsync(
 	//    touches it). During switchFork, defer postFlush until the entire new
 	//    branch succeeds so a mid-reorg failure can unwind cleanly in memory.
 	if !plan.isForkSwitch {
-		cutoff := dynProps.LatestSolidifiedBlockNum()
+		// Only promotion authorizes new solidification. A later failed fold
+		// must never make earlier layers durable.
+		cutoff := int64(bc.durableSolidifiedFloor.Load())
 		maxFlushable := int64(block.Number()) - 1
 		if bc.pipelinedCommit() {
 			if n, ok := bc.buffer.NewestCommittedNumber(); ok {
@@ -614,6 +616,9 @@ func (bc *BlockChain) discardCommitJob(job *commitJob) {
 	defer bc.releaseCommitSlot(job)
 	if job != nil && job.block != nil {
 		bc.removeTxIndexBlock(job.block.Number())
+		if bc.khaosDB != nil {
+			bc.khaosDB.RemoveBlk(job.block.Hash())
+		}
 	}
 	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
 		bc.khaosDB.SetCanonicalHead(cur)
@@ -638,6 +643,9 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	if errPtr := bc.commitErr.Load(); errPtr != nil {
 		if job != nil && job.block != nil {
 			bc.removeTxIndexBlock(job.block.Number())
+			if bc.khaosDB != nil {
+				bc.khaosDB.RemoveBlk(job.block.Hash())
+			}
 		}
 		bc.buffer.DiscardInflight(job.layer)
 		return
@@ -804,6 +812,11 @@ func (bc *BlockChain) finishCommitJob(job *commitJob, root tcommon.Hash, foldErr
 	bc.currentBlock.Store(job.block)
 	bc.lastInsertNano.Store(time.Now().UnixNano())
 	bc.storeReusableDynPropsCache(job.dynProps)
+	if !job.isForkSwitch {
+		bc.advanceSolidifiedFloor(job.dynProps.LatestSolidifiedBlockNum(), job.block.Number())
+		bc.khaosDB.SetCanonicalHead(job.block)
+		bc.updateKhaosWindow(job.block.Number(), job.dynProps.LatestSolidifiedBlockNum())
+	}
 	bc.endHeadStateTransition()
 	job.deferredPersist += time.Since(phaseStarted)
 
@@ -839,10 +852,10 @@ func (bc *BlockChain) failCommit(job *commitJob, err error) {
 	bc.commitErr.CompareAndSwap(nil, &err)
 	if job != nil && job.block != nil {
 		bc.removeTxIndexBlock(job.block.Number())
-	}
-	if cur := bc.CurrentBlock(); cur != nil && bc.khaosDB != nil {
-		bc.khaosDB.SetCanonicalHead(cur)
-		bc.khaosDB.SetHead(cur)
+		bc.alignKhaosHead()
+		if bc.khaosDB != nil {
+			bc.khaosDB.RemoveBlk(job.block.Hash())
+		}
 	}
 	bc.buffer.DiscardInflight(job.layer)
 	log.Error("Async commit failed", "number", job.block.Number(), "hash", job.block.Hash(), "err", err)

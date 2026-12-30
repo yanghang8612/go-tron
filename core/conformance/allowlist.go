@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
+	"time"
 )
 
 // Allowlist is the per-range catalog of currently-expected divergences.
@@ -38,6 +40,11 @@ func LoadAllowlist(path string) (*Allowlist, error) {
 		return nil, fmt.Errorf("parse allowlist: %w", err)
 	}
 	for _, e := range list {
+		if e.ExpiresIsoDate != "" {
+			if _, err := time.Parse(time.DateOnly, e.ExpiresIsoDate); err != nil {
+				return nil, fmt.Errorf("allowlist expiration for %q: %w", e.Field, err)
+			}
+		}
 		if _, ok := al.entries[e.BlockNum]; !ok {
 			al.entries[e.BlockNum] = map[string]AllowlistEntry{}
 			al.hits[e.BlockNum] = map[string]bool{}
@@ -77,5 +84,19 @@ func (a *Allowlist) Stale() []AllowlistEntry {
 			}
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].BlockNum != out[j].BlockNum {
+			return out[i].BlockNum < out[j].BlockNum
+		}
+		return out[i].Field < out[j].Field
+	})
 	return out
+}
+
+// Use the block date, keeping historical replay independent of wall time.
+func (a *Allowlist) isAllowedAt(n uint64, field string, ms int64) bool {
+	if exp := a.entries[n][field].ExpiresIsoDate; exp != "" && time.UnixMilli(ms).UTC().Format(time.DateOnly) > exp {
+		return false
+	}
+	return a.IsWhitelisted(n, field)
 }

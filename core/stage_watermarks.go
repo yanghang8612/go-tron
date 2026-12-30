@@ -67,8 +67,44 @@ func (bc *BlockChain) ensureTransactionLookupStageLocked() error {
 		}
 		return nil
 	}
+	if ceilingNum > 0 {
+		// An unfrozen-index datadir may never have written a hot lookup.
+		// Backfill each unverified height and checkpoint only complete batches.
+		return bc.backfillLookupLocked(0, ceilingNum)
+	}
 	if err := rawdb.WriteStageProgressWithHash(bc.db, rawdb.StageTxLookup, ceilingNum, ceilingHash); err != nil {
 		return fmt.Errorf("tx lookup stage: write baseline: %w", err)
+	}
+	return nil
+}
+
+func (bc *BlockChain) backfillLookupLocked(after, through uint64) error {
+	batch := bc.db.NewBatch()
+	defer batch.Close()
+	first := max(after+1, bc.ancientTxIndexCoverage(), bc.LowestBlockNum())
+	first = min(first, through)
+	for n := first; n <= through; n++ {
+		blk, ok, err := rawdb.ReadBlockStrict(bc.chaindb, n)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("tx lookup stage: missing canonical block %d", n)
+		}
+		if !rawdb.HasAncientTransactionIndex(bc.chaindb, n) {
+			if err := rawdb.WriteTransactionIndices(batch, blk.Transactions(), n); err != nil {
+				return err
+			}
+		}
+		if n == through || batch.ValueSize() >= 4<<20 {
+			if err := rawdb.WriteStageProgressWithHash(batch, rawdb.StageTxLookup, n, blk.Hash()); err != nil {
+				return err
+			}
+			if err := batch.Write(); err != nil {
+				return err
+			}
+			batch.Reset()
+		}
 	}
 	return nil
 }
@@ -91,7 +127,7 @@ func (bc *BlockChain) hydratePendingTxIndexLocked() error {
 	if !ok || row.BlockNum >= head.Number() {
 		return nil
 	}
-	start := row.BlockNum + 1
+	start := max(row.BlockNum+1, bc.ancientTxIndexCoverage(), bc.LowestBlockNum())
 	if head.Number() > recentTxWindowBlocks {
 		if minStart := head.Number() - recentTxWindowBlocks + 1; start < minStart {
 			start = minStart
@@ -106,6 +142,7 @@ func (bc *BlockChain) hydratePendingTxIndexLocked() error {
 			return fmt.Errorf("tx lookup stage: missing canonical block %d while hydrating pending tx index", n)
 		}
 		bc.pendingTxIndex.AddBlock(n, blk.Transactions())
+		bc.recentTxBloom.AddBlock(n, blk.Transactions())
 	}
 	return nil
 }

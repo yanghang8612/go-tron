@@ -17,6 +17,7 @@ const (
 type recentLogBloomEntry struct {
 	blockNum   uint64
 	blockHash  tcommon.Hash
+	epoch      uint64
 	solidified bool
 	valid      bool
 	bloom      [recentLogBloomBytes]byte
@@ -29,6 +30,7 @@ type recentLogBloomEntry struct {
 type recentLogBloomCache struct {
 	mu      sync.RWMutex
 	entries [recentLogBloomCacheSlots]recentLogBloomEntry
+	epoch   uint64
 }
 
 func (c *recentLogBloomCache) reset() {
@@ -36,6 +38,7 @@ func (c *recentLogBloomCache) reset() {
 		return
 	}
 	c.mu.Lock()
+	c.epoch++
 	clear(c.entries[:])
 	c.mu.Unlock()
 }
@@ -44,6 +47,9 @@ func (c *recentLogBloomCache) record(blockNum uint64, blockHash tcommon.Hash, so
 	if c == nil || blockHash == (tcommon.Hash{}) {
 		return
 	}
+	c.mu.RLock()
+	epoch := c.epoch
+	c.mu.RUnlock()
 	var bloom [recentLogBloomBytes]byte
 	addItem := func(item []byte) {
 		if len(item) == 0 {
@@ -59,19 +65,30 @@ func (c *recentLogBloomCache) record(blockNum uint64, blockHash tcommon.Hash, so
 			continue
 		}
 		for _, l := range info.Log {
-			addr := l.Address
-			if len(addr) > 20 {
-				addr = addr[len(addr)-20:]
+			if l == nil {
+				continue
 			}
-			addItem(addr)
+			var addr [20]byte
+			data := l.Address
+			if len(data) > len(addr) {
+				data = data[len(data)-len(addr):]
+			}
+			copy(addr[len(addr)-len(data):], data)
+			addItem(addr[:])
 			for _, topic := range l.Topics {
-				addItem(topic)
+				h := tcommon.BytesToHash(topic)
+				addItem(h[:])
 			}
 		}
 	}
 	slot := blockNum & (recentLogBloomCacheSlots - 1)
 	c.mu.Lock()
+	if epoch != c.epoch {
+		c.mu.Unlock()
+		return
+	}
 	c.entries[slot] = recentLogBloomEntry{
+		epoch:      epoch,
 		blockNum:   blockNum,
 		blockHash:  blockHash,
 		solidified: solidified,
@@ -101,15 +118,16 @@ func bloomMatchesGroups(bloom *[recentLogBloomBytes]byte, groups [][][3]uint64) 
 
 // mayContainSolidified checks a cached finalized block without hitting the DB.
 // Returns (mayMatch, known). Only matches entries recorded as solidified.
-func (c *recentLogBloomCache) mayContainSolidified(blockNum uint64, groups [][][3]uint64) (bool, bool) {
+func (c *recentLogBloomCache) mayContainSolidified(blockNum uint64, groups [][][3]uint64, canonical ...tcommon.Hash) (bool, bool) {
 	if c == nil || len(groups) == 0 {
 		return true, false
 	}
 	slot := blockNum & (recentLogBloomCacheSlots - 1)
 	c.mu.RLock()
 	ent := c.entries[slot]
+	epoch := c.epoch
 	c.mu.RUnlock()
-	if !ent.valid || !ent.solidified || ent.blockNum != blockNum {
+	if ent.epoch != epoch || (len(canonical) > 0 && canonical[0] != ent.blockHash) || !ent.valid || !ent.solidified || ent.blockNum != blockNum {
 		return true, false
 	}
 	return bloomMatchesGroups(&ent.bloom, groups), true

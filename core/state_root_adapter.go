@@ -23,12 +23,9 @@ func (StateRootAdapter) JavaAccountStateRoot(statedb *state.StateDB, parentRoot 
 	return statedb.JavaAccountStateRoot(parentRoot, journalMark)
 }
 
-// ValidateJavaAccountStateRoot checks a non-empty block-header accountStateRoot
+// ValidateJavaAccountStateRoot checks an explicitly supplied accountStateRoot
 // against the computed java-tron root.
 func (StateRootAdapter) ValidateJavaAccountStateRoot(blockRoot, computedRoot tcommon.Hash) error {
-	if blockRoot == (tcommon.Hash{}) {
-		return nil
-	}
 	if blockRoot != computedRoot {
 		return fmt.Errorf("state root mismatch: block=%x computed=%x", blockRoot, computedRoot)
 	}

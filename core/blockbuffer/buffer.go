@@ -47,6 +47,8 @@ import (
 // It is also the sentinel returned by the underlying base reader for
 // missing keys (memorydb / pebble both return non-nil errors for misses;
 // callers normally check err != nil rather than identity).
+var ErrSnapshotClosed = errors.New("blockbuffer: closed read snapshot")
+
 var ErrNotFound = errors.New("blockbuffer: not found")
 
 // ErrReadSnapshotUnsupported reports that the durable base cannot pin an MVCC
@@ -971,6 +973,8 @@ type Buffer struct {
 // overlay; advertising explicit failure is safer than accidentally mutating a
 // snapshot if that invariant ever changes.
 type ReadSnapshot struct {
+	ancientCoverage   uint64
+	hasCoverage       bool
 	view              *bufferReadView
 	base              pointread.KeyValueSnapshot
 	cacheVersion      uint64
@@ -978,7 +982,9 @@ type ReadSnapshot struct {
 	stateView         *archivejournal.StateView
 	releaseStateView  func()
 	hotHistory        *HotHistoryView
-	closed            atomic.Bool
+	lifeMu            sync.Mutex
+	readers           int
+	closed            bool
 }
 
 var _ ethdb.KeyValueReader = (*ReadSnapshot)(nil)
@@ -1014,7 +1020,11 @@ func (b *Buffer) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 // point-in-time view: it requires zero mutable in-flight write layers AND an
 // underlying base snapshot that explicitly advertises PinnedKeyValueView.
 func (s *ReadSnapshot) IsPinnedKeyValueView() bool {
-	if s == nil || s.base == nil || s.view == nil || len(s.view.inflight) > 0 {
+	if !s.retain() {
+		return false
+	}
+	defer s.release()
+	if len(s.view.inflight) > 0 {
 		return false
 	}
 	if noop, isNoop := s.base.(noopCloseBaseSnapshot); isNoop {
@@ -1075,6 +1085,7 @@ func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, b
 		b.flushMu.Unlock()
 		return nil, 0, errors.New("blockbuffer: archive head is unavailable")
 	}
+	coverage, hasCoverage := b.snapshotAncientCoverage()
 	base, err := factory.NewKeyValueSnapshot()
 	if err != nil {
 		b.mu.RUnlock()
@@ -1103,15 +1114,18 @@ func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, b
 	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, bounded.layers, &maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
-	return &ReadSnapshot{
-		view:              bounded,
-		base:              base,
+	snap := &ReadSnapshot{ancientCoverage: coverage, hasCoverage: hasCoverage,
+		view: bounded, base: base,
 		cacheVersion:      cacheVersion,
 		hasArchiveJournal: hasJ,
 		stateView:         sv,
 		releaseStateView:  relSV,
 		hotHistory:        hv,
-	}, maxBlock, nil
+	}
+	if hv != nil {
+		hv.snapshot = snap
+	}
+	return snap, maxBlock, nil
 }
 
 type baseReaderIteratee interface {
@@ -1164,10 +1178,12 @@ func (b *Buffer) NewCommittedReadViewThroughDynamic(resolveMaxBlock func() (uint
 	if bounded.baseReadCache != nil {
 		cacheVersion = bounded.baseReadCache.version.Load()
 	}
+	coverage, hasCoverage := b.snapshotAncientCoverage()
 	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, bounded.layers, &maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
-	return &ReadSnapshot{
+	snap := &ReadSnapshot{
+		ancientCoverage: coverage, hasCoverage: hasCoverage,
 		view:              bounded,
 		base:              noopCloseBaseSnapshot{baseReaderIteratee: ri},
 		cacheVersion:      cacheVersion,
@@ -1175,7 +1191,11 @@ func (b *Buffer) NewCommittedReadViewThroughDynamic(resolveMaxBlock func() (uint
 		stateView:         sv,
 		releaseStateView:  relSV,
 		hotHistory:        hv,
-	}, maxBlock, nil
+	}
+	if hv != nil {
+		hv.snapshot = snap
+	}
+	return snap, maxBlock, nil
 }
 
 func (b *Buffer) newReadSnapshot(maxBlock *uint64) (*ReadSnapshot, error) {
@@ -1199,6 +1219,7 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot,
 		b.flushMu.Lock()
 	}
 	b.mu.RLock()
+	coverage, hasCoverage := b.snapshotAncientCoverage()
 	base, err := factory.NewKeyValueSnapshot()
 	if err != nil {
 		b.mu.RUnlock()
@@ -1237,7 +1258,7 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot,
 	hasJ, sv, relSV, hv := pinSnapshotArchiveState(b, view.layers, maxBlock)
 	b.mu.RUnlock()
 	b.flushMu.Unlock()
-	return &ReadSnapshot{
+	snap := &ReadSnapshot{ancientCoverage: coverage, hasCoverage: hasCoverage,
 		view:              view,
 		base:              base,
 		cacheVersion:      cacheVersion,
@@ -1245,13 +1266,19 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot,
 		stateView:         sv,
 		releaseStateView:  relSV,
 		hotHistory:        hv,
-	}, nil
+	}
+	if hv != nil {
+		hv.snapshot = snap
+	}
+	return snap, nil
 }
 
 func (s *ReadSnapshot) GetWithPresence(key []byte) ([]byte, bool, error) {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return nil, false, nil
+	if !s.retain() {
+		return nil, false, ErrSnapshotClosed
 	}
+	defer s.release()
+
 	value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(s.view.inflight, key, 0, 0, false)
 	if tomb {
 		return nil, false, nil
@@ -1282,9 +1309,11 @@ func (s *ReadSnapshot) IsKeyNotFound(err error) bool {
 }
 
 func (s *ReadSnapshot) Has(key []byte) (bool, error) {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return false, nil
+	if !s.retain() {
+		return false, ErrSnapshotClosed
 	}
+	defer s.release()
+
 	_, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(s.view.inflight, key, 0, 0, false)
 	if tomb {
 		return false, nil
@@ -1308,8 +1337,8 @@ func (*ReadSnapshot) Delete([]byte) error {
 }
 
 func (s *ReadSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return &bufferIterator{err: ErrNotFound}
+	if !s.retain() {
+		return &bufferIterator{err: ErrSnapshotClosed}
 	}
 	var overlay overlayState
 	for i := len(s.view.inflight) - 1; i >= 0; i-- {
@@ -1318,13 +1347,15 @@ func (s *ReadSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
 	for i := len(s.view.layers) - 1; i >= 0; i-- {
 		overlay.walk(s.view.layers[i], prefix, start)
 	}
-	return finishIteratorWithBase(s.base, &overlay, prefix, start)
+	return &snapshotIterator{Iterator: finishIteratorWithBase(s.base, &overlay, prefix, start), snap: s}
 }
 
 func (s *ReadSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return nil, nil, false, ErrNotFound
+	if !s.retain() {
+		return nil, nil, false, ErrSnapshotClosed
 	}
+	defer s.release()
+
 	overlay := newOverlayState()
 	for i := len(s.view.inflight) - 1; i >= 0; i-- {
 		overlay.walk(s.view.inflight[i], prefix, start)
@@ -1340,9 +1371,11 @@ func (s *ReadSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok b
 // no overlay-only rows. Keeping this separate from SeekPrefix makes bypassing
 // the logical overlay an explicit, auditable choice by the accessor.
 func (s *ReadSnapshot) SeekDurablePrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
-	if s == nil || s.closed.Load() || s.base == nil {
-		return nil, nil, false, ErrNotFound
+	if !s.retain() {
+		return nil, nil, false, ErrSnapshotClosed
 	}
+	defer s.release()
+
 	if seeker, ok := s.base.(pointread.PrefixSeeker); ok {
 		return seeker.SeekPrefix(prefix, start)
 	}
@@ -1354,7 +1387,11 @@ func (s *ReadSnapshot) SeekDurablePrefix(prefix, start []byte) (key, value []byt
 // overlay layers, without touching the durable base store. The slice passed to
 // fn is borrowed and must not be retained past the callback.
 func (s *ReadSnapshot) VisitOverlayKeysWithPrefix(prefix []byte, fn func(key []byte)) {
-	if s == nil || s.closed.Load() || s.view == nil || fn == nil {
+	if !s.retain() {
+		return
+	}
+	defer s.release()
+	if fn == nil {
 		return
 	}
 	visitViewOverlayKeysWithPrefix(s.view, prefix, fn)
@@ -1393,8 +1430,8 @@ func visitViewOverlayKeysWithPrefix(view *bufferReadView, prefix []byte, fn func
 }
 
 func (s *ReadSnapshot) NewStateKVLatestIterator(schemaPrefix []byte, accountID common.AccountID, physicalPrefix []byte) ethdb.Iterator {
-	if s == nil || s.closed.Load() || s.view == nil || s.base == nil {
-		return &bufferIterator{err: ErrNotFound}
+	if !s.retain() {
+		return &bufferIterator{err: ErrSnapshotClosed}
 	}
 	var overlay overlayState
 	var schema string
@@ -1411,13 +1448,55 @@ func (s *ReadSnapshot) NewStateKVLatestIterator(schemaPrefix []byte, accountID c
 	for i := len(s.view.layers) - 1; i >= 0; i-- {
 		overlay.walkPrefixBucket(s.view.layers[i], schema, accountID[0], physical)
 	}
-	return finishIteratorWithBase(s.base, &overlay, physicalPrefix, nil)
+	return &snapshotIterator{Iterator: finishIteratorWithBase(s.base, &overlay, physicalPrefix, nil), snap: s}
 }
 
+// A lazy iterator owns a reference until Release. Logical close stops new
+// reads immediately, even if a caller closes before releasing its iterator.
+type snapshotIterator struct {
+	ethdb.Iterator
+	snap *ReadSnapshot
+	once sync.Once
+}
+
+func (it *snapshotIterator) Release() {
+	it.once.Do(func() { it.Iterator.Release(); it.snap.release() })
+}
+func (s *ReadSnapshot) retain() bool {
+	if s == nil {
+		return false
+	}
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closed || s.base == nil || s.view == nil {
+		return false
+	}
+	s.readers++
+	return true
+}
+func (s *ReadSnapshot) release() {
+	s.lifeMu.Lock()
+	s.readers--
+	last := s.closed && s.readers == 0
+	s.lifeMu.Unlock()
+	if last {
+		_ = s.closeResources()
+	}
+}
 func (s *ReadSnapshot) Close() error {
-	if s == nil || !s.closed.CompareAndSwap(false, true) {
+	if s == nil {
 		return nil
 	}
+	s.lifeMu.Lock()
+	last := !s.closed && s.readers == 0
+	s.closed = true
+	s.lifeMu.Unlock()
+	if last {
+		return s.closeResources()
+	}
+	return nil
+}
+func (s *ReadSnapshot) closeResources() error {
 	if s.releaseStateView != nil {
 		s.releaseStateView()
 		s.releaseStateView = nil
@@ -1733,6 +1812,15 @@ func New(base ethdb.KeyValueReader) *Buffer {
 	return b
 }
 
+func (b *Buffer) snapshotAncientCoverage() (uint64, bool) {
+	if r, ok := b.blockHashReader.(interface{ SnapshotAncientCoverage() (uint64, bool) }); ok {
+		return r.SnapshotAncientCoverage()
+	}
+	return 0, false
+}
+
+// AncientCoverage reports the exclusive V2 bound observed before pinning KV.
+func (s *ReadSnapshot) AncientCoverage() (uint64, bool) { return s.ancientCoverage, s.hasCoverage }
 func (b *Buffer) SetBlockHashReader(reader BlockHashReader) {
 	b.mu.Lock()
 	b.blockHashReader = reader
@@ -2789,13 +2877,18 @@ func (b *Buffer) InvalidateBaseReadCacheKey(key []byte) {
 	if b == nil || b.baseReadCache == nil || len(key) == 0 {
 		return
 	}
+	b.baseReadCache.advanceVersion()
 	b.baseReadCache.del(key)
 }
+
+// InvalidateBaseReadCache fences pinned readers after direct range writes.
+func (b *Buffer) InvalidateBaseReadCache() { b.clearBaseReadCache() }
 
 func (b *Buffer) invalidateLayerDurableWrites(l *layer) {
 	if b == nil || b.baseReadCache == nil || l == nil {
 		return
 	}
+	b.baseReadCache.advanceVersion()
 	for shardIdx := range l.shards {
 		s := &l.shards[shardIdx]
 		if s.flags.Load()&layerShardFlagNonEmpty == 0 {

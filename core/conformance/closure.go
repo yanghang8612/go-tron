@@ -5,13 +5,15 @@ import (
 	"sort"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
 
 // ComputeClosure walks every tx in every block and returns the sorted
-// deduplicated set of addresses a replay might touch: the block witness,
+// deduplicated set of addresses a replay might touch: the block witness, the fee sink,
 // every address field referenced by each contract type, and any extra
 // addresses the caller supplies via `extras`.
 //
@@ -27,7 +29,18 @@ import (
 // can still extend it after-the-fact via seed.json if replay surfaces a
 // missed address.
 func ComputeClosure(blocks []*types.Block, extras []tcommon.Address) (addrs []tcommon.Address, unhandled map[corepb.Transaction_Contract_ContractType]int, err error) {
+	return ComputeClosureWithState(blocks, extras, nil)
+}
+
+// ComputeClosureWithState also resolves existing trigger origins and the
+// chain-specific fee sink from the supplied pre-state.
+func ComputeClosureWithState(blocks []*types.Block, extras []tcommon.Address, sdb *state.StateDB) (addrs []tcommon.Address, unhandled map[corepb.Transaction_Contract_ContractType]int, err error) {
 	seen := make(map[tcommon.Address]struct{})
+	sink := params.BlackholeAddress
+	if sdb != nil {
+		sink = sdb.BlackholeAddress()
+	}
+	seen[sink] = struct{}{}
 	unhandled = make(map[corepb.Transaction_Contract_ContractType]int)
 
 	add := func(b []byte) {
@@ -50,6 +63,15 @@ func ComputeClosure(blocks []*types.Block, extras []tcommon.Address) (addrs []tc
 			if c == nil {
 				continue
 			}
+			if sdb != nil && c.Type == corepb.Transaction_Contract_TriggerSmartContract {
+				var m contractpb.TriggerSmartContract
+				if err := c.Parameter.UnmarshalTo(&m); err != nil {
+					return nil, nil, err
+				}
+				if meta := sdb.GetContract(tcommon.BytesToAddress(m.ContractAddress)); meta != nil {
+					add(meta.OriginAddress)
+				}
+			}
 			if err := extractTxContractAddrs(tx, c, add, unhandled); err != nil {
 				return nil, nil, fmt.Errorf("block %d: %w", blk.Number(), err)
 			}
@@ -68,7 +90,10 @@ func ComputeClosure(blocks []*types.Block, extras []tcommon.Address) (addrs []tc
 		}
 		return false
 	})
-	return addrs, unhandled, nil
+	if sdb != nil {
+		err = sdb.Error()
+	}
+	return addrs, unhandled, err
 }
 
 // extractContractAddrs pulls every known address field out of one Contract.

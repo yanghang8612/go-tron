@@ -65,6 +65,20 @@ func (bc *BlockChain) resolveCallTraceBlockBeginTxNumWithSnapshots(blockNum uint
 	if bc == nil || bc.chaindb == nil {
 		return 0, fmt.Errorf("calltrace: nil blockchain")
 	}
+	if h, ok := bc.buffer.LayerHistoryByBlock(blockNum); ok && h.HasState() {
+		return h.BeginTxNum, nil
+	}
+	if bc.archiveJournal != nil {
+		sv, release := bc.archiveJournal.PinStateView(blockNum)
+		tr, ok, err := sv.ReadStateTxRange(blockNum)
+		release()
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return tr.BeginTxNum, nil
+		}
+	}
 	if bc.buffer != nil {
 		tr, ok, err := rawdb.ReadStateTxRange(bc.buffer, blockNum)
 		if err != nil {

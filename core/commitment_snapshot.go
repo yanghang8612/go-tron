@@ -56,6 +56,16 @@ func (bc *BlockChain) AcquireStateLatestSnapshot(ctx context.Context) (pointread
 		return nil, empty, fmt.Errorf("pinned commitment HEAD does not match canonical head")
 	}
 	tr, hasRange, err := rawdb.ReadStateTxRange(view, head.BlockNum)
+	if err == nil && !hasRange {
+		tr, hasRange, err = view.HotHistory().ReadStateTxRange(head.BlockNum)
+	}
+	if err == nil && !hasRange {
+		if cold, ok := bc.stateCodeColdHistory.(interface {
+			StateTxRangeForBlock(uint64) (*rawdb.StateTxRange, bool, error)
+		}); ok {
+			tr, hasRange, err = cold.StateTxRangeForBlock(head.BlockNum)
+		}
+	}
 	if err != nil {
 		view.Close()
 		return nil, empty, err

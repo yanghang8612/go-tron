@@ -489,29 +489,25 @@ func TestAsyncCommit_PostEnqueueFlushFailureKeepsCanonicalKhaosHead(t *testing.T
 	bc := newAsyncFlushChainOn(t, faultDB, witnessAddr)
 	defer func() { _ = bc.Close() }()
 
-	// Block 1 commits normally so async commit pipeline is warm.
-	b1 := buildTestBlock(bc, witnessAddr, 3000)
-	if err := bc.InsertBlock(b1); err != nil {
-		t.Fatalf("InsertBlock(b1): %v", err)
+	bc.SetAsyncCommit(true)
+	blocks := chainFrom(bc.CurrentBlock(), witnessAddr, 2, 0)
+	var promoted atomic.Bool
+	bc.commitTailTestHook = func(phase string, j *commitJob) error {
+		if phase == "promotion" && j.block.Number() == 2 {
+			if j.dynProps.LatestSolidifiedBlockNum() < 2 {
+				return errors.New("test requires advancing solidification")
+			}
+			// Metadata has succeeded. Only flush batches can now fail.
+			promoted.Store(true)
+			faultDB.failWrite.Store(true)
+		}
+		return nil
 	}
-	bc.WaitForCommitSettled()
-	bc.WaitForFlushSettled()
-
-	// Force synchronous flush fallback (flushQueue == nil) while keeping asyncCommit
-	// enabled, then fail batch writes right when FlushLatestUpTo runs after enqueue!
-	close(bc.flushQueue)
-	bc.flushWorkerWg.Wait()
-	bc.flushQueue = nil
-
-	b2 := buildTestBlock(bc, witnessAddr, 6000)
-	faultDB.failWrite.Store(true)
-	err := bc.InsertBlock(b2)
+	err := bc.InsertBlocks(blocks)
 	faultDB.failWrite.Store(false)
-	if err == nil {
-		t.Fatal("expected post-enqueue flush failure from InsertBlock(b2)")
+	if !promoted.Load() || err == nil || bc.flushErr.Load() == nil || bc.commitErr.Load() != nil || bc.CurrentBlock().Hash() != blocks[1].Hash() {
+		t.Fatalf("expected post-promotion flush failure: promoted=%v head=%d err=%v", promoted.Load(), bc.CurrentBlock().Number(), err)
 	}
-	bc.WaitForCommitSettled()
-
 	// If the async worker promoted b2 to CurrentBlock before FlushLatestUpTo failed,
 	// KhaosDB MUST retain b2 as its canonical head (no CurrentBlock vs KhaosDB split-brain).
 	cur := bc.CurrentBlock()

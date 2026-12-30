@@ -6,27 +6,28 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/ethdb"
-	"google.golang.org/protobuf/proto"
-
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
+	"google.golang.org/protobuf/proto"
 )
 
-// DigestB is the cheap per-block fingerprint: sha256 over a canonical
-// encoding of the touched-address closure's account/code/contract-state/witness
-// bytes plus every known DP key/value (int64 and string-typed). Used as the
-// primary pass/fail signal during replay.
-//
-// Versioning: the salt below is bumped (vN → vN+1) whenever the canonical
-// encoding changes, since any change invalidates allowlists captured against
-// the previous version.
-func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) [32]byte {
+// DigestB is the legacy must-succeed interface. Use DigestBStrict for
+// untrusted fixtures. The v2 encoding is unchanged for fixtures without
+// contract metadata, storage rows or a historical block hash context.
+func DigestB(sdb *state.StateDB, db ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) [32]byte {
+	out, err := DigestBStrict(sdb, db, addrs, dp)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func DigestBStrict(sdb *state.StateDB, db ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) ([32]byte, error) {
 	sorted := append([]tcommon.Address(nil), addrs...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return bytes.Compare(sorted[i][:], sorted[j][:]) < 0
@@ -43,9 +44,10 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		var accBytes []byte
 		if acc := sdb.GetAccount(a); acc != nil {
 			b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(acc.Proto())
-			if err == nil {
-				accBytes = b
+			if err != nil {
+				return [32]byte{}, err
 			}
+			accBytes = b
 		}
 		writeLenPrefixed(h, accBytes)
 
@@ -56,9 +58,10 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		var csBytes []byte
 		if cs := sdb.ReadContractState(a); cs != nil {
 			b, err := cs.Bytes()
-			if err == nil {
-				csBytes = b
+			if err != nil {
+				return [32]byte{}, err
 			}
+			csBytes = b
 		}
 		writeLenPrefixed(h, csBytes)
 
@@ -66,9 +69,11 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		// VoteCount/IsJobs/URL). Non-witness addresses → length-0 marker.
 		var wBytes []byte
 		if w := sdb.GetWitness(a); w != nil {
-			if b, err := w.Marshal(); err == nil {
-				wBytes = b
+			b, err := w.Marshal()
+			if err != nil {
+				return [32]byte{}, err
 			}
+			wBytes = b
 		}
 		writeLenPrefixed(h, wBytes)
 	}
@@ -89,14 +94,35 @@ func DigestB(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		writeLenPrefixed(h, []byte(v))
 	}
 
+	extra, err := collectExtras(sdb, db, sorted)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if len(extra.ContractStorage)+len(extra.Contracts)+len(extra.BlockHashes) > 0 {
+		b, err := json.Marshal(extra)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		writeLenPrefixed(h, []byte("conformance/contract-context/v1"))
+		writeLenPrefixed(h, b)
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
-	return out
+	return out, nil
 }
 
 // DigestC emits the same data as DigestB but as structured JSON for human
 // diffing. Map keys are stable.
-func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) json.RawMessage {
+func DigestC(sdb *state.StateDB, db ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) json.RawMessage {
+	out, err := DigestCStrict(sdb, db, addrs, dp)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// DigestCStrict returns projection or encoding failures to the replay caller.
+func DigestCStrict(sdb *state.StateDB, db ethdb.KeyValueStore, addrs []tcommon.Address, dp *state.DynamicProperties) (json.RawMessage, error) {
 	sorted := append([]tcommon.Address(nil), addrs...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return bytes.Compare(sorted[i][:], sorted[j][:]) < 0
@@ -111,27 +137,34 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 			entry["accountType"] = int32(pb.Type)
 			entry["isWitness"] = pb.IsWitness
 			entry["createTime"] = pb.CreateTime
-			entry["accountName"] = string(pb.AccountName)
+			entry["accountName"] = encodeDiagnosticDPString("", string(pb.AccountName))
+			entry["address"] = hex.EncodeToString(pb.Address)
+			if len(pb.Code) != 0 {
+				entry["accountCode"] = pb.Code
+			}
+			if len(pb.CodeHash) != 0 {
+				entry["accountCodeHash"] = pb.CodeHash
+			}
+			if len(pb.ProtoReflect().GetUnknown()) != 0 {
+				entry["unknown"] = pb.ProtoReflect().GetUnknown()
+			}
+			if pb.NetWindowSize != 0 {
+				entry["netWindowSize"] = pb.NetWindowSize
+			}
+			if pb.NetWindowOptimized {
+				entry["netWindowOptimized"] = true
+			}
+			if len(pb.Frozen) > 0 {
+				entry["frozen"] = pb.Frozen
+			}
 			if len(pb.FrozenSupply) > 0 {
-				entry["frozenSupply"] = len(pb.FrozenSupply)
+				entry["frozenSupply"] = pb.FrozenSupply
 			}
 			if len(pb.FrozenV2) > 0 {
-				frozen := map[string]int64{}
-				for _, f := range pb.FrozenV2 {
-					frozen[f.Type.String()] = f.Amount
-				}
-				entry["frozenV2"] = frozen
+				entry["frozenV2"] = pb.FrozenV2
 			}
 			if len(pb.UnfrozenV2) > 0 {
-				unfrozen := make([]map[string]int64, 0, len(pb.UnfrozenV2))
-				for _, u := range pb.UnfrozenV2 {
-					unfrozen = append(unfrozen, map[string]int64{
-						"type":               int64(u.Type),
-						"unfreezeAmount":     u.UnfreezeAmount,
-						"unfreezeExpireTime": u.UnfreezeExpireTime,
-					})
-				}
-				entry["unfrozenV2"] = unfrozen
+				entry["unfrozenV2"] = pb.UnfrozenV2
 			}
 			if pb.Allowance != 0 {
 				entry["allowance"] = pb.Allowance
@@ -169,8 +202,8 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 			if pb.OldTronPower != 0 {
 				entry["oldTronPower"] = pb.OldTronPower
 			}
-			if pb.TronPower != nil && pb.TronPower.FrozenBalance != 0 {
-				entry["tronPower"] = pb.TronPower.FrozenBalance
+			if pb.TronPower != nil {
+				entry["tronPower"] = pb.TronPower
 			}
 			if pb.IsCommittee {
 				entry["isCommittee"] = true
@@ -188,49 +221,53 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 				entry["assetIssuedID"] = hex.EncodeToString(pb.AssetIssued_ID)
 			}
 			if len(pb.Asset) > 0 {
-				entry["asset"] = pb.Asset
+				entry["asset"] = diagnosticMap(pb.Asset)
 			}
 			if len(pb.AssetV2) > 0 {
-				entry["assetV2"] = pb.AssetV2
+				entry["assetV2"] = diagnosticMap(pb.AssetV2)
 			}
 			if len(pb.FreeAssetNetUsage) > 0 {
-				entry["freeAssetNetUsage"] = pb.FreeAssetNetUsage
+				entry["freeAssetNetUsage"] = diagnosticMap(pb.FreeAssetNetUsage)
 			}
 			if len(pb.FreeAssetNetUsageV2) > 0 {
-				entry["freeAssetNetUsageV2"] = pb.FreeAssetNetUsageV2
+				entry["freeAssetNetUsageV2"] = diagnosticMap(pb.FreeAssetNetUsageV2)
 			}
 			if len(pb.LatestAssetOperationTime) > 0 {
-				entry["latestAssetOperationTime"] = pb.LatestAssetOperationTime
+				entry["latestAssetOperationTime"] = diagnosticMap(pb.LatestAssetOperationTime)
 			}
 			if len(pb.LatestAssetOperationTimeV2) > 0 {
-				entry["latestAssetOperationTimeV2"] = pb.LatestAssetOperationTimeV2
+				entry["latestAssetOperationTimeV2"] = diagnosticMap(pb.LatestAssetOperationTimeV2)
 			}
 			if len(pb.Votes) > 0 {
-				votes := make(map[string]int64, len(pb.Votes))
-				for _, v := range pb.Votes {
-					votes[hex.EncodeToString(v.VoteAddress)] = v.VoteCount
-				}
-				entry["votes"] = votes
+				entry["votes"] = pb.Votes
 			}
 			if pb.AccountResource != nil {
-				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.AccountResource); err == nil && len(b) > 0 {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.AccountResource); err != nil {
+					return nil, err
+				} else {
 					entry["accountResourceHex"] = hex.EncodeToString(b)
 				}
 			}
 			if pb.OwnerPermission != nil {
-				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.OwnerPermission); err == nil && len(b) > 0 {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.OwnerPermission); err != nil {
+					return nil, err
+				} else {
 					entry["ownerPermissionHex"] = hex.EncodeToString(b)
 				}
 			}
 			if pb.WitnessPermission != nil {
-				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.WitnessPermission); err == nil && len(b) > 0 {
+				if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pb.WitnessPermission); err != nil {
+					return nil, err
+				} else {
 					entry["witnessPermissionHex"] = hex.EncodeToString(b)
 				}
 			}
 			if len(pb.ActivePermission) > 0 {
 				perms := make([]string, 0, len(pb.ActivePermission))
 				for _, p := range pb.ActivePermission {
-					if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(p); err == nil {
+					if b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(p); err != nil {
+						return nil, err
+					} else {
 						perms = append(perms, hex.EncodeToString(b))
 					}
 				}
@@ -250,6 +287,9 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 		}
 		if w := sdb.GetWitness(a); w != nil {
 			entry["witness"] = map[string]any{
+				"pubKey":         w.Proto().PubKey,
+				"address":        w.Proto().Address,
+				"unknown":        w.Proto().ProtoReflect().GetUnknown(),
 				"totalProduced":  w.TotalProduced(),
 				"totalMissed":    w.TotalMissed(),
 				"latestBlockNum": w.LatestBlockNum(),
@@ -267,25 +307,45 @@ func DigestC(sdb *state.StateDB, _ ethdb.KeyValueStore, addrs []tcommon.Address,
 	dpMap := map[string]int64{}
 	for _, k := range dp.Keys() {
 		v, _ := dp.Get(k)
-		dpMap[k] = v
+		dpMap[encodeDiagnosticDPString("", k)] = v
 	}
 
 	dpStrings := map[string]string{}
 	for _, k := range dp.StringKeys() {
 		v, _ := dp.GetString(k)
-		dpStrings[k] = encodeDiagnosticDPString(k, v)
+		dpStrings[encodeDiagnosticDPString("", k)] = encodeDiagnosticDPString(k, v)
 	}
 
+	extra, err := collectExtras(sdb, db, sorted)
+	if err != nil {
+		return nil, err
+	}
+	storage := map[string]string{}
+	for _, row := range extra.ContractStorage {
+		storage[row.Address+"/"+row.Key] = row.Value
+	}
+	contracts := map[string]json.RawMessage{}
+	for _, c := range extra.Contracts {
+		contracts[c.Address] = c.Raw
+	}
 	out, err := json.Marshal(map[string]any{
+		"contractStorage":   storage,
+		"contracts":         contracts,
+		"blockHashes":       extra.BlockHashes,
 		"accounts":          accounts,
 		"dp":                dpMap,
 		"dpStrings":         dpStrings,
 		"dpStringsEncoding": dpStringsEncodingVersion,
 	})
-	if err != nil {
-		return json.RawMessage(fmt.Sprintf(`{"error":%q}`, err.Error()))
+	return out, err
+}
+
+func diagnosticMap(src map[string]int64) map[string]int64 {
+	dst := make(map[string]int64, len(src))
+	for key, value := range src {
+		dst[encodeDiagnosticDPString("", key)] = value
 	}
-	return out
+	return dst
 }
 
 const dpStringsEncodingVersion = "reversible-hex-v1"

@@ -483,6 +483,7 @@ func collectLayerHistoryFrames(layers []*layer) []archivejournal.FlushedBlockFra
 // spanning [ArchiveJournal StateView -> committed blockbuffer layers <= maxBlock].
 // It structurally satisfies state.HotStateHistoryReader.
 type HotHistoryView struct {
+	snapshot  *ReadSnapshot
 	maxBlock  uint64
 	stateView *archivejournal.StateView
 	layers    []*LayerHistoryData // ascending by BlockNum, all HasState() && <= maxBlock
@@ -529,7 +530,11 @@ func (b *Buffer) NewHotHistoryView(maxBlock uint64) (*HotHistoryView, func()) {
 // HotHistory returns the zero-gap pinned HotHistoryView captured with this
 // ReadSnapshot, or nil when Buffer had no ArchiveJournal attached.
 func (s *ReadSnapshot) HotHistory() *HotHistoryView {
-	if s == nil || s.closed.Load() || !s.hasArchiveJournal {
+	if !s.retain() {
+		return nil
+	}
+	defer s.release()
+	if !s.hasArchiveJournal {
 		return nil
 	}
 	return s.hotHistory
@@ -538,25 +543,35 @@ func (s *ReadSnapshot) HotHistory() *HotHistoryView {
 // Bounds returns the inclusive block range covered across the pinned
 // ArchiveJournal StateView and unsolidified blockbuffer layers.
 func (v *HotHistoryView) Bounds() (fromBlock, toBlock uint64, ok bool) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return 0, 0, false
+		}
+		defer v.snapshot.release()
+	}
+
 	if v == nil {
 		return 0, 0, false
 	}
 	if jf, jt, jok := v.stateView.Bounds(); jok {
 		fromBlock, toBlock, ok = jf, jt, true
 	}
-	if len(v.layers) > 0 {
-		lf := v.layers[0].BlockNum
-		lt := v.layers[len(v.layers)-1].BlockNum
+	return contiguousLayerBounds(fromBlock, toBlock, ok, v.layers)
+}
+
+// A gap must remain visible to rewind preflight and archive readers.
+func contiguousLayerBounds(fromBlock, toBlock uint64, ok bool, layers []*LayerHistoryData) (uint64, uint64, bool) {
+	for _, l := range layers {
+		n := l.BlockNum
 		if !ok {
-			fromBlock, toBlock, ok = lf, lt, true
-		} else {
-			if lf < fromBlock {
-				fromBlock = lf
-			}
-			if lt > toBlock {
-				toBlock = lt
-			}
+			fromBlock, toBlock, ok = n, n, true
+			continue
 		}
+		if n > toBlock && n-toBlock > 1 {
+			break
+		}
+		fromBlock = min(fromBlock, n)
+		toBlock = max(toBlock, n)
 	}
 	return fromBlock, toBlock, ok
 }
@@ -564,6 +579,13 @@ func (v *HotHistoryView) Bounds() (fromBlock, toBlock uint64, ok bool) {
 // ReadStateTxRange resolves blockNum's StateTxRange from blockbuffer layers
 // first, then from the pinned ArchiveJournal StateView.
 func (v *HotHistoryView) ReadStateTxRange(blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return nil, false, ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	if v == nil || blockNum > v.maxBlock {
 		return nil, false, nil
 	}
@@ -591,6 +613,13 @@ func (v *HotHistoryView) FirstChangeByKey(
 	domain kvdomains.KVDomain,
 	key []byte,
 ) (*rawdb.StateDomainChange, error) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return nil, ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	if v == nil || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return nil, nil
 	}
@@ -640,6 +669,13 @@ func (v *HotHistoryView) FirstChangesByKeys(
 	domain kvdomains.KVDomain,
 	keys [][]byte,
 ) (map[string]*rawdb.StateDomainChange, error) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return nil, ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	out := make(map[string]*rawdb.StateDomainChange)
 	if v == nil || len(keys) == 0 || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return out, nil
@@ -724,6 +760,13 @@ func (v *HotHistoryView) FirstChangesByPrefix(
 	prefix []byte,
 	skipKey func(key []byte) bool,
 ) (map[string]*rawdb.StateDomainChange, error) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return nil, ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	out := make(map[string]*rawdb.StateDomainChange)
 	if v == nil || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return out, nil
@@ -796,6 +839,13 @@ func (v *HotHistoryView) FirstChangesByDomains(
 	domains []kvdomains.KVDomain,
 	skipKey func(d kvdomains.KVDomain, key []byte) bool,
 ) (map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, error) {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return nil, ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	out := make(map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, len(domains))
 	if v == nil || len(domains) == 0 || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return out, nil
@@ -886,6 +936,13 @@ func (v *HotHistoryView) IterateChangesByKey(
 	key []byte,
 	fn func(*rawdb.StateDomainChange) (bool, error),
 ) error {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	if v == nil || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return nil
 	}
@@ -957,6 +1014,13 @@ func (v *HotHistoryView) IterateChangesByPrefix(
 	prefix []byte,
 	fn func(*rawdb.StateDomainChange) (bool, error),
 ) error {
+	if v != nil && v.snapshot != nil {
+		if !v.snapshot.retain() {
+			return ErrSnapshotClosed
+		}
+		defer v.snapshot.release()
+	}
+
 	if v == nil || targetTxNum >= headTxNum || fromBlock >= toBlock {
 		return nil
 	}
@@ -1080,21 +1144,9 @@ func (s *CallTraceBufferSnapshot) Bounds() (fromBlock, toBlock uint64, ok bool) 
 	if jf, jt, jok := s.view.Bounds(); jok {
 		fromBlock, toBlock, ok = jf, jt, true
 	}
-	if len(s.layers) > 0 {
-		lf := s.layers[0].BlockNum
-		lt := s.layers[len(s.layers)-1].BlockNum
-		if !ok {
-			fromBlock, toBlock, ok = lf, lt, true
-		} else {
-			if lf < fromBlock {
-				fromBlock = lf
-			}
-			if lt > toBlock {
-				toBlock = lt
-			}
-		}
-	}
-	return fromBlock, toBlock, ok
+	// Only advertise the first continuous interval. Consumers compare its
+	// upper bound with the canonical head to detect an uncaptured suffix.
+	return contiguousLayerBounds(fromBlock, toBlock, ok, s.layers)
 }
 
 // IterateAddressCallTraces streams matching CallTraceHit entries for addr

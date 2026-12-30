@@ -438,9 +438,14 @@ func (k *KhaosDB) RemoveBlk(hash tcommon.Hash) {
 	maxN := k.miniStore.maxNum()
 	k.miniStore.mu.Lock()
 	var newHead *KhaosBlock
-	for _, list := range k.miniStore.byNum[maxN] {
-		newHead = list
-		break
+	for _, candidate := range k.miniStore.byNum[maxN] {
+		if newHead == nil {
+			newHead = candidate
+		}
+		if k.canonicalPinned && k.canonicalHead != nil && candidate.id == k.canonicalHead.id {
+			newHead = candidate
+			break
+		}
 	}
 	k.miniStore.mu.Unlock()
 	if newHead == nil && k.canonicalPinned {

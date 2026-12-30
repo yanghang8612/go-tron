@@ -11,15 +11,18 @@ const SchemaVersion = 1
 // Seed is the on-disk layout of seed.json — the starting state for a range
 // plus the range-wide touched-address closure.
 type Seed struct {
-	Schema           int               `json:"schema"`
-	JavaTronVersion  string            `json:"javaTronVersion"`
-	StartHeight      uint64            `json:"startHeight"`
-	DynamicProps     map[string]int64  `json:"dynamicProperties"`
-	DynamicPropsHex  map[string]string `json:"dynamicPropertiesBytes,omitempty"`
-	Accounts         []SeedAccount     `json:"accounts"`
-	Contracts        []SeedContract    `json:"contracts"`
-	Witnesses        []SeedWitness     `json:"witnesses,omitempty"`
-	ClosureAddresses []string          `json:"closureAddresses"` // 41-prefixed hex
+	Schema           int                     `json:"schema"`
+	JavaTronVersion  string                  `json:"javaTronVersion"`
+	StartHeight      uint64                  `json:"startHeight"`
+	DynamicProps     map[string]int64        `json:"dynamicProperties"`
+	DynamicPropsHex  map[string]string       `json:"dynamicPropertiesBytes,omitempty"`
+	Accounts         []SeedAccount           `json:"accounts"`
+	Contracts        []SeedContract          `json:"contracts"`
+	Witnesses        []SeedWitness           `json:"witnesses,omitempty"`
+	ContractStates   []SnapshotContractState `json:"contractStates,omitempty"`
+	ContractStorage  []SnapshotStorage       `json:"contractStorage,omitempty"`
+	BlockHashes      map[uint64]string       `json:"blockHashes,omitempty"`
+	ClosureAddresses []string                `json:"closureAddresses"` // 41-prefixed hex
 }
 
 // SeedAccount carries the subset of Account fields we've needed so far. When
@@ -33,7 +36,7 @@ type SeedAccount struct {
 	Raw         json.RawMessage `json:"raw,omitempty"`
 }
 
-// SeedContract carries bytecode and ContractState for a deployed contract.
+// SeedContract carries bytecode and optional SmartContract metadata (base64 protobuf or proto JSON).
 type SeedContract struct {
 	Address string          `json:"address"`
 	CodeHex string          `json:"code"`
@@ -45,6 +48,7 @@ type SeedContract struct {
 // live in the native witness capsule domain rather than the Account record, so
 // they must travel through the seed/snapshot path explicitly.
 type SeedWitness struct {
+	OwnerAddress string `json:"ownerAddress,omitempty"`
 	Address      string `json:"address"`
 	WitnessProto string `json:"witnessProto"` // base64 of corepb.Witness
 }
