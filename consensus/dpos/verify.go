@@ -87,16 +87,10 @@ func VerifyHeaderWithDynProps(chain consensus.ChainReader, block *types.Block, d
 	// gtron must do the same for replay parity. In practice real producers
 	// only mint aligned slots, so the loosening is theoretical.
 	//
-	// NOTE: java's validBlock additionally returns true immediately when the
-	// parent is genesis (number 0), skipping Checks A–D for block 1. gtron
-	// deliberately does NOT replicate that bypass: it runs the full check set
-	// for block 1 too. This is stricter than java but safe — the canonical
-	// block 1 is always well-formed (aligned, scheduled witness, valid sig) so
-	// it passes both, and gtron rejects only malformed block-1s that never
-	// appear on the real chain. Matching java's bypass would weaken block-1
-	// validation (e.g. drop the witness-schedule check that
-	// TestInsertBlock_RejectsUnscheduledWitness pins) for zero real-world
-	// parity benefit. Tracked as V-1 in docs/dev/cross-impl-audit-2026-05-19.md.
+	// DposService.validBlock skips schedule and slot checks when the latest
+	// header is genesis. Keep the first block subject to the same checks as
+	// later blocks (TestInsertBlock_RejectsUnscheduledWitness). Custom genesis
+	// producers must use the witness scheduled for the timestamp-derived slot.
 	isMaintenance := dp.StateFlag() == 1
 	skipSlots := dp.MaintenanceSkipSlots()
 	var slot int64

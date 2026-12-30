@@ -2,6 +2,7 @@ package dpos
 
 import (
 	"testing"
+	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
@@ -107,5 +108,18 @@ func TestEngine_IsInMaintenance(t *testing.T) {
 	}
 	if !engine.IsInMaintenance(100001) {
 		t.Fatal("should be in maintenance after maintenance time")
+	}
+}
+
+func TestDPoSJavaTimeEdges(t *testing.T) {
+	start := time.Now().UnixMilli()
+	if got := SlotTime(0, 123, 0, true, 2); got < start || got > time.Now().UnixMilli() {
+		t.Fatalf("slot zero returned %d outside wall time interval", got)
+	}
+	for _, boundary := range []int64{-1, 0, 1} {
+		d := New(&mockChainReader{maintTime: boundary})
+		if d.IsInMaintenance(boundary-1) || !d.IsInMaintenance(boundary) {
+			t.Fatalf("maintenance boundary %d must be inclusive", boundary)
+		}
 	}
 }

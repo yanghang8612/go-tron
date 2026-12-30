@@ -1,14 +1,21 @@
 package dpos
 
-import "github.com/tronprotocol/go-tron/params"
+import (
+	"time"
+
+	"github.com/tronprotocol/go-tron/params"
+)
 
 func AbsoluteSlot(timestamp, genesisTime int64) int64 {
 	return (timestamp - genesisTime) / params.BlockProducedInterval
 }
 
+// SlotTime follows DposSlot.getTime. Slot zero requests wall time and must
+// never be used to derive a consensus timestamp. Java networks skip two slots
+// after maintenance. Custom networks may override MaintenanceSkipSlots in DP.
 func SlotTime(slot int64, headTimestamp, genesisTime int64, isMaintenance bool, maintenanceSkipSlots int64) int64 {
 	if slot == 0 {
-		return 0
+		return time.Now().UnixMilli()
 	}
 	interval := int64(params.BlockProducedInterval)
 

@@ -14,8 +14,8 @@ import (
 //     payStandbyWitness flow replaces this once the new path activates).
 //  2. Compute and set next maintenance time.
 //
-// The M1.5 new-reward path (VI accumulation + cycle rollover) is handled
-// separately by core.applyRewardMaintenance after this call returns.
+// This standalone helper assumes optimized vote sorting. BlockChain owns
+// the complete transition, including vote deltas, rotation and cycle rollover.
 func DoMaintenance(chain consensus.ChainHeaderWriter, blockTime int64, allWitnesses []WitnessVote) error {
 	if err := tryRemoveThePowerOfTheGr(chain, allWitnesses); err != nil {
 		return err

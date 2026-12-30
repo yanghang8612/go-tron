@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,12 +35,17 @@ type commitCacheEntry struct {
 	raw         *corepb.PBFTMessage_Raw
 	added       time.Time
 	verified    bool
-	futureEpoch bool // epoch > local next_maintenance_time at ingress; deferred to ProcessOnBlock
+	futureEpoch bool
+	hash        [32]byte
+	alternative *commitCacheEntry
 }
 
 // PbftDataSyncHandler processes PBFT_COMMIT_MSG (0x14) messages: cache pre-
 // aggregated commit results and validate them when a matching block is inserted.
 type PbftDataSyncHandler struct {
+	pbftLifecycle
+	shared     *pbftChain
+	lastBlock  *types.Block
 	mu         sync.Mutex
 	blockCache map[int64]*commitCacheEntry // viewN → BLOCK entry
 	srlCache   map[int64]*commitCacheEntry // epoch → SRL entry
@@ -64,6 +70,7 @@ type PbftDataSyncHandler struct {
 // AddBlockHook so ProcessOnBlock is called after each InsertBlock.
 func NewPbftDataSyncHandler(chain *core.BlockChain, db ethdb.KeyValueStore) *PbftDataSyncHandler {
 	h := &PbftDataSyncHandler{
+		pbftLifecycle: pbftLifecycle{quit: make(chan struct{})}, shared: pbftChainFor(chain),
 		blockCache: make(map[int64]*commitCacheEntry),
 		srlCache:   make(map[int64]*commitCacheEntry),
 		rawDedup:   make(map[[32]byte]time.Time),
@@ -71,6 +78,7 @@ func NewPbftDataSyncHandler(chain *core.BlockChain, db ethdb.KeyValueStore) *Pbf
 		db:         db,
 	}
 	h.agreeCount.Store(pbftAgreeCount)
+	h.shared.register(h.onRewind)
 	return h
 }
 
@@ -105,11 +113,41 @@ func (h *PbftDataSyncHandler) agreeNodeCount() int {
 	return pbftAgreeCount
 }
 
-// Start satisfies node.Lifecycle (no background goroutines needed).
-func (h *PbftDataSyncHandler) Start() error { return nil }
+// Start also enforces the steady-state quota when sync ends during idle time.
+func (h *PbftDataSyncHandler) Start() error {
+	return h.start(func() {
+		tick := time.NewTicker(pbftGCInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-h.quit:
+				return
+			case <-tick.C:
+				h.trim()
+			}
+		}
+	})
+}
 
-// Stop satisfies node.Lifecycle.
-func (h *PbftDataSyncHandler) Stop() error { return nil }
+func (h *PbftDataSyncHandler) onRewind(lca uint64, removed []int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lastBlock = nil
+	for k := range h.blockCache {
+		if uint64(k) > lca {
+			delete(h.blockCache, k)
+		}
+	}
+	next := h.chain.BufferedDPInt64("next_maintenance_time")
+	for ep := range h.srlCache {
+		if ep > next || slices.Contains(removed, ep) {
+			delete(h.srlCache, ep)
+		}
+	}
+	h.rawDedupMu.Lock()
+	clear(h.rawDedup)
+	h.rawDedupMu.Unlock()
+}
 
 func (h *PbftDataSyncHandler) isRawDuplicate(payloadHash [32]byte, now time.Time) bool {
 	h.rawDedupMu.Lock()
@@ -151,51 +189,37 @@ func (h *PbftDataSyncHandler) recordRawDedup(payloadHash [32]byte, now time.Time
 	h.rawDedup[payloadHash] = now.Add(pbftCommitRawDedupTTL)
 }
 
-func (h *PbftDataSyncHandler) inPlausibleWindow(dt corepb.PBFTMessage_DataType, viewN, epoch int64) bool {
-	if h.chain == nil {
-		return true
+func plausibleProof(s pbftSnapshot, raw *corepb.PBFTMessage_Raw) bool {
+	view, epoch := raw.ViewN, raw.Epoch
+	if s.head == nil || view < 0 || epoch <= 0 || raw.MsgType != corepb.PBFTMessage_COMMIT || len(raw.Data) > maxPbftDataSize {
+		return false
 	}
-	switch dt {
+	span := int64(math.MaxInt64)
+	if s.interval > 0 && s.interval <= math.MaxInt64/4 {
+		span = max(4*s.interval, pbftCommitSRLMinSpanMs)
+	}
+	if !pbftInEpochWindow(s.next, epoch, span) && epoch != s.before {
+		return false
+	}
+	switch raw.DataType {
 	case corepb.PBFTMessage_BLOCK:
-		head := h.chain.CurrentBlock()
-		if head == nil {
-			return true
-		}
-		headNum := head.Number()
-		if headNum > pbftCommitBlockPastWindow && uint64(viewN) < headNum-pbftCommitBlockPastWindow {
+		head, n := s.head.Number(), uint64(view)
+		if len(raw.Data) != tcommon.HashLength || n > head && n-head > pbftCommitBlockFutureWindow || n < head && head-n > pbftCommitBlockPastWindow {
 			return false
 		}
-		if uint64(viewN) > headNum+pbftCommitBlockFutureWindow {
+		// The grid advances monotonically. An applied block cannot be from
+		// a future epoch, nor can a future block precede our current grid.
+		if s.next > 0 && (n <= head && epoch > s.next || n > head && epoch < s.next) {
 			return false
+		}
+		if want, known := s.blockEpoch(n); known {
+			return epoch == want
 		}
 		return true
 	case corepb.PBFTMessage_SRL:
-		nextMaint := h.chain.BufferedDPInt64("next_maintenance_time")
-		interval := h.chain.BufferedDPInt64("maintenance_time_interval")
-		if nextMaint <= 0 || interval <= 0 {
-			return true
-		}
-		var span int64
-		if interval > math.MaxInt64/4 {
-			span = math.MaxInt64
-		} else {
-			span = 4 * interval
-		}
-		if span < pbftCommitSRLMinSpanMs {
-			span = pbftCommitSRLMinSpanMs
-		}
-		minEpoch := int64(math.MinInt64)
-		if nextMaint >= math.MinInt64+span {
-			minEpoch = nextMaint - span
-		}
-		maxEpoch := int64(math.MaxInt64)
-		if nextMaint <= math.MaxInt64-span {
-			maxEpoch = nextMaint + span
-		}
-		return epoch >= minEpoch && epoch <= maxEpoch
-	default:
-		return false
+		return view == epoch
 	}
+	return false
 }
 
 // SetSyncService wires the SyncService so HandleCommitMsg can recognize
@@ -207,6 +231,7 @@ func (h *PbftDataSyncHandler) SetSyncService(ss *SyncService) {
 	h.mu.Lock()
 	h.sync = ss
 	h.mu.Unlock()
+	h.trim()
 }
 
 func (h *PbftDataSyncHandler) isSyncing() bool {
@@ -215,123 +240,122 @@ func (h *PbftDataSyncHandler) isSyncing() bool {
 	h.mu.Unlock()
 	return ss != nil && ss.IsSyncing()
 }
-func (h *PbftDataSyncHandler) HandleCommitMsg(peer *p2p.Peer, payload []byte) {
-	if !h.allowPBFT() {
+
+func (h *PbftDataSyncHandler) HandleCommitMsg(_ *p2p.Peer, payload []byte) {
+	if h == nil || !h.enter() {
 		return
 	}
+	defer h.wg.Done()
 	if len(payload) == 0 || len(payload) > maxPbftMsgSize {
 		return
 	}
-
-	now := h.now()
-	payloadHash := sha256.Sum256(payload)
-	if h.isRawDuplicate(payloadHash, now) {
+	s, ok := readPbftSnapshot(h.chain, h.db)
+	if !ok || !s.active(&h.pbftActive) {
 		return
 	}
-
-	var result corepb.PBFTCommitResult
-	if err := proto.Unmarshal(payload, &result); err != nil {
-		h.recordRawDedup(payloadHash, now)
+	now, hash := h.now(), s.rawKey(payload)
+	if h.isRawDuplicate(hash, now) {
 		return
 	}
-	sigs := result.GetSignature()
-	if len(sigs) < h.agreeNodeCount() || len(sigs) > pbftMaxAgreeCount {
-		h.recordRawDedup(payloadHash, now)
+	result := new(corepb.PBFTCommitResult)
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, result); err != nil {
 		return
 	}
-
-	var raw corepb.PBFTMessage_Raw
-	if err := proto.Unmarshal(result.GetData(), &raw); err != nil {
-		h.recordRawDedup(payloadHash, now)
+	if len(result.Signature) < h.agreeNodeCount() || len(result.Signature) > pbftMaxAgreeCount {
 		return
 	}
-	if len(raw.GetData()) > maxPbftDataSize {
-		h.recordRawDedup(payloadHash, now)
+	raw := new(corepb.PBFTMessage_Raw)
+	if err := proto.Unmarshal(result.Data, raw); err != nil || !plausibleProof(s, raw) {
 		return
 	}
-	if raw.GetMsgType() != corepb.PBFTMessage_COMMIT {
-		h.recordRawDedup(payloadHash, now)
+	var err error
+	result.Data, err = canonicalPbftRaw(raw)
+	if err != nil {
 		return
 	}
-
-	dt := raw.GetDataType()
-	viewN := raw.GetViewN()
-	var key int64
-	switch dt {
-	case corepb.PBFTMessage_BLOCK:
-		if viewN < 0 || raw.GetEpoch() < 0 || len(raw.GetData()) != tcommon.HashLength {
-			h.recordRawDedup(payloadHash, now)
+	for i, sig := range result.Signature {
+		if len(sig) < 65 {
 			return
 		}
-		key = viewN
-	case corepb.PBFTMessage_SRL:
-		epoch := raw.GetEpoch()
-		if epoch <= 0 || viewN != epoch {
-			h.recordRawDedup(payloadHash, now)
+		result.Signature[i] = sig[:65]
+	}
+	future := raw.Epoch > s.next
+	syncing := h.isSyncing()
+	// Java historical verification always uses the post-application
+	// active list. Ingress verification is provisional across maintenance.
+	verified := !(future && syncing) && h.validPbftSign(result.Data, result.Signature, s.current)
+	if !future && !verified {
+		// At a maintenance BLOCK, Java checks the post-application
+		// committee. An early certificate may still become valid.
+		if raw.DataType != corepb.PBFTMessage_BLOCK || uint64(raw.ViewN) <= s.head.Number() || raw.Epoch != s.next || !syncing {
+			h.recordRawDedup(hash, now)
 			return
 		}
-		key = epoch
-	default:
-		h.recordRawDedup(payloadHash, now)
-		return
 	}
-
-	// Reject out-of-window heights/epochs before running up to 27× secp256k1 ecrecover.
-	if !h.inPlausibleWindow(dt, viewN, raw.GetEpoch()) {
-		return
-	}
-
-	// Match java-tron PbftDataSyncHandler.java:54-93: when actively syncing
-	// across a maintenance boundary, defer signature verification of future-epoch
-	// commits to ProcessOnBlock without constraining them to the 32-slot
-	// unverified cap (while still never allowing unverified entries to evict
-	// verified entries). Outside active sync, forged future-epoch floods remain
-	// strictly bounded by pbftCommitUnverifiedMaxSize.
-	currentEpoch := int64(0)
-	if h.chain != nil {
-		currentEpoch = h.chain.BufferedDPInt64("next_maintenance_time")
-	}
-	isFutureEpoch := currentEpoch > 0 && raw.GetEpoch() > currentEpoch
-	isSyncFutureEpoch := isFutureEpoch && h.isSyncing()
-	verified := false
-	if !isSyncFutureEpoch {
-		verified = h.validPbftSign(result.GetData(), sigs, pbftWitnessSignersForEpoch(h.chain, h.db, raw.GetEpoch()))
-	}
-	h.recordRawDedup(payloadHash, now)
-	if currentEpoch > 0 && !isFutureEpoch && !verified {
-		return
-	}
-
+	key := raw.ViewN
+	entry := &commitCacheEntry{result: result, raw: raw, added: now, verified: verified, futureEpoch: future, hash: hash}
 	h.mu.Lock()
-	targetMap := h.blockCache
-	if dt == corepb.PBFTMessage_SRL {
-		targetMap = h.srlCache
-	}
-	now = h.now()
-	existing, exists := targetMap[key]
-	if exists && now.Sub(existing.added) > pbftCommitCacheTTL {
-		delete(targetMap, key)
-		existing = nil
-		exists = false
-	}
-	if exists && !verified {
+	if h.shared.generation.Load() != s.generation || h.chain.HeadStateSeq() != s.seq {
 		h.mu.Unlock()
 		return
 	}
-	if !exists {
-		if !h.makeRoomNoLock(targetMap, verified, isSyncFutureEpoch, now) {
+	h.trimNoLock(syncing)
+	m := h.blockCache
+	if raw.DataType == corepb.PBFTMessage_SRL {
+		m = h.srlCache
+	}
+	old := m[key]
+	if old != nil && now.Sub(old.added) > pbftCommitCacheTTL {
+		delete(m, key)
+		old = nil
+	}
+	if old == nil {
+		if !h.makeRoomNoLock(m, verified, syncing, now) {
 			h.mu.Unlock()
 			return
 		}
+	} else {
+		if old.verified && !verified && !old.futureEpoch {
+			h.mu.Unlock()
+			return
+		}
+		// Preserve a bounded alternative for either arrival order. Never
+		// let an evicted, unverified payload poison a subsequent re-fetch.
+		switch {
+		case old.hash == hash:
+			if old.verified || !verified {
+				h.mu.Unlock()
+				return
+			}
+			// Promote a deferred copy on verified re-fetch after sync.
+			entry.alternative = old.alternative
+		case old.alternative != nil && old.alternative.hash == hash && !verified:
+			h.mu.Unlock()
+			return
+		default:
+			alt := *old
+			alt.alternative = nil
+			if old.verified && !verified {
+				alt.alternative = entry
+				entry = &alt
+			} else {
+				entry.alternative = &alt
+			}
+		}
 	}
-	targetMap[key] = &commitCacheEntry{
-		result:      &result,
-		raw:         &raw,
-		added:       now,
-		verified:    verified,
-		futureEpoch: isSyncFutureEpoch,
+	m[key] = entry
+	// Deferred candidates are deduplicated only while resident, making
+	// an evicted candidate immediately eligible for a re-fetch.
+	if verified && !future {
+		h.recordRawDedup(hash, now)
 	}
+	late := h.lastBlock
 	h.mu.Unlock()
+	if late != nil && raw.DataType == corepb.PBFTMessage_BLOCK && uint64(key) <= late.Number() {
+		if b := h.chain.GetBlockByNumber(uint64(key)); b != nil {
+			h.ProcessOnBlock(b)
+		}
+	}
 }
 
 // pbftBlockSignDataMatches checks whether commit is a valid BLOCK PBFTCommitResult
@@ -349,125 +373,177 @@ func pbftBlockSignDataMatches(commit *corepb.PBFTCommitResult, blockNum int64, b
 		bytes.Equal(raw.GetData(), blockHash[:])
 }
 
-func (h *PbftDataSyncHandler) restoreCacheEntry(targetMap map[int64]*commitCacheEntry, key int64, entry *commitCacheEntry) {
-	if entry == nil {
+// ProcessOnBlock consumes a proof only after checking the applied block and
+// all signatures. Deferred fork hooks run under an odd seqlock, so schedule
+// a bounded revisit instead of waiting for the caller to finish the switch.
+func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
+	if h == nil || block == nil || !h.enter() {
 		return
 	}
-	now := h.now()
-	if now.Sub(entry.added) > pbftCommitCacheTTL {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if cur, exists := targetMap[key]; exists && now.Sub(cur.added) <= pbftCommitCacheTTL {
-		return
-	}
-	if !h.makeRoomNoLock(targetMap, entry.verified, entry.futureEpoch, now) {
-		return
-	}
-	targetMap[key] = entry
+	defer h.wg.Done()
+	h.process(block, h.shared.generation.Load(), 0, 0)
 }
 
-// ProcessOnBlock is called after a block is successfully inserted. It consumes
-// matching cached BLOCK and SRL PBFTCommitResults, verifies them, and persists them.
-func (h *PbftDataSyncHandler) ProcessOnBlock(block *types.Block) {
-	if !h.allowPBFT() || block == nil {
+func (h *PbftDataSyncHandler) process(block *types.Block, branch uint64, attempt int, retryEpoch int64) {
+	h.shared.fence.RLock()
+	defer h.shared.fence.RUnlock()
+	if branch != h.shared.generation.Load() || h.stopped.Load() || h.db == nil || h.chain == nil {
+		return
+	}
+	num := int64(block.Number())
+	h.mu.Lock()
+	if h.lastBlock == nil || h.lastBlock.Number() < block.Number() {
+		h.lastBlock = block
+	}
+	h.trimNoLock(h.sync != nil && h.sync.IsSyncing())
+	empty := h.blockCache[num] == nil && len(h.srlCache) == 0
+	h.mu.Unlock()
+	if empty {
+		return
+	}
+	retry := func() {
+		if attempt < pbftRetryLimit {
+			h.after(pbftSRLRetryDelay<<attempt, func() { h.process(block, branch, attempt+1, retryEpoch) })
+		}
+	}
+	s, ok := readPbftSnapshot(h.chain, h.db)
+	if !ok {
+		retry()
+		return
+	}
+	if !s.active(&h.pbftActive) {
+		return
+	}
+	id, ok := h.chain.BlockIDByNumber(block.Number())
+	if !ok || id != block.ID() {
 		return
 	}
 
-	now := h.now()
-	blockNum := int64(block.Number())
-	nextMaint := h.chain.BufferedDPInt64("next_maintenance_time")
-	interval := h.chain.BufferedDPInt64("maintenance_time_interval")
-
-	h.mu.Lock()
-	blockEntry := h.blockCache[blockNum]
-	delete(h.blockCache, blockNum)
-	if blockEntry != nil && now.Sub(blockEntry.added) > pbftCommitCacheTTL {
-		blockEntry = nil
+	h.shared.proofs.Lock()
+	defer h.shared.proofs.Unlock()
+	epoch, failed := h.consume(h.blockCache, num, corepb.PBFTMessage_BLOCK, id.Hash, s)
+	if epoch > 0 {
+		retryEpoch = epoch
 	}
-
-	var candidateEpochs []int64
-	if blockEntry != nil && blockEntry.raw.GetEpoch() > 0 {
-		candidateEpochs = append(candidateEpochs, blockEntry.raw.GetEpoch())
+	if epoch <= 0 && s.interval > 0 && block.Timestamp() >= 0 {
+		round := block.Timestamp() / s.interval
+		if round < math.MaxInt64/s.interval {
+			epoch = (round + 1) * s.interval
+		}
 	}
-	candidateEpochs = append(candidateEpochs, nextMaint-interval, nextMaint)
-
-	var srlEntry *commitCacheEntry
-	var srlEpoch int64
-	for _, ep := range candidateEpochs {
-		if ep <= 0 {
+	// Prefer the authenticated BLOCK epoch, then Java's timestamp grid
+	// when absent. Also handle the actual outgoing and incoming boundaries.
+	candidates := []int64{epoch, retryEpoch, s.before, s.next}
+	if s.before == 0 && s.interval > 0 {
+		candidates = append(candidates, s.next-s.interval)
+	}
+	for i, ep := range candidates {
+		if ep <= 0 || ep > s.next || slices.Contains(candidates[:i], ep) {
 			continue
 		}
-		if e := h.srlCache[ep]; e != nil {
-			delete(h.srlCache, ep)
-			if now.Sub(e.added) > pbftCommitCacheTTL {
-				continue
-			}
-			srlEntry = e
-			srlEpoch = ep
-			break
-		}
+		_, err := h.consume(h.srlCache, ep, corepb.PBFTMessage_SRL, tcommon.Hash{}, s)
+		failed = failed || err
 	}
-	h.mu.Unlock()
-
-	if blockEntry != nil && blockEntry.raw != nil &&
-		blockEntry.raw.GetDataType() == corepb.PBFTMessage_BLOCK &&
-		blockEntry.raw.GetMsgType() == corepb.PBFTMessage_COMMIT &&
-		blockEntry.raw.GetViewN() == blockNum {
-		id := block.ID()
-		if bytes.Equal(blockEntry.raw.GetData(), id.Hash[:]) {
-			witnesses := pbftWitnessSignersForEpoch(h.chain, h.db, blockEntry.raw.GetEpoch())
-			sigs := blockEntry.result.GetSignature()
-			sigValid := h.validPbftSign(blockEntry.result.GetData(), sigs, witnesses)
-			if !sigValid && h.chain != nil {
-				sigValid = h.validPbftSign(blockEntry.result.GetData(), sigs, h.chain.ActiveWitnesses())
-			}
-			if sigValid {
-				existing := rawdb.ReadBlockSignData(h.db, blockNum)
-				if !pbftBlockSignDataMatches(existing, blockNum, id.Hash) {
-					// Match java-tron PbftDataSyncHandler.processPBFTCommitMessage
-					// (lines 108-116): persist historical block sign data only,
-					// without advancing LatestPbftBlockNum (only live PBFT
-					// quorum commits advance LatestPbftBlockNum). Overwrite any
-					// stale proof belonging to a discarded fork at blockNum.
-					if err := rawdb.WriteBlockSignData(h.db, blockNum, blockEntry.result); err != nil {
-						pbftLog.Warn("PBFT sync commit persist failed", "type", "BLOCK", "block", blockNum, "err", err)
-						h.restoreCacheEntry(h.blockCache, blockNum, blockEntry)
-					} else {
-						pbftLog.Debug("PBFT sync commit persisted", "type", "BLOCK", "block", blockNum, "sigs", len(sigs))
-					}
-				}
-			}
-		}
-	}
-
-	if srlEntry != nil && srlEntry.raw != nil &&
-		srlEntry.raw.GetDataType() == corepb.PBFTMessage_SRL &&
-		srlEntry.raw.GetMsgType() == corepb.PBFTMessage_COMMIT &&
-		srlEntry.raw.GetViewN() == srlEpoch &&
-		srlEntry.raw.GetEpoch() == srlEpoch {
-		witnesses := pbftWitnessSignersForEpoch(h.chain, h.db, srlEpoch)
-		sigs := srlEntry.result.GetSignature()
-		sigValid := h.validPbftSign(srlEntry.result.GetData(), sigs, witnesses)
-		if !sigValid && h.chain != nil {
-			sigValid = h.validPbftSign(srlEntry.result.GetData(), sigs, h.chain.ActiveWitnesses())
-		}
-		if sigValid {
-			if rawdb.ReadSrSignData(h.db, srlEpoch) == nil {
-				if err := rawdb.WriteSrSignData(h.db, srlEpoch, srlEntry.result); err != nil {
-					pbftLog.Warn("PBFT sync commit persist failed", "type", "SRL", "epoch", srlEpoch, "err", err)
-					h.restoreCacheEntry(h.srlCache, srlEpoch, srlEntry)
-				} else {
-					pbftLog.Debug("PBFT sync commit persisted", "type", "SRL", "epoch", srlEpoch, "sigs", len(sigs))
-				}
-			}
-		}
+	if failed {
+		retry()
 	}
 }
 
-// validPbftSign enforces ValidPbftSignTask parity: every signature in sigs must
-// recover cleanly, be unique, and belong to witnesses, with count within [agreeNodeCount, 27].
+func (h *PbftDataSyncHandler) consume(m map[int64]*commitCacheEntry, key int64, dt corepb.PBFTMessage_DataType, hash tcommon.Hash, s pbftSnapshot) (int64, bool) {
+	h.mu.Lock()
+	first := m[key]
+	h.mu.Unlock()
+	if first == nil {
+		return 0, false
+	}
+	now := h.now()
+	var epoch int64
+	for e := first; e != nil; e = e.alternative {
+		raw := e.raw
+		if now.Sub(e.added) > pbftCommitCacheTTL || raw == nil || raw.MsgType != corepb.PBFTMessage_COMMIT || raw.DataType != dt ||
+			raw.ViewN != key || raw.Epoch <= 0 || raw.Epoch > s.next || dt == corepb.PBFTMessage_SRL && raw.Epoch != key ||
+			dt == corepb.PBFTMessage_BLOCK && !bytes.Equal(raw.Data, hash[:]) {
+			continue
+		}
+		if dt == corepb.PBFTMessage_BLOCK {
+			if expected, known := s.blockEpoch(uint64(key)); known && raw.Epoch != expected {
+				continue
+			}
+		}
+		if !h.validPbftSign(e.result.Data, e.result.Signature, s.current) {
+			continue
+		}
+		epoch = raw.Epoch
+		if err := h.storeHistorical(e, s); err != nil {
+			pbftLog.Warn("PBFT sync persist failed", "type", dt, "view", key, "err", err)
+			return epoch, true
+		}
+		break
+	}
+	// Do not consume a concurrently admitted alternative. Invalid candidates
+	// can be fetched again after rotation without waiting for raw dedup.
+	h.mu.Lock()
+	if m[key] == first {
+		delete(m, key)
+		h.rawDedupMu.Lock()
+		for e := first; e != nil; e = e.alternative {
+			delete(h.rawDedup, e.hash)
+		}
+		h.rawDedupMu.Unlock()
+	}
+	h.mu.Unlock()
+	return epoch, false
+}
+
+// Under the shared proof lock, preserve a sound live or historical proof.
+// Replace wrong-fork, malformed or non-quorum rows. A storage read error
+// cannot be treated as absence. Only live publication may move the cursor.
+func (h *PbftDataSyncHandler) storeHistorical(e *commitCacheEntry, s pbftSnapshot) error {
+	raw := e.raw
+	var old *corepb.PBFTCommitResult
+	var err error
+	if raw.DataType == corepb.PBFTMessage_BLOCK {
+		old, _, err = rawdb.ReadBlockSignDataStrict(h.db, raw.ViewN)
+	} else {
+		old, _, err = rawdb.ReadSrSignDataStrict(h.db, raw.Epoch)
+	}
+	if err != nil {
+		return err
+	}
+	if old != nil && h.keepExisting(old, raw, s) {
+		return nil
+	}
+	if raw.DataType == corepb.PBFTMessage_BLOCK {
+		return rawdb.WriteBlockSignData(h.db, raw.ViewN, e.result)
+	}
+	return rawdb.WriteSrSignData(h.db, raw.Epoch, e.result)
+}
+
+func (h *PbftDataSyncHandler) keepExisting(old *corepb.PBFTCommitResult, incoming *corepb.PBFTMessage_Raw, s pbftSnapshot) bool {
+	var prior corepb.PBFTMessage_Raw
+	if proto.Unmarshal(old.Data, &prior) != nil || prior.MsgType != corepb.PBFTMessage_COMMIT ||
+		prior.DataType != incoming.DataType || prior.ViewN != incoming.ViewN || prior.Epoch != incoming.Epoch {
+		return false
+	}
+	if !bytes.Equal(prior.Data, incoming.Data) {
+		// BLOCK already matched the applied hash. For SRL prefer the
+		// actual active schedule when known, otherwise preserve a sound
+		// quorum instead of replacing it with a conflicting sync payload.
+		if prior.DataType == corepb.PBFTMessage_BLOCK || incoming.Epoch == s.next && bytes.Equal(incoming.Data, pbftSRLBytes(s.current)) {
+			return false
+		}
+	}
+	canonical, err := canonicalPbftRaw(&prior)
+	if err != nil || !bytes.Equal(canonical, old.Data) || len(old.ProtoReflect().GetUnknown()) != 0 {
+		return false
+	}
+	// A live maintenance BLOCK can carry the outgoing committee's votes.
+	return h.validPbftSign(canonical, old.Signature, s.current) ||
+		prior.Epoch <= s.before && h.validPbftSign(canonical, old.Signature, s.previous)
+}
+
+// In addition to Java's signature checks, require distinct recovered SRs,
+// bounded by the number of active witnesses, regardless of header encoding.
 func (h *PbftDataSyncHandler) validPbftSign(rawBytes []byte, sigs [][]byte, witnesses []tcommon.Address) bool {
 	h.validSignCalls.Add(1)
 	if len(sigs) < h.agreeNodeCount() || len(sigs) > pbftMaxAgreeCount {
@@ -476,6 +552,9 @@ func (h *PbftDataSyncHandler) validPbftSign(rawBytes []byte, sigs [][]byte, witn
 	witnessSet := make(map[tcommon.Address]struct{}, len(witnesses))
 	for _, w := range witnesses {
 		witnessSet[w] = struct{}{}
+	}
+	if len(sigs) > len(witnessSet) {
+		return false
 	}
 	digest := sha256.Sum256(rawBytes)
 	seen := make(map[tcommon.Address]struct{}, len(sigs))
@@ -499,54 +578,46 @@ func (h *PbftDataSyncHandler) allowPBFT() bool {
 	return allowPBFTWithSticky(h.chain, &h.pbftActive)
 }
 
-// makeRoomNoLock ensures a new entry can be inserted into m without ever
-// letting unverified or future-epoch entries evict verified entries. Non-sync
-// unverified entries remain capped at pbftCommitUnverifiedMaxSize (32), whereas
-// active-sync future-epoch commits may use remaining free capacity up to
-// pbftCommitCacheMaxSize (200) so cross-maintenance sync batches don't drop proofs.
-func (h *PbftDataSyncHandler) makeRoomNoLock(m map[int64]*commitCacheEntry, incomingVerified, incomingSyncFuture bool, now time.Time) bool {
-	if !incomingVerified {
-		unverifiedCap := pbftCommitUnverifiedMaxSize
-		if incomingSyncFuture {
-			unverifiedCap = pbftCommitCacheMaxSize
-		}
-		countUnverified := func() (int, int64, bool) {
-			cnt := 0
-			var oldestKey int64
-			var oldestTime time.Time
-			hasOldest := false
-			for k, e := range m {
-				if !e.verified {
-					cnt++
-					if !hasOldest || e.added.Before(oldestTime) {
-						oldestKey = k
-						oldestTime = e.added
-						hasOldest = true
-					}
-				}
-			}
-			return cnt, oldestKey, hasOldest
-		}
-		unvCount, oldestUnvKey, hasOldestUnv := countUnverified()
-		if unvCount >= unverifiedCap || len(m) >= pbftCommitCacheMaxSize {
-			for k, e := range m {
-				if now.Sub(e.added) > pbftCommitCacheTTL {
-					delete(m, k)
-				}
-			}
-			unvCount, oldestUnvKey, hasOldestUnv = countUnverified()
-			if unvCount >= unverifiedCap || len(m) >= pbftCommitCacheMaxSize {
-				if !hasOldestUnv {
-					// Cache is full of verified entries; never evict verified for unverified.
-					return false
-				}
-				delete(m, oldestUnvKey)
-			}
-		}
-		return len(m) < pbftCommitCacheMaxSize
-	}
+func (h *PbftDataSyncHandler) trim() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.trimNoLock(h.sync != nil && h.sync.IsSyncing())
+}
 
-	if len(m) < pbftCommitCacheMaxSize {
+func (h *PbftDataSyncHandler) trimNoLock(syncing bool) {
+	if syncing {
+		return
+	}
+	for _, m := range []map[int64]*commitCacheEntry{h.blockCache, h.srlCache} {
+		if len(m) <= pbftCommitUnverifiedMaxSize {
+			continue
+		}
+		for {
+			n, k := oldestDeferred(m)
+			if n <= pbftCommitUnverifiedMaxSize {
+				break
+			}
+			delete(m, k)
+		}
+	}
+}
+
+func oldestDeferred(m map[int64]*commitCacheEntry) (int, int64) {
+	n := 0
+	var key int64
+	for k, e := range m {
+		if !e.verified {
+			if n == 0 || e.added.Before(m[key].added) {
+				key = k
+			}
+			n++
+		}
+	}
+	return n, key
+}
+
+func (h *PbftDataSyncHandler) makeRoomNoLock(m map[int64]*commitCacheEntry, verified, syncing bool, now time.Time) bool {
+	if len(m) < pbftCommitUnverifiedMaxSize || len(m) < pbftCommitCacheMaxSize && (verified || syncing) {
 		return true
 	}
 	for k, e := range m {
@@ -554,38 +625,28 @@ func (h *PbftDataSyncHandler) makeRoomNoLock(m map[int64]*commitCacheEntry, inco
 			delete(m, k)
 		}
 	}
+	n, k := oldestDeferred(m)
+	if !verified && !syncing && n >= pbftCommitUnverifiedMaxSize {
+		delete(m, k)
+		return true
+	}
 	if len(m) < pbftCommitCacheMaxSize {
 		return true
 	}
-	// Prefer evicting the oldest unverified entry before ever evicting a verified entry.
-	var oldestUnvKey int64
-	var oldestUnvTime time.Time
-	hasOldestUnv := false
-	var oldestVerKey int64
-	var oldestVerTime time.Time
-	hasOldestVer := false
-	for k, e := range m {
-		if !e.verified {
-			if !hasOldestUnv || e.added.Before(oldestUnvTime) {
-				oldestUnvKey = k
-				oldestUnvTime = e.added
-				hasOldestUnv = true
-			}
-		} else {
-			if !hasOldestVer || e.added.Before(oldestVerTime) {
-				oldestVerKey = k
-				oldestVerTime = e.added
-				hasOldestVer = true
-			}
+	if n != 0 {
+		delete(m, k)
+		return true
+	}
+	if !verified {
+		return false
+	}
+	var oldest *commitCacheEntry
+	for i, e := range m {
+		if oldest == nil || e.added.Before(oldest.added) {
+			oldest = e
+			k = i
 		}
 	}
-	if hasOldestUnv {
-		delete(m, oldestUnvKey)
-		return true
-	}
-	if hasOldestVer {
-		delete(m, oldestVerKey)
-		return true
-	}
-	return false
+	delete(m, k)
+	return true
 }

@@ -1,31 +1,5 @@
-// Package net — pbft_producer.go: SR-side PBFT signing & emit (M6b slice 2).
-//
-// Slice 1 ported java-tron's PbftMessage builders (PREPREPARE / PREPARE /
-// COMMIT) and registered a no-op block hook in --witness mode.
-//
-// Slice 2 promotes the producer to a first-class participant in the
-// three-phase state machine implemented by net/pbft_handler.go:
-//
-//   * `OnBlockApplied` builds and broadcasts a BLOCK PREPREPARE for the
-//     freshly inserted block (mirrors java-tron PbftManager.blockPrePrepare:
-//     consensus/src/main/java/org/tron/consensus/pbft/PbftManager.java:42).
-//
-//   * `OnMaintenance` (new chain hook) builds and broadcasts an SRL
-//     PREPREPARE carrying the post-rotation active-witness set (mirrors
-//     PbftManager.srPrePrepare: PbftManager.java:57).
-//
-//   * `EmitPrepare` / `EmitCommit` are invoked by the receive-side state
-//     machine in pbft_handler.go when an inbound PREPREPARE / quorum-of-
-//     PREPARE event fires, mirroring PbftMessageHandle.onPrePrepare's
-//     `for (Miner miner : getSrMinerList(epoch))` loop
-//     (PbftMessageHandle.java:128) and onPrepare's analogous loop at line 173.
-//
-// Multi-SR key support: the producer can hold N keys (one per local SR).
-// Every emit method iterates the keys and produces one signed payload per
-// local SR whose address is in the current/previous shuffled witness set —
-// matching java-tron's `getSrMinerList(epoch)` which filters Param.miners
-// against the maintenance witness list.
-
+// PBFT proposals are local. Eligible witnesses broadcast PREPARE and COMMIT
+// for the same proposal and feed those signatures back to the local round.
 package net
 
 import (
@@ -33,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -58,6 +33,8 @@ type PbftProducer struct {
 	srKeys    []*ecdsa.PrivateKey
 	srAddrs   []tcommon.Address
 	peersFunc func() []*p2p.Peer
+	peerCount func() int
+	owner     *PbftHandler
 
 	// broadcast is the per-payload fan-out callback. In production it sends
 	// to every handshaked peer via peersFunc (or p.server.Peers() fallback);
@@ -95,8 +72,46 @@ func NewPbftProducer(chain *core.BlockChain, db ethdb.KeyValueStore, server *p2p
 		srKeys:  filtered,
 		srAddrs: addrs,
 	}
+	if chain != nil {
+		pbftChainFor(chain)
+	}
+	if server != nil {
+		p.peerCount = server.PeerCount
+	}
 	p.broadcast = p.defaultBroadcast
 	return p
+}
+
+// AddWitnessAccountKey associates a configured witness owner with its
+// signing key, as in ConsensusService.start. The owner controls miner
+// selection only. Peers still verify the recovered signer against the SR list.
+func (p *PbftProducer) AddWitnessAccountKey(owner tcommon.Address, key *ecdsa.PrivateKey) {
+	if p == nil || key == nil || owner == (tcommon.Address{}) {
+		return
+	}
+	signer := crypto.PubkeyToAddress(&key.PublicKey)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, k := range p.srKeys {
+		if p.srAddrs[i] == owner || crypto.PubkeyToAddress(&k.PublicKey) == signer {
+			p.srKeys[i], p.srAddrs[i] = key, owner
+			return
+		}
+	}
+	p.srKeys = append(p.srKeys, key)
+	p.srAddrs = append(p.srAddrs, owner)
+}
+
+func (p *PbftProducer) SetSyncService(ss *SyncService) {
+	p.mu.Lock()
+	p.sync = ss
+	p.mu.Unlock()
+}
+
+func (p *PbftProducer) SetPeerCountFunc(fn func() int) {
+	p.mu.Lock()
+	p.peerCount = fn
+	p.mu.Unlock()
 }
 
 // SetBroadcastFunc overrides the outbound fan-out — used by tests to capture
@@ -305,7 +320,8 @@ func (p *PbftProducer) allowPBFT() bool {
 	if p == nil || p.chain == nil || p.db == nil {
 		return false
 	}
-	return p.chain.BufferedDPInt64("allow_pbft") >= 1
+	s, ok := readPbftSnapshot(p.chain, p.db)
+	return ok && s.enabled
 }
 
 // localSRKeys returns the subset of (key, addr) pairs whose address is an
@@ -324,7 +340,10 @@ func (p *PbftProducer) localSRKeys(epoch int64) ([]*ecdsa.PrivateKey, []tcommon.
 		copy(as, p.srAddrs)
 		return ks, as
 	}
-	witnesses := pbftWitnessSignersForEpoch(p.chain, p.db, epoch)
+	return p.keysFor(pbftWitnessSignersForEpoch(p.chain, p.db, epoch))
+}
+
+func (p *PbftProducer) keysFor(witnesses []tcommon.Address) ([]*ecdsa.PrivateKey, []tcommon.Address) {
 	inSet := make(map[tcommon.Address]struct{}, len(witnesses))
 	for _, w := range witnesses {
 		inSet[w] = struct{}{}
@@ -358,17 +377,36 @@ func (p *PbftProducer) IsLocalSR() bool {
 // outgoing SRs can still sign a maintenance-boundary block's pre-maintenance
 // epoch even after rotating out of the new epoch's active set.
 func (p *PbftProducer) canSendForEpoch(epoch int64) ([]*ecdsa.PrivateKey, bool) {
-	if !p.allowPBFT() {
+	if p == nil || p.db == nil {
 		return nil, false
 	}
-	if p.sync != nil && (p.sync.IsSyncing() || p.sync.IsPaused()) {
+	s, ok := readPbftSnapshot(p.chain, p.db)
+	if !ok {
 		return nil, false
 	}
-	keys, _ := p.localSRKeys(epoch)
-	return keys, len(keys) > 0
+	return p.canSendSnapshot(s, epoch)
 }
 
-// canSend gates outbound PBFT messages for the current epoch.
+func (p *PbftProducer) canSendSnapshot(s pbftSnapshot, epoch int64) ([]*ecdsa.PrivateKey, bool) {
+	if !s.enabled || s.head == nil {
+		return nil, false
+	}
+	p.mu.RLock()
+	ss, count, peers, h := p.sync, p.peerCount, p.peersFunc, p.handler
+	if h == nil {
+		h = p.owner
+	}
+	p.mu.RUnlock()
+	if h != nil && h.stopped.Load() || ss != nil && (ss.IsSyncing() || ss.IsPaused()) {
+		return nil, false
+	}
+	if count != nil && count() == 0 || peers != nil && len(peers()) == 0 {
+		return nil, false
+	}
+	keys, _ := p.keysFor(s.witnesses(epoch))
+	return keys, len(keys) != 0
+}
+
 func (p *PbftProducer) canSend() bool {
 	_, ok := p.canSendForEpoch(0)
 	return ok
@@ -411,85 +449,102 @@ func (p *PbftProducer) EmitPrepare(parent *corepb.PBFTMessage_Raw) {
 	p.emitPrepareForSlot(parent, "", 0, [32]byte{})
 }
 
-func (p *PbftProducer) emitPrepareForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64, dataHash [32]byte) {
-	if p == nil || parent == nil {
-		return
-	}
-	keys, ok := p.canSendForEpoch(parent.GetEpoch())
-	if !ok {
-		return
-	}
-	for _, k := range keys {
-		p.mu.RLock()
-		h := p.handler
-		p.mu.RUnlock()
-		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, true) {
-			return
-		}
-		payload, err := p.BuildPrepareMsgWith(parent, k)
-		if err != nil {
-			pbftLog.Warn("PBFT PREPARE build failed", "err", err)
-			continue
-		}
-		p.dispatchForSlot(payload, no, slotGen, dataHash, true)
-	}
+func (p *PbftProducer) emitPrepareForSlot(parent *corepb.PBFTMessage_Raw, no string, gen uint64, hash [32]byte) {
+	p.emit(parent, corepb.PBFTMessage_PREPARE, no, gen, hash)
 }
 
-// EmitCommit is invoked by pbft_handler.go onPrepare when the PREPARE
-// quorum is reached. For each local SR key it builds a COMMIT derived from
-// parent and dispatches it.
-//
-// Java parallel: PbftMessageHandle.onPrepare's loop at line 173.
 func (p *PbftProducer) EmitCommit(parent *corepb.PBFTMessage_Raw) {
-	var dataHash [32]byte
 	if parent != nil {
-		dataHash = sha256.Sum256(parent.GetData())
+		p.emitCommitForSlot(parent, "", 0, sha256.Sum256(parent.Data))
 	}
-	p.emitCommitForSlot(parent, "", 0, dataHash)
 }
 
-func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no string, slotGen uint64, dataHash [32]byte) {
-	if p == nil || parent == nil {
-		return
+func (p *PbftProducer) emitCommitForSlot(parent *corepb.PBFTMessage_Raw, no string, gen uint64, hash [32]byte) bool {
+	return p.emit(parent, corepb.PBFTMessage_COMMIT, no, gen, hash)
+}
+
+func (p *PbftProducer) emit(parent *corepb.PBFTMessage_Raw, mt corepb.PBFTMessage_MsgType, no string, gen uint64, hash [32]byte) bool {
+	if p == nil || parent == nil || parent.Epoch <= 0 {
+		return false
 	}
-	keys, ok := p.canSendForEpoch(parent.GetEpoch())
+	keys, ok := p.canSendForEpoch(parent.Epoch)
 	if !ok {
-		return
+		return false
 	}
-	for _, k := range keys {
+	if gen == 0 {
 		p.mu.RLock()
-		h := p.handler
-		p.mu.RUnlock()
-		if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, true) {
-			return
+		h := p.owner
+		if h == nil {
+			h = p.handler
 		}
-		payload, err := p.BuildCommitMsgWith(parent, k)
+		p.mu.RUnlock()
+		if h != nil {
+			no = pbftNo(parent.ViewN, parent.DataType)
+			h.smMu.Lock()
+			gen = h.slotGen[no]
+			epoch := h.preEpochs[no]
+			h.smMu.Unlock()
+			if gen == 0 || epoch != parent.Epoch {
+				return false
+			}
+			hash = sha256.Sum256(parent.Data)
+		}
+	}
+	sent := false
+	for _, k := range keys {
+		payload, err := p.deriveAndSign(parent, mt, k)
 		if err != nil {
-			pbftLog.Warn("PBFT COMMIT build failed", "err", err)
+			pbftLog.Warn("PBFT sign failed", "err", err)
 			continue
 		}
-		p.dispatchForSlot(payload, no, slotGen, dataHash, true)
+		dk := pbftDedupKeyWithEpoch(parent.ViewN, parent.Epoch, parent.DataType, crypto.PubkeyToAddress(&k.PublicKey), mt, parent.Data)
+		if p.dispatchForSlot(payload, no, gen, hash, dk) {
+			sent = true
+		}
 	}
+	return sent
 }
 
-// dispatch broadcasts a self-built payload to peers and re-enters the
-// receive-side SM for self-counting via a wg-tracked handler task.
-func (p *PbftProducer) dispatch(payload []byte) {
-	p.dispatchForSlot(payload, "", 0, [32]byte{}, false)
-}
-
-func (p *PbftProducer) dispatchForSlot(payload []byte, no string, slotGen uint64, dataHash [32]byte, checkDataHash bool) {
+// The callback admits the message to the peer queues. Hold the generation
+// stable through admission, without holding smMu across the callback. Feed
+// the vote back synchronously with the same generation after releasing locks
+// so PREPARE -> COMMIT -> persistence can re-enter the handler.
+func (p *PbftProducer) dispatchForSlot(payload []byte, no string, gen uint64, hash [32]byte, dk string) bool {
 	p.mu.RLock()
-	bc := p.broadcast
-	h := p.handler
+	broadcast, h, owner := p.broadcast, p.handler, p.owner
 	p.mu.RUnlock()
-	if slotGen != 0 && h != nil && !h.isSlotActive(no, slotGen, dataHash, checkDataHash) {
-		return
+	if owner == nil {
+		owner = h
 	}
-	if bc != nil {
-		bc(payload)
+	if gen != 0 {
+		if owner == nil || !owner.enter() {
+			return false
+		}
+		defer owner.wg.Done()
+		if !owner.broadcastForSlot(no, gen, hash, dk, broadcast, payload) {
+			return false
+		}
+	} else if broadcast != nil {
+		broadcast(payload)
 	}
 	if h != nil {
-		h.enqueueSelfForSlot(payload, no, slotGen, dataHash, checkDataHash)
+		h.handleSelfPbftMsgForSlot(payload, no, gen, hash, gen != 0)
 	}
+	return true
+}
+
+func (h *PbftHandler) broadcastForSlot(no string, gen uint64, hash [32]byte, dk string, send func([]byte), payload []byte) bool {
+	h.shared.fence.RLock()
+	defer h.shared.fence.RUnlock()
+	stripe := h.slotPersistLock(no)
+	stripe.Lock()
+	defer stripe.Unlock()
+	h.emitMu.RLock()
+	defer h.emitMu.RUnlock()
+	if h.stopped.Load() || h.syncing() || !h.isSlotActive(no, gen, hash, true) || send == nil {
+		return false
+	}
+	h.recordSelfDedup(dk, time.Now())
+	send(payload)
+	return true
 }

@@ -31,6 +31,7 @@ import (
 // faultInjectDB wraps an ethdb.Database to inject failures on Put and/or Batch.Write.
 type faultInjectDB struct {
 	ethdb.Database
+	onPut        atomic.Pointer[func()]
 	failPut      atomic.Bool
 	failBatch    atomic.Bool
 	onBatchWrite atomic.Pointer[func()]
@@ -42,6 +43,9 @@ type faultInjectBatch struct {
 }
 
 func (db *faultInjectDB) Put(key, value []byte) error {
+	if fn := db.onPut.Load(); fn != nil {
+		(*fn)()
+	}
 	if db.failPut.Load() {
 		return errors.New("injected put error")
 	}
@@ -193,11 +197,11 @@ func TestNET02_PbftCommitCacheProtectionDedupAndRateLimit(t *testing.T) {
 
 	ph.OnBlockApplied(blk)
 	for i := range 27 {
-		prep := makePbftPayloadWithData(t, srKeys[i], 5, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+		prep := makePbftPayloadWithDataEpoch(t, srKeys[i], 5, 100_000_000, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
 		if !th.handleProtocolMessage(peer, p2p.MsgPbftMsg, prep) {
 			t.Fatalf("handleProtocolMessage rejected valid 0x34 PREPARE #%d", i)
 		}
-		comm := makePbftPayloadWithData(t, srKeys[i], 5, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
+		comm := makePbftPayloadWithDataEpoch(t, srKeys[i], 5, 100_000_000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, blkID.Hash[:])
 		if !th.handleProtocolMessage(peer, p2p.MsgPbftMsg, comm) {
 			t.Fatalf("handleProtocolMessage rejected valid 0x34 COMMIT #%d", i)
 		}
@@ -505,7 +509,7 @@ func TestNET44_PbftCommitCacheTTLAndExistingKeyUpdate(t *testing.T) {
 	// 1) Expired entry must be ignored by ProcessOnBlock.
 	blk1 := insertCanonicalStubBlocks(t, bc, 1)
 	id1 := blk1.ID()
-	p1, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id1.Hash[:])
+	p1, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id1.Hash[:])
 	h.HandleCommitMsg(nil, p1)
 	advanceTime(pbftCommitCacheTTL + time.Second)
 	h.ProcessOnBlock(blk1)
@@ -513,21 +517,20 @@ func TestNET44_PbftCommitCacheTTLAndExistingKeyUpdate(t *testing.T) {
 		t.Fatal("expected expired cached commit entry to be ignored by ProcessOnBlock")
 	}
 
-	// 2) Expired verified entry must not block a fresh replacement.
-	blk2 := insertCanonicalStubBlocks(t, bc, 2)
-	id2 := blk2.ID()
-	p2Old, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 2, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xaa}, 32))
-	h.HandleCommitMsg(nil, p2Old)
+	// 2) An expired verified entry must not block an unverified future
+	// replacement, even when the latter needs the next witness schedule.
+	pOld, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 3, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xaa}, 32))
+	h.HandleCommitMsg(nil, pOld)
+	if e := h.blockCache[3]; e == nil || !e.verified {
+		t.Fatal("missing original verified entry")
+	}
 	advanceTime(pbftCommitCacheTTL + time.Second)
-
-	forgedKey, _ := ethcrypto.GenerateKey()
-	p2FreshUnv, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{forgedKey}, 2, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id2.Hash[:])
-	h.HandleCommitMsg(nil, p2FreshUnv)
-	h.mu.Lock()
-	e2 := h.blockCache[2]
-	h.mu.Unlock()
-	if e2 == nil || !bytes.Equal(e2.raw.GetData(), id2.Hash[:]) {
-		t.Fatal("expected expired verified entry not to block replacement")
+	nextSigner, _ := ethcrypto.GenerateKey()
+	futureHash := bytes.Repeat([]byte{0xbb}, 32)
+	pFresh, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{nextSigner}, 3, bc.NextMaintenanceTime()+testPbftEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, futureHash)
+	h.HandleCommitMsg(nil, pFresh)
+	if e := h.blockCache[3]; e == nil || e.verified || !bytes.Equal(e.raw.Data, futureHash) {
+		t.Fatal("expired verified entry blocked replacement")
 	}
 
 	// 3) Updating an existing key in a full cache must NOT evict any unrelated key.
@@ -535,11 +538,11 @@ func TestNET44_PbftCommitCacheTTLAndExistingKeyUpdate(t *testing.T) {
 	h.blockCache = make(map[int64]*commitCacheEntry, pbftCommitCacheMaxSize)
 	h.mu.Unlock()
 	for i := int64(10); i < 10+pbftCommitCacheMaxSize; i++ {
-		p, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, i, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{byte(i)}, 32))
+		p, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, i, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{byte(i)}, 32))
 		h.HandleCommitMsg(nil, p)
 	}
 	// Update existing key 10 with a different payload (different raw hash to bypass rawDedup).
-	p10New, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 10, 1, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xee}, 32))
+	p10New, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 10, testPbftEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bytes.Repeat([]byte{0xee}, 32))
 	h.HandleCommitMsg(nil, p10New)
 
 	h.mu.Lock()
@@ -552,7 +555,7 @@ func TestNET44_PbftCommitCacheTTLAndExistingKeyUpdate(t *testing.T) {
 			t.Fatalf("unrelated key %d was evicted during existing-key update", i)
 		}
 	}
-	if e10 := h.blockCache[10]; e10 == nil || e10.raw.GetEpoch() != 1 || !bytes.Equal(e10.raw.GetData(), bytes.Repeat([]byte{0xee}, 32)) {
+	if e10 := h.blockCache[10]; e10 == nil || e10.raw.GetEpoch() != testPbftEpoch || !bytes.Equal(e10.raw.GetData(), bytes.Repeat([]byte{0xee}, 32)) {
 		t.Fatalf("key 10 was not updated with replacement payload: got %+v", e10)
 	}
 }
@@ -574,6 +577,7 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 
 	dp := bc.DynProps()
 	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", testPbftEpoch)
 	bc.SetDynPropsCacheForTest(dp)
 
 	h := NewPbftHandler(bc, fdb, nil, nil)
@@ -1168,7 +1172,7 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 		if tc.pauseOnly {
 			ssUnpaused := NewSyncService(bc, nil)
 			defer ssUnpaused.Stop()
-			hGuard.sync = ssUnpaused
+			hGuard.SetSyncService(ssUnpaused)
 		} else {
 			ssGuard.mu.Lock()
 			ssGuard.doReset()
@@ -1186,7 +1190,7 @@ func TestNET27_PbftPersistOffLockAtomicAndErrorHandling(t *testing.T) {
 	ds.SetAgreeNodeCount(1)
 	blk10 := insertCanonicalStubBlocks(t, bc, 10)
 	id10 := blk10.ID()
-	p10, _ := buildCommitResultWithData(t, keys[:1], 10, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id10.Hash[:])
+	p10, _ := buildCommitResultWithData(t, keys[:1], 10, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id10.Hash[:])
 	ds.HandleCommitMsg(nil, p10)
 
 	fdb.failPut.Store(true)
@@ -1378,7 +1382,7 @@ func TestNET28_PostQuorumLateVotesAndForkSwitchStaleReplay(t *testing.T) {
 		MsgType:  corepb.PBFTMessage_PREPREPARE,
 		DataType: corepb.PBFTMessage_BLOCK,
 		ViewN:    13,
-		Epoch:    0,
+		Epoch:    testPbftEpoch,
 		Data:     id13.Hash[:],
 	}
 	prepPayload13, err := rig3.p.BuildPrepareMsgWith(raw13, rig3.srKeys[0])
@@ -1548,7 +1552,7 @@ func TestNET29_SendPbftCommitMessageForkProofAndSRLMiss(t *testing.T) {
 	// 3) PbftDataSyncHandler.ProcessOnBlock overwrites stale fork proof at height 1 with canonical proof.
 	ds := NewPbftDataSyncHandler(bc, bc.DB())
 	ds.SetAgreeNodeCount(1)
-	canonPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 6000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	canonPayload, _ := buildCommitResultWithData(t, []*ecdsa.PrivateKey{k}, 1, 12000, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
 	ds.HandleCommitMsg(nil, canonPayload)
 	ds.ProcessOnBlock(blk)
 

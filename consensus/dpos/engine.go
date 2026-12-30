@@ -76,17 +76,17 @@ func (d *DPoS) GetScheduledWitness(slot int64) (common.Address, error) {
 }
 
 func (d *DPoS) IsInMaintenance(timestamp int64) bool {
-	maintTime := d.chain.NextMaintenanceTime()
-	if maintTime <= 0 {
-		return false
-	}
-	return timestamp >= maintTime
+	return timestamp >= d.chain.NextMaintenanceTime()
 }
 
+// DoMaintenance is a no-op retained for Engine compatibility. BlockChain
+// applies maintenance in the block transaction, including votes and rewards.
 func (d *DPoS) DoMaintenance(chain consensus.ChainHeaderWriter) error {
 	return nil
 }
 
+// PayBlockReward credits the legacy allowance only. Delegation-era rewards
+// require the block processor and its brokerage and reward-pool accounting.
 func (d *DPoS) PayBlockReward(chain consensus.ChainHeaderWriter, witness common.Address) {
 	PayBlockReward(chain, witness)
 }

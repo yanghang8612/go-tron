@@ -3,18 +3,19 @@ package net
 import (
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"slices"
 	"testing"
 
-	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
-	"github.com/tronprotocol/go-tron/core/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -28,13 +29,16 @@ func makeDataSyncHandler(t *testing.T) (*PbftDataSyncHandler, *core.BlockChain) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = bc.Close() })
 	// allow_pbft is a rooted DP key (Phase 3b); stage it into the head cache
 	// the handler reads, not flat dp-.
 	dp := bc.DynProps()
 	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", testPbftEpoch)
 	bc.SetDynPropsCacheForTest(dp)
 
 	h := NewPbftDataSyncHandler(bc, bc.DB())
+	t.Cleanup(func() { _ = h.Stop() })
 	return h, bc
 }
 
@@ -69,21 +73,9 @@ func buildCommitResultWithData(t *testing.T, keys []*ecdsa.PrivateKey, viewN, ep
 	return payload, result
 }
 
-// buildCommitResult creates a PBFTCommitResult for blockNum/epoch signed by the given keys.
-func buildCommitResult(t *testing.T, keys []*ecdsa.PrivateKey, viewN int64, dt corepb.PBFTMessage_DataType) ([]byte, *corepb.PBFTCommitResult) {
-	t.Helper()
-	epoch := int64(0)
-	var data []byte
-	if dt == corepb.PBFTMessage_SRL {
-		epoch = viewN
-		data = []byte("srl_payload")
-	} else {
-		data = make([]byte, 32)
-	}
-	return buildCommitResultWithData(t, keys, viewN, epoch, corepb.PBFTMessage_COMMIT, dt, data)
-}
-
-func registerSRs(t *testing.T, db interface{ DB() interface{ Put([]byte, []byte) error } }, keys []*ecdsa.PrivateKey) []tcommon.Address {
+func registerSRs(t *testing.T, db interface {
+	DB() interface{ Put([]byte, []byte) error }
+}, keys []*ecdsa.PrivateKey) []tcommon.Address {
 	addrs := make([]tcommon.Address, len(keys))
 	for i, k := range keys {
 		addrs[i] = crypto.PubkeyToAddress(&k.PublicKey)
@@ -110,7 +102,7 @@ func TestPbftDataSyncValid(t *testing.T) {
 	viewN := int64(0) // genesis block number
 	gen := genesisBlock(bc)
 	genID := gen.ID()
-	payload, _ := buildCommitResultWithData(t, keys, viewN, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, genID.Hash[:])
+	payload, _ := buildCommitResultWithData(t, keys, viewN, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, genID.Hash[:])
 
 	h.HandleCommitMsg(nil, payload)
 
@@ -136,18 +128,19 @@ func TestPbftDataSyncInvalidSig(t *testing.T) {
 	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
 
 	viewN := int64(0)
-	payload, result := buildCommitResult(t, keys, viewN, corepb.PBFTMessage_BLOCK)
-	_ = result
+	payload, _ := buildCommitResultWithData(t, keys, viewN, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, genesisBlock(bc).Hash().Bytes())
 
-	// Tamper the last signature — replace byte 0 with 0xFF
 	var cr corepb.PBFTCommitResult
-	proto.Unmarshal(payload, &cr)
-	if len(cr.Signature) > 0 {
-		cr.Signature[len(cr.Signature)-1][0] ^= 0xFF
+	if proto.Unmarshal(payload, &cr) != nil || !h.validPbftSign(cr.Data, cr.Signature, addrs) {
+		t.Fatal("expected a valid canonical proof before tampering")
 	}
+	cr.Signature[len(cr.Signature)-1][0] ^= 0xFF
 	tampered, _ := proto.Marshal(&cr)
-
+	before := h.validSignCalls.Load()
 	h.HandleCommitMsg(nil, tampered)
+	if h.validSignCalls.Load() != before+1 {
+		t.Fatal("tampered proof did not reach signature verification")
+	}
 	h.ProcessOnBlock(genesisBlock(bc))
 
 	r := rawdb.ReadBlockSignData(bc.DB(), viewN)
@@ -179,6 +172,7 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = bc.Close() })
 	// Mainnet-shaped DP state: only the keys that mainnet genesis Set's land
 	// on disk. allow_pbft is flipped on by a proposal in real life; we Set
 	// it directly here so allowPBFT() short-circuits to true. Critically we
@@ -198,6 +192,7 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	}
 
 	h := NewPbftDataSyncHandler(bc, bc.DB())
+	t.Cleanup(func() { _ = h.Stop() })
 
 	keys := make([]*ecdsa.PrivateKey, 19)
 	addrs := make([]tcommon.Address, 19)
@@ -212,7 +207,7 @@ func TestPbftDataSync_SRLEpochUsesDefaultInterval(t *testing.T) {
 	// next_maintenance_time = 2*21_600_000 and the in-memory interval
 	// default 21_600_000, epoch should be 21_600_000.
 	const wantEpoch = int64(21_600_000)
-	payload, _ := buildCommitResult(t, keys, wantEpoch, corepb.PBFTMessage_SRL)
+	payload, _ := buildCommitResultWithData(t, keys, wantEpoch, wantEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl_payload"))
 	h.HandleCommitMsg(nil, payload)
 
 	// ProcessOnBlock on genesis (block #0) misses the per-block cache and
@@ -291,6 +286,7 @@ func TestPbftDataSync_SRLEpochUsesBufferedDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = bc.Close() })
 
 	// Flip allow_pbft on disk so allowPBFT() short-circuits — what matters
 	// here is the SRL epoch computation, not gate activation.
@@ -301,6 +297,7 @@ func TestPbftDataSync_SRLEpochUsesBufferedDP(t *testing.T) {
 	bc.SetDynPropsCacheForTest(dp)
 
 	h := NewPbftDataSyncHandler(bc, bc.DB())
+	t.Cleanup(func() { _ = h.Stop() })
 
 	// Apply block #1 with timestamp == oldNextMaint to cross the boundary.
 	// applyBlock will call dp.SetNextMaintenanceTime(3000 + 21_600_000)
@@ -372,7 +369,7 @@ func TestPbftDataSyncInsufficientSigs(t *testing.T) {
 	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
 
 	viewN := int64(0)
-	payload, _ := buildCommitResult(t, keys, viewN, corepb.PBFTMessage_BLOCK)
+	payload, _ := buildCommitResultWithData(t, keys, viewN, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, genesisBlock(bc).Hash().Bytes())
 
 	h.HandleCommitMsg(nil, payload)
 	h.ProcessOnBlock(genesisBlock(bc))
@@ -408,32 +405,24 @@ func TestPbftDataSyncAdversarialValidation250BlocksAndCoArrival(t *testing.T) {
 
 	// 1) Reject PREPARE msgType, wrong block hash, >27 sigs, and garbage-padded sig.
 	h.SetAgreeNodeCount(19)
-	prepCommit, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	prepCommit, _ := buildCommitResultWithData(t, keys[:19], 1, bc.NextMaintenanceTime(), corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, id.Hash[:])
 	h.HandleCommitMsg(nil, prepCommit)
-	wrongHash, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	wrongHash, _ := buildCommitResultWithData(t, keys[:19], 1, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
 	h.HandleCommitMsg(nil, wrongHash)
 	h.ProcessOnBlock(blk)
 	if rawdb.ReadBlockSignData(bc.DB(), 1) != nil {
 		t.Fatal("expected PREPARE msgType and wrong block hash not to persist")
 	}
 
-	// Garbage padding: 19 valid + 1 non-SR sig must fail validPbftSign strictly.
-	if h.validPbftSign(func() []byte {
-		p, _ := buildCommitResultWithData(t, keys[:19], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
-		var cr corepb.PBFTCommitResult
-		_ = proto.Unmarshal(p, &cr)
-		return cr.Data
-	}(), func() [][]byte {
-		p, _ := buildCommitResultWithData(t, append(keys[:19], keys[27]), 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
-		var cr corepb.PBFTCommitResult
-		_ = proto.Unmarshal(p, &cr)
-		return cr.Signature
-	}(), addrs) {
+	// One extra signature from an outsider invalidates the whole quorum.
+	paddedKeys := append(slices.Clone(keys[:19]), keys[27])
+	_, padded := buildCommitResultWithData(t, paddedKeys, 1, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	if h.validPbftSign(padded.Data, padded.Signature, addrs) {
 		t.Fatal("expected ValidPbftSignTask parity to reject commit containing any non-SR signature")
 	}
 
 	// >27 sigs rejected.
-	tooMany, _ := buildCommitResultWithData(t, keys[:28], 1, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
+	tooMany, _ := buildCommitResultWithData(t, keys[:28], 1, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, id.Hash[:])
 	h.HandleCommitMsg(nil, tooMany)
 	h.ProcessOnBlock(blk)
 	if rawdb.ReadBlockSignData(bc.DB(), 1) != nil {
@@ -445,7 +434,7 @@ func TestPbftDataSyncAdversarialValidation250BlocksAndCoArrival(t *testing.T) {
 	for i := 2; i <= 251; i++ {
 		b := insertCanonicalStubBlocks(t, bc, uint64(i))
 		bid := b.ID()
-		p, _ := buildCommitResultWithData(t, keys[:1], int64(i), 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bid.Hash[:])
+		p, _ := buildCommitResultWithData(t, keys[:1], int64(i), bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, bid.Hash[:])
 		h.HandleCommitMsg(nil, p)
 		h.ProcessOnBlock(b)
 		if rawdb.ReadBlockSignData(bc.DB(), int64(i)) == nil {
@@ -457,8 +446,8 @@ func TestPbftDataSyncAdversarialValidation250BlocksAndCoArrival(t *testing.T) {
 	b252 := insertCanonicalStubBlocks(t, bc, 252)
 	b252ID := b252.ID()
 	const srlEpoch = int64(50_000_000)
-	blkPayload, _ := buildCommitResultWithData(t, keys[:1], 252, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, b252ID.Hash[:])
-	poisonBlk, _ := buildCommitResultWithData(t, keys[27:28], 252, 0, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
+	blkPayload, _ := buildCommitResultWithData(t, keys[:1], 252, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, b252ID.Hash[:])
+	poisonBlk, _ := buildCommitResultWithData(t, keys[27:28], 252, bc.NextMaintenanceTime(), corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, make([]byte, 32))
 	srlPayload, _ := buildCommitResultWithData(t, keys[:1], srlEpoch, srlEpoch, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_SRL, []byte("srl_coarrival"))
 
 	h.HandleCommitMsg(nil, blkPayload)

@@ -653,3 +653,19 @@ func BenchmarkPrewarmHeaderSignatureWithMode(b *testing.B) {
 		})
 	}
 }
+
+func TestVerifyHeader_FirstBlockUsesTimestampSchedule(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := crypto.PubkeyToAddress(&key.PublicKey)
+	parent := genesisAt(0)
+	chain := &mockChainReader{currentBlock: parent, witnesses: []common.Address{signer, testEngineAddr(1)}}
+	if err := VerifyHeader(chain, signedHeaderBlock(t, 1, 3000, parent.Hash(), signer, key)); !errors.Is(err, ErrInvalidWitness) {
+		t.Fatalf("unscheduled first witness: %v", err)
+	}
+	if err := VerifyHeader(chain, signedHeaderBlock(t, 1, 6000, parent.Hash(), signer, key)); err != nil {
+		t.Fatalf("scheduled first witness after missed slot: %v", err)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"crypto/ecdsa"
 	"sync"
 	"testing"
-	"time"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
@@ -29,8 +28,8 @@ type pbftRig struct {
 	srAddrs  []tcommon.Address
 	localKey *ecdsa.PrivateKey
 
-	mu        sync.Mutex
-	captured  [][]byte
+	mu       sync.Mutex
+	captured [][]byte
 }
 
 func (r *pbftRig) outboundCount() int {
@@ -81,9 +80,11 @@ func newPbftRig(t *testing.T, numSRs, localKeyCount int) *pbftRig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = bc.Close() })
 	// allow_pbft is a rooted DP key (Phase 3b); stage it into the head cache.
 	dp := bc.DynProps()
 	dp.Set("allow_pbft", 1)
+	dp.Set("next_maintenance_time", testPbftEpoch)
 	bc.SetDynPropsCacheForTest(dp)
 
 	keys := make([]*ecdsa.PrivateKey, numSRs)
@@ -99,7 +100,7 @@ func newPbftRig(t *testing.T, numSRs, localKeyCount int) *pbftRig {
 	rawdb.WriteShuffledWitnesses(bc.DB(), addrs)
 
 	h := NewPbftHandler(bc, bc.DB(), nil, nil)
-	h.Start() //nolint:errcheck
+	h.Start()                      //nolint:errcheck
 	t.Cleanup(func() { h.Stop() }) //nolint:errcheck
 
 	localKeys := keys[:localKeyCount]
@@ -142,7 +143,7 @@ func TestPbft_PreparePhaseQuorum(t *testing.T) {
 	rig.p.OnBlockApplied(blk)
 
 	// Producer should have emitted exactly one PREPARE (one local key).
-	time.Sleep(30 * time.Millisecond)
+
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_PREPARE)); got != 1 {
 		t.Fatalf("after OnBlockApplied: outbound PREPARE count = %d, want 1", got)
 	}
@@ -157,7 +158,6 @@ func TestPbft_PreparePhaseQuorum(t *testing.T) {
 		p := makePbftPayloadWithData(t, rig.srKeys[i], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
 		rig.h.HandlePbftMsg(nil, p)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	// 18 PREPAREs → still no COMMIT.
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_COMMIT)); got != 0 {
@@ -167,7 +167,6 @@ func TestPbft_PreparePhaseQuorum(t *testing.T) {
 	// 19th PREPARE → quorum hit → COMMIT emit.
 	p19 := makePbftPayloadWithData(t, rig.srKeys[18], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data)
 	rig.h.HandlePbftMsg(nil, p19)
-	time.Sleep(80 * time.Millisecond)
 
 	if got := len(rig.outboundFiltered(corepb.PBFTMessage_COMMIT)); got != 1 {
 		t.Fatalf("at 19 PREPAREs: outbound COMMIT = %d, want 1", got)
@@ -191,7 +190,6 @@ func TestPbft_CommitPhaseQuorum(t *testing.T) {
 	for i := 0; i < 19; i++ {
 		rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[i], viewN, corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_BLOCK, data))
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	// At this point the SM has hit quorum on PREPARE and the producer should
 	// have emitted COMMIT for SR[0]. Feed 17 more inbound COMMITs from
@@ -199,7 +197,6 @@ func TestPbft_CommitPhaseQuorum(t *testing.T) {
 	for i := 1; i < 18; i++ {
 		rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[i], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data))
 	}
-	time.Sleep(40 * time.Millisecond)
 
 	// At 18 distinct COMMITs, no quorum write yet.
 	if r := rawdb.ReadBlockSignData(rig.bc.DB(), viewN); r != nil {
@@ -211,7 +208,6 @@ func TestPbft_CommitPhaseQuorum(t *testing.T) {
 
 	// 19th COMMIT → quorum write.
 	rig.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, rig.srKeys[18], viewN, corepb.PBFTMessage_COMMIT, corepb.PBFTMessage_BLOCK, data))
-	time.Sleep(80 * time.Millisecond)
 
 	if r := rawdb.ReadBlockSignData(rig.bc.DB(), viewN); r == nil {
 		t.Fatal("expected ReadBlockSignData to return a result after 19 COMMITs")
@@ -289,7 +285,6 @@ func TestPbft_SrlTriggerAtMaintenance(t *testing.T) {
 	// New witnesses post-rotation — pretend SR[20..26] are dropped.
 	newSet := rig.srAddrs[:20]
 	rig.p.OnMaintenance(block, newSet)
-	time.Sleep(30 * time.Millisecond)
 
 	if pp := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE); len(pp) != 0 {
 		t.Fatalf("expected 0 wire PREPREPARE, got %d", len(pp))
@@ -332,7 +327,6 @@ func TestPbft_MultiSrKeys(t *testing.T) {
 		},
 	})
 	rig.p.OnBlockApplied(block)
-	time.Sleep(40 * time.Millisecond)
 
 	if pp := rig.outboundFiltered(corepb.PBFTMessage_PREPREPARE); len(pp) != 0 {
 		t.Fatalf("expected 0 wire PREPREPARE, got %d", len(pp))
