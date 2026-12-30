@@ -82,10 +82,11 @@ var (
 	ErrLegacyCreateEmptyCode  = errors.New("Unknown Exception")
 	ErrTransferFailed         = errors.New("transfer trx failed: Cannot transfer TRX to yourself.")
 	ErrTokenTransferFailed    = errors.New("transfer trc10 failed: Cannot transfer asset to yourself.")
-	ErrInvalidTokenID         = errors.New("invalid token id")
-	ErrInvalidTokenIDTransfer = errors.New("invalid token id")
+	ErrInvalidTokenID         = errors.New("validateForSmartContract failure:not valid token id")
+	ErrInvalidTokenIDTransfer = errors.New("validateForSmartContract failure:not valid token id")
 	errPrecompileFailure      = errors.New("precompile returned failure")
 	errExecutionFailed        = errors.New("execution failed")
+	errPrecompileOutputBounds = errors.New("precompile output exceeds Java memory bounds")
 	// ErrPrecompileUnknown models an uncaught RuntimeException escaping a
 	// java-tron precompile's execute() (e.g. ValidateMultiSign's words[0..3]
 	// access on a short input). java's RuntimeImpl.setResultCode maps such a raw
@@ -148,6 +149,38 @@ var (
 // escapes the CALL frame, consumes all remaining energy, and RuntimeImpl maps
 // it to contractResult.UNKNOWN.
 var ErrValidateForSmartContract = errors.New("validateForSmartContract failure")
+
+// Legacy token ID conversion throws ArithmeticException before validation.
+type tokenIDOverflowError struct{}
+
+func (tokenIDOverflowError) Error() string { return errBigIntOutOfLongRange.Error() }
+func (tokenIDOverflowError) Is(target error) bool {
+	return target == ErrInvalidTokenID || target == errBigIntOutOfLongRange
+}
+
+type validationError struct {
+	reason     string
+	precompile bool
+}
+
+func (e validationError) Error() string {
+	return ErrValidateForSmartContract.Error() + ":" + e.reason
+}
+
+func (e validationError) Is(target error) bool {
+	return target == ErrValidateForSmartContract || (e.precompile && target == ErrPrecompileTransferFailure)
+}
+
+type returnDataBoundsError struct {
+	offset, size [32]byte
+	available    int
+}
+
+func (e returnDataBoundsError) Error() string {
+	return fmt.Sprintf("Illegal RETURNDATACOPY arguments: offset (%x) + size (%x) > RETURNDATASIZE (%d)", e.offset, e.size, e.available)
+}
+
+func (returnDataBoundsError) Unwrap() error { return ErrReturnDataOutOfBounds }
 
 type invalidJumpError struct {
 	pc int64
@@ -249,15 +282,26 @@ func (e outOfEnergyError) Is(target error) bool {
 	return target == ErrOutOfEnergy
 }
 
+// EnergyCost rejects an unaffordable CALL or LOG before VM.play spends energy.
+type energyPrecheckError struct {
+	op                      OpCode
+	opEnergy, programEnergy uint64
+}
+
+func (e energyPrecheckError) Error() string {
+	return fmt.Sprintf("Not enough energy for '%s' operation executing: opEnergy[%d], programEnergy[%d]",
+		opNameForError(e.op), e.opEnergy, e.programEnergy)
+}
+
+func (energyPrecheckError) Unwrap() error { return ErrOutOfEnergy }
+
 type codeDepositOutOfEnergyError struct {
-	invokeLimit uint64
-	opEnergy    uint64
-	usedEnergy  uint64
+	needEnergy, leftEnergy uint64
 }
 
 func (e codeDepositOutOfEnergyError) Error() string {
-	return fmt.Sprintf("Not enough energy for 'save just created contract code' operation executing: curInvokeEnergyLimit[%d], curOpEnergy[%d], usedEnergy[%d]",
-		e.invokeLimit, e.opEnergy, e.usedEnergy)
+	return fmt.Sprintf("Not enough energy for 'save just created contract code' executing: needEnergy[%d], leftEnergy[%d];",
+		e.needEnergy, e.leftEnergy)
 }
 
 func (e codeDepositOutOfEnergyError) Is(target error) bool {
@@ -273,7 +317,7 @@ func (e invalidJumpError) Is(target error) bool {
 }
 
 func (e invalidOpCodeError) Error() string {
-	return fmt.Sprintf("Invalid operation code: opCode[%x];", byte(e.op))
+	return fmt.Sprintf("Invalid operation code: opCode[%02x];", byte(e.op))
 }
 
 func (e invalidOpCodeError) Is(target error) bool {
@@ -500,6 +544,9 @@ func newOutOfEnergyError(op OpCode, contract *Contract, opEnergy, penaltyEnergy 
 }
 
 func opNameForError(op OpCode) string {
+	if op == SELFDESTRUCT {
+		return "SUICIDE"
+	}
 	name := opCodeNames[op]
 	if name == "" {
 		name = fmt.Sprintf("0x%02x", byte(op))

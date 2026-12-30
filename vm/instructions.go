@@ -460,13 +460,10 @@ func opReturnDataCopy(pc *uint64, interpreter *Interpreter, contract *Contract, 
 	if err := interpreter.checkPostCostDeadline(RETURNDATACOPY); err != nil {
 		return nil, err
 	}
-	if !dataOffset.IsUint64() {
-		return nil, ErrReturnDataOutOfBounds
-	}
 	dataStart := dataOffset.Uint64()
 	returnDataSize := uint64(len(interpreter.returnData))
-	if dataStart > returnDataSize || size > returnDataSize-dataStart {
-		return nil, ErrReturnDataOutOfBounds
+	if !dataOffset.IsUint64() || dataStart > returnDataSize || size > returnDataSize-dataStart {
+		return nil, returnDataBoundsError{dataOffset.Bytes32(), length.Bytes32(), len(interpreter.returnData)}
 	}
 	end := dataStart + size
 	resizeMemory(memory, off, size)
@@ -636,25 +633,25 @@ func opChainID(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 	// production stores fall through to ancient, while bare memdb tests can use
 	// hot canonical block rows.
 	postFork := interpreter.tvmConfig.Compatibility || interpreter.tvmConfig.OptimizedReturnValueOfChainId
+	var genesisHash []byte
 	if interpreter.tvm.DB != nil {
-		var genesisHash []byte
 		if hash, found, err := tvmBlockHashByNumber(interpreter.tvm.DB, 0); err != nil {
 			return nil, err
 		} else if found {
 			genesisHash = hash.Bytes()
 		}
-		if genesisHash == nil && interpreter.tvm.GenesisHash != (tcommon.Hash{}) {
-			genesisHash = interpreter.tvm.GenesisHash.Bytes()
+	}
+	if genesisHash == nil && interpreter.tvm.GenesisHash != (tcommon.Hash{}) {
+		genesisHash = interpreter.tvm.GenesisHash.Bytes()
+	}
+	if genesisHash != nil {
+		if postFork && len(genesisHash) >= 4 {
+			genesisHash = genesisHash[len(genesisHash)-4:]
 		}
-		if genesisHash != nil {
-			if postFork && len(genesisHash) >= 4 {
-				genesisHash = genesisHash[len(genesisHash)-4:]
-			}
-			var v uint256.Int
-			v.SetBytes(genesisHash)
-			stack.push(&v)
-			return nil, nil
-		}
+		var v uint256.Int
+		v.SetBytes(genesisHash)
+		stack.push(&v)
+		return nil, nil
 	}
 	// Last resort when the genesis block cannot be resolved at all (no DB):
 	// fall back to the numeric chain id so the opcode still yields a value.
@@ -936,19 +933,18 @@ func makeLog(topicCount int) executionFunc {
 		if !size.IsUint64() || size.Uint64() > uint64(math.MaxInt64)/EnergyLogData {
 			return nil, errBigIntOutOfLongRange
 		}
-		// Compare before multiplying so a uint64-sized operand cannot wrap and
-		// no temporary uint256 value is needed on every emitted log.
-		if size.Uint64() > contract.Energy/EnergyLogData {
-			return nil, ErrOutOfEnergy
+		opCode := LOG0 + OpCode(topicCount)
+		dataCost := size.Uint64() * EnergyLogData
+		if dataCost > contract.Energy {
+			return nil, energyPrecheckError{opCode, dataCost, contract.Energy}
 		}
 
-		opCode := LOG0 + OpCode(topicCount)
 		off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, &offset, &size, opCode)
 		if err != nil {
 			return nil, err
 		}
 
-		cost := EnergyLog + EnergyLogTopic*uint64(topicCount) + EnergyLogData*sz
+		cost := EnergyLog + EnergyLogTopic*uint64(topicCount) + dataCost
 		cost += memCost
 		if !interpreter.useEnergy(contract, cost) {
 			return nil, ErrOutOfEnergy
@@ -1019,44 +1015,34 @@ func opStop(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 }
 
 func opReturn(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
-	offset, size := stack.pop(), stack.pop()
-	off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, &offset, &size, RETURN)
-	if err != nil {
-		return nil, err
-	}
-	if memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := interpreter.checkPostCostDeadline(RETURN); err != nil {
-		return nil, err
-	}
-	resizeMemory(memory, off, sz)
-	return interpreter.copyFrameReturn(contract, memory, int64(off), int64(sz)), nil
+	return interpreter.terminalOutput(pc, RETURN, contract, memory, stack)
 }
 
 func opRevert(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
-	offset, size := stack.pop(), stack.pop()
-	off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, &offset, &size, REVERT)
+	return interpreter.terminalOutput(pc, REVERT, contract, memory, stack)
+}
+
+// RETURN and REVERT have the same cost, operand order and final step.
+func (in *Interpreter) terminalOutput(pc *uint64, op OpCode, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
+	off, sz, memCost, err := checkedMemoryExpansionCostWords(memory, stack.back(0), stack.back(1), op)
 	if err != nil {
 		return nil, err
 	}
-	if memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
+	if !in.useEnergy(contract, memCost) {
+		return nil, ErrOutOfEnergy
 	}
-	if err := interpreter.checkPostCostDeadline(REVERT); err != nil {
+	if err := in.checkPostCostDeadline(op); err != nil {
 		return nil, err
 	}
+	stack.pop()
+	stack.pop()
 	resizeMemory(memory, off, sz)
-	return interpreter.copyFrameReturn(contract, memory, int64(off), int64(sz)), nil
+	(*pc)++
+	return in.copyFrameReturn(contract, memory, int64(off), int64(sz)), nil
 }
 
 func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Memory, stack *Stack) ([]byte, error) {
-	beneficiary := stack.pop()
-	address := uint256ToAddress(&beneficiary)
+	address := uint256ToAddress(stack.peek())
 
 	var cost uint64
 	if interpreter.tvmConfig.SelfdestructRestrict {
@@ -1086,6 +1072,7 @@ func opSelfDestruct(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	if !interpreter.tvm.canSelfDestruct(contract.Address, !interpreter.tvmConfig.SelfdestructRestrict) {
 		return nil, ErrExecutionReverted
 	}
+	stack.pop() // Java consumes the beneficiary only when canSuicide succeeds.
 
 	if interpreter.tvmConfig.StakeV2TimeGuard && interpreter.tvmConfig.SelfdestructRestrict &&
 		interpreter.tvm.StateDB.HasTVMSelfDestructMark(address) {

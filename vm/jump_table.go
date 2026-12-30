@@ -315,7 +315,7 @@ func newJumpTable() JumpTable {
 
 	// TRON extensions — V1 freeze/unfreeze (AllowTvmFreeze)
 	freeze := func(c TVMConfig) bool { return c.Freeze }
-	tbl[FREEZE] = operation{execute: opFreeze, energyCost: EnergyFreeze,
+	tbl[FREEZE] = operation{execute: opFreeze, energyCost: EnergyZero,
 		minStack: 3, maxStack: 1022, enabledFn: freeze}
 	tbl[UNFREEZE] = operation{execute: opUnfreeze, energyCost: EnergyUnfreeze,
 		minStack: 2, maxStack: 1023, enabledFn: freeze}

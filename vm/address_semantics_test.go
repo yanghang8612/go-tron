@@ -381,6 +381,7 @@ func TestCreate2CollisionConsumesChildEnergyAndReturnsZero(t *testing.T) {
 	existing := mustAddressFromHex(t, "418c8494edfa05ddfebe8e7b11cede2610dfbb3efc")
 	existingCode := []byte{byte(STOP)}
 	sdb.SetCode(existing, existingCode)
+	sdb.SetContract(existing, &contractpb.SmartContract{ContractAddress: existing.Bytes()})
 
 	ret, addr, remaining, err := tvm.Create2(caller, code, 1_000_000, 0, salt)
 	if err != ErrContractAlreadyExists {

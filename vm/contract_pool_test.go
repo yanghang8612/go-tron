@@ -15,7 +15,7 @@ func TestExecutionContractPoolClearsFrameState(t *testing.T) {
 	c.CodeAddr = tcommon.Address{0x41, 0x03}
 	c.CodeHash = tcommon.HexToHash("deadbeef")
 	c.InternalTxHash = tcommon.HexToHash("cafe")
-	c.TokenID = 1
+	c.TokenID.SetAllOne()
 	c.TokenValue = 2
 	c.EnergyUsed = 3
 	c.Version = 1
@@ -28,7 +28,7 @@ func TestExecutionContractPoolClearsFrameState(t *testing.T) {
 		t.Fatalf("initialized fields = %+v", got)
 	}
 	if got.Code != nil || got.Input != nil || got.jumpdests != nil || got.CodeAddr != (tcommon.Address{}) ||
-		got.CodeHash != (tcommon.Hash{}) || got.InternalTxHash != (tcommon.Hash{}) || got.TokenID != 0 ||
+		got.CodeHash != (tcommon.Hash{}) || got.InternalTxHash != (tcommon.Hash{}) || !got.TokenID.IsZero() ||
 		got.TokenValue != 0 || got.EnergyUsed != 0 || got.Version != 0 {
 		t.Fatalf("pooled frame retained state: %+v", got)
 	}

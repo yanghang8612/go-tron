@@ -53,13 +53,13 @@ func TestCrossReview_BatchValidateSignMalformedSigNeverMatchesZeroWord(t *testin
 	// sigs.len=1 (32B) | sigs[0].off=32 (32B) | sigs[0].len=65 (32B) | sigs[0].data (96B padded) |
 	// addrs.len=1 (32B) | addrs[0]=0x00..00 (32B)
 	input := make([]byte, 320)
-	input[31] = 0x11         // hash
-	input[63] = 96           // sigs offset
-	input[94] = 1            // addrs offset = 256 (0x0100)
-	input[127] = 1           // sigs.length = 1
-	input[159] = 32          // sigs[0] offset
-	input[191] = 65          // sigs[0] length = 65 (all-zero malformed sig)
-	input[287] = 1           // addrs.length = 1 (addrs[0] = 32 zero bytes)
+	input[31] = 0x11 // hash
+	input[63] = 96   // sigs offset
+	input[94] = 1    // addrs offset = 256 (0x0100)
+	input[127] = 1   // sigs.length = 1
+	input[159] = 32  // sigs[0] offset
+	input[191] = 65  // sigs[0] length = 65 (all-zero malformed sig)
+	input[287] = 1   // addrs.length = 1 (addrs[0] = 32 zero bytes)
 
 	tvm := &TVM{cfg: TVMConfig{SelfdestructRestrict: true}}
 	out, _, ok, err := (&batchValidateSign{}).RunWithStatus(tvm, zeroCaller, input, 100_000)
@@ -86,9 +86,12 @@ func TestCrossReview_BatchValidateSignMalformedSigNeverMatchesZeroWord(t *testin
 // TestCrossReview_TXLastOpTimeoutOnErrorAndEmptyCode verifies opus-vm-act P1-3
 // and codex Act #2:
 // (a) Under EnergyAdjustment with expired deadline, top-frame ordinary errors
-//     (e.g. INVALID opcode) convert to OUT_OF_TIME at TX_LAST_OP.
+//
+//	(e.g. INVALID opcode) convert to OUT_OF_TIME at TX_LAST_OP.
+//
 // (b) Empty init/runtime code with expired deadline (even with EnergyAdjustment=false)
-//     hits implicit STOP deadline check and returns OUT_OF_TIME.
+//
+//	hits implicit STOP deadline check and returns OUT_OF_TIME.
 func TestCrossReview_TXLastOpTimeoutOnErrorAndEmptyCode(t *testing.T) {
 	st := newWave2StateDB(t)
 	caller := tcommon.Address{0x41, 0x01}

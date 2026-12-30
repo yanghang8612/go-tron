@@ -32,10 +32,16 @@ type CallTraceEvent struct {
 
 // Forward canonical precompile helpers from common so vm callers keep a single
 // source of truth without creating import cycles with core/state/snapshots.
-func KnownPrecompileDiscriminants() []uint64                  { return tcommon.KnownPrecompileDiscriminants() }
-func PrecompileAccountID(disc uint64) tcommon.AccountID       { return tcommon.PrecompileAccountID(disc) }
-func PrecompileBitIndex(disc uint64) (uint, bool)             { return tcommon.PrecompileBitIndex(disc) }
-func IsKnownPrecompileAccountID(id tcommon.AccountID) (uint64, bool) { return tcommon.IsKnownPrecompileAccountID(id) }
-func IsKnownPrecompileAddress(addr tcommon.Address) (uint64, bool)   { return tcommon.IsKnownPrecompileAddress(addr) }
-func PrecompileBitMaskFromAccountID(id tcommon.AccountID) uint64     { return tcommon.PrecompileBitMaskFromAccountID(id) }
-func PrecompileBitMask(addr tcommon.Address) uint64                  { return tcommon.PrecompileBitMask(addr) }
+func KnownPrecompileDiscriminants() []uint64            { return tcommon.KnownPrecompileDiscriminants() }
+func PrecompileAccountID(disc uint64) tcommon.AccountID { return tcommon.PrecompileAccountID(disc) }
+func PrecompileBitIndex(disc uint64) (uint, bool)       { return tcommon.PrecompileBitIndex(disc) }
+func IsKnownPrecompileAccountID(id tcommon.AccountID) (uint64, bool) {
+	return tcommon.IsKnownPrecompileAccountID(id)
+}
+func IsKnownPrecompileAddress(addr tcommon.Address) (uint64, bool) {
+	return tcommon.IsKnownPrecompileAddress(addr)
+}
+func PrecompileBitMaskFromAccountID(id tcommon.AccountID) uint64 {
+	return tcommon.PrecompileBitMaskFromAccountID(id)
+}
+func PrecompileBitMask(addr tcommon.Address) uint64 { return tcommon.PrecompileBitMask(addr) }

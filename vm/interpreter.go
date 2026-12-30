@@ -19,6 +19,7 @@ type Interpreter struct {
 	readOnly   bool   // static call mode
 	returnData []byte // return data from last CALL/CREATE
 	tvmConfig  TVMConfig
+	running    bool
 	currentOp  OpCode
 	energyErr  error
 
@@ -30,8 +31,8 @@ type Interpreter struct {
 	factor        int64
 	rawEnergyUsed uint64
 	// rawEnergyUncharged is non-zero only when the current frame exits because
-	// an energy charge failed. ContractState feedback intentionally records the
-	// requested base cost; execution telemetry excludes that unexecuted charge.
+	// an energy charge failed. Execution telemetry excludes the
+	// unexecuted charge and a faulting frame publishes no ContractState usage.
 	rawEnergyUncharged uint64
 
 	// opBaseAccum accumulates the current opcode's pre-penalty base cost across
@@ -82,6 +83,9 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 	// solc's "returndatasize as cheap PUSH0" idiom in proxy fallbacks
 	// (calldatacopy(ptr, returndatasize(), calldatasize())) and shifted
 	// the forwarded calldata of Nile tx 62420abd… (block 14,151,095).
+	nested, parentOp, parentEnergyErr := in.running, in.currentOp, in.energyErr
+	in.running = true
+	in.currentOp, in.energyErr = STOP, nil
 	parentReturnData := in.returnData
 	in.returnData = nil
 	defer func() {
@@ -104,6 +108,10 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		in.opBaseAccum = parentOpBaseAccum
 		in.opPenaltyCharged = parentOpPenaltyCharged
 		in.returnData = parentReturnData
+		in.running = nested
+		if nested {
+			in.currentOp, in.energyErr = parentOp, parentEnergyErr
+		}
 	}()
 
 	// Fetch (and advance) the contract's dynamic-energy factor once at
@@ -246,24 +254,10 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		op := OpCode(code[*pc])
 		operation := &table[op]
 		if operation.execute == nil {
-			// A known-but-disabled opcode is nil only in the config-resolved
-			// table. Preserve the former runtime-gate bookkeeping/tracer order on
-			// this cold error path; genuinely unknown opcodes retain the original
-			// early return below.
-			if isForkGatedOpcode(op) {
-				in.currentOp = op
-				in.energyErr = nil
-				in.opBaseAccum = 0
-				in.opPenaltyCharged = 0
-				pcStart := *pc
-				energyBefore := contract.Energy
-				opErr := newInvalidOpCodeError(op)
-				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, 0, mem, stack, contract, opErr)
-				return nil, txLastOpTimeout(op, opErr)
-			}
+			// VM.play validates enablement before Program.setLastOp.
 			opErr := newInvalidOpCodeError(op)
 			in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, *pc, op, contract.Energy, 0, mem, stack, contract, opErr)
-			return nil, txLastOpTimeout(op, opErr)
+			return nil, txLastOpTimeout(in.currentOp, opErr)
 		}
 		in.currentOp = op
 		in.energyErr = nil
@@ -294,9 +288,8 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		// Charge static energy cost via useEnergy BEFORE CPU deadline and static
 		// write-protection checks, matching java-tron VM.play (VM.java:53-92):
 		// getEnergyCost -> spendEnergyWithPenalty -> checkCPUTimeLimit -> op.execute.
-		// Opcodes with dynamic energy (operation.energyCost == 0, plus FREEZE's
-		// dead-receiver surcharge) perform their dynamic pricing, deadline check,
-		// and readOnly check inside operation.execute.
+		// Dynamic-cost instructions do their pricing, deadline and readOnly
+		// checks inside operation.execute.
 		if operation.energyCost > 0 {
 			if !dynamicEnergy {
 				if !contract.UseEnergy(operation.energyCost) {
@@ -309,16 +302,14 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
 				return nil, txLastOpTimeout(op, opErr)
 			}
-			if op != FREEZE {
-				if checkDeadline && time.Now().After(deadline) {
-					opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
-					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
-					return nil, opErr
-				}
-				if in.readOnly && operation.writes {
-					in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, ErrWriteProtection)
-					return nil, txLastOpTimeout(op, ErrWriteProtection)
-				}
+			if checkDeadline && time.Now().After(deadline) {
+				opErr := cpuTimeoutError("CPU timeout for '" + opNameForError(op) + "' operation executing")
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, opErr)
+				return nil, opErr
+			}
+			if in.readOnly && operation.writes {
+				in.tracePreExecuteFault(tracer, capTracer, needsStep, &scratchScope, pcStart, op, energyBefore, energyBefore-contract.Energy, mem, stack, contract, ErrWriteProtection)
+				return nil, txLastOpTimeout(op, ErrWriteProtection)
 			}
 		}
 
@@ -402,6 +393,15 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 			ret, err = operation.execute(pc, in, contract, mem, stack)
 		}
 
+		if err != nil && errors.Is(err, ErrOutOfEnergy) {
+			err = in.energyFault(err, stack, stackLen)
+		}
+		// A rejected SUICIDE stops with the revert flag, just like REVERT.
+		reverted := op == REVERT || (op == SELFDESTRUCT && err == ErrExecutionReverted)
+		if op == SELFDESTRUCT && reverted {
+			err = nil
+		}
+
 		// RPC trace cancellation (ErrTraceTimeout) is not a VM opcode fault;
 		// suppress CaptureFault across ancestor frames while still balancing
 		// CaptureStepEnd for two-phase tracers.
@@ -438,54 +438,55 @@ func (in *Interpreter) Run(contract *Contract) ([]byte, error) {
 		}
 
 		if err != nil {
-			if dynamicEnergy {
-				if op == SELFDESTRUCT {
-					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-				} else {
-					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-				}
-			}
-			if errors.Is(err, ErrOutOfEnergy) {
-				err = in.outOfEnergyError()
-			}
 			return nil, txLastOpTimeout(op, err)
 		}
-
-		// Terminal opcodes
 		if op == STOP || op == RETURN || op == REVERT || op == SELFDESTRUCT {
-			if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && time.Now().After(deadline) {
-				msg := "CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing"
-				if op == REVERT && !in.tvmConfig.TvmResourceOptimization {
-					return ret, &PostRevertTimeoutError{Msg: msg}
-				}
-				if op == REVERT || op == RETURN {
-					return ret, &postTerminalOutOfTimeError{Msg: msg}
-				}
-				return nil, cpuTimeoutError(msg)
-			}
-			if dynamicEnergy {
-				if op == SELFDESTRUCT {
-					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-				} else {
-					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-				}
-			}
-			if op == REVERT {
-				return ret, ErrExecutionReverted
-			}
-			return ret, nil
+			return in.finishTerminal(contract, op, ret, reverted, cachedCS, entrySeq)
 		}
 
 		(*pc)++
 	}
 
-	if checkDeadline && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && time.Now().After(deadline) {
-		return nil, cpuTimeoutError("CPU timeout for '" + opNameForError(in.currentOp) + "(TX_LAST_OP)' operation executing")
-	}
 	if dynamicEnergy {
 		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
-	return nil, nil
+	return nil, txLastOpTimeout(in.currentOp, nil)
+}
+
+// Java computes dynamic costs before consuming operands. Handlers may have
+// popped their arguments to calculate the cost, but have not overwritten them.
+func (in *Interpreter) energyFault(err error, stack *Stack, before int) error {
+	stack.data = stack.data[:before]
+	if err == ErrOutOfEnergy {
+		return in.outOfEnergyError()
+	}
+	return err
+}
+
+// VM.play records usage only on normal loop completion. TX_LAST_OP runs
+// afterwards in VMActuator, with the terminal result already set.
+func (in *Interpreter) finishTerminal(contract *Contract, op OpCode, ret []byte, reverted bool, cachedCS *types.ContractState, entrySeq uint64) ([]byte, error) {
+	if in.tvmConfig.DynamicEnergy {
+		if op == SELFDESTRUCT {
+			recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
+		} else {
+			recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+		}
+	}
+	if deadline := in.tvmConfig.Deadline; !deadline.IsZero() && in.tvmConfig.EnergyAdjustment && in.tvm.Depth == 1 && time.Now().After(deadline) {
+		msg := "CPU timeout for '" + opNameForError(op) + "(TX_LAST_OP)' operation executing"
+		if reverted && !in.tvmConfig.TvmResourceOptimization {
+			return ret, &PostRevertTimeoutError{Msg: msg}
+		}
+		if reverted || op == RETURN {
+			return ret, &postTerminalOutOfTimeError{Msg: msg}
+		}
+		return nil, cpuTimeoutError(msg)
+	}
+	if reverted {
+		return ret, ErrExecutionReverted
+	}
+	return ret, nil
 }
 
 // runBaseEnergy is Run's no-tracer, zero-penalty execution loop (both
@@ -1161,7 +1162,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 					if memBaseCost > 0 {
 						if energy < memBaseCost {
 							errCost = memBaseCost
-							goto errDynamicOOE
+							goto errOOE
 						}
 						energy -= memBaseCost
 					}
@@ -1190,7 +1191,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 					if memBaseCost > 0 {
 						if energy < memBaseCost {
 							errCost = memBaseCost
-							goto errDynamicOOE
+							goto errOOE
 						}
 						energy -= memBaseCost
 					}
@@ -1406,14 +1407,7 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 		*pc = pcVal
 		stack.data = backing[:sp:stackLimit]
 		if operation.execute == nil {
-			// Preserve the general loop's bookkeeping for a known opcode disabled
-			// by the resolved fork table. Unknown opcodes leave currentOp at the
-			// prior completed instruction.
-			if isForkGatedOpcode(op) {
-				in.currentOp = op
-				in.energyErr = nil
-				in.opBaseAccum = 0
-			} else if hasLastOp {
+			if hasLastOp {
 				in.currentOp = lastOp
 				in.energyErr = nil
 			}
@@ -1436,40 +1430,21 @@ func (in *Interpreter) runBaseEnergy(contract *Contract, mem *Memory, stack *Sta
 			} else if !contract.UseEnergy(operation.energyCost) {
 				return nil, newOutOfEnergyError(op, contract, operation.energyCost, 0, false)
 			}
-			if op != FREEZE && in.readOnly && operation.writes {
-				if dynamicEnergy {
-					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-				}
+			if in.readOnly && operation.writes {
 				return nil, ErrWriteProtection
 			}
 		}
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)
-		if err != nil {
-			if dynamicEnergy {
-				if op == SELFDESTRUCT {
-					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-				} else {
-					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-				}
-			}
+		suicideRevert := op == SELFDESTRUCT && err == ErrExecutionReverted
+		if err != nil && !suicideRevert {
 			if errors.Is(err, ErrOutOfEnergy) {
-				return nil, in.outOfEnergyError()
+				return nil, in.energyFault(err, stack, sp)
 			}
 			return nil, err
 		}
 		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
-			if dynamicEnergy {
-				if op == SELFDESTRUCT {
-					recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-				} else {
-					recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-				}
-			}
-			if op == REVERT {
-				return ret, ErrExecutionReverted
-			}
-			return ret, nil
+			return in.finishTerminal(contract, op, ret, op == REVERT || suicideRevert, cachedCS, entrySeq)
 		}
 		pcVal = *pc + 1
 		energy = contract.Energy
@@ -1530,27 +1505,15 @@ errOOE:
 		if dynamicEnergy {
 			in.rawEnergyUsed += inlineUsed + errCost
 			in.rawEnergyUncharged += errCost
+		}
+		// Dynamic-cost instructions call useEnergy even with TIP-1327 off.
+		if dynamicEnergy || table[op].energyCost == 0 {
 			in.energyErr = opErr
 		} else {
 			in.energyErr = nil
 		}
 		return nil, opErr
 	}
-
-errDynamicOOE:
-	in.currentOp = op
-	contract.Energy = energy
-	inlineUsed = initialEnergy - energy
-	contract.EnergyUsed += inlineUsed
-	*pc = pcVal
-	stack.data = backing[:sp:stackLimit]
-	if dynamicEnergy {
-		in.rawEnergyUsed += inlineUsed + errCost
-		in.rawEnergyUncharged += errCost
-		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-	}
-	in.energyErr = newOutOfEnergyError(op, contract, errCost, 0, false)
-	return nil, in.outOfEnergyError()
 
 errBadJump:
 	in.currentOp = op
@@ -1562,7 +1525,6 @@ errBadJump:
 	stack.data = backing[:sp:stackLimit]
 	if dynamicEnergy {
 		in.rawEnergyUsed += inlineUsed
-		recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	}
 	return nil, newInvalidJumpError(errJumpPC)
 }
@@ -2355,7 +2317,7 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 						if energy < scaledMem {
 							errCost = memBaseCost
 							errPenalty = penMem
-							goto errDynamicOOE
+							goto errOOE
 						}
 						energy -= scaledMem
 						inlineRaw += memBaseCost
@@ -2386,7 +2348,7 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 						if energy < scaledMem {
 							errCost = memBaseCost
 							errPenalty = penMem
-							goto errDynamicOOE
+							goto errOOE
 						}
 						energy -= scaledMem
 						inlineRaw += memBaseCost
@@ -2621,11 +2583,7 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 		*pc = pcVal
 		stack.data = backing[:sp:stackLimit]
 		if operation.execute == nil {
-			if isForkGatedOpcode(op) {
-				in.currentOp = op
-				in.energyErr = nil
-				in.opBaseAccum = 0
-			} else if hasLastOp {
+			if hasLastOp {
 				in.currentOp = lastOp
 				in.energyErr = nil
 			}
@@ -2644,34 +2602,21 @@ func (in *Interpreter) runDynamicEnergy(contract *Contract, mem *Memory, stack *
 			if !in.useEnergy(contract, operation.energyCost) {
 				return nil, in.outOfEnergyError()
 			}
-			if op != FREEZE && in.readOnly && operation.writes {
-				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
+			if in.readOnly && operation.writes {
 				return nil, ErrWriteProtection
 			}
 		}
 
 		ret, err := operation.execute(pc, in, contract, mem, stack)
-		if err != nil {
-			if op == SELFDESTRUCT {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-			} else {
-				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-			}
+		suicideRevert := op == SELFDESTRUCT && err == ErrExecutionReverted
+		if err != nil && !suicideRevert {
 			if errors.Is(err, ErrOutOfEnergy) {
-				return nil, in.outOfEnergyError()
+				return nil, in.energyFault(err, stack, sp)
 			}
 			return nil, err
 		}
 		if op == RETURN || op == REVERT || op == SELFDESTRUCT {
-			if op == SELFDESTRUCT {
-				recordContractEnergyUsage(in.tvm, contract.Address, int64(in.rawEnergyUsed))
-			} else {
-				recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-			}
-			if op == REVERT {
-				return ret, ErrExecutionReverted
-			}
-			return ret, nil
+			return in.finishTerminal(contract, op, ret, op == REVERT || suicideRevert, cachedCS, entrySeq)
 		}
 		pcVal = *pc + 1
 		energy = contract.Energy
@@ -2734,20 +2679,6 @@ errOOE:
 		return nil, opErr
 	}
 
-errDynamicOOE:
-	in.currentOp = op
-	contract.Energy = energy
-	inlineUsed = initialEnergy - energy
-	contract.EnergyUsed += inlineUsed
-	in.rawEnergyUsed += inlineRaw + errCost
-	in.rawEnergyUncharged += errCost
-	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
-	*pc = pcVal
-	stack.data = backing[:sp:stackLimit]
-	recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
-	in.energyErr = newOutOfEnergyError(op, contract, errCost, errPenalty, true)
-	return nil, in.outOfEnergyError()
-
 errBadJump:
 	in.currentOp = op
 	in.energyErr = nil
@@ -2758,7 +2689,6 @@ errBadJump:
 	in.tvm.EnergyPenaltyTotal += inlineUsed - inlineRaw
 	*pc = pcVal
 	stack.data = backing[:sp:stackLimit]
-	recordContractEnergyUsageCached(in.tvm, contract.Address, int64(in.rawEnergyUsed), cachedCS, entrySeq)
 	return nil, newInvalidJumpError(errJumpPC)
 }
 
@@ -2849,9 +2779,7 @@ func (in *Interpreter) useEnergy(contract *Contract, baseCost uint64) bool {
 		}
 		in.opPenaltyCharged = 0
 	}
-	// The protocol's ContractState feedback counter includes the requested raw
-	// cost even when the charge fails. Keep that behavior in rawEnergyUsed, but
-	// exclude the unexecuted request from process-local execution telemetry.
+	// Exclude this rejected charge from process-local execution telemetry.
 	in.rawEnergyUncharged += baseCost
 	in.energyErr = newOutOfEnergyError(in.currentOp, contract, baseCost, penalty, hasPenalty)
 	return false

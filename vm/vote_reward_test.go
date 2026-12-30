@@ -139,8 +139,8 @@ func TestWithdrawRewardOpcodeSettlesPendingReward(t *testing.T) {
 	if got := statedb.GetAllowance(caller); got != 0 {
 		t.Fatalf("allowance: got %d, want 0", got)
 	}
-	if got := statedb.GetLatestWithdrawTime(caller); got != tvm.Timestamp {
-		t.Fatalf("latest withdraw: got %d, want %d", got, tvm.Timestamp)
+	if got := statedb.GetLatestWithdrawTime(caller); got != 123000 {
+		t.Fatalf("latest withdraw: got %d, want 123000", got)
 	}
 	if got := statedb.ReadBeginCycle(caller.Bytes()); got != 10 {
 		t.Fatalf("begin cycle: got %d, want 10", got)
@@ -379,6 +379,9 @@ func TestSelfDestructCancelsVotes(t *testing.T) {
 		t.Fatalf("withdrawRewardAndCancelVote: %v", err)
 	}
 
+	if got := statedb.GetLatestWithdrawTime(contract); got != 123000 {
+		t.Fatalf("suicide latest withdraw: got %d, want 123000", got)
+	}
 	if vs := statedb.GetVotes(contract); len(vs) != 0 {
 		t.Fatalf("persistent votes not cleared on suicide: %v", vs)
 	}

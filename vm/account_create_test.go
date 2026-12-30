@@ -10,7 +10,15 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/state"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 )
+
+func issueTestToken(t *testing.T, db *state.StateDB, id int64) {
+	t.Helper()
+	if err := db.WriteAssetIssue(id, &contractpb.AssetIssueContract{Name: []byte("test")}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // newTestTVMForCreate spins up a TVM with a real DynamicProperties so the
 // CALL-with-value auto-create path (slice 2c) can be exercised. cfg lets each
@@ -236,7 +244,7 @@ func TestMainnet3422904AccountlessCALLReplay(t *testing.T) {
 	sdb.SetCode(contractAddr, code)
 
 	_, left, err := tvm.Call(caller, contractAddr, nil, 1_000_000, 0)
-	if !errors.Is(err, ErrValidateForSmartContract) {
+	if !errors.Is(err, ErrValidateForSmartContract) || err.Error() != "validateForSmartContract failure:Validate InternalTransfer error, no ToAccount. And not allowed to create an account in a smartContract." {
 		t.Fatalf("Call error: got %v, want validateForSmartContract failure", err)
 	}
 	if left != 0 {
@@ -270,6 +278,7 @@ func TestMainnet6280352AccountlessCALLTOKENReplay(t *testing.T) {
 	sdb.CreateAccount(owner, corepb.AccountType_Normal)
 	sdb.CreateAccount(contractAddr, corepb.AccountType_Contract)
 	sdb.CreateAccount(existingDest, corepb.AccountType_Normal)
+	issueTestToken(t, sdb, tokenID)
 	sdb.AddTRC10Balance(owner, tokenID, 100)
 
 	appendCallToken := func(code []byte, dest tcommon.Address) []byte {
@@ -302,7 +311,7 @@ func TestMainnet6280352AccountlessCALLTOKENReplay(t *testing.T) {
 
 	const energyLimit = uint64(100_000_000)
 	_, left, err := tvm.CallToken(owner, contractAddr, nil, energyLimit, 0, tokenID, 100)
-	if !errors.Is(err, ErrValidateForSmartContract) {
+	if !errors.Is(err, ErrValidateForSmartContract) || err.Error() != "validateForSmartContract failure:Validate InternalTransfer error, no ToAccount. And not allowed to create account in smart contract." {
 		t.Fatalf("CallToken error: got %v, want validateForSmartContract failure", err)
 	}
 	if left != 0 {
@@ -335,6 +344,7 @@ func TestAccountlessCALLTOKENConstantinopleBeforeSolidity059ReturnsTransferFaile
 	caller := tcommon.Address{0x41, 0x11}
 	dest := tcommon.Address{0x41, 0x22}
 	sdb.CreateAccount(caller, corepb.AccountType_Contract)
+	issueTestToken(t, sdb, tokenID)
 	sdb.AddTRC10Balance(caller, tokenID, 10)
 
 	_, left, err := tvm.CallToken(caller, dest, nil, 100_000, 0, tokenID, 1)
@@ -385,7 +395,7 @@ func TestMainnet4997510PreConstantinopleSelfCALLReplay(t *testing.T) {
 
 	const energyLimit = uint64(100_000_000)
 	_, left, err := tvm.Call(owner, contractAddr, nil, energyLimit, 3_000_000)
-	if !errors.Is(err, ErrValidateForSmartContract) {
+	if !errors.Is(err, ErrValidateForSmartContract) || err.Error() != "validateForSmartContract failure:Cannot transfer TRX to yourself." {
 		t.Fatalf("Call error: got %v, want validateForSmartContract failure", err)
 	}
 	if left != 0 {
@@ -437,6 +447,7 @@ func TestCreateAccountWithTime_FromCALLToken_TokenOnly(t *testing.T) {
 	caller := tcommon.Address{0x41, 0x01}
 	dest := tcommon.Address{0x41, 0xAA, 0xBB, 0xCF}
 	sdb.AddBalance(caller, 100_000_000)
+	issueTestToken(t, sdb, tokenID)
 	sdb.AddTRC10Balance(caller, tokenID, 1_000_000)
 
 	// Pure token transfer: value = 0, tokenValue > 0.
@@ -602,6 +613,7 @@ func TestCallTokenToExistingNoCodeChargesJavaNetCost(t *testing.T) {
 	dest := tcommon.Address{0x41, 0x22}
 	sdb.GetOrCreateAccount(caller)
 	sdb.GetOrCreateAccount(dest)
+	issueTestToken(t, sdb, tokenID)
 	sdb.AddTRC10Balance(caller, tokenID, 10)
 
 	code := []byte{
@@ -644,6 +656,7 @@ func TestCallTokenToExistingCodeSkipsJavaSurcharge(t *testing.T) {
 	dest := tcommon.Address{0x41, 0x22}
 	sdb.GetOrCreateAccount(caller)
 	sdb.GetOrCreateAccount(dest)
+	issueTestToken(t, sdb, tokenID)
 	sdb.AddTRC10Balance(caller, tokenID, 10)
 	sdb.SetCode(dest, []byte{byte(STOP)})
 

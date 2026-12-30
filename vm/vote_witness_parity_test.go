@@ -273,7 +273,7 @@ func TestVoteWitnessLengthMismatchCheckedBeforeCountEquality(t *testing.T) {
 		uint256.NewInt(0), uint256.NewInt(1), // witnessCount=1 (!= len-word 2)
 		uint256.NewInt(aBase), uint256.NewInt(2), // amountCount=2
 		100_000_000)
-	if err != errVoteWitnessMemoryLength {
+	if err != errVoteWitnessMemoryLength || err.Error() != "TVM VoteWitness: memory array length do not match length parameter!" {
 		t.Fatalf("length-word mismatch must revert BEFORE count-equality check: got err %v, want errVoteWitnessMemoryLength", err)
 	}
 }

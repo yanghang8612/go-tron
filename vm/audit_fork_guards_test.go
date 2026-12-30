@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -32,7 +33,7 @@ func TestCreate2DepthCpuTimeGuardOutOfTime(t *testing.T) {
 	tvm.Depth = maxCallDepth + 1
 	st := newStack()
 	push4(st)
-	if _, err := opCreate2(nil, tvm.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), st); err != ErrAlreadyTimeOut {
+	if _, err := opCreate2(nil, tvm.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), st); !errors.Is(err, ErrAlreadyTimeOut) || err.Error() != "CPU timeout for create2 executing" {
 		t.Fatalf("CREATE2 at MAX_DEPTH under CpuTimeGuard: got %v, want ErrAlreadyTimeOut", err)
 	}
 
@@ -41,7 +42,7 @@ func TestCreate2DepthCpuTimeGuardOutOfTime(t *testing.T) {
 	tvm2.Depth = maxCallDepth + 1
 	st2 := newStack()
 	push4(st2)
-	if _, err := opCreate2(nil, tvm2.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), st2); err == ErrAlreadyTimeOut {
+	if _, err := opCreate2(nil, tvm2.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), st2); errors.Is(err, ErrAlreadyTimeOut) {
 		t.Fatal("pre-VERSION_4_8_1_1 CREATE2 at depth must not OUT_OF_TIME")
 	}
 }
@@ -84,7 +85,7 @@ func TestCreate2LegacyJVMStackOverflowReplayGate(t *testing.T) {
 	}
 
 	guarded, guardedStack := newReplay(TVMConfig{Constantinople: true, CpuTimeGuard: true}, corepb.Transaction_Result_JVM_STACK_OVER_FLOW)
-	if _, err := opCreate2(nil, guarded.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), guardedStack); err != ErrAlreadyTimeOut {
+	if _, err := opCreate2(nil, guarded.interpreter, NewContract(caller, context, 0, 1_000_000), newMemory(), guardedStack); !errors.Is(err, ErrAlreadyTimeOut) || err.Error() != "CPU timeout for create2 executing" {
 		t.Fatalf("VERSION_4_8_1_1 precedence: got %v, want ErrAlreadyTimeOut", err)
 	}
 	osaka, osakaStack := newReplay(TVMConfig{Constantinople: true, CpuTimeGuard: true, Osaka: true}, corepb.Transaction_Result_JVM_STACK_OVER_FLOW)
@@ -120,7 +121,7 @@ func TestModExpCpuTimeGuardOutOfTime(t *testing.T) {
 	input := make([]byte, 96)
 	new(big.Int).SetUint64(2048).FillBytes(input[32:64]) // expLen = 2048; baseLen=modLen=0
 
-	if _, _, _, err := (&bigModExp{cpuTimeGuard: true}).RunWithStatus(nil, tcommon.Address{}, input, 1_000_000); err != ErrAlreadyTimeOut {
+	if _, _, _, err := (&bigModExp{cpuTimeGuard: true}).RunWithStatus(nil, tcommon.Address{}, input, 1_000_000); !errors.Is(err, ErrAlreadyTimeOut) || err.Error() != "CPU timeout for modExp executing" {
 		t.Fatalf("ModExp degenerate under CpuTimeGuard: got %v, want ErrAlreadyTimeOut", err)
 	}
 	if _, _, ok, err := (&bigModExp{}).RunWithStatus(nil, tcommon.Address{}, input, 1_000_000); err != nil || !ok {

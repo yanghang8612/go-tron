@@ -30,7 +30,7 @@ const (
 	tvmMemoryLimit  = uint64(3 * 1024 * 1024)
 )
 
-var errVoteWitnessMemoryLength = errors.New("TVM VoteWitness: memory array length do not match length parameter")
+var errVoteWitnessMemoryLength = errors.New("TVM VoteWitness: memory array length do not match length parameter!")
 
 func tvmLatestBlockHeaderTimestamp(tvm *TVM) int64 {
 	if tvm != nil && tvm.DynProps != nil {
@@ -81,13 +81,10 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	tokenValueNonZero := !tokenValueWord.IsZero()
 	tokenValue, tokenValueOK := uint256ToInt64Exact(&tokenValueWord)
 	tokenID := int64(tokenIdWord.Uint64())
-	isTokenTransfer := !tokenIdWord.IsZero()
-	if in.tvm.cfg.MultiSign {
-		var tokenIDOK bool
+	isTokenTransfer := tokenID != 0
+	tokenIDOK := true
+	if in.tvmConfig.MultiSign {
 		tokenID, tokenIDOK = uint256ToJavaLongExact(&tokenIdWord)
-		if !tokenIDOK {
-			tokenID = 0
-		}
 		isTokenTransfer = true
 	}
 
@@ -108,18 +105,9 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	if err != nil {
 		return nil, err
 	}
-	if !in.useEnergy(contract, cost) {
-		return nil, ErrOutOfEnergy
-	}
-	// Single combined expansion to max(inEnd, retEnd) — java EnergyCost
-	// calcMemEnergy(oldMemSize, in.max(out)); separate in/ret charges
-	// double-count the overlap.
-	if memCost := combinedMemoryExpansionCost(mem, inOff, inSz, retOff, retSz); memCost > 0 {
-		if !in.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := in.checkPostCostDeadline(CALLTOKEN); err != nil {
+	memCost := combinedMemoryExpansionCost(mem, inOff, inSz, retOff, retSz)
+	callEnergy, err := in.chargeCallEnergy(contract, CALLTOKEN, cost+memCost, javaCallEnergyRequest(&gas))
+	if err != nil {
 		return nil, err
 	}
 	if in.readOnly && tokenValueNonZero {
@@ -129,9 +117,6 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	// depth, endowment/tokenId, and precompile balance checks (Program.java:1678-1713).
 	resizeMemory(mem, retOff, retSz)
 
-	callEnergy := javaCallEnergyRequest(&gas)
-	callEnergy = in.tvm.adjustedCallEnergy(contract, callEnergy)
-	contract.UseEnergy(callEnergy)
 	if tokenValueNonZero {
 		callEnergy += EnergyCallStipend
 	}
@@ -140,7 +125,7 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	// 2. endowment longValueExact check
 	// 3. checkTokenId
 	if in.tvm.atMaxCallDepth() {
-		contract.Energy += callEnergy
+		contract.refundEnergy(callEnergy)
 		in.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -148,14 +133,17 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	if !tokenValueOK {
 		rangeErr := callEndowmentOutOfRangeError(in.tvm.cfg.Constantinople, toPrecompile)
 		if rangeErr == ErrEndowmentOutOfRange {
-			contract.Energy += callEnergy
+			contract.refundEnergy(callEnergy)
 		}
 		return nil, rangeErr
 	}
-	if in.tvm.cfg.MultiSign && (tokenID <= tvmMinTokenID) {
+	if in.tvmConfig.MultiSign && (!tokenIDOK || tokenID <= tvmMinTokenID) {
 		if in.tvm.cfg.Constantinople {
-			contract.Energy += callEnergy
+			contract.refundEnergy(callEnergy)
 			return nil, ErrInvalidTokenIDTransfer
+		}
+		if !tokenIDOK {
+			return nil, tokenIDOverflowError{}
 		}
 		return nil, ErrInvalidTokenID
 	}
@@ -167,7 +155,7 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 			senderBalance = in.tvm.StateDB.GetBalance(contract.Address)
 		}
 		if senderBalance < tokenValue {
-			contract.Energy += callEnergy
+			contract.refundEnergy(callEnergy)
 			in.returnData = nil
 			stack.push(uint256.NewInt(0))
 			return nil, nil
@@ -181,29 +169,12 @@ func opCallToken(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, st
 	if isTokenTransfer {
 		ret, remaining, err = in.tvm.callToken(
 			contract.Address, addr, inputData, callEnergy,
-			0 /*TRX value*/, tokenID, tokenValue, allowPrecompile,
+			0 /*TRX value*/, tokenIdWord, tokenValue, allowPrecompile,
 		)
 	} else {
 		ret, remaining, err = in.tvm.call(contract.Address, addr, inputData, callEnergy, tokenValue, allowPrecompile)
 	}
-	contract.Energy += remaining
-	if shouldPropagateCallError(err) {
-		return nil, err
-	}
-
-	in.writeCallReturn(mem, toPrecompile, err, retOff, retSz, ret)
-	if err == errPrecompileFailure {
-		in.returnData = nil
-	} else {
-		in.returnData = ret
-	}
-
-	result := uint256.NewInt(1)
-	if err != nil {
-		result.Clear()
-	}
-	stack.push(result)
-	return nil, nil
+	return in.finishCall(contract, mem, stack, toPrecompile, retOff, retSz, ret, remaining, err)
 }
 
 // ── 0xD1 TOKENBALANCE ─────────────────────────────────────────────────────────
@@ -221,7 +192,7 @@ func opTokenBalance(_ *uint64, in *Interpreter, _ *Contract, _ *Memory, stack *S
 			if in.tvm.cfg.Constantinople {
 				return nil, ErrInvalidTokenIDTransfer
 			}
-			return nil, ErrInvalidTokenID
+			return nil, tokenIDOverflowError{}
 		}
 		if tokenID <= tvmMinTokenID {
 			return nil, ErrInvalidTokenID
@@ -251,11 +222,7 @@ func opCallTokenValue(_ *uint64, _ *Interpreter, contract *Contract, _ *Memory, 
 // Stack: → tokenId (current message's incoming TRC-10 token ID)
 
 func opCallTokenId(_ *uint64, _ *Interpreter, contract *Contract, _ *Memory, stack *Stack) ([]byte, error) {
-	result := uint256.NewInt(0)
-	if contract.TokenID > 0 {
-		result.SetUint64(uint64(contract.TokenID))
-	}
-	stack.push(result)
+	stack.push(&contract.TokenID)
 	return nil, nil
 }
 
@@ -353,9 +320,23 @@ func featuredCancelAllUnfreezeV2Extra(cancelled map[corepb.ResourceCode]int64) s
 // resourceType: 0=BANDWIDTH, 1=ENERGY
 
 func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *Stack) ([]byte, error) {
+	receiver := uint256ToAddress(stack.back(2))
+	cost := EnergyFreeze
+	if !in.tvm.StateDB.AccountExists(receiver) {
+		cost += EnergyCallNewAcct
+	}
+	if !in.useEnergy(contract, cost) {
+		return nil, ErrOutOfEnergy
+	}
+	if err := in.checkPostCostDeadline(FREEZE); err != nil {
+		return nil, err
+	}
+	if in.tvm.cfg.Vote && in.readOnly {
+		return nil, ErrWriteProtection
+	}
 	resourceWord := stack.pop()
 	amountWord := stack.pop()
-	receiverWord := stack.pop()
+	stack.pop() // receiver
 
 	// A (truncation): java Program.freeze parses the amount via
 	// frozenBalance.sValue().longValueExact() (Program.java:1935), which throws
@@ -368,29 +349,6 @@ func opFreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack *
 	amount, amountOK := uint256ToInt64Exact(&amountWord)
 	resourceType := javaResourceCodeV1(&resourceWord)
 	caller := contract.Address
-	receiver := uint256ToAddress(&receiverWord)
-
-	// java EnergyCost.getFreezeCost adds NEW_ACCT_CALL when the receiver word
-	// (stack[size-3]) is a dead account. The base FREEZE(20000) is already
-	// billed via the jump-table energyCost in the interpreter loop; this adds
-	// the dead-receiver surcharge through the same useEnergy penalty path.
-	// java's cost function runs for ALL FREEZE invocations under allowTvmFreeze
-	// and reads the receiver unconditionally (it does not gate on
-	// receiver==caller — for a self-freeze the caller always exists, so it is
-	// moot), so charge it here against pre-execution state, before the
-	// amount/resourceType/StakingV2 short-circuits and any CreateAccountWithTime.
-	if !in.tvm.StateDB.AccountExists(receiver) {
-		if !in.useEnergy(contract, EnergyCallNewAcct) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := in.checkPostCostDeadline(FREEZE); err != nil {
-		return nil, err
-	}
-	if in.tvm.cfg.Vote && in.readOnly {
-		return nil, ErrWriteProtection
-	}
-
 	// java charges the complete opcode energy before OperationActions invokes
 	// Program.freeze. Only after that succeeds does freeze increment the nonce
 	// and create its featured internal transaction. Under Stake V2 the action
@@ -598,6 +556,7 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 		}
 	}
 
+	snap := in.tvm.StateDB.Snapshot()
 	optimizeVotePower := optimizeVotePowerState(in.tvm)
 	if optimizeVotePower {
 		tvmWithdrawReward(in.tvm, caller)
@@ -621,7 +580,9 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 		// zeroing the selected balance. It deliberately preserves an all-zero
 		// capsule; deleting it changes the rooted delegation state and wallet
 		// query result even though a later unfreeze still rejects.
-		_ = in.tvm.StateDB.WriteDelegatedResourceLegacy(caller, receiver, dr)
+		if err := in.tvm.StateDB.WriteDelegatedResourceLegacy(caller, receiver, dr); err != nil {
+			return nil, revertVoteOperation(in.tvm, snap, internalTx, err)
+		}
 	} else {
 		switch resourceType {
 		case 0:
@@ -642,12 +603,16 @@ func opUnfreeze(_ *uint64, in *Interpreter, contract *Contract, _ *Memory, stack
 	if optimizeVotePower && in.tvm.cfg.StakingV2 {
 		if !in.tvm.StateDB.OldTronPowerIsInvalid(caller) {
 			votes := in.tvm.StateDB.GetVotes(caller)
-			_ = recordTVMPendingVotes(in.tvm, caller, votes, nil)
+			if err := recordTVMPendingVotes(in.tvm, caller, votes, nil); err != nil {
+				return nil, revertVoteOperation(in.tvm, snap, internalTx, err)
+			}
 			in.tvm.StateDB.ClearVotes(caller)
 			in.tvm.StateDB.InvalidateOldTronPower(caller)
 		}
 	} else {
-		_ = updateTVMVotesAfterUnfreezeV1(in.tvm, caller)
+		if err := updateTVMVotesAfterUnfreezeV1(in.tvm, caller); err != nil {
+			return nil, revertVoteOperation(in.tvm, snap, internalTx, err)
+		}
 		if optimizeVotePower && !in.tvm.StateDB.OldTronPowerIsInvalid(caller) {
 			in.tvm.StateDB.InvalidateOldTronPower(caller)
 		}
@@ -895,15 +860,14 @@ func opVoteWitness(_ *uint64, in *Interpreter, contract *Contract, mem *Memory, 
 		})
 	}
 
+	snap := in.tvm.StateDB.Snapshot()
 	tvmWithdrawReward(in.tvm, caller)
 	if optimizeVotePowerState(in.tvm) {
 		in.tvm.StateDB.InitializeOldTronPowerIfNeeded(caller)
 	}
 	oldVotes := in.tvm.StateDB.GetVotes(caller)
 	if err := recordTVMPendingVotes(in.tvm, caller, oldVotes, votes); err != nil {
-		rejectInternalTransaction(internalTx)
-		stack.push(uint256.NewInt(0))
-		return nil, nil
+		return nil, revertVoteOperation(in.tvm, snap, internalTx, err)
 	}
 	if len(votes) == 0 {
 		in.tvm.StateDB.ClearVotes(caller)
@@ -1025,25 +989,6 @@ func wordToIntValueSafe(v *uint256.Int) int32 {
 	return int32(v32)
 }
 
-// memoryArrayLengthSafe mirrors java Program.voteWitness's
-// `memoryLoad(offset).intValueSafe()` (Program.java:2277). java's memoryLoad ->
-// Memory.readWord -> Memory.read zero-EXTENDS memory to cover [offset, offset+32)
-// before reading (Memory.java:36), so a length word past the currently-allocated
-// region reads as 0 — it is NOT an error. The base energy era (#81
-// allowEnergyAdjustment OFF) charges no dynamic-array length word, so memory is
-// never pre-resized for a zero-length array; java still reads 0 there and a vote
-// with count 0 succeeds. gtron previously returned a -1 sentinel here, throwing
-// errVoteWitnessMemoryLength -> spendAll + UNKNOWN, diverging from java's SUCCESS
-// (Nile block 47,612,095, tx 686f2a89…e5e5c).
-//
-// `offset` is a non-negative java int (<= math.MaxInt32, from intValueSafe). java's
-// extend computes addExact(offset, 32), which throws ArithmeticException when
-// offset+32 overflows int — an uncaught exception java maps to
-// contractResult.UNKNOWN(13) with spendAllEnergy. We mirror that (and avoid a
-// ~2 GiB allocation) by returning the -1 sentinel for that range, which makes the
-// caller raise errVoteWitnessMemoryLength (also UNKNOWN + spendAll).
-const maxJavaWordAlignedMemoryBytes = int64(math.MaxInt32 &^ 31) // 0x7fffffe0: largest 32B-aligned softSize fitting signed int32
-
 func checkedVoteWitnessSliceBounds(wBase, aBase, n int64) (wDataOff, aDataOff, byteLen int64, ok bool) {
 	if wBase < 0 || aBase < 0 || n < 0 {
 		return 0, 0, 0, false
@@ -1076,6 +1021,23 @@ func voteWitnessHeaderLengthMatches(mem *Memory, offset, expected int64) bool {
 	return memoryArrayLengthSafe(mem, offset) == expected
 }
 
+// memoryArrayLengthSafe mirrors java Program.voteWitness's
+// `memoryLoad(offset).intValueSafe()` (Program.java:2277). java's memoryLoad ->
+// Memory.readWord -> Memory.read zero-EXTENDS memory to cover [offset, offset+32)
+// before reading (Memory.java:36), so a length word past the currently-allocated
+// region reads as 0 — it is NOT an error. The base energy era (#81
+// allowEnergyAdjustment OFF) charges no dynamic-array length word, so memory is
+// never pre-resized for a zero-length array; java still reads 0 there and a vote
+// with count 0 succeeds. gtron previously returned a -1 sentinel here, throwing
+// errVoteWitnessMemoryLength -> spendAll + UNKNOWN, diverging from java's SUCCESS
+// (Nile block 47,612,095, tx 686f2a89…e5e5c).
+//
+// `offset` is a non-negative java int (<= math.MaxInt32, from intValueSafe). java's
+// extend computes addExact(offset, 32), which throws ArithmeticException when
+// offset+32 overflows int — an uncaught exception java maps to
+// contractResult.UNKNOWN(13) with spendAllEnergy. We mirror that (and avoid a
+// ~2 GiB allocation) by returning the -1 sentinel for that range, which makes the
+// caller raise errVoteWitnessMemoryLength (also UNKNOWN + spendAll).
 func memoryArrayLengthSafe(mem *Memory, offset int64) int64 {
 	if mem == nil || offset < 0 || offset > maxJavaWordAlignedMemoryBytes-32 {
 		return -1
@@ -1120,6 +1082,14 @@ func cloneVMVotes(votes []*corepb.Vote) []*corepb.Vote {
 	return out
 }
 
+// The vote row and its index share the opcode's child repository with
+// rewards, balances, freezes and resource weights.
+func revertVoteOperation(tvm *TVM, snap int, tx *corepb.InternalTransaction, err error) error {
+	tvm.StateDB.RevertToSnapshot(snap)
+	rejectInternalTransaction(tx)
+	return WrapFatalStorageError(err)
+}
+
 // recordTVMPendingVotes stages a voter's epoch delta into the rooted VotesStore
 // (WitnessVoteState KV) on the TVM's statedb — the same *StateDB the enclosing
 // actuator and the maintenance drain hold — so a contract-issued vote is
@@ -1129,6 +1099,9 @@ func recordTVMPendingVotes(tvm *TVM, owner tcommon.Address, oldVotes, newVotes [
 		return nil
 	}
 	pending := tvm.StateDB.ReadVotes(owner)
+	if err := tvm.StateDB.Error(); err != nil {
+		return err
+	}
 	if pending == nil {
 		pending = &corepb.Votes{
 			Address:  owner.Bytes(),
@@ -1136,7 +1109,10 @@ func recordTVMPendingVotes(tvm *TVM, owner tcommon.Address, oldVotes, newVotes [
 		}
 	}
 	pending.NewVotes = cloneVMVotes(newVotes)
-	return tvm.StateDB.WriteVotes(owner, pending)
+	if err := tvm.StateDB.WriteVotes(owner, pending); err != nil {
+		return err
+	}
+	return tvm.StateDB.Error()
 }
 
 // tvmResourceV2FromWord mirrors java Program.parseResourceCodeV2: the V2 stake
@@ -1332,7 +1308,7 @@ func opWithdrawReward(_ *uint64, in *Interpreter, contract *Contract, _ *Memory,
 	if allowance > 0 {
 		in.tvm.StateDB.AddBalance(caller, allowance)
 		in.tvm.StateDB.SetAllowance(caller, 0)
-		in.tvm.StateDB.SetLatestWithdrawTime(caller, in.tvm.Timestamp)
+		in.tvm.StateDB.SetLatestWithdrawTime(caller, in.tvm.Timestamp/1000*1000)
 		withdrawn = allowance
 	}
 	setInternalTransactionValue(internalTx, withdrawn)
@@ -1340,6 +1316,11 @@ func opWithdrawReward(_ *uint64, in *Interpreter, contract *Contract, _ *Memory,
 	result.SetUint64(uint64(withdrawn))
 	stack.push(result)
 	return nil, nil
+}
+
+func optimizeVotePowerState(tvm *TVM) bool {
+	return tvm != nil && tvm.cfg.TvmVotePowerOptimization &&
+		tvm.DynProps != nil && tvm.DynProps.AllowNewResourceModel()
 }
 
 // tvmWithdrawRewardAndCancelVote mirrors java-tron Program.withdrawRewardAndCancelVote,
@@ -1352,18 +1333,16 @@ func opWithdrawReward(_ *uint64, in *Interpreter, contract *Contract, _ *Memory,
 // destroyed account's votes vanish from the account store (voter sum) but stay in
 // the witness vote tally (it was only ever added by the fold, never removed),
 // drifting tally above voter-sum and corrupting the standby-reward voteSum.
-func optimizeVotePowerState(tvm *TVM) bool {
-	return tvm != nil && tvm.cfg.TvmVotePowerOptimization &&
-		tvm.DynProps != nil && tvm.DynProps.AllowNewResourceModel()
-}
-
 func tvmWithdrawRewardAndCancelVote(tvm *TVM, owner tcommon.Address) error {
+	snap := tvm.StateDB.Snapshot()
 	tvmWithdrawReward(tvm, owner)
 	if votes := tvm.StateDB.GetVotes(owner); len(votes) > 0 {
 		// recordTVMPendingVotes preserves an existing record's epoch-start OldVotes
 		// and sets NewVotes=nil (java: new VotesCapsule(old=votes) / clearNewVotes),
 		// so the fold delta is (nil - old) = full removal.
-		_ = recordTVMPendingVotes(tvm, owner, votes, nil)
+		if err := recordTVMPendingVotes(tvm, owner, votes, nil); err != nil {
+			return revertVoteOperation(tvm, snap, nil, err)
+		}
 		tvm.StateDB.ClearVotes(owner)
 		if !optimizeVotePowerState(tvm) {
 			tvm.StateDB.SetOldTronPower(owner, 0)
@@ -1373,13 +1352,14 @@ func tvmWithdrawRewardAndCancelVote(tvm *TVM, owner tcommon.Address) error {
 	balance := tvm.StateDB.GetBalance(owner)
 	if (allowance > 0 && balance > math.MaxInt64-allowance) ||
 		(allowance < 0 && balance < math.MinInt64-allowance) {
+		tvm.StateDB.RevertToSnapshot(snap)
 		return ErrSelfDestructBalanceAllowanceOverflow
 	}
 	if allowance != 0 {
 		tvm.StateDB.AddBalance(owner, allowance)
 	}
 	tvm.StateDB.SetAllowance(owner, 0)
-	tvm.StateDB.SetLatestWithdrawTime(owner, tvm.Timestamp)
+	tvm.StateDB.SetLatestWithdrawTime(owner, tvm.Timestamp/1000*1000)
 	return nil
 }
 
@@ -1652,6 +1632,7 @@ func opUnfreezeBalanceV2(_ *uint64, in *Interpreter, contract *Contract, _ *Memo
 	if in.tvmConfig.StakeV2TimeGuard && hasInvalidDelegatedV2(account) {
 		return nil, errInvalidDelegatedV2BalanceTimeout
 	}
+	snap := in.tvm.StateDB.Snapshot()
 	tvmWithdrawReward(in.tvm, caller)
 	withdrawnExpired := in.tvm.StateDB.RemoveExpiredUnfreezeV2(caller, now)
 	// UnfreezeBalanceV2Processor.unfreezeExpire always assigns
@@ -1676,9 +1657,7 @@ func opUnfreezeBalanceV2(_ *uint64, in *Interpreter, contract *Contract, _ *Memo
 	expireMs := now + delayDays*86400_000
 	in.tvm.StateDB.AddUnfreezeV2(caller, resource, amount, expireMs)
 	if err := updateTVMVotesAfterUnfreezeV2(in.tvm, caller, resource); err != nil {
-		rejectInternalTransaction(internalTx)
-		stack.push(uint256.NewInt(0))
-		return nil, nil
+		return nil, revertVoteOperation(in.tvm, snap, internalTx, err)
 	}
 	if in.tvm.DynProps != nil && in.tvm.DynProps.AllowNewResourceModel() {
 		in.tvm.StateDB.InvalidateOldTronPower(caller)

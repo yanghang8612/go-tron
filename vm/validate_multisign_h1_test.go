@@ -2,6 +2,7 @@ package vm
 
 import (
 	"crypto/sha256"
+	"errors"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -100,6 +101,32 @@ func TestValidateMultiSign_ExactDuplicate_PostV4_7_1_Skipped(t *testing.T) {
 	}
 	if len(out) != 32 || out[31] != 1 {
 		t.Fatalf("threshold-1 permission should pass with two exact-dup sigs, got %x", out)
+	}
+}
+
+func TestValidateMultiSignDuplicateSignerTimeoutMessage(t *testing.T) {
+	tvm, _, _ := newTestTVMWithDB(t)
+	tvm.cfg.SelfdestructRestrict = false
+	tvm.cfg.MultiSigCheckV2 = true
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.PubkeyToAddress(&key.PublicKey)
+	tvm.StateDB.CreateAccount(owner, corepb.AccountType_Normal)
+	tvm.StateDB.SetPermissions(owner, coretypes.MakeDefaultOwnerPermission(owner), nil, nil)
+	data := make([]byte, 32)
+	hash := hashForMultiSign(owner, 0, data)
+	sig, err := crypto.Sign(hash[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The pre-94 decoder uses all bytes for duplicate detection, including
+	// padding after the 65-byte signature used to recover the signer.
+	input := buildPre94ValidateMultiSignInput(owner, 0, data, [][]byte{sig, append(sig, 0)})
+	_, _, ok, err := (&validateMultiSign{}).RunWithStatus(tvm, zeroCaller, input, 100000)
+	if ok || !errors.Is(err, ErrAlreadyTimeOut) || err.Error() != "CPU timeout for 0x0a executing" {
+		t.Fatalf("success=%t err=%v", ok, err)
 	}
 }
 

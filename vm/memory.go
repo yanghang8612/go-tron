@@ -11,6 +11,9 @@ type Memory struct {
 	store []byte
 }
 
+// Largest 32-byte aligned soft size representable by Memory.extend(int, int).
+const maxJavaWordAlignedMemoryBytes = 0x7fffffe0
+
 const maxPooledMemoryCapacity = 256 << 10
 
 // ABI return values on the sync path are overwhelmingly one to six words.
@@ -62,8 +65,8 @@ func (m *Memory) set(offset, size uint64, value []byte) {
 	if size == 0 {
 		return
 	}
-	if offset+size > uint64(len(m.store)) {
-		m.resize(offset + size)
+	if size > maxJavaWordAlignedMemoryBytes || offset > maxJavaWordAlignedMemoryBytes-size || !m.resize(offset+size) {
+		return
 	}
 	copy(m.store[offset:offset+size], value)
 }
@@ -76,8 +79,8 @@ func (m *Memory) setPadded(offset, size uint64, source []byte, sourceOffset uint
 	if size == 0 {
 		return
 	}
-	if offset+size > uint64(len(m.store)) {
-		m.resize(offset + size)
+	if size > maxJavaWordAlignedMemoryBytes || offset > maxJavaWordAlignedMemoryBytes-size || !m.resize(offset+size) {
+		return
 	}
 	dst := m.store[offset : offset+size]
 	copied := 0
@@ -89,8 +92,8 @@ func (m *Memory) setPadded(offset, size uint64, source []byte, sourceOffset uint
 
 // set32 writes a 32-byte big-endian uint256 at offset.
 func (m *Memory) set32(offset uint64, val *uint256.Int) {
-	if offset+32 > uint64(len(m.store)) {
-		m.resize(offset + 32)
+	if offset > maxJavaWordAlignedMemoryBytes-32 || !m.resize(offset+32) {
+		return
 	}
 	val.PutUint256(m.store[offset : offset+32])
 }
@@ -161,34 +164,33 @@ func (m *Memory) Data() []byte {
 
 // resize grows memory to at least size bytes, rounded up to a 32-byte word
 // boundary matching java-tron Memory.extend(softSize = ceil(newSize/32)*32).
-func (m *Memory) resize(size uint64) {
-	if size == 0 {
-		return
+func (m *Memory) resize(size uint64) bool {
+	// Check before rounding or converting to int, including on 32-bit hosts.
+	if size > maxJavaWordAlignedMemoryBytes {
+		return false
+	}
+	if uint64(len(m.store)) >= size {
+		return true
 	}
 	size = toWordSize(size) * 32
-	if uint64(len(m.store)) >= size {
-		return
-	}
 	if size <= uint64(cap(m.store)) {
 		oldLen := len(m.store)
 		m.store = m.store[:size]
 		clear(m.store[oldLen:])
-		return
+		return true
 	}
 	// Keep the logical length exact (energy accounting and MSIZE observe len),
 	// but grow backing capacity geometrically. Exact-capacity allocation made
 	// incremental MSTORE/MSTORE8 expansion reallocate and copy the entire memory
 	// on every word, turning a linear bytecode walk into quadratic work.
-	newCap := cap(m.store) * 2
-	if newCap < 64 {
-		newCap = 64
-	}
-	if uint64(newCap) < size {
-		newCap = int(size)
+	newCap := max(uint64(cap(m.store))*2, size, 64)
+	if newCap > maxJavaWordAlignedMemoryBytes {
+		newCap = size
 	}
 	newStore := make([]byte, int(size), newCap)
 	copy(newStore, m.store)
 	m.store = newStore
+	return true
 }
 
 func resizeMemory(m *Memory, offset, size uint64) {

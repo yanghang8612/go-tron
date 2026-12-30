@@ -19,8 +19,6 @@ func javaCallEnergyRequest(v *uint256.Int) uint64 {
 	return ^uint64(0)
 }
 
-// opCreate deploys a new contract.
-// Stack: [value, offset, size] → [addr]
 // writeCallReturn copies a sub-call's return data into the caller's memory. java
 // truncates regular-call returns to the requested out-size always (callToAddress →
 // memorySaveLimited), but a precompile's return was written at FULL length
@@ -30,23 +28,46 @@ func javaCallEnergyRequest(v *uint256.Int) uint64 {
 // of Pair.of(false, ...)) exactly as to successful returns; only the not-enough-
 // energy branch skips it, and that path carries no payload. Replicate the fork-gated
 // behavior so pre-restriction blocks replay identically; everything else truncates.
-func (in *Interpreter) writeCallReturn(memory *Memory, toPrecompile bool, callErr error, retOff, retSz uint64, ret []byte) {
+func (in *Interpreter) writeCallReturn(memory *Memory, toPrecompile bool, callErr error, retOff, retSz uint64, ret []byte) error {
 	if len(ret) == 0 {
-		return
+		return nil
 	}
 	if toPrecompile && (callErr == nil || callErr == errPrecompileFailure) && !in.tvmConfig.SelfdestructRestrict {
-		resizeMemory(memory, retOff, uint64(len(ret)))
-		memory.set(retOff, uint64(len(ret)), ret)
-		return
+		// retOff contains the low 64 bits even when retSize is zero. Java's
+		// unmetered memorySave uses DataWord.intValue(), a signed low int.
+		addr := int32(uint32(retOff))
+		if addr < 0 || !memory.resize(uint64(addr)+uint64(len(ret))) {
+			return errPrecompileOutputBounds
+		}
+		copy(memory.store[addr:], ret)
+		return nil
 	}
-	if retSz == 0 {
-		return
+	memory.set(retOff, min(retSz, uint64(len(ret))), ret)
+	return nil
+}
+
+// finishCall applies the child's refund before publishing its result. An
+// exception from memorySave belongs to the current frame, not to the child.
+func (in *Interpreter) finishCall(contract *Contract, memory *Memory, stack *Stack, toPrecompile bool, retOff, retSz uint64, ret []byte, remaining uint64, callErr error) ([]byte, error) {
+	contract.refundEnergy(remaining)
+	if shouldPropagateCallError(callErr) {
+		return nil, callErr
 	}
-	copyLen := retSz
-	if uint64(len(ret)) < copyLen {
-		copyLen = uint64(len(ret))
+	var success uint256.Int
+	if callErr == nil {
+		success.SetOne()
 	}
-	memory.set(retOff, copyLen, ret[:copyLen])
+	stack.push(&success)
+	if err := in.writeCallReturn(memory, toPrecompile, callErr, retOff, retSz, ret); err != nil {
+		contract.UseEnergy(contract.Energy)
+		return nil, err
+	}
+	if callErr == errPrecompileFailure {
+		in.returnData = nil
+	} else {
+		in.returnData = ret
+	}
+	return nil, nil
 }
 
 // callFrameInput returns the caller-memory range used as a nested frame's
@@ -104,7 +125,7 @@ func opCreate(pc *uint64, interpreter *Interpreter, contract *Contract, memory *
 	ret, addr, remainingEnergy, err := interpreter.tvm.createWithVersion(
 		contract.Address, code, energyForCall, val, contract.Version,
 	)
-	contract.Energy += remainingEnergy
+	contract.refundEnergy(remainingEnergy)
 	// A fatal VM error (OutOfTime / JVM-stack-overflow) raised inside the
 	// constructor must abort the whole tx, not push 0 and continue: java VM.play
 	// re-throws these (VM.java outer catch) and createContractImpl's VM.play is not
@@ -177,7 +198,7 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 		return nil, nil
 	}
 	if interpreter.tvmConfig.CpuTimeGuard && !interpreter.tvmConfig.Compatibility && !interpreter.tvmConfig.Osaka && interpreter.tvm.Depth > maxCallDepth {
-		return nil, ErrAlreadyTimeOut
+		return nil, cpuTimeoutError("CPU timeout for create2 executing")
 	}
 	resizeMemory(memory, off, sz)
 	code := callFrameInput(interpreter, memory, int64(off), int64(sz))
@@ -216,7 +237,7 @@ func opCreate2(pc *uint64, interpreter *Interpreter, contract *Contract, memory 
 	ret, addr, remainingEnergy, err := interpreter.tvm.create2WithVersion(
 		contract.Address, addressSeed, code, energyForCall, val, salt, contract.Version,
 	)
-	contract.Energy += remainingEnergy
+	contract.refundEnergy(remainingEnergy)
 	// Propagate a fatal constructor error (OutOfTime / JVM-stack-overflow) instead
 	// of swallowing it — see opCreate. The depth self-guard above only catches a
 	// timeout raised BEFORE entering the constructor; one raised INSIDE it (e.g. a
@@ -286,18 +307,9 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	if err != nil {
 		return nil, err
 	}
-	if !interpreter.useEnergy(contract, cost) {
-		return nil, ErrOutOfEnergy
-	}
-	// Single combined expansion to max(inEnd, retEnd) — java EnergyCost
-	// calcMemEnergy(oldMemSize, in.max(out)). Charging in and ret separately
-	// double-counts the overlapping region.
-	if memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz); memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := interpreter.checkPostCostDeadline(CALL); err != nil {
+	memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz)
+	gas, err = interpreter.chargeCallEnergy(contract, CALL, cost+memCost, gas)
+	if err != nil {
 		return nil, err
 	}
 	if interpreter.readOnly && valueNonZero {
@@ -309,16 +321,13 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	// so MSIZE and subsequent memory-expansion energy match java-tron.
 	resizeMemory(memory, retOff, retSz)
 
-	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
-	contract.UseEnergy(gas)
-
 	if valueNonZero {
 		gas += EnergyCallStipend
 	}
 	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
 	// MAX_DEPTH check precedes endowment longValueExact validation.
 	if interpreter.tvm.atMaxCallDepth() {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -326,12 +335,12 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	if !valueOK {
 		rangeErr := callEndowmentOutOfRangeError(interpreter.tvm.cfg.Constantinople, toPrecompile)
 		if rangeErr == ErrEndowmentOutOfRange {
-			contract.Energy += gas
+			contract.refundEnergy(gas)
 		}
 		return nil, rangeErr
 	}
 	if toPrecompile && val > 0 && interpreter.tvm.StateDB.GetBalance(contract.Address) < val {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -340,24 +349,7 @@ func opCall(pc *uint64, interpreter *Interpreter, contract *Contract, memory *Me
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.call(contract.Address, addr, input, gas, val, allowPrecompile)
-	contract.Energy += remainingEnergy
-	if shouldPropagateCallError(err) {
-		return nil, err
-	}
-
-	var success uint256.Int
-	if err == nil {
-		success.SetOne()
-	}
-	stack.push(&success)
-
-	interpreter.writeCallReturn(memory, toPrecompile, err, retOff, retSz, ret)
-	if err == errPrecompileFailure {
-		interpreter.returnData = nil
-	} else {
-		interpreter.returnData = ret
-	}
-	return nil, nil
+	return interpreter.finishCall(contract, memory, stack, toPrecompile, retOff, retSz, ret, remainingEnergy, err)
 }
 
 // opCallCode: like CALL but executes code in caller's storage context.
@@ -385,28 +377,20 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	if err != nil {
 		return nil, err
 	}
-	if !interpreter.useEnergy(contract, cost) {
-		return nil, ErrOutOfEnergy
-	}
-	if memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz); memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := interpreter.checkPostCostDeadline(CALLCODE); err != nil {
+	memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz)
+	gas, err = interpreter.chargeCallEnergy(contract, CALLCODE, cost+memCost, gas)
+	if err != nil {
 		return nil, err
 	}
 	resizeMemory(memory, retOff, retSz)
 
-	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
-	contract.UseEnergy(gas)
 	if valueNonZero {
 		gas += EnergyCallStipend
 	}
 	// Match java-tron Program.callToAddress / callToPrecompiledAddress:
 	// MAX_DEPTH check precedes endowment longValueExact validation.
 	if interpreter.tvm.atMaxCallDepth() {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -414,12 +398,12 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	if !valueOK {
 		rangeErr := callEndowmentOutOfRangeError(interpreter.tvm.cfg.Constantinople, toPrecompile)
 		if rangeErr == ErrEndowmentOutOfRange {
-			contract.Energy += gas
+			contract.refundEnergy(gas)
 		}
 		return nil, rangeErr
 	}
 	if toPrecompile && val > 0 && interpreter.tvm.StateDB.GetBalance(contract.Address) < val {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -428,23 +412,7 @@ func opCallCode(pc *uint64, interpreter *Interpreter, contract *Contract, memory
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.delegateCall(CALLCODE, contract.Address, contract.Address, addr, input, gas, val, val, allowPrecompile)
-	contract.Energy += remainingEnergy
-	if shouldPropagateCallError(err) {
-		return nil, err
-	}
-
-	var success uint256.Int
-	if err == nil {
-		success.SetOne()
-	}
-	stack.push(&success)
-	interpreter.writeCallReturn(memory, toPrecompile, err, retOff, retSz, ret)
-	if err == errPrecompileFailure {
-		interpreter.returnData = nil
-	} else {
-		interpreter.returnData = ret
-	}
-	return nil, nil
+	return interpreter.finishCall(contract, memory, stack, toPrecompile, retOff, retSz, ret, remainingEnergy, err)
 }
 
 // opDelegateCall: DELEGATECALL.
@@ -465,24 +433,15 @@ func opDelegateCall(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	if err != nil {
 		return nil, err
 	}
-	if !interpreter.useEnergy(contract, EnergyCall) {
-		return nil, ErrOutOfEnergy
-	}
-	if memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz); memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := interpreter.checkPostCostDeadline(DELEGATECALL); err != nil {
+	memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz)
+	gas, err = interpreter.chargeCallEnergy(contract, DELEGATECALL, EnergyCall+memCost, gas)
+	if err != nil {
 		return nil, err
 	}
 	resizeMemory(memory, retOff, retSz)
 
-	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
-	contract.UseEnergy(gas)
-
 	if interpreter.tvm.atMaxCallDepth() {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -492,23 +451,7 @@ func opDelegateCall(pc *uint64, interpreter *Interpreter, contract *Contract, me
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.delegateCall(DELEGATECALL, contract.Caller, contract.Address, addr, input, gas, contract.Value, 0, allowPrecompile)
-	contract.Energy += remainingEnergy
-	if shouldPropagateCallError(err) {
-		return nil, err
-	}
-
-	var success uint256.Int
-	if err == nil {
-		success.SetOne()
-	}
-	stack.push(&success)
-	interpreter.writeCallReturn(memory, toPrecompile, err, retOff, retSz, ret)
-	if err == errPrecompileFailure {
-		interpreter.returnData = nil
-	} else {
-		interpreter.returnData = ret
-	}
-	return nil, nil
+	return interpreter.finishCall(contract, memory, stack, toPrecompile, retOff, retSz, ret, remainingEnergy, err)
 }
 
 // opStaticCall: STATICCALL (read-only call).
@@ -529,24 +472,15 @@ func opStaticCall(pc *uint64, interpreter *Interpreter, contract *Contract, memo
 	if err != nil {
 		return nil, err
 	}
-	if !interpreter.useEnergy(contract, EnergyCall) {
-		return nil, ErrOutOfEnergy
-	}
-	if memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz); memCost > 0 {
-		if !interpreter.useEnergy(contract, memCost) {
-			return nil, ErrOutOfEnergy
-		}
-	}
-	if err := interpreter.checkPostCostDeadline(STATICCALL); err != nil {
+	memCost := combinedMemoryExpansionCost(memory, inOff, inSz, retOff, retSz)
+	gas, err = interpreter.chargeCallEnergy(contract, STATICCALL, EnergyCall+memCost, gas)
+	if err != nil {
 		return nil, err
 	}
 	resizeMemory(memory, retOff, retSz)
 
-	gas = interpreter.tvm.adjustedCallEnergy(contract, gas)
-	contract.UseEnergy(gas)
-
 	if interpreter.tvm.atMaxCallDepth() {
-		contract.Energy += gas
+		contract.refundEnergy(gas)
 		interpreter.returnData = nil
 		stack.push(uint256.NewInt(0))
 		return nil, nil
@@ -556,21 +490,5 @@ func opStaticCall(pc *uint64, interpreter *Interpreter, contract *Contract, memo
 	resizeMemory(memory, inOff, inSz)
 	input := callFrameInput(interpreter, memory, int64(inOff), int64(inSz))
 	ret, remainingEnergy, err := interpreter.tvm.staticCall(contract.Address, addr, input, gas, allowPrecompile)
-	contract.Energy += remainingEnergy
-	if shouldPropagateCallError(err) {
-		return nil, err
-	}
-
-	var success uint256.Int
-	if err == nil {
-		success.SetOne()
-	}
-	stack.push(&success)
-	interpreter.writeCallReturn(memory, toPrecompile, err, retOff, retSz, ret)
-	if err == errPrecompileFailure {
-		interpreter.returnData = nil
-	} else {
-		interpreter.returnData = ret
-	}
-	return nil, nil
+	return interpreter.finishCall(contract, memory, stack, toPrecompile, retOff, retSz, ret, remainingEnergy, err)
 }

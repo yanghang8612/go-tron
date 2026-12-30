@@ -248,7 +248,7 @@ func (c *bigModExp) RunWithStatus(_ *TVM, _ tcommon.Address, input []byte, energ
 		// the tx with OutOfTime instead of cheaply succeeding. Reachable only pre-Osaka
 		// — the Osaka upper-bound reject above already short-circuits expLen>1024.
 		if c.cpuTimeGuard && expLen > 1024 {
-			return nil, cost, false, ErrAlreadyTimeOut
+			return nil, cost, false, cpuTimeoutError("CPU timeout for modExp executing")
 		}
 		return []byte{}, cost, true, nil
 	}

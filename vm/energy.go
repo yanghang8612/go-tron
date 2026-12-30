@@ -115,6 +115,27 @@ func checkedMemoryExpansionCostWords(mem *Memory, offset, size *uint256.Int, op 
 	return off, sz, cost, err
 }
 
+// chargeCallEnergy mirrors getCalculateCallCost followed by VM.play. The
+// forwarding cap uses energy left after the entire cost including the penalty.
+// Only the base cost contributes to the caller's dynamic usage.
+func (in *Interpreter) chargeCallEnergy(contract *Contract, op OpCode, base, requested uint64) (uint64, error) {
+	var penalty uint64
+	if in.tvmConfig.DynamicEnergy {
+		penalty = applyDynamicEnergyPenalty(base, in.factor)
+	}
+	cost := base + penalty
+	if cost > contract.Energy {
+		return 0, energyPrecheckError{op, cost, contract.Energy}
+	}
+	forward := in.tvm.adjustedCallEnergy(contract, requested, contract.Energy-cost)
+	contract.UseEnergy(cost + forward)
+	if in.tvmConfig.DynamicEnergy {
+		in.rawEnergyUsed += base
+		in.tvm.EnergyPenaltyTotal += penalty
+	}
+	return forward, in.checkPostCostDeadline(op)
+}
+
 // combinedMemoryExpansionCost returns the SINGLE memory-expansion charge for a
 // CALL-family op covering both the input and return regions, mirroring java-tron
 // EnergyCost.getCalculateCallCost: `calcMemEnergy(oldMemSize, in.max(out))`.

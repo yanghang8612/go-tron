@@ -3,24 +3,8 @@ package vm
 // Companion to nile_precompile_transfer_test.go (Nile block 18,112,819), but
 // for the TRC10 leg of CALLTOKEN instead of the TRX leg.
 //
-// java-tron dispatches a value-bearing precompile call through
-// Program.callToPrecompiledAddress. For a TRC10 endowment (isTokenTransfer &&
-// endowment > 0 && sender != context) it runs
-// VMUtils.validateForSmartContract(deposit, sender, context, tokenId, amount)
-// (Program.java:1710-1719). That validator rejects a destination whose account
-// does not exist ("Validate InternalTransfer error, no ToAccount. And not
-// allowed to create account in smart contract.", VMUtils.java:241-243) by
-// throwing ContractValidateException, which callToPrecompiledAddress re-throws
-// as BytecodeExecutionException("transfer failure"). A BytecodeExecutionException
-// is NOT a TransferException, so VM.play spendAllEnergy → the receipt records
-// UNKNOWN(13) and burns the full energy budget.
-//
-// Precompile addresses normally have no account and are never auto-created on
-// this path, so a value-bearing CALLTOKEN into one must surface
-// ErrPrecompileTransferFailure (which shouldPropagateCallError propagates →
-// spend-all → UNKNOWN), exactly like the TRX leg fixed in d46b3cdb. Returning
-// ErrInsufficientBalance instead (the pre-fix behavior) is swallowed by
-// opCallToken, which pushes 0 and lets the tx continue as SUCCESS.
+// In Program.callToPrecompiledAddress the TRC10 leg preserves the
+// validateForSmartContract detail. The exception still burns all energy.
 
 import (
 	"errors"
@@ -45,7 +29,7 @@ func tokenLegParityConfig() TVMConfig {
 // TestNilePrecompileTokenEndowmentBurnsAllEnergy is the TRC10 twin of
 // TestNilePrecompileEndowmentBurnsAllEnergy: a CALLTOKEN that carries a TRC10
 // value into a precompile address with no account must burn all energy and
-// surface ErrPrecompileTransferFailure (java "transfer failure" → UNKNOWN).
+// surface the missing-account validation detail.
 func TestNilePrecompileTokenEndowmentBurnsAllEnergy(t *testing.T) {
 	evm := newTestEVMWithConfig(t, tokenLegParityConfig())
 	evm.BlockNumber = 18112819
@@ -59,6 +43,7 @@ func TestNilePrecompileTokenEndowmentBurnsAllEnergy(t *testing.T) {
 	// Fund the caller's TRC10 balance so the insufficient-balance gate
 	// (GetTRC10Balance < tokenValue) passes and execution reaches the
 	// destination-account check — the branch under test.
+	issueTestToken(t, evm.StateDB, tokenID)
 	evm.StateDB.SetTRC10Balance(caller, tokenID, 1_000)
 
 	// sha256 precompile at 0x02; deliberately NOT created, so it has no account.
@@ -70,8 +55,9 @@ func TestNilePrecompileTokenEndowmentBurnsAllEnergy(t *testing.T) {
 	const limit = 28_571_428
 	ret, left, err := evm.CallToken(caller, sha256Addr, []byte{0x01}, limit, 0 /*TRX value*/, tokenID, tokenValue)
 
-	if !errors.Is(err, ErrPrecompileTransferFailure) {
-		t.Errorf("result: got err=%v want ErrPrecompileTransferFailure (java callToPrecompiledAddress token leg → BytecodeExecutionException \"transfer failure\" → UNKNOWN)", err)
+	const want = "validateForSmartContract failure:Validate InternalTransfer error, no ToAccount. And not allowed to create account in smart contract."
+	if !errors.Is(err, ErrPrecompileTransferFailure) || !errors.Is(err, ErrValidateForSmartContract) || err.Error() != want {
+		t.Errorf("result: got err=%v want %q", err, want)
 	}
 	if used := uint64(limit) - left; used != limit {
 		t.Errorf("energy: got %d want %d (java spendAllEnergy burns the full budget)", used, limit)
@@ -100,6 +86,7 @@ func TestPrecompileTokenEndowmentWithExistingAccountSucceeds(t *testing.T) {
 
 	const tokenID = int64(1000001)
 	const tokenValue = int64(300)
+	issueTestToken(t, evm.StateDB, tokenID)
 	evm.StateDB.SetTRC10Balance(caller, tokenID, 1_000)
 
 	sha256Addr := hexAddr(t, "410000000000000000000000000000000000000002")

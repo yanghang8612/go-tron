@@ -3,6 +3,7 @@ package vm
 import (
 	"sync"
 
+	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 )
 
@@ -19,8 +20,8 @@ type Contract struct {
 	InternalTxHash tcommon.Hash // java-tron parent hash for nested internal txs
 
 	// TRC-10 token transfer (for CALLTOKEN opcode)
-	TokenID    int64 // TRC-10 token ID (0 = none)
-	TokenValue int64 // TRC-10 token amount
+	TokenID    uint256.Int // original CALLTOKEN word, including pre-MultiSign high bits
+	TokenValue int64       // TRC-10 token amount
 
 	Energy     uint64 // remaining energy
 	EnergyUsed uint64 // energy consumed so far
@@ -100,6 +101,13 @@ func (c *Contract) UseEnergy(amount uint64) bool {
 	c.Energy -= amount
 	c.EnergyUsed += amount
 	return true
+}
+
+// refundEnergy mirrors ProgramResult.refundEnergy. The full stipend is
+// refundable because the caller has already paid the value transfer charge.
+func (c *Contract) refundEnergy(amount uint64) {
+	c.Energy += amount
+	c.EnergyUsed -= amount
 }
 
 // IsValidJumpdest checks if pos is a valid JUMPDEST in the code.

@@ -974,7 +974,7 @@ func TestRunDynamicEnergyFastLoopParityWithGeneralLoop(t *testing.T) {
 // TestSHA3DynamicEnergySingleChargeOOEParity verifies that opSHA3 charges
 // memCost + EnergySHA3 + EnergySHA3Word*words in a single useEnergy call before
 // resizing memory so OOE error fields, rawEnergyUsage, and ContractState usage
-// match java-tron VM.play (39/39/12/39 for PUSH1 32, PUSH1 0, SHA3 at 2.0x).
+// match java-tron VM.play. A failed frame publishes no usage.
 func TestSHA3DynamicEnergySingleChargeOOEParity(t *testing.T) {
 	addr := tcommon.Address{0x41, 0xc5}
 	code := []byte{byte(PUSH1), 0x20, byte(PUSH1), 0x00, byte(SHA3), byte(STOP)}
@@ -1029,8 +1029,8 @@ func TestSHA3DynamicEnergySingleChargeOOEParity(t *testing.T) {
 			if tvm.EnergyPenaltyTotal != 6 {
 				t.Fatalf("tvm.EnergyPenaltyTotal = %d, want 6", tvm.EnergyPenaltyTotal)
 			}
-			if gotUsage := sdb.ReadContractState(addr).EnergyUsage(); gotUsage != 45 {
-				t.Fatalf("ContractState.EnergyUsage = %d, want 45 (6 + 39)", gotUsage)
+			if gotUsage := sdb.ReadContractState(addr).EnergyUsage(); gotUsage != 0 {
+				t.Fatalf("ContractState.EnergyUsage = %d, want 0 after fault", gotUsage)
 			}
 
 			// 2. Top-level tvm.Call check: confirms identical OOE error + rawEnergyUsage.

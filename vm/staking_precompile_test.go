@@ -3,8 +3,8 @@ package vm
 import (
 	"testing"
 
-	"github.com/holiman/uint256"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/holiman/uint256"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"

@@ -20,7 +20,7 @@ func TestTRXRecipientBalanceOverflowGatedByConstantinople(t *testing.T) {
 		{
 			name:        "before-constantinople",
 			want:        ErrValidateForSmartContract,
-			wantMessage: "validateForSmartContract failure",
+			wantMessage: "validateForSmartContract failure:long overflow",
 		},
 		{
 			name:           "after-constantinople",
@@ -71,7 +71,7 @@ func TestTRC10RecipientBalanceOverflowGatedByConstantinople(t *testing.T) {
 		{
 			name:        "before-constantinople",
 			want:        ErrValidateForSmartContract,
-			wantMessage: "validateForSmartContract failure",
+			wantMessage: "validateForSmartContract failure:long overflow",
 		},
 		{
 			name:           "after-constantinople",
@@ -90,6 +90,7 @@ func TestTRC10RecipientBalanceOverflowGatedByConstantinople(t *testing.T) {
 			dest := tcommon.Address{0x41, 0x22}
 			sdb.CreateAccount(caller, corepb.AccountType_Contract)
 			sdb.CreateAccount(dest, corepb.AccountType_Normal)
+			issueTestToken(t, sdb, tokenID)
 			sdb.AddTRC10Balance(caller, tokenID, 10)
 			sdb.AddTRC10Balance(dest, tokenID, math.MaxInt64)
 

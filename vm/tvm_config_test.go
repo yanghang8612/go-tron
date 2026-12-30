@@ -27,7 +27,8 @@ func TestNewTVMAllocatesNewContractSetLazily(t *testing.T) {
 	if wasNew := tvm.markNewContract(addr); !wasNew {
 		t.Fatal("second mark did not report the existing new contract")
 	}
-	tvm.restoreNewContractMark(addr, false)
+	err := ErrExecutionReverted
+	tvm.revertNewContractsOnError(0, &err)
 	if tvm.isNewContract(addr) {
 		t.Fatal("restoring an unmarked contract left a stale mark")
 	}

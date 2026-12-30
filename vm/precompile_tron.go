@@ -623,7 +623,7 @@ func (c *validateMultiSign) executeWithStatus(tvm *TVM, input []byte) ([]byte, b
 			}
 			if multiSigCheckV2 {
 				// post-4_7_1: java throws OutOfTimeException.
-				return nil, false, ErrAlreadyTimeOut
+				return nil, false, cpuTimeoutError("CPU timeout for 0x0a executing")
 			}
 			// pre-4_7_1: fall through and re-accumulate weight, matching
 			// java's `MUtil.checkCPUTime()` no-op return.

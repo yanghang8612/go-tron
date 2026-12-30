@@ -16,8 +16,8 @@ import (
 var freezeSelf = tcommon.Address{0x41, 0x02}
 
 // runFreezeProgram runs `PUSH20 <receiver> PUSH3 <1 TRX> PUSH1 <ENERGY> FREEZE
-// STOP` through the full interpreter so BOTH the jump-table base cost and any
-// in-op surcharge are billed, and returns the energy consumed plus any run
+// STOP` through the full interpreter so the combined base cost and any
+// dead-account surcharge are billed, and returns the energy consumed plus any run
 // error. cfg.Freeze must be set by the caller (FREEZE is gated on AllowTvmFreeze).
 // `receiver` is created iff createReceiver, toggling the dead-account branch.
 func runFreezeProgram(t *testing.T, cfg TVMConfig, energyLimit uint64, receiver tcommon.Address, createReceiver bool) (uint64, error) {
@@ -121,7 +121,11 @@ func TestFreezeNewAccountOutOfEnergy(t *testing.T) {
 	// but strictly less than push + base + NEW_ACCT_CALL.
 	limit := uint64(pushTriple) + EnergyFreeze + (EnergyCallNewAcct - 1)
 
-	_, err := runFreezeProgram(t, TVMConfig{Freeze: true}, limit, deadReceiver, false)
+	used, err := runFreezeProgram(t, TVMConfig{Freeze: true}, limit, deadReceiver, false)
+	var detail outOfEnergyError
+	if used != pushTriple || !errors.As(err, &detail) || detail.opEnergy != 45000 || detail.usedEnergy != pushTriple {
+		t.Fatalf("partial FREEZE charge, used=%d err=%v", used, err)
+	}
 	if !errors.Is(err, ErrOutOfEnergy) {
 		t.Fatalf("dead-receiver FREEZE under tight limit: got err %v, want ErrOutOfEnergy", err)
 	}
