@@ -166,6 +166,35 @@ func TestStoreCheckpointInvalidationAndReuse(t *testing.T) {
 		MaxDifferences:         100,
 		MaxDifferencesPerStore: 100,
 	}
+	t.Run("storage-rows-without-owner-checks", func(t *testing.T) {
+		opts := baseOpts
+		opts.OnlyStore = "storage-row"
+		opts.CheckpointDir = t.TempDir()
+		_, _ = runWithProgress(opts)
+		raw, err := os.ReadFile(checkpointPath(opts.CheckpointDir, "storage-row"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cp storeCheckpoint
+		if err := json.Unmarshal(raw, &cp); err != nil {
+			t.Fatal(err)
+		}
+		cp.Meta.StorageOwnersVerified = false
+		cp.Fingerprint, err = cp.Meta.fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveStoreCheckpoint(opts.CheckpointDir, cp); err != nil {
+			t.Fatal(err)
+		}
+		if _, events := runWithProgress(opts); loadedFromCheckpoint(events, "storage-row") {
+			t.Fatal("reused a storage comparison that did not check owners")
+		}
+		if _, events := runWithProgress(opts); !loadedFromCheckpoint(events, "storage-row") {
+			t.Fatal("did not reuse a newly verified storage comparison")
+		}
+	})
+
 	rep1, ev1 := runWithProgress(baseOpts)
 	if loadedFromCheckpoint(ev1, "contract") {
 		t.Fatal("first run unexpectedly loaded from checkpoint")
@@ -1119,6 +1148,7 @@ func TestNormalizeStorageModeConsistency(t *testing.T) {
 		OriginAddress:   owner.Bytes(),
 		Version:         1,
 	}
+	writeStorageContract(t, gtron, meta)
 	writeJavaProto(t, javaContracts, owner.Bytes(), meta)
 	slot1 := tcommon.BytesToHash([]byte{1})
 	rowKey := state.OptimizedStorageRowKey(owner, slot1, meta)

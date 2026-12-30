@@ -17,8 +17,8 @@ import (
 // share TCP). Methods are POST-only — every wallet/* path is POST in
 // java-tron's HTTP API.
 type httpClient struct {
-	base   string
-	cli    *http.Client
+	base string
+	cli  *http.Client
 }
 
 func newHTTPClient(baseURL, socks5Addr string) (*httpClient, error) {

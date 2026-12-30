@@ -26,6 +26,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/blockbuffer"
 	chainfreezer "github.com/tronprotocol/go-tron/core/freezer"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/state"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -183,6 +184,7 @@ func blockVMTransactionCount(block *types.Block) int {
 }
 
 type scanConfig struct {
+	Journal                 *archivejournal.ReadOnlyStateJournalIndex
 	Context                 context.Context
 	FromBlock               uint64
 	ToBlock                 uint64
@@ -227,6 +229,7 @@ func runBackwardScan(
 	stateDatabase := state.NewDatabase(overlayDB)
 	defer stateDatabase.Close()
 	unwinder := newBlockUnwinder(histDB, snapMgr, cfg.ColdChunkBlocks)
+	unwinder.journal = cfg.Journal
 
 	var hitEnc *json.Encoder
 	var hitBuf *bufio.Writer
@@ -588,6 +591,14 @@ func run() int {
 		histDB = hotDB
 	}
 
+	// The read-only index closes its files internally and is empty if the
+	// journal directory is absent. It never starts recovery on the source.
+	journal, err := archivejournal.OpenReadOnlyStateJournalIndex(filepath.Join(filepath.Dir(chaindataDir), "journal"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open read-only state journal: %v\n", err)
+		return 1
+	}
+
 	var ancientReader rawdb.AncientReader = rawdb.NoopAncient{}
 	var fz *rawdbfreezer.Freezer
 	if ancientDir != "" {
@@ -704,6 +715,7 @@ func run() int {
 		}())
 
 	summary, err := runBackwardScan(hotDB, histDB, chainDB, snapMgr, deltaDB, headNum, scanConfig{
+		Journal:                 journal,
 		Context:                 ctx,
 		FromBlock:               from,
 		ToBlock:                 to,

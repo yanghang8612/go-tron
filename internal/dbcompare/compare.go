@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -932,6 +933,8 @@ func (c *comparer) checkpointMetaForStore(name string) storeCheckpointMeta {
 	meta := c.checkpointBase
 	meta.Version = storeCheckpointVersion
 	meta.Store = strings.ToLower(strings.TrimSpace(name))
+	// Pre-owner-check results cannot certify placement of storage rows.
+	meta.StorageOwnersVerified = meta.Store == "storage-row"
 	meta.Height = c.opts.Height
 	meta.GtronHead = c.report.GtronHead
 	meta.JavaHead = c.report.JavaHead
@@ -1427,6 +1430,13 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			if v, ok := dp.Get(name); ok {
 				switch len(value) {
 				case 4:
+					if v < math.MinInt32 || v > math.MaxInt32 {
+						r.Compared++
+						r.Different++
+						c.addDiff("properties", printableKey(row.rawKey), "different",
+							fmt.Sprintf("java=%d gtron=%d outside int32 range", int32(binary.BigEndian.Uint32(value)), v))
+						continue
+					}
 					want = make([]byte, 4)
 					binary.BigEndian.PutUint32(want, uint32(v))
 				case 8:

@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/state/snapshots"
@@ -267,7 +268,13 @@ func exportHistoricalWithdrawInputs(opts historicalWithdrawExportOptions) error 
 	if err != nil {
 		return err
 	}
-	txRange, err := historicalStateTxRange(opts.DB, opts.ColdHistory, opts.PrestateBlock)
+	// The read-only index owns no open files and treats an absent journal
+	// as empty. Never run writable journal recovery on the source datadir.
+	journal, err := archivejournal.OpenReadOnlyStateJournalIndex(filepath.Join(opts.DataDir, "gtron", "journal"))
+	if err != nil {
+		return fmt.Errorf("open read-only state journal: %w", err)
+	}
+	txRange, err := historicalStateTxRange(opts.DB, journal, opts.ColdHistory, opts.PrestateBlock)
 	if err != nil {
 		return err
 	}
@@ -277,6 +284,19 @@ func exportHistoricalWithdrawInputs(opts historicalWithdrawExportOptions) error 
 
 	reader := state.NewPersistentHistoryReaderWithColdHistory(opts.DB, opts.LiveState, opts.HeadNumber, opts.ColdHistory)
 	reader.SetContext(ctx)
+	if journal.HasBlock(opts.HeadNumber) {
+		tail, err := archivejournal.OpenMemory(archivejournal.Config{StateEnabled: true})
+		if err != nil {
+			return fmt.Errorf("open memory journal: %w", err)
+		}
+		defer tail.Close()
+		if err := loadWithdrawJournalTail(ctx, opts, journal, txRange, tail); err != nil {
+			return fmt.Errorf("read withdrawal journal tail: %w", err)
+		}
+		view, release := tail.PinStateView(opts.HeadNumber)
+		defer release()
+		reader.SetHotHistoryReader(view)
+	}
 	if err := reader.SetHotHistoryBlockRange(opts.PrestateBlock, opts.HeadNumber); err != nil {
 		return err
 	}
@@ -415,10 +435,20 @@ func historicalBlockHashStrings(preBlock, withdrawBlock *types.Block) (string, s
 	return preBlock.Hash().Hex(), withdrawBlock.Hash().Hex()
 }
 
-func historicalStateTxRange(db ethdb.KeyValueReader, cold *snapshots.Manager, block uint64) (*rawdb.StateTxRange, error) {
+func historicalStateTxRange(db ethdb.KeyValueReader, journal *archivejournal.ReadOnlyStateJournalIndex, cold *snapshots.Manager, block uint64) (*rawdb.StateTxRange, error) {
 	hot, hotOK, err := rawdb.ReadStateTxRange(db, block)
 	if err != nil {
 		return nil, err
+	}
+	journalRow, journalOK, err := journal.ReadStateTxRange(block)
+	if err != nil {
+		return nil, err
+	}
+	if hotOK && journalOK && *hot != *journalRow {
+		return nil, fmt.Errorf("chaindata/journal state tx range mismatch at block %d", block)
+	}
+	if !hotOK {
+		hot, hotOK = journalRow, journalOK
 	}
 	coldRow, coldOK, err := cold.StateTxRangeForBlock(block)
 	if err != nil {
@@ -434,6 +464,83 @@ func historicalStateTxRange(db ethdb.KeyValueReader, cold *snapshots.Manager, bl
 		return coldRow, nil
 	}
 	return nil, fmt.Errorf("state tx range missing at block %d", block)
+}
+
+// The offline journal index streams blocks, while PersistentHistoryReader
+// needs a key-indexed StateView. Project only the withdrawal owner's account
+// and the system reward/property domains into an in-memory journal once.
+// This avoids rescanning the entire uncoldified tail for each reward key.
+func loadWithdrawJournalTail(ctx context.Context, opts historicalWithdrawExportOptions,
+	idx *archivejournal.ReadOnlyStateJournalIndex, target *rawdb.StateTxRange, tail *archivejournal.Journal,
+) error {
+	first := opts.HeadNumber
+	for first > opts.PrestateBlock+1 && idx.HasBlock(first-1) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		first--
+	}
+	if first > opts.PrestateBlock+1 {
+		// Require uninterrupted cold coverage up to the journal suffix.
+		prev, ok, err := opts.ColdHistory.StateTxRangeForBlock(first - 1)
+		if err != nil {
+			return err
+		}
+		if !ok || prev.EndTxNum <= target.EndTxNum {
+			return fmt.Errorf("history coverage gap before journal block %d", first)
+		}
+		end, covered, err := opts.ColdHistory.CoveredStateDomainChangeTxRange(target.EndTxNum+1, prev.EndTxNum)
+		if err != nil {
+			return err
+		}
+		if !covered || end < prev.EndTxNum {
+			return fmt.Errorf("cold history coverage gap before journal block %d", first)
+		}
+	}
+	appendFrame := func(tr *rawdb.StateTxRange, changes []*rawdb.StateDomainChange) error {
+		frame, err := archivejournal.EncodeStateBlockFrame(tr, changes)
+		if err != nil {
+			return err
+		}
+		return tail.AppendBlockFrames([]archivejournal.FlushedBlockFrames{{BlockNum: tr.BlockNum, StateFrame: frame}})
+	}
+	if first == opts.PrestateBlock+1 {
+		// An attached hot reader also serves the target's range, including
+		// a sparse chaindata cut. Target mutations are outside the query.
+		if err := appendFrame(target, nil); err != nil {
+			return err
+		}
+	}
+	for n := first; n <= opts.HeadNumber; n++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tr, ok, err := idx.ReadStateTxRange(n)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("journal tx range missing at block %d", n)
+		}
+		var changes []*rawdb.StateDomainChange
+		err = idx.IterateStateDomainChanges(ctx, n, n, func(c *rawdb.StateDomainChange) (bool, error) {
+			if c.Owner == opts.Owner || (c.Owner == tcommon.SystemAccountAddress &&
+				(c.FlatDomain != rawdb.StateFlatDomainKVLatest || c.Domain == kvdomains.SystemReward || c.Domain == kvdomains.SystemDynamicProperty)) {
+				changes = append(changes, c)
+			}
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := appendFrame(tr, changes); err != nil {
+			return err
+		}
+	}
+	if err := tail.Sync(); err != nil {
+		return err
+	}
+	return tail.PublishAppended()
 }
 
 func readHistoricalRewardInputs(kv *historicalKVReader, owner tcommon.Address, account *types.Account) (historicalRewardInputs, error) {

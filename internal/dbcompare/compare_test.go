@@ -745,6 +745,7 @@ func TestCompareStorageRowsIncludesOwnerDiagnostics(t *testing.T) {
 		Version:         1,
 		TrxHash:         trxHash,
 	}
+	writeStorageContract(t, gtron, meta)
 	writeJavaProto(t, javaContracts, owner.Bytes(), meta)
 
 	seed := append(append([]byte(nil), owner.Bytes()...), trxHash...)
@@ -1048,7 +1049,7 @@ func TestComparePropertiesLegacyRemovedKeysAndPassedForkBitmaps(t *testing.T) {
 		gtronShort18 := append(bytes.Repeat([]byte{1}, 18), bytes.Repeat([]byte{0}, 9)...)
 
 		sdb.WriteForkStats(39, gtronQuorum19)
-		sdb.WriteForkStats(38, gtronShort18) // below 70% quorum -> must fail!
+		sdb.WriteForkStats(38, gtronShort18)  // below 70% quorum -> must fail!
 		sdb.WriteForkStats(40, gtronQuorum19) // > latest_version=39 (and < 80% for v40) -> must fail!
 
 		java := rawdb.NewMemoryDatabase()

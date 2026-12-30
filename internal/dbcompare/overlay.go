@@ -25,6 +25,8 @@ import (
 )
 
 const (
+	asOfOverlayMetaVersion = 4
+
 	// overlayHeaderSize stores (txNum u64, seq u64, exists u8) ahead of the raw
 	// Pebble value so incremental construction always retains the earliest
 	// pre-image strictly after targetTxNum regardless of source scan order.
@@ -125,17 +127,9 @@ func (o *OverlayKV) getOverlay(key []byte) (exists bool, value []byte, hit bool,
 	if bytes.Equal(key, overlayMetaKey) {
 		return false, nil, false, nil
 	}
-	raw, getErr := o.overlay.Get(key)
-	if getErr != nil {
-		if o.isKeyNotFound(o.overlay, getErr) {
-			return false, nil, false, nil
-		}
-		// Fallback Has check for stores without IsKeyNotFound (e.g., memorydb/leveldb).
-		has, hasErr := o.overlay.Has(key)
-		if hasErr == nil && !has {
-			return false, nil, false, nil
-		}
-		return false, nil, false, getErr
+	raw, found, err := readOptionalKey(o.overlay, key)
+	if err != nil || !found {
+		return false, nil, false, err
 	}
 	_, _, exists, val, decErr := decodeOverlayEntry(raw)
 	if decErr != nil {
@@ -390,18 +384,45 @@ func lookupBlockTxRangeWithJournal(chainData, historyDB ethdb.KeyValueStore, sna
 	return nil, false, nil
 }
 
-func ReadAsOfOverlayMeta(overlay ethdb.KeyValueReader) (*AsOfOverlayMeta, bool, error) {
-	raw, err := overlay.Get(overlayMetaKey)
+// readOptionalKey distinguishes a Bloom false positive from a failed read.
+// Stores without a not-found classifier must establish absence before Get.
+func readOptionalKey(db ethdb.KeyValueReader, key []byte) ([]byte, bool, error) {
+	classifier, classified := db.(interface{ IsKeyNotFound(error) bool })
+	if !classified {
+		if has, err := db.Has(key); err != nil || !has {
+			return nil, false, err
+		}
+	}
+	raw, err := db.Get(key)
 	if err != nil {
-		has, hasErr := overlay.Has(overlayMetaKey)
-		if hasErr == nil && !has {
+		if classified && classifier.IsKeyNotFound(err) {
 			return nil, false, nil
 		}
+		return nil, false, fmt.Errorf("read key %x: %w", key, err)
+	}
+	return raw, true, nil
+}
+
+func readOverlayOrder(db ethdb.KeyValueReader, key []byte) (txNum, seq uint64, found bool, err error) {
+	raw, found, err := readOptionalKey(db, key)
+	if err != nil || !found {
+		return 0, 0, false, err
+	}
+	txNum, seq, _, _, err = decodeOverlayEntry(raw)
+	return txNum, seq, true, err
+}
+
+func ReadAsOfOverlayMeta(overlay ethdb.KeyValueReader) (*AsOfOverlayMeta, bool, error) {
+	raw, found, err := readOptionalKey(overlay, overlayMetaKey)
+	if err != nil || !found {
 		return nil, false, err
 	}
 	var meta AsOfOverlayMeta
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, false, fmt.Errorf("decode as-of overlay metadata: %w", err)
+	}
+	if meta.Version <= 0 || meta.Version > asOfOverlayMetaVersion {
+		return nil, false, fmt.Errorf("invalid or unsupported as-of overlay metadata version %d", meta.Version)
 	}
 	return &meta, true, nil
 }
@@ -446,8 +467,24 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		return nil, fmt.Errorf("as-of overlay: compute base provenance: %w", err)
 	}
 
-	if existing, ok, err := ReadAsOfOverlayMeta(cfg.OverlayDB); err == nil && ok && existing.Complete &&
-		existing.Version == 3 &&
+	existing, hasMeta, err := ReadAsOfOverlayMeta(cfg.OverlayDB)
+	if err != nil {
+		return nil, fmt.Errorf("as-of overlay: read metadata: %w", err)
+	}
+	if !hasMeta {
+		it := cfg.OverlayDB.NewIterator(nil, nil)
+		nonempty := it.Next()
+		err := it.Error()
+		it.Release()
+		if err != nil {
+			return nil, fmt.Errorf("as-of overlay: check empty database: %w", err)
+		}
+		if nonempty {
+			return nil, errors.New("as-of overlay: refusing to overwrite a non-empty non-overlay database without overlay metadata")
+		}
+	}
+	if hasMeta && existing.Complete &&
+		existing.Version == asOfOverlayMetaVersion &&
 		existing.TargetHeight == cfg.TargetHeight &&
 		existing.TargetBlockHash == targetHash.Hex() &&
 		existing.BaseHeadHeight == baseHeadNum &&
@@ -456,11 +493,6 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		existing.ManifestSHA256 == manifestSHA {
 		logf("reusing completed as-of overlay v%d target=%d base_head=%d keys=%d", existing.Version, existing.TargetHeight, existing.BaseHeadHeight, existing.OverlayKeys)
 		return existing, nil
-	}
-
-	// Clear any incomplete prior overlay state before rebuilding.
-	if err := clearOverlayDB(cfg.OverlayDB); err != nil {
-		return nil, fmt.Errorf("as-of overlay: reset incomplete overlay: %w", err)
 	}
 
 	var journalIdx *archivejournal.ReadOnlyStateJournalIndex
@@ -502,27 +534,68 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		// earlier (at the boundary block) to prevent off-by-one gaps.
 		hotStartBlock = findFirstHotBlockAfterTxNum(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, journalIdx, cfg.TargetHeight+1, baseHeadNum, coldEndTxNum)
 	}
-	if hotStartBlock <= baseHeadNum {
-		// Verify EVERY block in [hotStartBlock, baseHeadNum] is covered without
-		// gaps across Pebble hotSource, ArchiveJournal, or contiguous cold history
-		// (including 0-change blocks) before building/marking overlay Complete.
-		for blk := hotStartBlock; blk <= baseHeadNum; blk++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	// A restored cut can leave just a range in chaindata. Require actual
+	// changes for non-empty ranges, even if the cold manifest covers the cut.
+	needsChanges := make(map[uint64]struct{})
+	if hotStartBlock > cfg.TargetHeight+1 {
+		err := rawdb.IterateStateTxRangesByBlockRange(cfg.BaseChainData, cfg.TargetHeight+1, hotStartBlock-1, func(tr *rawdb.StateTxRange) (bool, error) {
+			if tr.EndTxNum > tr.BeginTxNum {
+				needsChanges[tr.BlockNum] = struct{}{}
 			}
-			_, hasHotRange, rErr := rawdb.ReadStateTxRange(hotSource, blk)
-			if rErr != nil {
-				return nil, fmt.Errorf("as-of overlay: check hot tx range at block %d: %w", blk, rErr)
+			return true, ctx.Err()
+		})
+		if err != nil {
+			return nil, fmt.Errorf("as-of overlay: check restored tx ranges: %w", err)
+		}
+	}
+	for blk := hotStartBlock; blk <= baseHeadNum; blk++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tr, ok, err := rawdb.ReadStateTxRange(hotSource, blk)
+		if err != nil {
+			return nil, fmt.Errorf("as-of overlay: check hot tx range at block %d: %w", blk, err)
+		}
+		if !ok && journalIdx.HasBlock(blk) {
+			// Avoid decoding every journal frame twice. Check its range only
+			// if the changeset scan below emits no rows for this block.
+			needsChanges[blk] = struct{}{}
+			continue
+		}
+		if !ok && cfg.SnapshotManager != nil {
+			tr, ok, err = cfg.SnapshotManager.StateTxRangeForBlock(blk)
+			if err != nil {
+				return nil, fmt.Errorf("as-of overlay: check cold tx range at block %d: %w", blk, err)
 			}
-			if hasHotRange || (journalIdx != nil && journalIdx.HasBlock(blk)) {
-				continue
-			}
-			if cfg.SnapshotManager != nil && coldEndTxNum > targetTxNum {
-				if cr, cOK, cErr := cfg.SnapshotManager.StateTxRangeForBlock(blk); cErr == nil && cOK && cr != nil && cr.EndTxNum <= coldEndTxNum {
-					continue
-				}
-			}
+		}
+		if !ok {
 			return nil, fmt.Errorf("as-of overlay: history coverage gap at block %d (coldVisibleTxEnd=%d, headTxNum=%d)", blk, coldEndTxNum, headTxNum)
+		}
+		// Even a zero-transaction block can have block-final changes in a
+		// cold segment outside the contiguous prefix.
+		if tr.EndTxNum > tr.BeginTxNum || cfg.SnapshotManager != nil {
+			needsChanges[blk] = struct{}{}
+		}
+	}
+
+	// Opening an uninitialized state would make state.New attempt to create
+	// a commitment through the read-only overlay. Reject it before reset.
+	if commitHeadSHA == "" {
+		return nil, fmt.Errorf("as-of overlay: missing base state commitment: %w", rawdb.ErrStateCommitmentHead)
+	}
+
+	// Keep a recognizable incomplete sentinel throughout reset and construction
+	// so a failed build can be retried without trusting an unmarked database.
+	incomplete, err := json.Marshal(AsOfOverlayMeta{Version: asOfOverlayMetaVersion})
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.OverlayDB.Put(overlayMetaKey, incomplete); err != nil {
+		return nil, fmt.Errorf("as-of overlay: mark incomplete: %w", err)
+	}
+	if hasMeta {
+		if err := clearOverlayDB(cfg.OverlayDB); err != nil {
+			return nil, fmt.Errorf("as-of overlay: reset incomplete overlay: %w", err)
 		}
 	}
 
@@ -549,12 +622,11 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		for k, entry := range pending {
 			keyBytes := []byte(k)
 			if bloom.mayContain(keyBytes) {
-				raw, getErr := cfg.OverlayDB.Get(keyBytes)
-				if getErr == nil {
-					exTx, exSeq, _, _, decErr := decodeOverlayEntry(raw)
-					if decErr != nil {
-						return decErr
-					}
+				exTx, exSeq, found, err := readOverlayOrder(cfg.OverlayDB, keyBytes)
+				if err != nil {
+					return err
+				}
+				if found {
 					if !isEarlierOrder(entry.txNum, entry.seq, exTx, exSeq) {
 						if len(committedOrder) < maxCommittedOrderSize {
 							committedOrder[k] = overlayOrder{txNum: exTx, seq: exSeq}
@@ -601,6 +673,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		if c == nil || c.TxNum <= targetTxNum || c.TxNum > headTxNum {
 			return nil
 		}
+		delete(needsChanges, c.BlockNum)
 		var physKey []byte
 		switch c.FlatDomain {
 		case rawdb.StateFlatDomainAccountLatest:
@@ -628,11 +701,11 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 				return nil
 			}
 		} else if bloom.mayContain(physKey) {
-			if raw, err := cfg.OverlayDB.Get(physKey); err == nil {
-				exTx, exSeq, _, _, decErr := decodeOverlayEntry(raw)
-				if decErr != nil {
-					return decErr
-				}
+			exTx, exSeq, found, err := readOverlayOrder(cfg.OverlayDB, physKey)
+			if err != nil {
+				return err
+			}
+			if found {
 				if len(committedOrder) < maxCommittedOrderSize {
 					committedOrder[kStr] = overlayOrder{txNum: exTx, seq: exSeq}
 				}
@@ -717,6 +790,49 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 			return nil, fmt.Errorf("as-of overlay: flush after hot scan: %w", err)
 		}
 	}
+	// A windowed restore can have cold rows outside the contiguous prefix.
+	// Probe only unresolved blocks and never infer coverage from metadata alone.
+	for blk := range needsChanges {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tr, found, err := lookupBlockTxRangeWithJournal(cfg.BaseChainData, cfg.HistoryDB, cfg.SnapshotManager, journalIdx, blk)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("as-of overlay: history coverage gap at block %d", blk)
+		}
+		if blk < hotStartBlock {
+			visit := func(c *rawdb.StateDomainChange) (bool, error) {
+				hotChanges++
+				return true, recordChange(c)
+			}
+			if err := rawdb.IterateStateDomainChangesContext(ctx, hotSource, blk, visit); err != nil {
+				return nil, err
+			}
+			if err := journalIdx.IterateStateDomainChanges(ctx, blk, blk, visit); err != nil {
+				return nil, err
+			}
+		} else if cfg.SnapshotManager != nil {
+			err := cfg.SnapshotManager.IterateStateDomainChanges(tr.BeginTxNum, tr.EndTxNum, func(c *rawdb.StateDomainChange) (bool, error) {
+				if c.BlockNum != blk {
+					return true, nil
+				}
+				coldChanges++
+				return true, recordChange(c)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("as-of overlay: cold changes at block %d: %w", blk, err)
+			}
+		}
+		if _, missing := needsChanges[blk]; missing && tr.EndTxNum > tr.BeginTxNum {
+			return nil, fmt.Errorf("as-of overlay: history coverage gap at block %d: no changesets for tx range [%d,%d]", blk, tr.BeginTxNum, tr.EndTxNum)
+		}
+	}
+	if err := flushPending(); err != nil {
+		return nil, fmt.Errorf("as-of overlay: flush boundary changes: %w", err)
+	}
 	bloom = nil
 	committedOrder = nil
 	pending = nil
@@ -728,7 +844,10 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	if err != nil {
 		return nil, fmt.Errorf("as-of overlay: open reverted state: %w", err)
 	}
-	dp := state.LoadDynamicProperties(revertedView, revertedState)
+	dp, err := state.LoadDynamicPropertiesStrict(revertedView, revertedState)
+	if err != nil {
+		return nil, fmt.Errorf("as-of overlay: load reverted properties: %w", err)
+	}
 	dp.SetLatestBlockHeaderNumber(int64(cfg.TargetHeight))
 	dp.SetLatestBlockHeaderTimestamp(targetBlock.Timestamp())
 	dp.SetLatestBlockHeaderHash(targetHash)
@@ -738,6 +857,14 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	w := overlayDirectWriter{batch: metaBatch}
 	rawdb.WriteHeadBlockHash(w, targetHash)
 	dp.Flush(w)
+	if cfg.TargetHeight < baseHeadNum {
+		// This flat maintenance record has no historical before-images. An
+		// empty list explicitly masks the base head's previous witness set.
+		if err := rawdb.WritePreviousShuffledWitnesses(w, nil); err != nil {
+			metaBatch.Close()
+			return nil, fmt.Errorf("as-of overlay: mask previous shuffled witnesses: %w", err)
+		}
+	}
 
 	// Rebuild the 65,536-slot TAPOS ring ending at TargetHeight.
 	var taposStart uint64
@@ -787,6 +914,10 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 		return nil, fmt.Errorf("as-of overlay: reconstruct TIP-2935 history block hashes: %w", err)
 	}
 
+	if err := revertedState.Error(); err != nil {
+		metaBatch.Close()
+		return nil, fmt.Errorf("as-of overlay: read reverted state: %w", err)
+	}
 	if err := metaBatch.Write(); err != nil {
 		metaBatch.Close()
 		return nil, fmt.Errorf("as-of overlay: write derived metadata: %w", err)
@@ -794,7 +925,7 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 	metaBatch.Close()
 
 	meta := &AsOfOverlayMeta{
-		Version:              3,
+		Version:              asOfOverlayMetaVersion,
 		TargetHeight:         cfg.TargetHeight,
 		TargetBlockHash:      targetHash.Hex(),
 		TargetTxNum:          targetTxNum,
@@ -825,11 +956,22 @@ func BuildAsOfOverlay(ctx context.Context, cfg AsOfOverlayConfig) (*AsOfOverlayM
 }
 
 func clearOverlayDB(db ethdb.KeyValueStore) error {
+	// Keep the destructive primitive safe even if called outside the builder.
+	meta, found, err := ReadAsOfOverlayMeta(db)
+	if err != nil {
+		return err
+	}
+	if !found || meta.Complete {
+		return errors.New("refusing to clear a database without an incomplete overlay marker")
+	}
 	it := db.NewIterator(nil, nil)
 	defer it.Release()
 	batch := db.NewBatch()
 	defer batch.Close()
 	for it.Next() {
+		if bytes.Equal(it.Key(), overlayMetaKey) {
+			continue
+		}
 		if err := batch.Delete(append([]byte(nil), it.Key()...)); err != nil {
 			return err
 		}

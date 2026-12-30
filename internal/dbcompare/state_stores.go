@@ -1393,111 +1393,29 @@ func (c *comparer) compareRewardVI(gtron ethdb.KeyValueStore, _ *state.DynamicPr
 	})
 }
 
-const (
-	storageRowOwnerPrefixBytes = 16
-	storageRowIndexPrefixOwner = byte(0x00)
-	storageRowIndexPrefixRow   = byte(0x01)
-)
+const storageRowOwnerPrefixBytes = 16
 
-func storageRowOwnerIndexKey(rowKey []byte) []byte {
-	if len(rowKey) < storageRowOwnerPrefixBytes {
-		return nil
-	}
-	key := make([]byte, 1+storageRowOwnerPrefixBytes)
-	key[0] = storageRowIndexPrefixOwner
-	copy(key[1:], rowKey[:storageRowOwnerPrefixBytes])
-	return key
+type storagePrefix [storageRowOwnerPrefixBytes]byte
+
+type storageOwner struct {
+	addr   tcommon.Address
+	detail string
 }
 
-func storageRowDataIndexKey(rowKey []byte) []byte {
-	key := make([]byte, 1+len(rowKey))
-	key[0] = storageRowIndexPrefixRow
-	copy(key[1:], rowKey)
-	return key
+type storageOwners map[storagePrefix][]storageOwner
+
+// Both legacy and optimized layouts use the same address prefix. Let state
+// select the exact deployment salt (including non-standard trx_hash lengths).
+func contractStoragePrefix(addr tcommon.Address, meta *contractpb.SmartContract) storagePrefix {
+	key := state.LegacyStorageRowKey(addr, tcommon.Hash{}, meta)
+	return storagePrefix(key[:storageRowOwnerPrefixBytes])
 }
 
-func storageRowIndexedValue(owner tcommon.Address, value []byte) []byte {
-	indexed := make([]byte, 0, tcommon.AddressLength+len(value))
-	indexed = append(indexed, owner[:]...)
-	return append(indexed, value...)
-}
-
-func splitStorageRowIndexedValue(indexed []byte) (tcommon.Address, []byte, error) {
-	if len(indexed) < tcommon.AddressLength {
-		return tcommon.Address{}, nil, fmt.Errorf("storage-row index value is %d bytes, want at least %d", len(indexed), tcommon.AddressLength)
-	}
-	return tcommon.BytesToAddress(indexed[:tcommon.AddressLength]), indexed[tcommon.AddressLength:], nil
-}
-
-func storageRowOwnerDetail(index ethdb.KeyValueReader, rowKey []byte) string {
-	ownerKey := storageRowOwnerIndexKey(rowKey)
-	if ownerKey == nil {
-		return ""
-	}
-	detail, err := index.Get(ownerKey)
-	if err != nil {
-		return ""
-	}
-	return string(detail)
-}
-
-func storageRowDetailPrefix(index ethdb.KeyValueReader, rowKey []byte, fallback tcommon.Address) string {
-	prefix := fmt.Sprintf("key_len=%d ", len(rowKey))
-	if detail := storageRowOwnerDetail(index, rowKey); detail != "" {
-		return detail + " " + prefix
-	}
-	if !fallback.IsEmpty() {
-		return fmt.Sprintf("owner=%s %s", fallback.Hex(), prefix)
-	}
-	return prefix
-}
-
-func buildJavaStorageRowOwnerMap(contracts ethdb.KeyValueStore, progress *progressCounter) (map[[storageRowOwnerPrefixBytes]byte]string, error) {
-	owners := make(map[[storageRowOwnerPrefixBytes]byte]string)
+func buildJavaStorageRowOwnerMap(contracts ethdb.KeyValueStore, progress *progressCounter) (storageOwners, error) {
+	owners := make(storageOwners)
 	if contracts == nil {
 		return owners, nil
 	}
-	it := contracts.NewIterator(nil, nil)
-	defer it.Release()
-	for it.Next() {
-		if progress != nil {
-			progress.Add(1)
-		}
-		var meta contractpb.SmartContract
-		if err := proto.Unmarshal(it.Value(), &meta); err != nil {
-			continue
-		}
-		addressBytes := it.Key()
-		if len(addressBytes) != tcommon.AddressLength {
-			addressBytes = meta.GetContractAddress()
-		}
-		if len(addressBytes) != tcommon.AddressLength {
-			continue
-		}
-		// Match core/state/storage_key.go: Java treats ANY non-empty trx_hash as salt.
-		seed := append([]byte(nil), addressBytes...)
-		trxHash := meta.GetTrxHash()
-		if len(trxHash) != 0 {
-			seed = append(seed, trxHash...)
-		}
-		addressHash := tcommon.Keccak256(seed)
-		var pfx [storageRowOwnerPrefixBytes]byte
-		copy(pfx[:], addressHash[:storageRowOwnerPrefixBytes])
-		detail := fmt.Sprintf("owner=%x version=%d", addressBytes, meta.GetVersion())
-		if len(trxHash) != 0 {
-			detail += fmt.Sprintf(" trx_hash=%x", trxHash)
-		}
-		owners[pfx] = detail
-	}
-	return owners, it.Error()
-}
-
-func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyValueStore, progress *progressCounter) error {
-	if contracts == nil {
-		return nil
-	}
-	batch := index.NewBatch()
-	defer batch.Close()
 	it := contracts.NewIterator(nil, nil)
 	defer it.Release()
 	for it.Next() {
@@ -1513,34 +1431,159 @@ func indexJavaStorageRowOwners(index ethdb.KeyValueStore, contracts ethdb.KeyVal
 		if len(addressBytes) != tcommon.AddressLength {
 			continue
 		}
-		seed := append([]byte(nil), addressBytes...)
-		trxHash := meta.GetTrxHash()
-		if len(trxHash) != 0 {
-			seed = append(seed, trxHash...)
-		}
-		addressHash := tcommon.Keccak256(seed)
-		ownerKey := storageRowOwnerIndexKey(addressHash[:])
+		addr := tcommon.BytesToAddress(addressBytes)
+		pfx := contractStoragePrefix(addr, &meta)
 		detail := fmt.Sprintf("owner=%x version=%d", addressBytes, meta.GetVersion())
-		if len(trxHash) != 0 {
-			detail += fmt.Sprintf(" trx_hash=%x", trxHash)
+		if len(meta.TrxHash) != 0 {
+			detail += fmt.Sprintf(" trx_hash=%x", meta.TrxHash)
 		}
-		if err := batch.Put(ownerKey, []byte(detail)); err != nil {
-			return err
+		owners[pfx] = append(owners[pfx], storageOwner{addr, detail})
+	}
+	return owners, it.Error()
+}
+
+func (owners storageOwners) live(key []byte) bool {
+	return len(owners) == 0 || len(key) < storageRowOwnerPrefixBytes || len(owners[storagePrefix(key)]) != 0
+}
+
+func (owners storageOwners) detail(key []byte, fallback tcommon.Address) string {
+	prefix := fmt.Sprintf("key_len=%d ", len(key))
+	if len(key) >= storageRowOwnerPrefixBytes {
+		if allowed := owners[storagePrefix(key)]; len(allowed) > 0 {
+			return allowed[0].detail + " " + prefix
 		}
-		if batch.ValueSize() >= 16<<20 {
-			if err := batch.Write(); err != nil {
-				return err
+	}
+	if !fallback.IsEmpty() {
+		return fmt.Sprintf("owner=%s %s", fallback.Hex(), prefix)
+	}
+	return prefix
+}
+
+type storageDeployment struct {
+	generation      uint64
+	alive, contract bool
+	prefix          storagePrefix
+}
+
+func readStorageDeployment(db ethdb.KeyValueReader, owner tcommon.Address) (storageDeployment, error) {
+	var d storageDeployment
+	generation, _, err := state.ReadKVGenerationLatest(db, owner)
+	if err != nil {
+		return d, err
+	}
+	d.generation = generation
+	raw, alive, err := rawdb.ReadStateAccountLatestNoCopy(db, owner)
+	if err != nil || !alive {
+		return d, err
+	}
+	d.alive = true
+	account, active, err := state.DecodeStateAccountCore(owner, raw)
+	if err != nil || active != generation || account.Type != corepb.AccountType_Contract {
+		return d, err
+	}
+	data, ok, err := state.ReadCommittedContractMetadataBytes(db, owner)
+	if err != nil || !ok {
+		return d, err
+	}
+	var meta contractpb.SmartContract
+	if err := proto.Unmarshal(data, &meta); err != nil {
+		return d, err
+	}
+	d.contract = bytes.Equal(meta.ContractAddress, owner[:])
+	d.prefix = contractStoragePrefix(owner, &meta)
+	return d, nil
+}
+
+func (owners storageOwners) valid(row rawdb.StateKVLatestRow, deployment storageDeployment) bool {
+	if len(row.Key) != state.OptimizedStorageRowKeyLength && len(row.Key) != tcommon.HashLength {
+		return false
+	}
+	prefix := storagePrefix(row.Key)
+	if !deployment.contract || prefix != deployment.prefix {
+		return false
+	}
+	allowed := owners[prefix]
+	for _, owner := range allowed {
+		if owner.addr == row.Owner {
+			return true
+		}
+	}
+	// With no Java contract store the gtron deployment is still checked.
+	return len(allowed) == 0
+}
+
+// KVLatest is ordered by owner. Verify the gtron deployment once per owner
+// against the live prefix table, without keeping a second copy of every key.
+func (owners storageOwners) iterate(gtron ethdb.KeyValueStore, visit func(row rawdb.StateKVLatestRow, invalid bool) error) (uint64, error) {
+	var last tcommon.Address
+	var deployment storageDeployment
+	var skipped uint64
+	haveOwner := false
+	err := state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
+		if !haveOwner || row.Owner != last {
+			last, haveOwner = row.Owner, true
+			var err error
+			deployment, err = readStorageDeployment(gtron, last)
+			if err != nil {
+				return false, err
 			}
-			batch.Reset()
 		}
+		if row.Generation != deployment.generation {
+			return true, nil
+		}
+		if !deployment.alive && !owners.live(row.Key) {
+			skipped++
+			return true, nil
+		}
+		return true, visit(row, !owners.valid(row, deployment))
+	})
+	return skipped, err
+}
+
+type storageRow struct {
+	owner tcommon.Address
+	value []byte
+	issue string
+}
+
+func newStorageRow(row rawdb.StateKVLatestRow, invalid bool) storageRow {
+	r := storageRow{owner: row.Owner, value: bytes.Clone(row.Value)}
+	if invalid {
+		r.issue = fmt.Sprintf("owner mismatch: gtron owner=%s has no matching live contract prefix for key=%x", row.Owner.Hex(), row.Key)
 	}
-	if err := it.Error(); err != nil {
-		return err
+	return r
+}
+
+func (r storageRow) duplicate(other tcommon.Address) storageRow {
+	r.issue = fmt.Sprintf("duplicate physical key across gtron owners %s and %s", r.owner.Hex(), other.Hex())
+	return r
+}
+
+func (c *comparer) compareStorageValue(r *StoreResult, owners storageOwners, key, java []byte, row storageRow) {
+	r.Compared++
+	if row.issue == "" && bytes.Equal(java, row.value) {
+		r.Equal++
+		return
 	}
-	if batch.ValueSize() > 0 {
-		return batch.Write()
+	r.Different++
+	if !c.differenceLimitReached("storage-row", "different") {
+		detail := row.issue
+		if detail == "" {
+			detail = byteDiffDetail(java, row.value)
+		}
+		c.addDiff("storage-row", printableKey(key), "different", owners.detail(key, row.owner)+detail)
 	}
-	return nil
+}
+
+func (c *comparer) storageMissingJava(r *StoreResult, owners storageOwners, key []byte, row storageRow) {
+	r.MissingJava++
+	if !c.differenceLimitReached("storage-row", "missing_java") {
+		detail := owners.detail(key, row.owner) + fmt.Sprintf("java(missing) gtron(%s); current ContractStorage row has no java storage-row entry", byteSideDetail(row.value))
+		if row.issue != "" {
+			detail += "; " + row.issue
+		}
+		c.addDiff("storage-row", printableKey(key), "missing_java", detail)
+	}
 }
 
 func (c *comparer) compareStorageRows(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, contracts ethdb.KeyValueStore) error {
@@ -1570,17 +1613,7 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 	if err != nil {
 		return fmt.Errorf("build contract owner map: %w", err)
 	}
-	filterOrphans := len(owners) > 0
-	isLiveJavaStorageKey := func(key []byte) bool {
-		if !filterOrphans || len(key) < storageRowOwnerPrefixBytes {
-			return true
-		}
-		var pfx [storageRowOwnerPrefixBytes]byte
-		copy(pfx[:], key[:storageRowOwnerPrefixBytes])
-		_, ok := owners[pfx]
-		return ok
-	}
-
+	var invalidBuckets [numHashBuckets]bool
 	gtronHash := newBucketSetHash("storage-row-v1")
 	javaHash := newBucketSetHash("storage-row-v1")
 
@@ -1593,37 +1626,15 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		var lastOwner tcommon.Address
-		var lastGeneration uint64
-		var lastAccountOK bool
-		haveOwner := false
-		gtronErr = state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
-			if !haveOwner || row.Owner != lastOwner {
-				lastOwner, haveOwner = row.Owner, true
-				generation, ok, err := state.ReadKVGenerationLatest(gtron, row.Owner)
-				if err != nil {
-					return false, err
-				}
-				if ok {
-					lastGeneration = generation
-				} else {
-					lastGeneration = 0
-				}
-				_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
-				if err != nil {
-					return false, err
-				}
-				lastAccountOK = accOK
+		gtronOrphanSkipped, gtronErr = owners.iterate(gtron, func(row rawdb.StateKVLatestRow, invalid bool) error {
+			// Count every physical row. Java keys are unique, so duplicates
+			// cannot cancel in the additive digest. Force drill-down even
+			// for equal bytes when the deployment does not own the key.
+			bucket := gtronHash.addKV(row.Key, row.Value)
+			if invalid || (len(row.Key) >= storageRowOwnerPrefixBytes && len(owners[storagePrefix(row.Key)]) > 1) {
+				invalidBuckets[bucket] = true
 			}
-			if row.Generation != lastGeneration {
-				return true, nil
-			}
-			if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
-				gtronOrphanSkipped++
-				return true, nil
-			}
-			gtronHash.addKV(row.Key, row.Value)
-			return true, nil
+			return nil
 		})
 	}()
 	go func() {
@@ -1634,7 +1645,7 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 		for it.Next() {
 			progress.Add(1)
 			k := it.Key()
-			if !isLiveJavaStorageKey(k) {
+			if !owners.live(k) {
 				javaOrphanSkipped++
 				continue
 			}
@@ -1651,7 +1662,12 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 	}
 	r.Skipped = javaOrphanSkipped
 
-	mismatchedBuckets := javaHash.diffBuckets(gtronHash)
+	var mismatchedBuckets []int
+	for b := range numHashBuckets {
+		if invalidBuckets[b] || javaHash.buckets[b] != gtronHash.buckets[b] {
+			mismatchedBuckets = append(mismatchedBuckets, b)
+		}
+	}
 	c.emitProgress(ProgressEvent{
 		Phase: "info", Store: "storage-row",
 		Detail: fmt.Sprintf("storage-row bucket hash complete java_rows=%d gtron_rows=%d java_orphans_skipped=%d gtron_orphans_skipped=%d mismatched_buckets=%d/%d",
@@ -1678,21 +1694,6 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 		}
 	}
 
-	ownerDetailForKey := func(key []byte, fallback tcommon.Address) string {
-		prefix := fmt.Sprintf("key_len=%d ", len(key))
-		if len(key) >= storageRowOwnerPrefixBytes {
-			var pfx [storageRowOwnerPrefixBytes]byte
-			copy(pfx[:], key[:storageRowOwnerPrefixBytes])
-			if d, ok := owners[pfx]; ok {
-				return d + " " + prefix
-			}
-		}
-		if !fallback.IsEmpty() {
-			return fmt.Sprintf("owner=%s %s", fallback.Hex(), prefix)
-		}
-		return prefix
-	}
-
 	// Drill down ONLY into mismatched buckets in bounded chunks so memory stays
 	// small even if many buckets differ.
 	const bucketsPerChunk = 128
@@ -1706,47 +1707,21 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 			chunkSet[b] = true
 		}
 
-		type gtronRow struct {
-			owner tcommon.Address
-			value []byte
-		}
-		gtronRows := make(map[string]gtronRow)
-		var lastOwner tcommon.Address
-		var lastGeneration uint64
-		var lastAccountOK bool
-		haveOwner := false
+		gtronRows := make(map[string]storageRow)
 		drillStage := fmt.Sprintf("drilling down mismatched storage-row buckets %d..%d/%d", start+1, end, len(mismatchedBuckets))
 		gtronDrillProgress := c.newProgressCounter(&r, drillStage+" (gtron)")
-		if err := state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
-			if !haveOwner || row.Owner != lastOwner {
-				lastOwner, haveOwner = row.Owner, true
-				generation, ok, err := state.ReadKVGenerationLatest(gtron, row.Owner)
-				if err != nil {
-					return false, err
-				}
-				if ok {
-					lastGeneration = generation
-				} else {
-					lastGeneration = 0
-				}
-				_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
-				if err != nil {
-					return false, err
-				}
-				lastAccountOK = accOK
-			}
-			if row.Generation != lastGeneration {
-				return true, nil
-			}
-			if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
-				return true, nil
-			}
+		if _, err := owners.iterate(gtron, func(row rawdb.StateKVLatestRow, invalid bool) error {
 			if !chunkSet[bucketIndexForKey(row.Key)] {
-				return true, nil
+				return nil
 			}
 			gtronDrillProgress.Add(1)
-			gtronRows[string(row.Key)] = gtronRow{owner: row.Owner, value: append([]byte(nil), row.Value...)}
-			return true, nil
+			key := string(row.Key)
+			if prev, exists := gtronRows[key]; exists {
+				gtronRows[key] = prev.duplicate(row.Owner)
+			} else {
+				gtronRows[key] = newStorageRow(row, invalid)
+			}
+			return nil
 		}); err != nil {
 			return fmt.Errorf("drill down gtron storage-row: %w", err)
 		}
@@ -1755,7 +1730,7 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 		it := java.NewIterator(nil, nil)
 		for it.Next() {
 			k := it.Key()
-			if !isLiveJavaStorageKey(k) {
+			if !owners.live(k) {
 				continue
 			}
 			if !chunkSet[bucketIndexForKey(k)] {
@@ -1767,23 +1742,14 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 			if !ok {
 				r.MissingGtron++
 				if !c.differenceLimitReached("storage-row", "missing_gtron") {
-					detail := ownerDetailForKey(k, tcommon.Address{}) +
+					detail := owners.detail(k, tcommon.Address{}) +
 						fmt.Sprintf("java(%s) gtron(missing); row key not found in current ContractStorage generation", byteSideDetail(it.Value()))
 					c.addDiff("storage-row", printableKey(k), "missing_gtron", detail)
 				}
 				continue
 			}
 			delete(gtronRows, kStr)
-			r.Compared++
-			if bytes.Equal(it.Value(), gRow.value) {
-				r.Equal++
-			} else {
-				r.Different++
-				if !c.differenceLimitReached("storage-row", "different") {
-					detail := ownerDetailForKey(k, gRow.owner) + byteDiffDetail(it.Value(), gRow.value)
-					c.addDiff("storage-row", printableKey(k), "different", detail)
-				}
-			}
+			c.compareStorageValue(&r, owners, k, it.Value(), gRow)
 		}
 		iterErr := it.Error()
 		it.Release()
@@ -1792,13 +1758,7 @@ func (c *comparer) compareStorageRowsBucketed(gtron ethdb.KeyValueStore, java et
 		}
 
 		for kStr, gRow := range gtronRows {
-			k := []byte(kStr)
-			r.MissingJava++
-			if !c.differenceLimitReached("storage-row", "missing_java") {
-				detail := ownerDetailForKey(k, gRow.owner) +
-					fmt.Sprintf("java(missing) gtron(%s); current ContractStorage row has no java storage-row entry", byteSideDetail(gRow.value))
-				c.addDiff("storage-row", printableKey(k), "missing_java", detail)
-			}
+			c.storageMissingJava(&r, owners, []byte(kStr), gRow)
 		}
 	}
 	return nil
@@ -1820,160 +1780,128 @@ func (c *comparer) compareStorageRowsFullIndex(gtron ethdb.KeyValueStore, java e
 		return fmt.Errorf("open storage-row comparison index: %w", err)
 	}
 	defer index.Close()
-	ownerProgress := c.newProgressCounter(&r, "indexing java storage owners")
-	if err := indexJavaStorageRowOwners(index, contracts, ownerProgress); err != nil {
-		return fmt.Errorf("build storage-row owner index: %w", err)
-	}
-
-	ownerMap, err := buildJavaStorageRowOwnerMap(contracts, c.newProgressCounter(&r, "indexing java contract owner prefixes"))
+	owners, err := buildJavaStorageRowOwnerMap(contracts, c.newProgressCounter(&r, "indexing java contract owner prefixes"))
 	if err != nil {
 		return fmt.Errorf("build contract owner map: %w", err)
 	}
-	filterOrphans := len(ownerMap) > 0
-	isLiveJavaStorageKey := func(key []byte) bool {
-		if !filterOrphans || len(key) < storageRowOwnerPrefixBytes {
-			return true
-		}
-		var pfx [storageRowOwnerPrefixBytes]byte
-		copy(pfx[:], key[:storageRowOwnerPrefixBytes])
-		_, ok := ownerMap[pfx]
-		return ok
-	}
 
-	batch := index.NewBatch()
-	var lastOwner tcommon.Address
-	var lastGeneration uint64
-	var lastAccountOK bool
-	haveOwner := false
-	indexProgress := c.newProgressCounter(&r, "building gtron storage index")
-	err = state.IterateKVLatestDomainRows(gtron, kvdomains.ContractStorage, func(row rawdb.StateKVLatestRow) (bool, error) {
-		indexProgress.Add(1)
-		if !haveOwner || row.Owner != lastOwner {
-			lastOwner, haveOwner = row.Owner, true
-			generation, ok, err := state.ReadKVGenerationLatest(gtron, row.Owner)
-			if err != nil {
-				return false, err
+	// Pebble batches do not expose pending writes. Check both the current
+	// batch and the flushed index before inserting another physical key.
+	pending := make(map[string]storageRow)
+	pendingBytes := 0
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		batch := index.NewBatchWithSize(pendingBytes)
+		defer batch.Close()
+		for key, row := range pending {
+			if err := batch.Put([]byte(key), row.encode()); err != nil {
+				return err
 			}
-			if ok {
-				lastGeneration = generation
-			} else {
-				lastGeneration = 0
-			}
-			_, accOK, err := rawdb.ReadStateAccountLatest(gtron, row.Owner)
-			if err != nil {
-				return false, err
-			}
-			lastAccountOK = accOK
 		}
-		if row.Generation != lastGeneration {
-			return true, nil
+		if err := batch.Write(); err != nil {
+			return err
 		}
-		if !lastAccountOK && !isLiveJavaStorageKey(row.Key) {
-			return true, nil
-		}
-		if err := batch.Put(storageRowDataIndexKey(row.Key), storageRowIndexedValue(row.Owner, row.Value)); err != nil {
-			return false, err
-		}
-		if batch.ValueSize() >= 16<<20 {
-			if err := batch.Write(); err != nil {
-				return false, err
-			}
-			batch.Reset()
-		}
-		return true, nil
-	})
-	if err == nil && batch.ValueSize() > 0 {
-		err = batch.Write()
+		clear(pending)
+		pendingBytes = 0
+		return nil
 	}
-	batch.Close()
+	indexProgress := c.newProgressCounter(&r, "building gtron storage index")
+	_, err = owners.iterate(gtron, func(row rawdb.StateKVLatestRow, invalid bool) error {
+		indexProgress.Add(1)
+		key := string(row.Key)
+		prev, exists := pending[key]
+		if !exists {
+			data, found, err := readOptionalKey(index, row.Key)
+			if err != nil {
+				return err
+			}
+			if found {
+				prev, err = decodeStorageRow(data)
+				if err != nil {
+					return err
+				}
+				exists = true
+			}
+		}
+		if exists {
+			pending[key] = prev.duplicate(row.Owner)
+		} else {
+			pending[key] = newStorageRow(row, invalid)
+		}
+		pendingBytes += len(key) + len(row.Value) + len(pending[key].issue) + 64
+		if pendingBytes >= 16<<20 {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil {
+		err = flush()
+	}
 	if err != nil {
 		return fmt.Errorf("build gtron storage-row index: %w", err)
 	}
 
-	deletes := index.NewBatch()
+	// Both sides are now sorted by physical key. Merge without mutating the
+	// index or performing another round of random lookups.
 	javaProgress := c.newProgressCounter(&r, "comparing java storage rows")
 	it := java.NewIterator(nil, nil)
-	for it.Next() {
-		javaProgress.Add(1)
-		if !isLiveJavaStorageKey(it.Key()) {
+	defer it.Release()
+	rows := index.NewIterator(nil, nil)
+	defer rows.Release()
+	haveRow := rows.Next()
+	for ok := it.Next(); ok || haveRow; {
+		if ok && !owners.live(it.Key()) {
 			r.Skipped++
+			ok = it.Next()
 			continue
 		}
-		key := append([]byte(nil), it.Key()...)
-		dataKey := storageRowDataIndexKey(key)
-		hasKey, hasErr := index.Has(dataKey)
-		if hasErr != nil {
-			it.Release()
-			deletes.Close()
-			return fmt.Errorf("query storage-row index: %w", hasErr)
-		}
-		if !hasKey {
+		if !haveRow || (ok && bytes.Compare(it.Key(), rows.Key()) < 0) {
 			r.MissingGtron++
-			detail := storageRowDetailPrefix(index, key, tcommon.Address{}) +
-				fmt.Sprintf("java(%s) gtron(missing); row key not found in current ContractStorage generation", byteSideDetail(it.Value()))
-			c.addDiff("storage-row", printableKey(key), "missing_gtron", detail)
+			if !c.differenceLimitReached("storage-row", "missing_gtron") {
+				detail := owners.detail(it.Key(), tcommon.Address{}) +
+					fmt.Sprintf("java(%s) gtron(missing); row key not found in current ContractStorage generation", byteSideDetail(it.Value()))
+				c.addDiff("storage-row", printableKey(it.Key()), "missing_gtron", detail)
+			}
+			ok = it.Next()
 			continue
 		}
-		indexed, getErr := index.Get(dataKey)
-		if getErr != nil {
-			it.Release()
-			deletes.Close()
-			return fmt.Errorf("read storage-row index: %w", getErr)
-		}
-		owner, got, splitErr := splitStorageRowIndexedValue(indexed)
-		if splitErr != nil {
-			it.Release()
-			return splitErr
-		}
-		r.Compared++
-		if bytes.Equal(it.Value(), got) {
-			r.Equal++
-		} else {
-			r.Different++
-			if !c.differenceLimitReached("storage-row", "different") {
-				detail := storageRowDetailPrefix(index, key, owner) + byteDiffDetail(it.Value(), got)
-				c.addDiff("storage-row", printableKey(key), "different", detail)
-			}
-		}
-		if err := deletes.Delete(dataKey); err != nil {
-			it.Release()
-			return err
-		}
-		if deletes.ValueSize() >= 16<<20 {
-			if err := deletes.Write(); err != nil {
-				it.Release()
-				return err
-			}
-			deletes.Reset()
-		}
-	}
-	iterErr := it.Error()
-	it.Release()
-	if iterErr != nil {
-		return iterErr
-	}
-	if deletes.ValueSize() > 0 {
-		if err := deletes.Write(); err != nil {
-			return err
-		}
-	}
-	deletes.Close()
-	reverseProgress := c.newProgressCounter(&r, "checking gtron-only storage rows")
-	remaining := index.NewIterator([]byte{storageRowIndexPrefixRow}, nil)
-	defer remaining.Release()
-	for remaining.Next() {
-		rowKey := remaining.Key()[1:]
-		reverseProgress.Add(1)
-		owner, value, err := splitStorageRowIndexedValue(remaining.Value())
+		javaProgress.Add(1)
+		row, err := decodeStorageRow(rows.Value())
 		if err != nil {
 			return err
 		}
-		r.MissingJava++
-		detail := storageRowDetailPrefix(index, rowKey, owner) +
-			fmt.Sprintf("java(missing) gtron(%s); current ContractStorage row has no java storage-row entry", byteSideDetail(value))
-		c.addDiff("storage-row", printableKey(rowKey), "missing_java", detail)
+		if ok && bytes.Equal(it.Key(), rows.Key()) {
+			c.compareStorageValue(&r, owners, it.Key(), it.Value(), row)
+			ok = it.Next()
+		} else {
+			c.storageMissingJava(&r, owners, rows.Key(), row)
+		}
+		haveRow = rows.Next()
 	}
-	return remaining.Error()
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return rows.Error()
+}
+
+// The temporary index retains the first owner and any detected ownership
+// conflict, including conflicts found across separate batch flushes.
+func (r storageRow) encode() []byte {
+	data := append([]byte(nil), r.owner[:]...)
+	data = binary.BigEndian.AppendUint32(data, uint32(len(r.issue)))
+	data = append(data, r.issue...)
+	return append(data, r.value...)
+}
+
+func decodeStorageRow(data []byte) (storageRow, error) {
+	const header = tcommon.AddressLength + 4
+	if len(data) < header || uint64(binary.BigEndian.Uint32(data[tcommon.AddressLength:])) > uint64(len(data)-header) {
+		return storageRow{}, fmt.Errorf("invalid storage-row index entry of %d bytes", len(data))
+	}
+	end := header + int(binary.BigEndian.Uint32(data[tcommon.AddressLength:]))
+	return storageRow{owner: tcommon.BytesToAddress(data[:tcommon.AddressLength]), issue: string(data[header:end]), value: data[end:]}, nil
 }
 
 func (c *comparer) compareTreeBlockIndex(sdb *state.StateDB, dp *state.DynamicProperties, java ethdb.KeyValueStore) error {
@@ -2099,6 +2027,11 @@ func (c *comparer) compareWitnessSchedule(gtron ethdb.KeyValueStore, sdb *state.
 			}
 		case "previous_shuffled_witnesses":
 			addresses = rawdb.ReadPreviousShuffledWitnesses(gtron)
+			if _, overlay := gtron.(*OverlayKV); overlay && len(addresses) == 0 {
+				// The flat maintenance record is unavailable after a rewind.
+				r.Skipped++
+				continue
+			}
 		default:
 			r.Invalid++
 			c.addDiff("witness_schedule", printableKey(key), "invalid_java_key",

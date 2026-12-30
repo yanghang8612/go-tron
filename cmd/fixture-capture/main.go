@@ -78,4 +78,3 @@ type captureConfig struct {
 	outRoot           string
 	parallel          int
 }
-

@@ -44,6 +44,7 @@ func TestCompareStorageRows48ByteKeysBothModes(t *testing.T) {
 				OriginAddress:   owner.Bytes(),
 				Version:         1,
 			}
+			writeStorageContract(t, gtron, meta)
 			writeJavaProto(t, javaContracts, owner.Bytes(), meta)
 
 			// 32B legacy equal row + 48B optimized equal row + 48B explicit zero row + 48B gtron-only row.
@@ -462,6 +463,7 @@ func TestCompareStorageRowsBucketedSkipsDeadSelfDestructOrphans(t *testing.T) {
 	liveOwner := tcommon.BytesToAddress(address(0x41))
 	deadOwner := tcommon.BytesToAddress(address(0x42))
 	liveMeta := &contractpb.SmartContract{ContractAddress: liveOwner.Bytes(), Version: 1}
+	writeStorageContract(t, gtron, liveMeta)
 	writeJavaProto(t, javaContracts, liveOwner.Bytes(), liveMeta)
 
 	slot := tcommon.BytesToHash([]byte{1})

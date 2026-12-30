@@ -42,6 +42,7 @@ type storeCheckpointMeta struct {
 	ReverseStores                 bool             `json:"reverse_stores"`
 	StrictLegacyStats             bool             `json:"strict_legacy_stats,omitempty"`
 	StorageMode                   string           `json:"storage_mode"`
+	StorageOwnersVerified         bool             `json:"storage_owners_verified,omitempty"`
 	CodeColdHistory               bool             `json:"code_cold_history,omitempty"`
 	CodeColdTxNum                 uint64           `json:"code_cold_tx_num,omitempty"`
 	AsOf                          *AsOfOverlayMeta `json:"as_of,omitempty"`

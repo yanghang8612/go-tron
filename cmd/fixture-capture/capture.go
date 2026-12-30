@@ -20,6 +20,7 @@ import (
 
 	"github.com/tronprotocol/go-tron/common/log"
 	"github.com/tronprotocol/go-tron/core/conformance"
+	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -78,7 +79,8 @@ func run(cfg captureConfig) error {
 	}
 
 	// 4. Wait for head to reach start-1 and snapshot seed.
-	if err := waitForHead(ctx, cli, start-1); err != nil {
+	previous, err := waitForHead(ctx, cli, start-1)
+	if err != nil {
 		return fmt.Errorf("wait for head=%d: %w", start-1, err)
 	}
 	log.Info("Head reached start-1, capturing seed", "head", start-1)
@@ -88,8 +90,8 @@ func run(cfg captureConfig) error {
 	}
 	if postSeedBlk, pErr := cli.getNowBlock(ctx); pErr != nil {
 		return fmt.Errorf("verify post-seed head: %w", pErr)
-	} else if uint64(postSeedBlk.BlockHeader.RawData.Number) != start-1 {
-		return fmt.Errorf("head moved from %d to %d during captureSeed; rerun capture for consistent seed", start-1, postSeedBlk.BlockHeader.RawData.Number)
+	} else if err := verifyCaptureHead(previous, postSeedBlk); err != nil {
+		return fmt.Errorf("capture seed: %w", err)
 	}
 	if err := writeJSONFile(filepath.Join(rangeDir, "seed.json"), seed); err != nil {
 		return fmt.Errorf("write seed.json: %w", err)
@@ -115,7 +117,8 @@ func run(cfg captureConfig) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := waitForHead(ctx, cli, h); err != nil {
+		headAtStart, err := waitForHead(ctx, cli, h)
+		if err != nil {
 			return fmt.Errorf("wait for h=%d: %w", h, err)
 		}
 		log.Info("Height reached", "h", h)
@@ -124,12 +127,11 @@ func run(cfg captureConfig) error {
 		if err != nil {
 			return fmt.Errorf("h=%d block fetch: %w", h, err)
 		}
-		blockBytes, err := proto.Marshal(block)
-		if err != nil {
-			return fmt.Errorf("h=%d block marshal: %w", h, err)
+		if err := verifyCaptureHead(headAtStart, block); err != nil {
+			return fmt.Errorf("h=%d before snapshot: %w", h, err)
 		}
-		if err := writeUvarintFrame(blocksBuf, blockBytes); err != nil {
-			return fmt.Errorf("h=%d blocks.bin write: %w", h, err)
+		if err := verifyCaptureParent(previous, block); err != nil {
+			return fmt.Errorf("h=%d: %w", h, err)
 		}
 
 		snap, err := captureSnapshot(ctx, cli, h, closure, cfg.parallel)
@@ -143,9 +145,16 @@ func run(cfg captureConfig) error {
 		if err != nil {
 			return fmt.Errorf("h=%d verify post-snapshot head: %w", h, err)
 		}
-		postHead := uint64(nowBlk.BlockHeader.RawData.Number)
-		if postHead != h {
-			return fmt.Errorf("h=%d head advanced to %d during snapshot capture; aborting torn capture", h, postHead)
+		if err := verifyCaptureHead(block, nowBlk); err != nil {
+			return fmt.Errorf("h=%d during snapshot capture: %w", h, err)
+		}
+		previous = block
+		blockBytes, err := proto.Marshal(block)
+		if err != nil {
+			return fmt.Errorf("h=%d block marshal: %w", h, err)
+		}
+		if err := writeUvarintFrame(blocksBuf, blockBytes); err != nil {
+			return fmt.Errorf("h=%d blocks.bin write: %w", h, err)
 		}
 
 		entry, err := computeOracleEntry(snap)
@@ -188,9 +197,31 @@ func run(cfg captureConfig) error {
 	return nil
 }
 
-// waitForHead polls getnowblock until the chain head is >= target. Returns
-// when reached, errors on context cancellation or repeated probe failures.
-func waitForHead(ctx context.Context, cli *httpClient, target uint64) error {
+func verifyCaptureHead(block, head *corepb.Block) error {
+	if block.GetBlockHeader().GetRawData() == nil || head.GetBlockHeader().GetRawData() == nil {
+		return errors.New("missing capture block header")
+	}
+	want, got := types.NewBlockFromPB(block).ID(), types.NewBlockFromPB(head).ID()
+	if got != want {
+		return fmt.Errorf("head changed from %d (%s) to %d (%s)", want.Num, want.Hash.Hex(), got.Num, got.Hash.Hex())
+	}
+	return nil
+}
+
+func verifyCaptureParent(previous, block *corepb.Block) error {
+	parent, child := previous.GetBlockHeader().GetRawData(), block.GetBlockHeader().GetRawData()
+	if parent == nil || child == nil || child.Number != parent.Number+1 {
+		return errors.New("non-consecutive capture block headers")
+	}
+	want := types.NewBlockFromPB(previous).Hash()
+	if !bytes.Equal(child.ParentHash, want[:]) {
+		return fmt.Errorf("broken parentHash linkage: got %x, want %s", child.ParentHash, want.Hex())
+	}
+	return nil
+}
+
+// waitForHead returns the exact head observed before reading live state.
+func waitForHead(ctx context.Context, cli *httpClient, target uint64) (*corepb.Block, error) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 	var consecutiveErr int
@@ -199,13 +230,16 @@ func waitForHead(ctx context.Context, cli *httpClient, target uint64) error {
 		if err != nil {
 			consecutiveErr++
 			if consecutiveErr > 10 {
-				return fmt.Errorf("getnowblock failed 10x consecutively: %w", err)
+				return nil, fmt.Errorf("getnowblock failed 10x consecutively: %w", err)
 			}
 		} else {
 			consecutiveErr = 0
 			h := uint64(blk.BlockHeader.RawData.Number)
-			if h >= target {
-				return nil
+			if h > target {
+				return nil, fmt.Errorf("head %d already passed capture height %d", h, target)
+			}
+			if h == target {
+				return blk, nil
 			}
 			// Log every ~6s while waiting.
 			if time.Now().Unix()%6 == 0 {
@@ -214,7 +248,7 @@ func waitForHead(ctx context.Context, cli *httpClient, target uint64) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-tick.C:
 		}
 	}

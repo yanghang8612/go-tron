@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
+	"github.com/tronprotocol/go-tron/core/rawdb/archivejournal"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 )
@@ -22,6 +23,7 @@ const (
 // seamlessly falling back to cold state-snapshots read in bounded block chunks
 // via the segment .idx index so memory stays bounded even on huge compacted segments.
 type blockUnwinder struct {
+	journal         *archivejournal.ReadOnlyStateJournalIndex
 	histDB          ethdb.KeyValueStore
 	snapMgr         *statesnapshots.Manager
 	coldChunkBlocks uint64
@@ -33,7 +35,7 @@ type blockUnwinder struct {
 type cachedColdWindow struct {
 	fromBlock uint64
 	toBlock   uint64
-	byBlock   map[uint64][]*rawdb.StateDomainChange
+	byBlock   map[uint64]map[string]*rawdb.StateDomainChange
 }
 
 func newBlockUnwinder(histDB ethdb.KeyValueStore, snapMgr *statesnapshots.Manager, coldChunkBlocks uint64) *blockUnwinder {
@@ -107,154 +109,139 @@ func (u *blockUnwinder) UnwindBlock(overlay ethdb.KeyValueStore, blockNum uint64
 	if blockNum == 0 {
 		return 0, errors.New("unwind: cannot unwind genesis block 0")
 	}
-	// Prefer hot history when blockNum's tx-range is still present in hot history.
-	if u.histDB != nil {
-		_, hasHot, err := rawdb.ReadStateTxRange(u.histDB, blockNum)
-		if err != nil {
-			return 0, fmt.Errorf("read hot tx-range for block %d: %w", blockNum, err)
-		}
-		if hasHot {
-			n, err := u.unwindFromHot(overlay, blockNum)
-			if err != nil {
-				return 0, err
-			}
-			u.hotCount++
-			return n, nil
-		}
-	}
-	if u.snapMgr == nil {
-		return 0, fmt.Errorf("block %d pruned from hot history and no state-snapshots directory available", blockNum)
-	}
-	n, err := u.unwindFromCold(overlay, blockNum)
+	earliest := make(map[string]*rawdb.StateDomainChange, 256)
+	hot, err := u.collectBlock(context.Background(), blockNum, earliest)
 	if err != nil {
 		return 0, err
 	}
-	u.coldHits++
-	return n, nil
+	if err := writeEarliestMap(overlay, earliest, blockNum, blockNum); err != nil {
+		return 0, err
+	}
+	if hot {
+		u.hotCount++
+	} else {
+		u.coldHits++
+	}
+	return len(earliest), nil
 }
 
-// UnwindRange fast-unwinds all blocks in (toBlock, fromBlock] onto overlay so
-// overlay reflects the exact post-state of toBlock. Each hot or cold chunk
-// coalesces mutations across the entire chunk into one earliest-before-image
-// batch, avoiding redundant Pebble writes during shard pre-unwind.
+// collectBlock uses the same tier selection for single-block replay and
+// coalesced range unwinds. A range at a snapshot cut is only metadata.
+func (u *blockUnwinder) collectBlock(ctx context.Context, block uint64, earliest map[string]*rawdb.StateDomainChange) (bool, error) {
+	var seen bool
+	visit := func(c *rawdb.StateDomainChange) (bool, error) {
+		key, err := changeKeyString(c)
+		if err != nil {
+			return false, err
+		}
+		seen = true
+		if prev := earliest[key]; prev == nil || isEarlierChange(c, prev) {
+			earliest[key] = c
+		}
+		return true, nil
+	}
+
+	var tr *rawdb.StateTxRange
+	if u.histDB != nil {
+		var err error
+		tr, _, err = rawdb.ReadStateTxRange(u.histDB, block)
+		if err != nil {
+			return false, fmt.Errorf("read hot tx-range for block %d: %w", block, err)
+		}
+		if tr != nil {
+			if err := rawdb.IterateStateDomainChangesContext(ctx, u.histDB, block, visit); err != nil {
+				return false, fmt.Errorf("hot changes block %d: %w", block, err)
+			}
+			if seen {
+				return true, nil
+			}
+		}
+	}
+	if u.journal.HasBlock(block) {
+		if err := u.journal.IterateStateDomainChanges(ctx, block, block, visit); err != nil {
+			return false, fmt.Errorf("journal changes block %d: %w", block, err)
+		}
+		if seen {
+			return true, nil
+		}
+		jr, _, err := u.journal.ReadStateTxRange(block)
+		if err != nil {
+			return false, fmt.Errorf("journal tx-range block %d: %w", block, err)
+		}
+		if tr == nil || jr.EndTxNum > jr.BeginTxNum {
+			tr = jr
+		}
+	}
+	hasHotRange := tr != nil
+	if u.snapMgr != nil {
+		if u.coldWin == nil || block < u.coldWin.fromBlock || block > u.coldWin.toBlock {
+			if err := u.loadColdChunkEndingAt(block, tr); err != nil {
+				return false, err
+			}
+		}
+		if changes := u.coldWin.byBlock[block]; len(changes) > 0 {
+			for key, c := range changes {
+				if prev := earliest[key]; prev == nil || isEarlierChange(c, prev) {
+					earliest[key] = c
+				}
+			}
+			return false, nil
+		}
+		// Empty blocks are valid, but an uncovered block inside a cached
+		// window is not. Check each empty block's own range.
+		cold, ok, err := u.snapMgr.StateTxRangeForBlock(block)
+		if err != nil {
+			return false, fmt.Errorf("cold tx-range block %d: %w", block, err)
+		}
+		if ok && (tr == nil || cold.EndTxNum > cold.BeginTxNum) {
+			tr = cold
+		}
+	}
+	if tr == nil {
+		return false, fmt.Errorf("block %d missing from hot history, journal and cold state-snapshots", block)
+	}
+	if tr.EndTxNum > tr.BeginTxNum {
+		return false, fmt.Errorf("block %d missing changesets for tx range [%d,%d] in hot history, journal and cold state-snapshots", block, tr.BeginTxNum, tr.EndTxNum)
+	}
+	return hasHotRange, nil
+}
+
+// UnwindRange coalesces the earliest before-images across each bounded
+// chunk, including chunks that straddle journal and snapshot boundaries.
 func (u *blockUnwinder) UnwindRange(
 	ctx context.Context,
 	overlay ethdb.KeyValueStore,
 	fromBlock, toBlock uint64,
 	progressFn func(currentBlock, hotBlocks, coldBlocks uint64),
 ) error {
-	if fromBlock <= toBlock {
-		return nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	u.coldWin = nil
-
-	cur := fromBlock
-	for cur > toBlock {
-		if ctx != nil {
+	for cur := fromBlock; cur > toBlock; {
+		earliest := make(map[string]*rawdb.StateDomainChange, 16384)
+		end := cur
+		var hot, cold uint64
+		for cur > toBlock && hot < hotPreUnwindChunkBlocks && cold < u.coldChunkBlocks {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-		}
-		hasHot := false
-		if u.histDB != nil {
-			var err error
-			_, hasHot, err = rawdb.ReadStateTxRange(u.histDB, cur)
+			isHot, err := u.collectBlock(ctx, cur, earliest)
 			if err != nil {
-				return fmt.Errorf("read hot tx-range for block %d: %w", cur, err)
-			}
-		}
-
-		if hasHot {
-			chunkStart := toBlock + 1
-			if cur > hotPreUnwindChunkBlocks && cur-hotPreUnwindChunkBlocks+1 > chunkStart {
-				chunkStart = cur - hotPreUnwindChunkBlocks + 1
-			}
-			earliest := make(map[string]*rawdb.StateDomainChange, 16384)
-			actualStart := cur
-			var hotBlocks uint64
-			for b := cur; b >= chunkStart; b-- {
-				_, ok, err := rawdb.ReadStateTxRange(u.histDB, b)
-				if err != nil {
-					return fmt.Errorf("read hot tx-range for block %d: %w", b, err)
-				}
-				if !ok {
-					break
-				}
-				actualStart = b
-				hotBlocks++
-				if err := rawdb.IterateStateDomainChanges(u.histDB, b, func(c *rawdb.StateDomainChange) (bool, error) {
-					sk, kerr := changeKeyString(c)
-					if kerr != nil {
-						return false, kerr
-					}
-					if prev, exists := earliest[sk]; !exists || isEarlierChange(c, prev) {
-						earliest[sk] = c
-					}
-					return true, nil
-				}); err != nil {
-					return fmt.Errorf("pre-unwind hot changes block %d: %w", b, err)
-				}
-				if b == chunkStart {
-					break
-				}
-			}
-			if err := writeEarliestMap(overlay, earliest, actualStart, cur); err != nil {
 				return err
 			}
-			u.hotCount += hotBlocks
-			cur = actualStart - 1
-			if progressFn != nil {
-				progressFn(cur, u.hotCount, u.coldHits)
+			if isHot {
+				hot++
+			} else {
+				cold++
 			}
-			continue
+			cur--
 		}
-
-		if u.snapMgr == nil {
-			return fmt.Errorf("block %d pruned from hot history and no state-snapshots directory available", cur)
-		}
-
-		chunkStart := toBlock + 1
-		if cur > u.coldChunkBlocks && cur-u.coldChunkBlocks+1 > chunkStart {
-			chunkStart = cur - u.coldChunkBlocks + 1
-		}
-		endTR, found, err := u.snapMgr.StateTxRangeForBlock(cur)
-		if err != nil {
-			return fmt.Errorf("cold tx-range endBlock %d: %w", cur, err)
-		}
-		if !found {
-			return fmt.Errorf("block %d missing from cold state-snapshots", cur)
-		}
-		startTR, found, err := u.snapMgr.StateTxRangeForBlock(chunkStart)
-		if err != nil {
-			return fmt.Errorf("cold tx-range startBlock %d: %w", chunkStart, err)
-		}
-		if !found {
-			chunkStart = cur
-			startTR = endTR
-		}
-
-		earliest := make(map[string]*rawdb.StateDomainChange, 16384)
-		err = u.snapMgr.IterateStateDomainChanges(startTR.BeginTxNum, endTR.EndTxNum, func(c *rawdb.StateDomainChange) (bool, error) {
-			if c.BlockNum < chunkStart || c.BlockNum > cur {
-				return true, nil
-			}
-			sk, kerr := changeKeyString(c)
-			if kerr != nil {
-				return false, kerr
-			}
-			if prev, exists := earliest[sk]; !exists || isEarlierChange(c, prev) {
-				earliest[sk] = c
-			}
-			return true, nil
-		})
-		if err != nil {
-			return fmt.Errorf("pre-unwind cold chunk [%d..%d] tx=[%d..%d]: %w", chunkStart, cur, startTR.BeginTxNum, endTR.EndTxNum, err)
-		}
-		if err := writeEarliestMap(overlay, earliest, chunkStart, cur); err != nil {
+		if err := writeEarliestMap(overlay, earliest, cur+1, end); err != nil {
 			return err
 		}
-		u.coldHits += cur - chunkStart + 1
-		cur = chunkStart - 1
+		u.hotCount += hot
+		u.coldHits += cold
 		if progressFn != nil {
 			progressFn(cur, u.hotCount, u.coldHits)
 		}
@@ -287,63 +274,7 @@ func writeEarliestMap(overlay ethdb.KeyValueStore, earliest map[string]*rawdb.St
 	return nil
 }
 
-func (u *blockUnwinder) unwindFromHot(overlay ethdb.KeyValueStore, blockNum uint64) (int, error) {
-	earliest := make(map[string]*rawdb.StateDomainChange, 256)
-	err := rawdb.IterateStateDomainChanges(u.histDB, blockNum, func(c *rawdb.StateDomainChange) (bool, error) {
-		sk, kerr := changeKeyString(c)
-		if kerr != nil {
-			return false, kerr
-		}
-		if prev, exists := earliest[sk]; !exists || isEarlierChange(c, prev) {
-			earliest[sk] = c
-		}
-		return true, nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("iterate hot changes block %d: %w", blockNum, err)
-	}
-	if len(earliest) == 0 {
-		return 0, nil
-	}
-	batch := overlay.NewBatch()
-	defer batch.Close()
-	for _, c := range earliest {
-		if werr := applyBeforeImage(batch, c); werr != nil {
-			return 0, werr
-		}
-	}
-	if err := batch.Write(); err != nil {
-		return 0, fmt.Errorf("write hot unwind batch block %d: %w", blockNum, err)
-	}
-	return len(earliest), nil
-}
-
-func (u *blockUnwinder) unwindFromCold(overlay ethdb.KeyValueStore, blockNum uint64) (int, error) {
-	if u.coldWin == nil || blockNum < u.coldWin.fromBlock || blockNum > u.coldWin.toBlock {
-		if err := u.loadColdChunkEndingAt(blockNum); err != nil {
-			return 0, err
-		}
-	}
-
-	changes := u.coldWin.byBlock[blockNum]
-	delete(u.coldWin.byBlock, blockNum)
-	if len(changes) == 0 {
-		return 0, nil
-	}
-	batch := overlay.NewBatch()
-	defer batch.Close()
-	for _, c := range changes {
-		if err := applyBeforeImage(batch, c); err != nil {
-			return 0, err
-		}
-	}
-	if err := batch.Write(); err != nil {
-		return 0, fmt.Errorf("write cold unwind batch block %d: %w", blockNum, err)
-	}
-	return len(changes), nil
-}
-
-func (u *blockUnwinder) loadColdChunkEndingAt(endBlock uint64) error {
+func (u *blockUnwinder) loadColdChunkEndingAt(endBlock uint64, fallback *rawdb.StateTxRange) error {
 	startBlock := uint64(1)
 	if endBlock >= u.coldChunkBlocks {
 		startBlock = endBlock - u.coldChunkBlocks + 1
@@ -354,7 +285,11 @@ func (u *blockUnwinder) loadColdChunkEndingAt(endBlock uint64) error {
 		return fmt.Errorf("cold tx-range endBlock %d: %w", endBlock, err)
 	}
 	if !found {
-		return fmt.Errorf("block %d missing from cold state-snapshots", endBlock)
+		if fallback == nil {
+			return fmt.Errorf("block %d missing from cold state-snapshots", endBlock)
+		}
+		endTR = fallback
+		startBlock = endBlock
 	}
 
 	startTR, found, err := u.snapMgr.StateTxRangeForBlock(startBlock)
@@ -391,18 +326,10 @@ func (u *blockUnwinder) loadColdChunkEndingAt(endBlock uint64) error {
 	if err != nil {
 		return fmt.Errorf("stream cold chunk [%d..%d] tx=[%d..%d]: %w", startBlock, endBlock, startTR.BeginTxNum, endTR.EndTxNum, err)
 	}
-	byBlock := make(map[uint64][]*rawdb.StateDomainChange, len(earliestPerBlock))
-	for b, m := range earliestPerBlock {
-		list := make([]*rawdb.StateDomainChange, 0, len(m))
-		for _, c := range m {
-			list = append(list, c)
-		}
-		byBlock[b] = list
-	}
 	u.coldWin = &cachedColdWindow{
 		fromBlock: startBlock,
 		toBlock:   endBlock,
-		byBlock:   byBlock,
+		byBlock:   earliestPerBlock,
 	}
 	return nil
 }

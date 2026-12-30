@@ -23,6 +23,9 @@ func (c *httpClient) getNowBlock(ctx context.Context) (*corepb.Block, error) {
 	if err := unmarshalTronJSON(body, &blk); err != nil {
 		return nil, fmt.Errorf("getnowblock parse: %w", err)
 	}
+	if blk.GetBlockHeader().GetRawData() == nil {
+		return nil, fmt.Errorf("getnowblock: missing block header")
+	}
 	return &blk, nil
 }
 
@@ -141,4 +144,3 @@ func (c *httpClient) listWitnesses(ctx context.Context) ([]*corepb.Witness, erro
 	}
 	return out, nil
 }
-
