@@ -489,6 +489,13 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		"core/freezer/epoch_finalizer.go": {
 			"ReadBlockStateRootRawStrict": {},
 		},
+		// Rewind must validate physical hot rows independently of the
+		// retiring segment, including account traces with a zero balance.
+		"core/state/snapshots/prune_manifest.go": {
+			"ReadBlockBalanceTraceStrict": {},
+			"ReadAccountTraceStrict":      {},
+			"ReadSectionBloomStrict":      {},
+		},
 		"core/state/snapshots/stage_hash.go": {
 			"ReadBlockHashByNumberStrict": {},
 		},

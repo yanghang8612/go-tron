@@ -985,6 +985,46 @@ func ValidateTransactionInfosForHashes(blockNum uint64, txHashes []common.Hash, 
 	return nil
 }
 
+// ValidateAndNormalizeTransactionInfosForTransactions validates infos against
+// canonical txHashes on the allocation-free fast path, falling back to full
+// dual-identity validation against txs when an entry retains the alternate
+// non-canonical wire transaction hash, and normalizes verified non-empty
+// alternate IDs in infos to canonical txHashes.
+func ValidateAndNormalizeTransactionInfosForTransactions(blockNum uint64, txs []*types.Transaction, txHashes []common.Hash, infos []*corepb.TransactionInfo, op string) error {
+	err := ValidateTransactionInfosForHashes(blockNum, txHashes, infos, op)
+	if err == nil {
+		return nil
+	}
+	if len(txs) != len(txHashes) {
+		return err
+	}
+	if bErr := ValidateTransactionInfosForBlock(blockNum, txs, infos, op); bErr != nil {
+		return bErr
+	}
+	for i, info := range infos {
+		if info != nil && len(info.Id) != 0 && !bytes.Equal(info.Id, txHashes[i][:]) {
+			info.Id = append([]byte(nil), txHashes[i][:]...)
+		}
+	}
+	return nil
+}
+
+// ValidateAndNormalizeTransactionInfosForRawBlock validates infos against
+// canonical txHashes, lazily decoding rawBlock only when an entry carries an
+// alternate non-canonical transaction hash, and normalizes verified non-empty
+// alternate IDs in infos to canonical txHashes.
+func ValidateAndNormalizeTransactionInfosForRawBlock(blockNum uint64, rawBlock []byte, txHashes []common.Hash, infos []*corepb.TransactionInfo, op string) error {
+	err := ValidateTransactionInfosForHashes(blockNum, txHashes, infos, op)
+	if err == nil || len(rawBlock) == 0 || errors.Is(err, ErrIncompleteTransactionInfoCoverage) {
+		return err
+	}
+	blk, decErr := types.UnmarshalBlockBorrowed(rawBlock)
+	if decErr != nil || blk.Number() != blockNum {
+		return err
+	}
+	return ValidateAndNormalizeTransactionInfosForTransactions(blockNum, blk.Transactions(), txHashes, infos, op)
+}
+
 func validateBlockBalanceTraceForRebuild(blockNum uint64, blockHash []byte, trace *contractpb.BlockBalanceTrace) error {
 	id := trace.GetBlockIdentifier()
 	if id == nil {

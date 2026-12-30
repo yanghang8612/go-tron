@@ -72,6 +72,7 @@ type OfflineHistoryPlan struct {
 	TxNums                 uint64                   `json:"txNums"`
 	BuildNeeded            bool                     `json:"buildNeeded"`
 	CoverageRefs           []snapshots.SegmentRef   `json:"coverageRefs,omitempty"`
+	ReclaimedPrefixRefs    []snapshots.SegmentRef   `json:"reclaimedPrefixRefs,omitempty"`
 	VerificationBytes      uint64                   `json:"verificationBytes"`
 	Input                  OfflineHistoryInputStats `json:"input"`
 	StageRepairNeeded      bool                     `json:"stageRepairNeeded"`
@@ -240,7 +241,7 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 			return plan, nil, err
 		}
 		source, exists, err := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, row.BlockNum)
-		if err != nil || !exists || source.EndTxNum > plan.HistoryFrontierTxNum {
+		if err != nil || !exists || source.EndTxNum > plan.HistoryFrontierTxNum || source.BlockHash != row.BlockHash {
 			return plan, nil, fmt.Errorf("pruning: SnapshotBuild exceeds authenticated cold frontier: %w", offlineHistoryCause(err))
 		}
 		verifiedBuildBlock, verifiedBuildTx, verifiedBuildHash = row.BlockNum, source.EndTxNum, row.BlockHash
@@ -253,37 +254,72 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		probeBlock := plan.PreviousPruneBlock + 1
 		hasHotAtProbe := idx.HasBlock(probeBlock)
 		if !hasHotAtProbe && cfg.IterateHotHistoryTxRangeBorrowed != nil {
-			_ = cfg.IterateHotHistoryTxRangeBorrowed(db, probeBlock, probeBlock, func(row *rawdb.StateTxRange) (bool, error) {
+			if err := cfg.IterateHotHistoryTxRangeBorrowed(db, probeBlock, probeBlock, func(row *rawdb.StateTxRange) (bool, error) {
 				if row != nil && row.BlockNum == probeBlock {
 					hasHotAtProbe = true
 				}
 				return false, nil
-			})
+			}); err != nil {
+				return plan, nil, fmt.Errorf("pruning: probe hot history at block %d: %w", probeBlock, err)
+			}
 		}
 		if !hasHotAtProbe {
 			reclaimedEndBlock := verifiedBuildBlock
 			reclaimedEndTx := verifiedBuildTx
 			reclaimedHash := verifiedBuildHash
-			// If a partial tail of [1..verifiedBuildBlock] still resides in the
-			// retained journal (e.g. online reclaim lagged behind cold publish),
-			// step back to the block immediately preceding the earliest retained
-			// journal block <= verifiedBuildBlock+1 so no retained hot blocks are skipped.
+			// If a partial tail of [1..verifiedBuildBlock] still resides in either
+			// the retained journal or legacy hot tx-range storage, step back to the
+			// block immediately preceding the earliest retained block so no retained
+			// hot blocks are skipped without comparison and deletion.
+			var earliestRetained uint64
 			for b := probeBlock + 1; b <= verifiedBuildBlock; b++ {
 				if idx.HasBlock(b) {
-					prevRow, ok, readErr := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, b-1)
-					if readErr != nil || !ok {
-						return plan, nil, fmt.Errorf("pruning: offline history reclaimed journal boundary %d missing cold tx range: %w", b-1, offlineHistoryCause(readErr))
-					}
-					if err := offlineHistoryCheckHash(opts, prevRow.BlockNum, prevRow.BlockHash); err != nil {
-						return plan, nil, err
-					}
-					reclaimedEndBlock, reclaimedEndTx, reclaimedHash = prevRow.BlockNum, prevRow.EndTxNum, prevRow.BlockHash
+					earliestRetained = b
 					break
 				}
 			}
+			if probeBlock+1 <= verifiedBuildBlock && cfg.IterateHotHistoryTxRangeBorrowed != nil {
+				upper := verifiedBuildBlock
+				if earliestRetained > 0 && earliestRetained-1 < upper {
+					upper = earliestRetained - 1
+				}
+				if probeBlock+1 <= upper {
+					if err := cfg.IterateHotHistoryTxRangeBorrowed(db, probeBlock+1, upper, func(row *rawdb.StateTxRange) (bool, error) {
+						if row != nil && row.BlockNum >= probeBlock+1 && row.BlockNum <= upper {
+							earliestRetained = row.BlockNum
+							return false, nil
+						}
+						return true, nil
+					}); err != nil {
+						return plan, nil, fmt.Errorf("pruning: probe retained hot history [%d,%d]: %w", probeBlock+1, upper, err)
+					}
+				}
+			}
+			if earliestRetained > 0 {
+				prevRow, ok, readErr := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, earliestRetained-1)
+				if readErr != nil || !ok {
+					return plan, nil, fmt.Errorf("pruning: offline history reclaimed journal boundary %d missing cold tx range: %w", earliestRetained-1, offlineHistoryCause(readErr))
+				}
+				if err := offlineHistoryCheckHash(opts, prevRow.BlockNum, prevRow.BlockHash); err != nil {
+					return plan, nil, err
+				}
+				reclaimedEndBlock, reclaimedEndTx, reclaimedHash = prevRow.BlockNum, prevRow.EndTxNum, prevRow.BlockHash
+			}
+			prevManifestTx := plan.PreviousPruneTxNum
 			plan.PreviousPruneBlock = reclaimedEndBlock
 			plan.PreviousPruneTxNum = reclaimedEndTx
 			plan.previousHash = reclaimedHash
+			if reclaimedEndTx > prevManifestTx {
+				plan.ReclaimedPrefixRefs, err = offlineHistoryCoverageRefs(manifest, prevManifestTx+1, reclaimedEndTx)
+				if err != nil {
+					return plan, nil, err
+				}
+				prefixVerifBytes, inspectErr := snapshots.InspectStateDomainHistoryVerificationContext(ctx, opts.SnapshotDir, plan.ReclaimedPrefixRefs)
+				if inspectErr != nil {
+					return plan, nil, inspectErr
+				}
+				plan.VerificationBytes = max(plan.VerificationBytes, prefixVerifBytes)
+			}
 			if hpRow, hpOK, hpErr := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotHotPrune); hpErr != nil {
 				return plan, nil, hpErr
 			} else if reclaimedEndTx > 0 && (!hpOK || hpRow.BlockNum < reclaimedEndTx) {
@@ -385,15 +421,16 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		if err != nil {
 			return plan, nil, err
 		}
-		plan.VerificationBytes, err = snapshots.InspectStateDomainHistoryVerificationContext(ctx, opts.SnapshotDir, plan.CoverageRefs)
-		if err != nil {
-			return plan, nil, err
+		batchVerifBytes, inspectErr := snapshots.InspectStateDomainHistoryVerificationContext(ctx, opts.SnapshotDir, plan.CoverageRefs)
+		if inspectErr != nil {
+			return plan, nil, inspectErr
 		}
+		plan.VerificationBytes = max(plan.VerificationBytes, batchVerifBytes)
 	} else if plan.Blocks > 0 {
 		if plan.Input.Records > (math.MaxUint64-(1<<20))/51 {
 			return plan, nil, errors.New("pruning: offline verification size overflows")
 		}
-		plan.VerificationBytes = 51*plan.Input.Records + (1 << 20)
+		plan.VerificationBytes = max(plan.VerificationBytes, 51*plan.Input.Records+(1<<20))
 	}
 	publications := uint64(1)
 	if plan.BuildNeeded {
@@ -439,11 +476,24 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	if err := offlineHistoryRecheck(db, opts, plan); err != nil {
 		return result, err
 	}
+	if len(plan.ReclaimedPrefixRefs) > 0 {
+		verifyPrefix := snapshots.NewManifestForChain(plan.ReclaimedPrefixRefs[0].FromTxNum, plan.ReclaimedPrefixRefs[len(plan.ReclaimedPrefixRefs)-1].ToTxNum, plan.ReclaimedPrefixRefs, opts.ExpectedChain)
+		for _, ref := range plan.ReclaimedPrefixRefs {
+			verifyPrefix.VisibleTxStart = min(verifyPrefix.VisibleTxStart, ref.FromTxNum)
+			verifyPrefix.VisibleTxEnd = max(verifyPrefix.VisibleTxEnd, ref.ToTxNum)
+		}
+		if _, err := snapshots.VerifyLoadedManifestFiles(opts.SnapshotDir, verifyPrefix, snapshots.VerifyManifestOptions{
+			Context: ctx, ExpectedChain: &opts.ExpectedChain, RequireRegistered: true, RequireChecksums: true,
+			ETL: snapshots.RestoreETLOptions{TempDir: opts.ETL.TempDir, BufferLimit: opts.ETL.BufferLimit},
+		}); err != nil {
+			return result, err
+		}
+	}
 	if plan.Blocks == 0 {
 		if err := offlineHistoryCheckHash(opts, plan.PreviousPruneBlock, plan.previousHash); err != nil {
 			return result, err
 		}
-		return persistOfflineStages(db, opts, result, plan.PreviousPruneBlock, plan.PreviousPruneTxNum, plan.previousHash)
+		return publishOfflineProgress(db, opts, result, manifest, publish, plan.ManifestSHA256, plan.PreviousPruneBlock, plan.PreviousPruneTxNum, plan.previousHash)
 	}
 	refs := plan.CoverageRefs
 	if plan.BuildNeeded {
@@ -539,25 +589,33 @@ func offlineHistoryPassContext(ctx context.Context, db ethdb.KeyValueStore, opts
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if err := offlineHistoryRequireManifest(opts.SnapshotDir, plan.ManifestSHA256); err != nil {
+	return publishOfflineProgress(db, opts, result, manifest, publish, plan.ManifestSHA256, plan.ToBlock, plan.ToTxNum, plan.rows[len(plan.rows)-1].BlockHash)
+}
+
+// A reclaimed journal prefix can advance the cursor even on a zero-work
+// pass. Persist the manifest first so a retry never sees stages ahead of it.
+func publishOfflineProgress(db ethdb.KeyValueStore, opts OfflineHistoryOptions, result OfflineHistoryResult, manifest *snapshots.Manifest, publish func(string, *snapshots.Manifest) error, expectedDigest string, block, txNum uint64, hash common.Hash) (OfflineHistoryResult, error) {
+	if err := offlineHistoryRequireManifest(opts.SnapshotDir, expectedDigest); err != nil {
 		return result, err
 	}
-	if manifest.Progress == nil {
-		manifest.Progress = new(snapshots.Progress)
+	if p := manifest.Progress; p == nil || p.HotPruneBlockNum < block || p.HotPruneTxNum < txNum {
+		if manifest.Generation == math.MaxUint64 {
+			return result, errors.New("pruning: offline history manifest generation overflows")
+		}
+		if p == nil {
+			manifest.Progress = new(snapshots.Progress)
+		}
+		manifest.Generation++
+		manifest.PublishedUnix = time.Now().Unix()
+		manifest.Progress.HotPruneBlockNum = block
+		manifest.Progress.HotPruneTxNum = txNum
+		result.ProgressPublicationAttempted = true
+		if err := publish(opts.SnapshotDir, manifest); err != nil {
+			return result, err
+		}
+		result.ProgressPublished = true
 	}
-	if manifest.Generation == math.MaxUint64 {
-		return result, errors.New("pruning: offline history manifest generation overflows")
-	}
-	manifest.Generation++
-	manifest.PublishedUnix = time.Now().Unix()
-	manifest.Progress.HotPruneBlockNum = plan.ToBlock
-	manifest.Progress.HotPruneTxNum = plan.ToTxNum
-	result.ProgressPublicationAttempted = true
-	if err := publish(opts.SnapshotDir, manifest); err != nil {
-		return result, err // Deletes were durable before this cursor became visible.
-	}
-	result.ProgressPublished = true
-	return persistOfflineStages(db, opts, result, plan.ToBlock, plan.ToTxNum, plan.rows[len(plan.rows)-1].BlockHash)
+	return persistOfflineStages(db, opts, result, block, txNum, hash)
 }
 
 func persistOfflineStages(db ethdb.KeyValueStore, opts OfflineHistoryOptions, result OfflineHistoryResult, block, txNum uint64, hash common.Hash) (OfflineHistoryResult, error) {

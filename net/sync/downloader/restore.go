@@ -240,6 +240,10 @@ func isCorruptStagedBlockRowErrorBudget(err error, budget *int) bool {
 			}
 			return hasNonNil
 		}
+		if _, ok := cur.(*rawdb.StagedBlockDecodeError); ok {
+			// Continue walking so mixed storage and decode errors fail closed.
+			matchedPrefix = true
+		}
 		if !matchedPrefix {
 			msg := cur.Error()
 			if strings.HasPrefix(msg, "rawdb: sync staged block key ") ||

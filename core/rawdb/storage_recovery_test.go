@@ -337,3 +337,42 @@ func TestSidecarPresenceSnapshotsAndIteratorErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestClampLatestPbftLegacyAndHistoricalReplacement(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	proof := func(n int64) *corepb.PBFTCommitResult {
+		b := types.NewBlockFromPB(newBlockProto(uint64(n), n*1000))
+		requireStorageSuccess(t, WriteBlock(db, b))
+		data, err := proto.Marshal(&corepb.PBFTMessage_Raw{MsgType: corepb.PBFTMessage_COMMIT, DataType: corepb.PBFTMessage_BLOCK, ViewN: n, Data: b.Hash().Bytes()})
+		requireStorageSuccess(t, err)
+		return &corepb.PBFTCommitResult{Data: data, Signature: [][]byte{{1}}}
+	}
+	requireStorageSuccess(t, WriteBlockSignData(db, 90, proof(90)))
+	legacy := proof(100)
+	raw, err := proto.Marshal(legacy)
+	requireStorageSuccess(t, err)
+	requireStorageSuccess(t, db.Put(pbftBlockSignKey(100), raw))
+	for _, kind := range []string{"legacy", "replacement", "live"} {
+		want := int64(90)
+		switch kind {
+		case "replacement":
+			requireStorageSuccess(t, WriteBlockSignData(db, 100, &corepb.PBFTCommitResult{Data: []byte{1}}))
+			requireStorageSuccess(t, WriteHistoricalBlockSignData(db, 100, legacy))
+		case "live":
+			requireStorageSuccess(t, WriteBlockSignData(db, 100, legacy))
+			want = 100
+		}
+		WriteLatestPbftBlockNum(db, 120)
+		requireStorageSuccess(t, ClampLatestPbftBlockNum(db, db, 105))
+		if got := ReadLatestPbftBlockNum(db); got != want {
+			t.Fatalf("%s clamp = %d, want %d", kind, got, want)
+		}
+	}
+	if _, err := DeleteBlockSignDataAbove(db, db, 90); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.Has(pbftLiveBlockSignKey(100)); err != nil || ok {
+		t.Fatalf("live marker after cleanup: %t %v", ok, err)
+	}
+}

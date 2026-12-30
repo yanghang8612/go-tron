@@ -116,16 +116,8 @@ var defaultProps = map[string]int64{
 	"forbid_transfer_to_contract":   0,
 	"update_account_permission_fee": 100_000_000,
 	"total_sign_num":                5,
-	// proposal_expire_time is mainnet-biased: java-tron's getter returns
-	// CommonParameter.proposalExpireTime when the DP store is empty, and
-	// mainnet config.conf:681 sets that to 259_200_000 (3 days). Nile's
-	// config-nile.conf:517 sets it to 600_000 (10 min) instead, so
-	// params/nile.go MUST override this at genesis — without that
-	// override the bare default leaks through, every proposal expires
-	// ~3 days past the maintenance boundary it should land on, and on
-	// Nile soak proposal #1 was processed ~12 cycles late against a
-	// rotated-out active witness set (CANCELED on gtron vs APPROVED on
-	// Nile-live — diagnosed 2026-05-11).
+	// All and ProposalExpireTime expose the Mainnet default. The network
+	// getter selects Nile's shorter window when no override was loaded.
 	"proposal_expire_time":                    259_200_000,
 	"allow_shielded_transaction":              0,
 	"zen_token_id":                            1_000_016,
@@ -353,10 +345,11 @@ func NewDynamicProperties() *DynamicProperties {
 	for k, v := range defaultProps {
 		dp.props[k] = v
 	}
-	// Keep the optional override in the load registry, but leave it absent
-	// until explicitly set. Java skips two maintenance slots by default and
-	// a configured zero must still be distinguishable from an absent row.
+	// Keep both overrides in the load registry. An absent slot must be
+	// distinguishable from an explicit zero skip count or a proposal
+	// lifetime explicitly set to the Mainnet default.
 	delete(dp.props, "maintenance_skip_slots")
+	delete(dp.props, "proposal_expire_time")
 	for k, v := range defaultStringProps {
 		dp.stringProps[k] = v
 	}
@@ -965,6 +958,9 @@ func (dp *DynamicProperties) flushDerived(store derivedDynamicPropertyWriter) er
 func (dp *DynamicProperties) Get(key string) (int64, bool) {
 	dp.ensureLazyInt(key)
 	v, ok := dp.props[key]
+	if !ok && key == "proposal_expire_time" {
+		return defaultProps[key], true
+	}
 	return v, ok
 }
 
@@ -1048,7 +1044,10 @@ func (dp *DynamicProperties) setIntUnjournaled(key string, value int64) {
 // digest) must sort it themselves.
 func (dp *DynamicProperties) Keys() []string {
 	dp.ensureAllLazyInt()
-	out := make([]string, 0, len(dp.props))
+	out := make([]string, 0, len(dp.props)+1)
+	if _, ok := dp.props["proposal_expire_time"]; !ok {
+		out = append(out, "proposal_expire_time")
+	}
 	for k := range dp.props {
 		out = append(out, k)
 	}
@@ -1623,7 +1622,7 @@ func (dp *DynamicProperties) ProposalExpireTime() int64 {
 
 // ProposalExpireTimeForNetwork returns the proposal expiration window in
 // milliseconds, falling back to Nile's 600,000 ms (10 min) or Mainnet's
-// 259,200,000 ms (3 days) when the stored slot is outside (0, 31_536_003_000).
+// 259,200,000 ms (3 days) when the slot is absent or outside (0, 31_536_003_000).
 func (dp *DynamicProperties) ProposalExpireTimeForNetwork(isNile bool) int64 {
 	v := dp.readIntSlot(dpSlotProposalExpireTime, "proposal_expire_time")
 	if v <= 0 || v >= 31_536_003_000 {
@@ -1675,7 +1674,8 @@ func (dp *DynamicProperties) ShieldedTransactionCreateAccountFee() int64 {
 // All returns a read-only copy of all dynamic properties.
 func (dp *DynamicProperties) All() map[string]int64 {
 	dp.ensureAllLazyInt()
-	result := make(map[string]int64, len(dp.props))
+	result := make(map[string]int64, len(dp.props)+1)
+	result["proposal_expire_time"] = defaultProps["proposal_expire_time"]
 	for k, v := range dp.props {
 		result[k] = v
 	}

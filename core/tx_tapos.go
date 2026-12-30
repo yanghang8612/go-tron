@@ -93,16 +93,6 @@ func ValidateTAPOSStrict(tx *types.Transaction, db ethdb.KeyValueReader) error {
 	}
 	recent, found, err := rawdb.ReadTaposRefNoCopyStrict(db, refBytes)
 	if err != nil {
-		// go-ethereum memorydb has no exported missing-key sentinel.
-		if err.Error() == "not found" {
-			present, hasErr := db.Has(rawdb.TaposRefStorageKeyFromReference(refBytes))
-			if hasErr != nil {
-				return fmt.Errorf("check TAPOS slot %d: %w", slot, hasErr)
-			}
-			if !present {
-				return ErrTaposUnknownRef
-			}
-		}
 		return fmt.Errorf("read TAPOS slot %d: %w", slot, err)
 	}
 	if !found {

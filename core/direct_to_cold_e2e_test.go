@@ -162,9 +162,25 @@ var _ chainfreezer.ChainEpochSource = (*greenfieldChainEpochSource)(nil)
 
 // assertGreenfieldZeroForbiddenPebbleKeys verifies that ZERO legacy state
 // history, call-trace, hot tx-index, or legacy stage progress rows exist
-// anywhere in chaindata/ Pebble.
-func assertGreenfieldZeroForbiddenPebbleKeys(t testing.TB, db ethdb.Iteratee) {
+// anywhere in chaindata/ Pebble, except the exact block-zero aliases
+// pinned before rolling expiry removes the genesis epoch.
+func assertGreenfieldZeroForbiddenPebbleKeys(t testing.TB, db ethdb.Iteratee, pinnedGenesis ...*types.Block) {
 	t.Helper()
+	pinned := make(map[tcommon.Hash]bool)
+	for _, genesis := range pinnedGenesis {
+		if genesis == nil || genesis.Number() != 0 {
+			t.Fatal("missing pinned genesis")
+		}
+		for _, tx := range genesis.Transactions() {
+			hashes, n := rawdb.TransactionIndexHashes(tx)
+			for _, hash := range hashes[:n] {
+				pinned[hash] = true
+			}
+		}
+	}
+	if len(pinnedGenesis) > 0 && len(pinned) == 0 {
+		t.Fatal("expected genesis transaction pins")
+	}
 	forbiddenPrefixes := [][]byte{
 		[]byte("state-changeset-v2-"),
 		[]byte("state-tx-range-v1-"),
@@ -183,12 +199,22 @@ func assertGreenfieldZeroForbiddenPebbleKeys(t testing.TB, db ethdb.Iteratee) {
 		k := it.Key()
 		for _, p := range forbiddenPrefixes {
 			if bytes.HasPrefix(k, p) {
+				if string(p) == "tx-" && len(k) == len(p)+tcommon.HashLength && len(it.Value()) == 8 && binary.BigEndian.Uint64(it.Value()) == 0 {
+					hash := tcommon.BytesToHash(k[len(p):])
+					if pinned[hash] {
+						delete(pinned, hash)
+						continue
+					}
+				}
 				t.Fatalf("unexpected forbidden legacy key prefix %q in chaindata Pebble: %q", string(p), string(k))
 			}
 		}
 	}
 	if err := it.Error(); err != nil {
 		t.Fatalf("iterate chaindata Pebble keys: %v", err)
+	}
+	if len(pinned) != 0 {
+		t.Fatalf("missing pinned genesis transaction indexes: %v", pinned)
 	}
 	if kv, ok := db.(ethdb.KeyValueReader); ok {
 		for _, stage := range []rawdb.StageID{
@@ -2359,7 +2385,7 @@ func TestGreenfieldDirectToCold_RollingNonArchiveMode(t *testing.T) {
 	}
 
 	// Verify ZERO history/ Pebble directory and ZERO forbidden keys in chaindata/ Pebble!
-	assertGreenfieldZeroForbiddenPebbleKeys(t, st.kv)
+	assertGreenfieldZeroForbiddenPebbleKeys(t, st.kv, st.bc.genesisBlock)
 	if _, err := os.Stat(filepath.Join(st.rootDir, "history")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected history/ Pebble directory in rolling non-archive mode: %v", err)
 	}

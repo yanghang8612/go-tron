@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"encoding/binary"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/txpool"
@@ -119,6 +122,13 @@ func TestR2CrossTrack_DefaultGenesisBlackholePersistenceAndRootStability(t *test
 			bh, ok, err := rawdb.ReadGenesisBlackholeAddressStrict(db)
 			if err != nil || !ok {
 				t.Fatalf("ReadGenesisBlackholeAddressStrict ok=%v err=%v", ok, err)
+			}
+			custom := tcommon.Address{0x41, 0x42}
+			if err := rawdb.WriteGenesisBlackholeAddress(db, custom); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := genesisBlackhole(db, refBlock); err != nil || got != custom {
+				t.Fatalf("persisted known-hash Blackhole = %v, %v", got, err)
 			}
 			if bh != tc.wantBlackhole {
 				t.Fatalf("persisted genesis Blackhole = %s, want %s", bh.Hex(), tc.wantBlackhole.Hex())
@@ -595,7 +605,19 @@ func TestR2CrossTrack_NEWCOLD08_ResetReplayDeletesStaleForkHashesAboveTarget(t *
 	var _ = proto.Clone
 }
 
+type pinnedBroadcastBackend struct{ *TronBackend }
+
+func (*pinnedBroadcastBackend) TotalSignNum() int {
+	panic("authoritative admission opened a second head view")
+}
+
 func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t *testing.T) {
+	for _, id := range []int64{params.MainnetChainConfig.ChainID, 0x2b6653dc} {
+		t.Run(fmt.Sprintf("chain-%x", id), func(t *testing.T) { testBroadcastNextSlot(t, id) })
+	}
+}
+
+func testBroadcastNextSlot(t *testing.T, chainID int64) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -603,19 +625,20 @@ func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t
 	owner := crypto.PubkeyToAddress(&key.PublicKey)
 	witnessAddr := tcommon.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x33}, 20)...))
 
-	// Custom genesis with Mainnet ChainID (0x2b6653dc) and NO account named "Blackhole"
+	// Custom genesis with a Mainnet chain ID and NO account named "Blackhole"
 	// (confirming persisted genesis blackhole address + non-Nile classification).
 	db := ethrawdb.NewMemoryDatabase()
 	defer db.Close()
 	customCfg := &params.ChainConfig{
-		ChainID:    params.MainnetChainConfig.ChainID, // 0x2b6653dc must NOT be classified as Nile!
+		ChainID:    chainID,
 		P2PVersion: params.NileNetworkID,
 	}
 	gen := &params.Genesis{
-		Config:    customCfg,
-		Timestamp: 10_000,
-		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 5_000_000_000}},
-		Witnesses: []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
+		Config:            customCfg,
+		Timestamp:         10_000,
+		DynamicProperties: map[string]int64{"total_sign_num": 1},
+		Accounts:          []params.GenesisAccount{{Address: owner, Balance: 5_000_000_000}},
+		Witnesses:         []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
 	}
 	wantBlackhole := gen.BlackholeAddress()
 	if _, _, err := SetupGenesisBlock(db, gen); err != nil {
@@ -631,9 +654,9 @@ func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t
 	if bc.BlackholeAddress() != wantBlackhole {
 		t.Fatalf("bc.BlackholeAddress() = %s, want %s", bc.BlackholeAddress().Hex(), wantBlackhole.Hex())
 	}
-	b := NewTronBackend(bc, txpool.New())
+	b := &pinnedBroadcastBackend{NewTronBackend(bc, txpool.New(txpool.WithMaxSize(2)))}
 	if b.isNileNetwork() {
-		t.Fatal("custom genesis with Mainnet ChainID 0x2b6653dc must not be classified as Nile")
+		t.Fatal("custom genesis with a Mainnet chain ID must not be classified as Nile")
 	}
 
 	// Hook cancel check (B-10): AddApplyStatsHookWithCancel must shrink slice on cancel.
@@ -656,7 +679,7 @@ func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t
 	var refBytes [2]byte
 	binary.BigEndian.PutUint16(refBytes[:], uint16(head.Number()))
 
-	// 1. Expiration <= nextSlotTime (head.Timestamp()+3000 = 13_000) WITH broken TAPOS
+	// 1. Expiration < nextSlotTime (head.Timestamp()+3000 = 13_000) WITH broken TAPOS
 	// must return TRANSACTION_EXPIRATION_ERROR (preceding TAPOS, matching Wallet.java:589).
 	trExpired, _ := anypb.New(&contractpb.TransferContract{
 		OwnerAddress: owner.Bytes(),
@@ -667,7 +690,7 @@ func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t
 		RawData: &corepb.TransactionRaw{
 			RefBlockBytes: nil,
 			RefBlockHash:  nil,
-			Expiration:    head.Timestamp() + 2_999, // > head.Timestamp(), <= nextSlotTime
+			Expiration:    head.Timestamp() + 2_999, // > head.Timestamp(), < nextSlotTime
 			Timestamp:     head.Timestamp(),
 			Contract: []*corepb.Transaction_Contract{{
 				Type:      corepb.Transaction_Contract_TransferContract,
@@ -702,6 +725,44 @@ func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t
 	if retNeg.GetCode() != api.Return_CONTRACT_VALIDATE_ERROR {
 		t.Fatalf("expected CONTRACT_VALIDATE_ERROR from single-view AuthoritativeBroadcastBackend, got code=%v msg=%q", retNeg.GetCode(), string(retNeg.GetMessage()))
 	}
+	check := func(tx *types.Transaction, want api.ReturnResponseCode) {
+		t.Helper()
+		if got := tronapi.Broadcast(b, tx); got.Code != want {
+			t.Fatalf("expiration %d: %v, want %v", tx.Expiration(), got, want)
+		}
+	}
+	transfer := func(delta int64) *types.Transaction {
+		return makeSignedTransferTxForCompat(t, key, witnessAddr, 1_000, head, head.Timestamp()+delta, nil)
+	}
+	if got := tronapi.Broadcast(b, types.NewTransactionFromPB(&corepb.Transaction{})); got.Code != api.Return_CONTRACT_VALIDATE_ERROR || !strings.Contains(string(got.Message), "No contract!") {
+		t.Fatalf("empty transaction: %v", got)
+	}
+	oversize := proto.Clone(transfer(60_000).Proto()).(*corepb.Transaction)
+	oversize.RawData.Data = make([]byte, transactionMaxByteSize)
+	if got := tronapi.Broadcast(b, types.NewTransactionFromPB(oversize)); got.Code != api.Return_TOO_BIG_TRANSACTION_ERROR || !strings.Contains(string(got.Message), "Too big transaction with result, TxId") {
+		t.Fatalf("oversize transaction: %v", got)
+	}
+	overLimit := proto.Clone(transfer(60_000).Proto()).(*corepb.Transaction)
+	overLimit.Signature = append(overLimit.Signature, bytes.Clone(overLimit.Signature[0]))
+	if got := tronapi.Broadcast(b, types.NewTransactionFromPB(overLimit)); got.Code != api.Return_SIGERROR || !strings.Contains(string(got.Message), ErrTooManySignatures.Error()) {
+		t.Fatalf("pinned signature limit: %v", got)
+	}
+	overLimitBadTapos := proto.Clone(overLimit).(*corepb.Transaction)
+	overLimitBadTapos.RawData.RefBlockBytes = nil
+	overLimitBadTapos.RawData.RefBlockHash = nil
+	if got := tronapi.Broadcast(b, types.NewTransactionFromPB(overLimitBadTapos)); got.Code != api.Return_SIGERROR || !strings.Contains(string(got.Message), ErrTooManySignatures.Error()) {
+		t.Fatalf("signature-count limit must precede TAPOS: %v", got)
+	}
+	check(transfer(86_400_001), api.Return_TRANSACTION_EXPIRATION_ERROR)
+	upperBadTapos := proto.Clone(expiredAndBadTapos.Proto()).(*corepb.Transaction)
+	upperBadTapos.RawData.Expiration = head.Timestamp() + 86_400_001
+	check(signCrossTrackTestTx(t, upperBadTapos, key), api.Return_TAPOS_ERROR)
+	exact := transfer(3_000)
+	check(exact, api.Return_SUCCESS)
+	check(exact, api.Return_DUP_TRANSACTION_ERROR)
+	check(transfer(86_400_000), api.Return_SUCCESS)
+	check(exact, api.Return_SERVER_BUSY)
+	check(types.NewTransactionFromPB(&corepb.Transaction{}), api.Return_SERVER_BUSY)
 }
 
 func TestR2CrossTrack_AuditA01_BuildBlockDefersOwnerAfterFailedPermissionCandidate(t *testing.T) {
@@ -725,8 +786,9 @@ func TestR2CrossTrack_AuditA01_BuildBlockDefersOwnerAfterFailedPermissionCandida
 		Timestamp: 0,
 		// Give owner 10 TRX (< 100 TRX permission update fee so AccountPermissionUpdate fails validation/execution,
 		// while a 1 TRX TransferContract would otherwise succeed if not deferred!).
-		Accounts:  []params.GenesisAccount{{Address: ownerAddr, Balance: 10_000_000}},
-		Witnesses: []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
+		Accounts:          []params.GenesisAccount{{Address: ownerAddr, Balance: 10_000_000}},
+		DynamicProperties: map[string]int64{"allow_multi_sign": 1, "update_account_permission_fee": 100_000_000},
+		Witnesses:         []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
 	}
 	if _, _, err := SetupGenesisBlock(db, gen); err != nil {
 		t.Fatal(err)
@@ -746,15 +808,18 @@ func TestR2CrossTrack_AuditA01_BuildBlockDefersOwnerAfterFailedPermissionCandida
 	var refBytes [2]byte
 	binary.BigEndian.PutUint16(refBytes[:], uint16(parent.Number()))
 
-	// Candidate 1: AccountPermissionUpdateContract with bad TAPOS so it fails early in BuildBlock
-	// AFTER multiSignOwners records ownerAddr (mirroring Manager.java:1767-1775).
+	bc.SetEngine(dpos.New(bc))
+	// The update passes TAPOS and permission shape checks but cannot pay the fee.
+	keys := []*corepb.Key{{Address: ownerAddr.Bytes(), Weight: 1}}
 	permParam, _ := anypb.New(&contractpb.AccountPermissionUpdateContract{
 		OwnerAddress: ownerAddr.Bytes(),
+		Owner:        &corepb.Permission{Type: corepb.Permission_Owner, Threshold: 1, Keys: keys},
+		Actives:      []*corepb.Permission{{Type: corepb.Permission_Active, Threshold: 1, Keys: keys, Operations: make([]byte, state.ContractTypeBitmapBytes)}},
 	})
 	txPermFail := signCrossTrackTestTx(t, &corepb.Transaction{
 		RawData: &corepb.TransactionRaw{
-			RefBlockBytes: []byte{0xff, 0xff},
-			RefBlockHash:  bytes.Repeat([]byte{0xaa}, 8),
+			RefBlockBytes: refBytes[:],
+			RefBlockHash:  refHash[8:16],
 			Expiration:    60_000,
 			Timestamp:     1_000,
 			Contract: []*corepb.Transaction_Contract{{
@@ -784,6 +849,16 @@ func TestR2CrossTrack_AuditA01_BuildBlockDefersOwnerAfterFailedPermissionCandida
 	}, ownerKey)
 
 	pool := txpool.New()
+	if err := ValidateTAPOSStrict(txPermFail, db); err != nil {
+		t.Fatal(err)
+	}
+	backend := NewTronBackend(bc, pool)
+	if err := backend.ValidateTransaction(txPermFail); err == nil || !strings.Contains(err.Error(), "insufficient balance") || !strings.Contains(err.Error(), "100000000") {
+		t.Fatalf("expected 100 TRX permission fee rejection, got %v", err)
+	}
+	if err := backend.ValidateTransaction(txFollowUp); err != nil {
+		t.Fatalf("follow-up: %v", err)
+	}
 	if err := pool.Add(txPermFail); err != nil {
 		t.Fatal(err)
 	}

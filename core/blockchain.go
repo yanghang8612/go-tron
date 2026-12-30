@@ -3682,13 +3682,8 @@ func (bc *BlockChain) capturePbftUndo(lca *types.Block, old []*types.Block) (*pb
 		return fail(err)
 	}
 	for _, b := range old {
-		n := int64(b.Number())
-		if ok, err := rawdb.HasBlockSignDataStrict(bc.db, n); err != nil {
+		if err := rawdb.DeleteBlockSignData(u, int64(b.Number())); err != nil {
 			return fail(err)
-		} else if ok {
-			if err := rawdb.DeleteBlockSignData(u, n); err != nil {
-				return fail(err)
-			}
 		}
 	}
 	// The epoch key is the next maintenance time. Save a superset here
@@ -5596,16 +5591,18 @@ func (bc *BlockChain) BlackholeAddress() tcommon.Address {
 }
 
 func genesisBlackhole(db ethdb.KeyValueReader, block *types.Block) (tcommon.Address, error) {
-	switch block.Hash() {
-	case params.MainnetGenesisHash:
-		return params.BlackholeAddress, nil
-	case params.NileGenesisHash:
-		return tcommon.BytesToAddress(tcommon.FromHex("412576ed42ef309f840211bae07c859ef1f2c2dabd")), nil
-	}
+	// Allocation names are absent from the wire hash. Even a known block
+	// hash can have a different explicitly configured Blackhole.
 	if addr, ok, err := rawdb.ReadGenesisBlackholeAddressStrict(db); err != nil {
 		return tcommon.Address{}, err
 	} else if ok {
 		return addr, nil
+	}
+	switch block.Hash() {
+	case params.MainnetGenesisHash:
+		return params.BlackholeAddress, nil
+	case params.NileGenesisHash:
+		return params.NileBlackholeAddress, nil
 	}
 	hash, payload, ok, err := rawdb.ReadStateGenesisRecipe(db)
 	if err != nil {

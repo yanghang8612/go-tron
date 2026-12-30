@@ -727,3 +727,19 @@ func TestSetAvailableContractType_LengthMismatchPanics(t *testing.T) {
 	}()
 	dp.SetAvailableContractType(make([]byte, 16))
 }
+
+func TestProposalExpireTimeNetworkPresence(t *testing.T) {
+	dp := NewDynamicProperties()
+	if dp.ProposalExpireTimeForNetwork(true) != 600_000 || dp.ProposalExpireTimeForNetwork(false) != 259_200_000 || dp.ProposalExpireTime() != 259_200_000 || dp.All()["proposal_expire_time"] != 259_200_000 {
+		t.Fatal("wrong absent proposal window")
+	}
+	id := dp.Snapshot()
+	dp.Set("proposal_expire_time", 259_200_000)
+	if dp.Copy().ProposalExpireTimeForNetwork(true) != 259_200_000 {
+		t.Fatal("explicit Mainnet-sized window lost on Nile")
+	}
+	dp.RevertToSnapshot(id)
+	if dp.ProposalExpireTimeForNetwork(true) != 600_000 {
+		t.Fatal("reverted window still present")
+	}
+}

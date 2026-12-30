@@ -736,6 +736,15 @@ func TestPbftHistoricalProvenanceBoundedUnknownAndExpireNum(t *testing.T) {
 
 	// Block 1: live quorum confirmation with genuine bounded unknown fields signed by SRs (B-05).
 	r.h.OnBlockApplied(b1)
+	c1, c2 := stdnet.Pipe()
+	peer := p2p.NewPeer(c1, "pbft-extension", false, &testCollector{})
+	peer.Start()
+	defer peer.Stop()
+	defer c2.Close()
+	r.h.SetPeersFunc(func() []*p2p.Peer { return []*p2p.Peer{peer} })
+	if err := c2.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	extTag := protowire.AppendVarint(protowire.AppendTag(nil, 77, protowire.VarintType), 9)
 	for _, key := range r.srKeys[:19] {
 		for _, mt := range []corepb.PBFTMessage_MsgType{corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_COMMIT} {
@@ -763,8 +772,17 @@ func TestPbftHistoricalProvenanceBoundedUnknownAndExpireNum(t *testing.T) {
 			if err := r.h.HandlePbftMsg(nil, wire); err != nil {
 				t.Fatalf("HandlePbftMsg with signed bounded unknown field: %v", err)
 			}
+			frame, err := p2p.ReadFrameBody(c2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, body, err := p2p.UnwrapPostHandshake(frame)
+			if err != nil || code != p2p.MsgPbftMsg || !bytes.Equal(body, wire) {
+				t.Fatalf("relay changed authenticated %v: %x, want %x, err=%v", mt, body, wire, err)
+			}
 		}
 	}
+	r.h.SetPeersFunc(func() []*p2p.Peer { return nil })
 	if got := rawdb.ReadLatestPbftBlockNum(r.bc.DB()); got != 1 {
 		t.Fatalf("latest PBFT after live block 1 = %d, want 1", got)
 	}

@@ -294,3 +294,53 @@ func TestPruneResumeReconcilesRewoundHead(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVerifyRetainedHotRowsCorruptPayloads(t *testing.T) {
+	db := rawdb.NewMemoryChainDB()
+	defer db.Close()
+	dir := t.TempDir()
+	owner := balanceTraceTestAddress(1)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(rawdb.WriteBlockBalanceTrace(db, 10, balanceTraceTestBlockTrace(10, 1000)))
+	must(rawdb.WriteAccountTrace(db, owner.Bytes(), 10, 0))
+	must(rawdb.WriteSectionBloom(db, 0, 42, sectionBloomTestEncodedBit(t, 5)))
+	trace, err := BuildBalanceTraceSegmentFromDB(db, dir, "", 10, 10)
+	must(err)
+	bloom, err := BuildSectionBloomSegmentFromDB(db, dir, "", 0, rawdb.SectionBloomBlockPerSection-1)
+	must(err)
+	m := NewManifest(0, 0, []SegmentRef{trace, bloom})
+	must(PublishManifest(dir, m))
+	mgr, err := OpenPinnedManager(dir, m)
+	must(err)
+	defer mgr.Close()
+	verify := func(seg SegmentRef) error { return mgr.VerifyRetainedHotRows(db, seg, 10) }
+	must(verify(trace))
+	must(verify(bloom))
+	corrupt := func(seg SegmentRef) {
+		t.Helper()
+		if err := verify(seg); err == nil || errors.Is(err, ErrRetainedHotRowMissing) {
+			t.Fatalf("corruption classified as %v for %v", err, seg.Kind)
+		}
+	}
+	must(rawdb.WriteAccountTrace(db, owner.Bytes(), 10, 99))
+	corrupt(trace)
+	must(rawdb.WriteAccountTrace(db, owner.Bytes(), 10, 0))
+	bad := balanceTraceTestBlockTrace(10, 1000)
+	bad.BlockIdentifier = nil
+	must(rawdb.WriteBlockBalanceTrace(db, 10, bad))
+	corrupt(trace)
+	must(rawdb.WriteSectionBloom(db, 0, 42, nil))
+	corrupt(bloom)
+	must(rawdb.DeleteSectionBloom(db, 0, 42))
+	must(rawdb.DeleteBlockBalanceTrace(db, 10))
+	for _, seg := range []SegmentRef{trace, bloom} {
+		if err := verify(seg); !errors.Is(err, ErrRetainedHotRowMissing) {
+			t.Fatalf("%s missing: %v", seg.Kind, err)
+		}
+	}
+}

@@ -106,7 +106,7 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 				if err := ValidateTransactionInfosForBlock(hit.blockNum, hit.block.Transactions(), infos, "read transaction info"); err != nil {
 					return nil, true, err
 				}
-				db.ancientTxInfos.put(ck, infos)
+				db.ancientTxInfos.putValidated(ck, infos, hit.block.Hash())
 				if hit.txIndex >= len(infos) {
 					return nil, false, nil
 				}
@@ -245,6 +245,39 @@ func ReadTransactionReceiptDataStrict(db *ChainDB, txID []byte) (*corepb.Transac
 			return nil, nil, nil, 0, nil, found, err
 		}
 		return info, hit.tx.Proto(), hit.block, hit.txIndex, nil, true, nil
+	}
+	// A verified snapshot position is authoritative, not a scan hint. Keep
+	// the block, ordinal and sibling receipts for full receipt callers even
+	// when the transaction's canonical Java ID differs from its wire hash.
+	if lookup, ok, err := readColdTransactionIndexByHash(db, txID); err != nil {
+		return nil, nil, nil, 0, nil, false, err
+	} else if ok {
+		block, hasBlock, err := ReadBlockStrict(db, lookup.BlockNum)
+		if err != nil {
+			return nil, nil, nil, 0, nil, false, err
+		}
+		if hasBlock {
+			txs := block.Transactions()
+			if uint64(lookup.TxIndex) >= uint64(len(txs)) || !matchesTransactionIndexHash(txs[lookup.TxIndex], txID) {
+				return nil, nil, nil, 0, nil, true, fmt.Errorf("rawdb: cold transaction index position block %d tx %d does not match transaction %x", lookup.BlockNum, lookup.TxIndex, txID)
+			}
+			infos, hasInfos, err := ReadTransactionInfosForBlockStrict(db, block)
+			if err != nil {
+				return nil, nil, nil, 0, nil, hasInfos, err
+			}
+			if hasInfos {
+				if err := ValidateTransactionInfosForBlock(lookup.BlockNum, txs, infos, "read transaction info"); err != nil {
+					return nil, nil, nil, 0, nil, true, err
+				}
+				if uint64(lookup.TxIndex) < uint64(len(infos)) {
+					info := infos[lookup.TxIndex]
+					if len(info.Id) == 0 {
+						info.Id = bytes.Clone(txID)
+					}
+					return info, txs[lookup.TxIndex].Proto(), block, int(lookup.TxIndex), infos, true, nil
+				}
+			}
+		}
 	}
 	info, ok, err := ReadTransactionInfoStrict(db, txID)
 	return info, nil, nil, 0, nil, ok, err

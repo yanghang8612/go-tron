@@ -287,7 +287,7 @@ func ReadSyncStagedBlock(db ethdb.KeyValueReader, number uint64) (*types.Block, 
 	}
 	block, err := types.UnmarshalBlock(data)
 	if err != nil {
-		return nil, true, err
+		return nil, true, &StagedBlockDecodeError{Number: number, Err: err}
 	}
 	if block.Number() != number {
 		return nil, true, fmt.Errorf("rawdb: sync staged block key %d contains block %d", number, block.Number())
@@ -828,10 +828,23 @@ func decodeSyncStagedBlockRow(number uint64, data []byte) (SyncStagedBlockRow, b
 	return row, true, nil
 }
 
+// StagedBlockDecodeError is emitted only after a successful storage read.
+// An EOF from parsing persisted bytes is repairable. An EOF from the store
+// must preserve staged data for retry.
+type StagedBlockDecodeError struct {
+	Number uint64
+	Err    error
+}
+
+func (e *StagedBlockDecodeError) Error() string {
+	return fmt.Sprintf("rawdb: decode sync staged block %d: %v", e.Number, e.Err)
+}
+func (e *StagedBlockDecodeError) Unwrap() error { return e.Err }
+
 func decodeSyncStagedBlockMetadata(number uint64, data []byte) (SyncStagedBlockRow, error) {
 	hash, err := types.BlockHashFromRaw(data)
 	if err != nil {
-		return SyncStagedBlockRow{}, err
+		return SyncStagedBlockRow{}, &StagedBlockDecodeError{Number: number, Err: err}
 	}
 	wireNumber := binary.BigEndian.Uint64(hash[:8])
 	if wireNumber != number {

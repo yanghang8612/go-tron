@@ -174,6 +174,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 		fm.SetLimits(opts.MaxFilters, opts.MaxFilterItems)
 	}
 	fm.subMgr = sm
+	sm.filterMgr.Store(fm)
 	fm.Start()
 
 	rpcSrv := rpc.NewServer()

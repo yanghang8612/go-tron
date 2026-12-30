@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/pointread"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -374,5 +374,61 @@ func BenchmarkStorageReadScopeDurableRead35B(b *testing.B) {
 		if err != nil || len(got) != len(val) {
 			b.Fatalf("read failed: len=%d err=%v", len(got), err)
 		}
+	}
+}
+
+type changingCoverageStore struct {
+	*storageFastpathMemoryStore
+	coverage       uint64
+	opened, closed int
+}
+
+func (*changingCoverageStore) BlockHashByNumber(uint64) (common.Hash, bool) {
+	return common.Hash{}, false
+}
+func (s *changingCoverageStore) SnapshotAncientCoverage() (uint64, bool) { return s.coverage, true }
+func (s *changingCoverageStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+	s.opened++
+	if s.opened == 1 {
+		s.coverage++
+	}
+	base, err := s.storageFastpathMemoryStore.NewKeyValueSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return &countedCoverageSnapshot{base, s}, nil
+}
+
+type countedCoverageSnapshot struct {
+	pointread.KeyValueSnapshot
+	store *changingCoverageStore
+}
+
+func (s *countedCoverageSnapshot) Close() error { s.store.closed++; return s.KeyValueSnapshot.Close() }
+
+func TestSnapshotRetriesChangedAncientCoverage(t *testing.T) {
+	for _, dynamic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dynamic=%t", dynamic), func(t *testing.T) {
+			store := &changingCoverageStore{storageFastpathMemoryStore: &storageFastpathMemoryStore{KeyValueStore: memorydb.New()}, coverage: 4}
+			defer store.Close()
+			b := New(store)
+			b.SetBlockHashReader(store)
+			var snap *ReadSnapshot
+			var err error
+			if dynamic {
+				snap, _, err = b.NewReadSnapshotThroughDynamic(func() (uint64, bool) { return 7, true })
+			} else {
+				snap, err = b.NewReadSnapshot()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cov, ok := snap.AncientCoverage(); !ok || cov != 5 || store.opened != 2 || store.closed != 1 {
+				t.Fatalf("bound %d/%t opened %d closed %d", cov, ok, store.opened, store.closed)
+			}
+			if err := snap.Close(); err != nil || store.closed != 2 {
+				t.Fatalf("released %d snapshots: %v", store.closed, err)
+			}
+		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -41,12 +42,14 @@ var wsUpgrader = websocket.Upgrader{
 
 // wsSub is a single active eth_subscribe subscription for one WebSocket connection.
 type wsSub struct {
-	id        string
-	kind      string             // "newHeads" or "logs"
-	logFilter *LogFilter         // non-nil for "logs"
-	compiled  *compiledLogFilter // precompiled matcher for "logs"
-	outCh     chan<- []byte
-	overflow  func()
+	id           string
+	seq          uint64
+	createdEpoch uint64
+	kind         string             // "newHeads" or "logs"
+	logFilter    *LogFilter         // non-nil for "logs"
+	compiled     *compiledLogFilter // precompiled matcher for "logs"
+	outCh        chan<- []byte
+	overflow     func()
 
 	mu     sync.Mutex
 	closed bool
@@ -80,7 +83,10 @@ func (s *wsSub) markClosed() {
 // SubscriptionManager tracks active WebSocket subscriptions and connections.
 type SubscriptionManager struct {
 	mu             sync.RWMutex
+	overflowMu     sync.Mutex
 	subs           map[string]*wsSub
+	nextSubSeq     atomic.Uint64
+	filterMgr      atomic.Pointer[FilterManager]
 	conns          map[*websocket.Conn]struct{}
 	upgrading      map[net.Conn]struct{}
 	queueSize      int
@@ -276,16 +282,16 @@ func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
 }
 
 // closeOnUpstreamOverflow disconnects active newHeads/logs WebSocket
-// subscribers when the upstream block/log event stream dropped events, so
-// clients reconnect and resync rather than silently missing blocks/logs.
-func (sm *SubscriptionManager) closeOnUpstreamOverflow() {
+// subscribers created at or before maxSeq when the upstream block/log event
+// stream dropped events, sparing subscribers registered after the loss was drained.
+func (sm *SubscriptionManager) closeOnUpstreamOverflow(maxSeq uint64) {
 	if sm == nil {
 		return
 	}
 	sm.mu.RLock()
 	subs := make([]*wsSub, 0, len(sm.subs))
 	for _, sub := range sm.subs {
-		if sub.kind == "newHeads" || sub.kind == "logs" {
+		if (sub.kind == "newHeads" || sub.kind == "logs") && sub.seq <= maxSeq {
 			subs = append(subs, sub)
 		}
 	}
@@ -306,6 +312,10 @@ func (sm *SubscriptionManager) closeOnUpstreamOverflow() {
 // It snapshots matching subscribers under a brief read lock, releases sm.mu,
 // then computes blockToRPC and marshals each shared block/log payload at most once.
 func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, removed bool) {
+	sm.notifyAtEpoch(block, logs, removed, ^uint64(0))
+}
+
+func (sm *SubscriptionManager) notifyAtEpoch(block *types.Block, logs []*RPCLog, removed bool, epoch uint64) {
 	var (
 		headSubs []*wsSub
 		logSubs  []*wsSub
@@ -314,6 +324,9 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 	sm.mu.RLock()
 	if len(sm.subs) > 0 {
 		for _, sub := range sm.subs {
+			if sub.createdEpoch > epoch {
+				continue
+			}
 			switch sub.kind {
 			case "newHeads":
 				if !removed && block != nil {
@@ -669,6 +682,28 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 		return "", fmt.Errorf("unsupported subscription type %q", kind)
 	}
 
+	var (
+		subSeq   uint64
+		subEpoch uint64
+	)
+	for {
+		if fm := sm.filterMgr.Load(); fm != nil {
+			fm.syncUpstreamOverflow()
+		}
+		sm.overflowMu.Lock()
+		fm := sm.filterMgr.Load()
+		if fm != nil && fm.eventOverflow != nil && fm.eventOverflow.Load() {
+			sm.overflowMu.Unlock()
+			continue
+		}
+		subSeq = sm.nextSubSeq.Add(1)
+		if fm != nil {
+			subEpoch = fm.dropEpoch.Load()
+		}
+		sm.overflowMu.Unlock()
+		break
+	}
+
 	sm.mu.Lock()
 	if sm.closed {
 		sm.mu.Unlock()
@@ -678,6 +713,8 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 		sm.mu.Unlock()
 		return "", fmt.Errorf("subscription limit reached")
 	}
+	sub.seq = subSeq
+	sub.createdEpoch = subEpoch
 	sm.subs[id] = sub
 	sm.mu.Unlock()
 	return id, nil

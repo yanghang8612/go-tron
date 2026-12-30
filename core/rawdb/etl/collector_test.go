@@ -855,3 +855,48 @@ func TestSpillRunRejectsRecordAlignedTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestSpillRunRejectsPartialRecordHeaderAndTrailingExtraRecord(t *testing.T) {
+	t.Run("partial_first_record_header", func(t *testing.T) {
+		c := newTestCollector(t, Options{BufferLimit: 1024})
+		defer c.Close()
+		mustPut(t, c, "a", "value-a")
+		if err := c.spillBuffer(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(c.runFiles[0], int64(len(runFileMagic)+8+3)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Load(newRecordingWriter()); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("partial first record header err = %v, want %v", err, io.ErrUnexpectedEOF)
+		}
+	})
+
+	t.Run("extra_record_beyond_declared_count", func(t *testing.T) {
+		c := newTestCollector(t, Options{BufferLimit: 1024})
+		defer c.Close()
+		mustPut(t, c, "a", "1")
+		if err := c.spillBuffer(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(c.runFiles[0], os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bw := bufio.NewWriter(f)
+		if err := writeRunEntry(bw, entry{key: []byte("z"), value: []byte("2"), op: opPut, seq: 99}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := bw.Flush(); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Load(newRecordingWriter()); err == nil {
+			t.Fatal("expected extra record beyond declared count to fail, got nil")
+		}
+	})
+}

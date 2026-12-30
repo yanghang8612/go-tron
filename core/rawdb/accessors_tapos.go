@@ -134,17 +134,20 @@ func readTaposRefStrict(db ethdb.KeyValueReader, ref []byte, borrow bool) ([]byt
 	var err error
 	if r, ok := db.(cachedNoCopyKeyPartsReader); borrow && ok {
 		v, err = r.GetNoCopyCachedKeyParts(taposPrefix, ref)
-		if err != nil && isHotKeyNotFoundError(db, err) {
-			return nil, false, nil
-		}
-	} else {
+	} else if !borrow {
 		var present bool
 		v, present, err = readPresentValue(db, taposKey(ref), "TAPOS slot")
-		if err == nil && !present {
-			return nil, false, nil
+		if err != nil || !present {
+			return nil, present, err
 		}
+	} else {
+		// A separate Has can hide a Get fault or observe a different slot.
+		v, err = db.Get(taposKey(ref))
 	}
 	if err != nil {
+		if isHotKeyNotFoundError(db, err) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if len(v) != 8 {

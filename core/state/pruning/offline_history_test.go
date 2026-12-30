@@ -426,3 +426,114 @@ func TestOfflineHistoryEmptyBlockRequiresMatchingColdRange(t *testing.T) {
 	}
 	offlineHistoryAssertHot(t, db, 2, true)
 }
+
+type offlineProbeFaultStore struct {
+	ethdb.KeyValueStore
+	fault error
+}
+
+func (db offlineProbeFaultStore) NewIterator(prefix, start []byte) ethdb.Iterator {
+	return &offlineProbeFaultIterator{db.KeyValueStore.NewIterator(prefix, start), db.fault}
+}
+
+type offlineProbeFaultIterator struct {
+	ethdb.Iterator
+	fault error
+}
+
+func (*offlineProbeFaultIterator) Next() bool      { return false }
+func (it *offlineProbeFaultIterator) Error() error { return it.fault }
+
+func TestOfflineHistoryReclaimedPrefixStageRepairRetry(t *testing.T) {
+	db, opts := offlineHistoryFixture(t)
+	opts.MaxBlocks = 3
+	opts.JournalDir = filepath.Join(t.TempDir(), "reclaimed")
+	for step := uint64(3); step <= 6; step += 3 {
+		if r, err := OfflineHistoryPassContext(context.Background(), db, opts); err != nil || r.Plan.ToBlock != step {
+			t.Fatalf("seed to %d: %+v %v", step, r, err)
+		}
+	}
+	m := offlineHistoryManifest(t, opts.SnapshotDir)
+	m.Generation++
+	m.Progress.HotPruneBlockNum, m.Progress.HotPruneTxNum = 0, 0
+	if err := snapshots.PublishManifest(opts.SnapshotDir, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.DeleteStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil {
+		t.Fatal(err)
+	}
+	for b := uint64(1); b <= 5; b++ {
+		if err := rawdb.DeleteStateTxRange(db, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// StageSnapshotBuild=6 while block 6 still retains legacy hot rows and [1..5]
+	// are reclaimed: planner MUST step back to PreviousPruneBlock=5 and plan block 6.
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, 6, common.Hash{6}); err != nil {
+		t.Fatal(err)
+	}
+	retainedPlan, err := PlanOfflineHistoryContext(context.Background(), db, opts)
+	if err != nil || retainedPlan.PreviousPruneBlock != 5 || retainedPlan.Blocks != 1 || retainedPlan.FromBlock != 6 || retainedPlan.ToBlock != 6 {
+		t.Fatalf("retained legacy block 6 under StageSnapshotBuild=6: plan=%+v err=%v", retainedPlan, err)
+	}
+	// Missing early cold segment [1..9] must fail closed on a non-empty pass too
+	// (block 6 still retained in hot DB while [1..5] was reclaimed!).
+	var firstSegPath string
+	for _, seg := range m.Segments {
+		if seg.Kind == snapshots.SegmentHistory && seg.FromTxNum == 1 {
+			firstSegPath = filepath.Join(opts.SnapshotDir, filepath.FromSlash(seg.Path))
+			break
+		}
+	}
+	if firstSegPath == "" {
+		t.Fatal("missing first cold history segment in fixture manifest")
+	}
+	parkedSegPath := firstSegPath + ".missing"
+	if err := os.Rename(firstSegPath, parkedSegPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OfflineHistoryPassContext(context.Background(), db, opts); err == nil {
+		t.Fatal("expected non-empty pass with reclaimed prefix to fail closed when early cold segment file is missing")
+	}
+	// Also test zero-block stage repair with missing early cold segment [1..9].
+	if err := rawdb.DeleteStateTxRange(db, 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, 6, common.Hash{6}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OfflineHistoryPassContext(context.Background(), db, opts); err == nil {
+		t.Fatal("expected zero-block stage repair to fail closed when early cold segment file is missing")
+	}
+	if _, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil || ok {
+		t.Fatalf("stage advanced with missing early segment: %v %v", ok, err)
+	}
+	if err := os.Rename(parkedSegPath, firstSegPath); err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("probe fault")
+	if _, err := PlanOfflineHistoryContext(context.Background(), offlineProbeFaultStore{db, fault}, opts); !errors.Is(err, fault) || !strings.Contains(err.Error(), "probe hot history") {
+		t.Fatalf("probe failure: %v", err)
+	}
+	publishFault := errors.New("publication fault")
+	failed, err := offlineHistoryPassContext(context.Background(), db, opts, func(string, *snapshots.Manifest) error { return publishFault })
+	if !errors.Is(err, publishFault) || !failed.ProgressPublicationAttempted || failed.ProgressPublished {
+		t.Fatalf("failed publication: %+v %v", failed, err)
+	}
+	if _, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil || ok {
+		t.Fatalf("stage advanced before publication: %v %v", ok, err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		r, err := OfflineHistoryPassContext(context.Background(), db, opts)
+		if err != nil || r.Plan.Blocks != 0 || r.Plan.StageRepairNeeded != (pass == 0) || r.ProgressPublicationAttempted != (pass == 0) || r.ProgressPublished != (pass == 0) {
+			t.Fatalf("pass %d: %+v %v", pass, r, err)
+		}
+		got := offlineHistoryManifest(t, opts.SnapshotDir)
+		if got.Generation != m.Generation+1 || got.Progress.HotPruneBlockNum != 6 || got.Progress.HotPruneTxNum != 18 {
+			t.Fatalf("pass %d manifest: %+v", pass, got)
+		}
+		if n, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil || !ok || n != 18 {
+			t.Fatalf("stage %d %v %v", n, ok, err)
+		}
+	}
+}

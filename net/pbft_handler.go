@@ -1004,6 +1004,7 @@ func (h *PbftHandler) handleWire(payload []byte, peer *p2p.Peer) error {
 			h.sigRecoverCalls.Add(1)
 			if extSigner, extErr := pbftSigToAddress(extBytes, sig); extErr == nil && slices.Contains(witnesses, extSigner) {
 				raw, rawBytes, signer, err = extRaw, extBytes, extSigner, nil
+				msg.RawData = extRaw
 			}
 		}
 	}

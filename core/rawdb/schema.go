@@ -991,12 +991,26 @@ func pbftBlockSignKey(blockNum int64) []byte {
 	return append(append([]byte{}, pbftSignDataPrefix...), []byte("BLOCK"+strconv.FormatInt(blockNum, 10))...)
 }
 
+// Positive provenance is required because legacy BLOCK rows were written
+// by both the live quorum and historical sync paths without a marker.
+func pbftLiveBlockSignKey(blockNum int64) []byte {
+	return append(pbftLiveBlockSignPrefix(), strconv.FormatInt(blockNum, 10)...)
+}
+
+func pbftLiveBlockSignPrefix() []byte {
+	return append(append([]byte{}, pbftSignDataPrefix...), "LIVE"...)
+}
+
+func pbftHistoricalBlockSignPrefix() []byte {
+	return append(append([]byte{}, pbftSignDataPrefix...), "HIST"...)
+}
+
 // pbftHistoricalBlockSignKey marks a psd-BLOCK<num> row populated strictly
 // via historical 0x14 PBFT_COMMIT_MSG sync rather than live PBFT quorum
 // confirmation, preventing ClampLatestPbftBlockNum from promoting unconfirmed
 // historical certificates to live finality cursors on rewind.
 func pbftHistoricalBlockSignKey(blockNum int64) []byte {
-	return append(append([]byte{}, pbftSignDataPrefix...), []byte("HIST"+strconv.FormatInt(blockNum, 10))...)
+	return append(pbftHistoricalBlockSignPrefix(), strconv.FormatInt(blockNum, 10)...)
 }
 
 // pbftSrSignKey builds the per-epoch SR list PBFT sign-data key, matching

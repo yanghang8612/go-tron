@@ -748,7 +748,7 @@ func TestV13IndependentWireGoldenFixture(t *testing.T) {
 	//   minTxStream  (minTx-fromTxNum): 0 (100), 5 (105)
 	//   spanTxStream (maxTx-minTx for count>1): 7 (105+7=112)
 	goldenRaw := []byte{
-		0x00,                   // flags = 0 (uncompressed streams)
+		0x00,                         // flags = 0 (uncompressed streams)
 		0x13, 0x02, 0x02, 0x02, 0x02, // stream lengths
 		// keysStream (19 bytes)
 		0x00, 0x0a, 'a', 'c', 'c', 't', '-', 'a', 'l', 'p', 'h', 'a',

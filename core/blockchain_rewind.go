@@ -1734,7 +1734,10 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 				return gap()
 			}
 			if err := mgr.VerifyRetainedHotRows(bc.db, seg, height); err != nil {
-				return gap()
+				if errors.Is(err, snapshots.ErrRetainedHotRowMissing) {
+					return gap()
+				}
+				return err
 			}
 		case snapshots.SegmentBalanceTrace, snapshots.SegmentChainFreezer, snapshots.SegmentChainIndex:
 			if from > height || to <= height {
@@ -1757,7 +1760,10 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 			// aliases), otherwise the retiring segment could prove itself.
 			if seg.Kind == snapshots.SegmentBalanceTrace {
 				if err := mgr.VerifyRetainedHotRows(bc.db, seg, height); err != nil {
-					return gap()
+					if errors.Is(err, snapshots.ErrRetainedHotRowMissing) {
+						return gap()
+					}
+					return err
 				}
 				continue
 			}

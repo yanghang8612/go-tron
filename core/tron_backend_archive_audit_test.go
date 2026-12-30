@@ -25,7 +25,7 @@ func TestArchiveStateAtCallersCloseSession(t *testing.T) {
 	}
 
 	expectedCallers := map[string]int{
-		"CanDelegateResourceAt":                       1,
+		"CanDelegateResourceWithPQAt":                 1,
 		"EstimateGasAtContext":                        1,
 		"GetAccountAtContext":                         1,
 		"GetAccountByIdAt":                            1,
@@ -132,7 +132,8 @@ func TestPublicBlockBoundArchiveAPIsUseArchiveBoundary(t *testing.T) {
 	expected := map[string][]string{
 		"CallAt":                                      {"CallAtContext"},
 		"CallAtContext":                               {"triggerConstantContractAtContext"},
-		"CanDelegateResourceAt":                       {"archiveStateAt"},
+		"CanDelegateResourceAt":                       {"CanDelegateResourceWithPQAt"},
+		"CanDelegateResourceWithPQAt":                 {"archiveStateAt"},
 		"EstimateEnergyAt":                            {"EstimateEnergyWithOptionsAt"},
 		"EstimateEnergyWithOptionsAt":                 {"EstimateEnergyWithOptionsAtContext"},
 		"EstimateEnergyWithOptionsAtContext":          {"estimateEnergyAtContext"},
@@ -513,6 +514,7 @@ func exprTypeName(expr ast.Expr) string {
 
 func archiveBoundaryCallNames(body *ast.BlockStmt) []string {
 	boundaries := map[string]struct{}{
+		"CanDelegateResourceWithPQAt":                 {},
 		"CallAtContext":                               {},
 		"EstimateEnergyWithOptionsAt":                 {},
 		"EstimateEnergyWithOptionsAtContext":          {},

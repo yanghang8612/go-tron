@@ -723,19 +723,34 @@ func snapshotBootstrapWithLockOption(ctx *cli.Context, acquireLock bool) error {
 		return fmt.Errorf("--snapshot.bootstrap requires block coverage (all|archive|blocks|full|minimal), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=latest' for latest-only downloads", profile)
 	}
 	dataDir := makeConfig(ctx).DataDir
-	dir, local, unlock, err := lockRestoreDirs(ctx, dataDir, acquireLock)
+	rawLocal := evalAbsCleanPath(stateSnapshotsDir(dataDir))
+	rawDir := evalAbsCleanPath(snapshotDir(ctx, dataDir))
+	redirectToLocal := false
+	if rawDir != rawLocal && !strings.HasPrefix(rawDir, rawLocal+string(filepath.Separator)) {
+		if _, err := os.Lstat(filepath.Join(rawDir, statesnapshots.ManifestFile)); err == nil {
+			redirectToLocal = true
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	dir, local, unlock, err := lockRestoreDirs(ctx, dataDir, acquireLock, !redirectToLocal)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	// FetchRemoteSnapshot also publishes a mutable root. Preserve a shared
-	// external root by fetching into the node's own directory in that case.
-	if dir != local && !strings.HasPrefix(dir, local+string(filepath.Separator)) {
+	// external root by fetching into the node's own directory in that case,
+	// re-checking under the acquired lock in case another publisher published
+	// between the pre-lock Lstat and lock acquisition.
+	if !redirectToLocal && dir != local && !strings.HasPrefix(dir, local+string(filepath.Separator)) {
 		if _, err := os.Lstat(filepath.Join(dir, statesnapshots.ManifestFile)); err == nil {
-			dir = local
+			redirectToLocal = true
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+	}
+	if redirectToLocal {
+		dir = local
 	}
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
@@ -773,7 +788,7 @@ func bootstrapRuntimeSnapshotWithLock(ctx *cli.Context, localLock *flock.Flock) 
 
 // Runtime bootstrap already holds the node's local writer lock. Offline
 // commands acquire both roots and retain them across preflight and publication.
-func lockRestoreDirs(ctx *cli.Context, dataDir string, lockLocal bool) (string, string, func(), error) {
+func lockRestoreDirs(ctx *cli.Context, dataDir string, lockLocal, writeSource bool) (string, string, func(), error) {
 	local := stateSnapshotsDir(dataDir)
 	dir := snapshotDir(ctx, dataDir)
 	var locks []*flock.Flock
@@ -790,19 +805,30 @@ func lockRestoreDirs(ctx *cli.Context, dataDir string, lockLocal bool) (string, 
 		locks = append(locks, l)
 	}
 	local = evalAbsCleanPath(local)
-	if evalAbsCleanPath(dir) != local {
-		l, err := acquireRuntimeSnapshotWriterLock(dir)
+	dir = evalAbsCleanPath(dir)
+	if dir != local {
+		var l *flock.Flock
+		var err error
+		if writeSource {
+			l, err = acquireRuntimeSnapshotWriterLock(dir)
+		} else {
+			// An external catalog can be a read-only export. Coordinate
+			// with an existing writer lock without creating files there.
+			l, err = trySnapshotDirectoryLock(dir, false)
+		}
 		if err != nil {
 			unlock()
 			return "", "", nil, err
 		}
-		locks = append(locks, l)
+		if l != nil {
+			locks = append(locks, l)
+		}
 	}
-	return evalAbsCleanPath(dir), local, unlock, nil
+	return dir, local, unlock, nil
 }
 
 func snapshotRestoreCmd(ctx *cli.Context) error {
-	dir, local, unlock, err := lockRestoreDirs(ctx, makeConfig(ctx).DataDir, true)
+	dir, local, unlock, err := lockRestoreDirs(ctx, makeConfig(ctx).DataDir, true, false)
 	if err != nil {
 		return err
 	}
@@ -977,10 +1003,9 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 			}
 		}
 		// Make the runtime root durable before the batch that makes HEAD visible.
-		// Reconcile dir itself only when bootstrap just fetched into dir or dir sits
-		// under local; never mutate an unowned external --snapshot.dir.
-		ownedOrNestedSource := dir == local || ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator))
-		if dir != local && ownedOrNestedSource {
+		// Reconcile dir itself only when explicitly owned (e.g. bootstrap fetch);
+		// never mutate an unowned external or nested --snapshot.dir.
+		if dir != local && ownedSourceDir {
 			if err := reconcileRestoreManifest(dir, dir, manifest, windowed); err != nil {
 				return err
 			}
@@ -1045,11 +1070,11 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 		}
 		return guarded.err
 	}
-	ownedOrNestedSource := dir == local || ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator))
+	ownedSource := dir == local || ownedSourceDir
 	result, _, err := statesnapshots.RestoreSnapshotWithSSTIngestFromPinnedCatalog(db, pinned, statesnapshots.IngestRestoreOptions{
 		RestoreVerifiedSnapshotOptions: restoreOpts,
 		VerifyFullScan:                 ctx.Bool(snapshotVerifyFullScanFlag.Name),
-		SkipSourceRootReconcile:        !ownedOrNestedSource,
+		SkipSourceRootReconcile:        !ownedSource,
 	})
 	if err != nil {
 		return err
@@ -1972,7 +1997,7 @@ func snapshotPruneChainLookupsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true, false)
 	if err != nil {
 		return err
 	}
@@ -2023,19 +2048,19 @@ func snapshotPruneChainLookupsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotChainLookups(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotChainLookupResult, error) {
+func pruneVerifiedHotChainLookups(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, lockedLocalDirs ...string) (*statesnapshots.PruneHotChainLookupResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
 	local := dir
-	if len(localDirs) > 0 {
-		local = localDirs[0]
+	if len(lockedLocalDirs) > 0 {
+		local = lockedLocalDirs[0]
 	}
 	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetChainFreezer); err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotChainLookupsWithProgress(db, local, manifest)
+	return statesnapshots.PruneHotChainLookupsWithOptions(db, local, manifest, statesnapshots.SnapshotPruneOptions{WithProgress: true, MigrationLockHeld: len(lockedLocalDirs) > 0})
 }
 
 func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
@@ -2044,7 +2069,7 @@ func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true, false)
 	if err != nil {
 		return err
 	}
@@ -2092,19 +2117,19 @@ func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotBalanceTraces(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotBalanceTraceResult, error) {
+func pruneVerifiedHotBalanceTraces(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, lockedLocalDirs ...string) (*statesnapshots.PruneHotBalanceTraceResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
 	local := dir
-	if len(localDirs) > 0 {
-		local = localDirs[0]
+	if len(lockedLocalDirs) > 0 {
+		local = lockedLocalDirs[0]
 	}
 	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetBalanceTrace); err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotBalanceTracesWithProgress(db, local, manifest)
+	return statesnapshots.PruneHotBalanceTracesWithOptions(db, local, manifest, statesnapshots.SnapshotPruneOptions{WithProgress: true, MigrationLockHeld: len(lockedLocalDirs) > 0})
 }
 
 func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
@@ -2113,7 +2138,7 @@ func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true, false)
 	if err != nil {
 		return err
 	}
@@ -2160,19 +2185,19 @@ func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotSectionBlooms(db *rawdb.ChainDB, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotSectionBloomResult, error) {
+func pruneVerifiedHotSectionBlooms(db *rawdb.ChainDB, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, lockedLocalDirs ...string) (*statesnapshots.PruneHotSectionBloomResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
 	local := dir
-	if len(localDirs) > 0 {
-		local = localDirs[0]
+	if len(lockedLocalDirs) > 0 {
+		local = lockedLocalDirs[0]
 	}
 	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetSectionBloom); err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotSectionBloomsWithProgress(db, local, manifest)
+	return statesnapshots.PruneHotSectionBloomsWithOptions(db, local, manifest, statesnapshots.SnapshotPruneOptions{WithProgress: true, MigrationLockHeld: len(lockedLocalDirs) > 0})
 }
 
 func snapshotPruneRetiredCmd(ctx *cli.Context) error {
@@ -2577,14 +2602,27 @@ func acquireRuntimeSnapshotWriterLock(dir string) (*flock.Flock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state snapshot directory %q: %w", dir, err)
 	}
+	return trySnapshotDirectoryLock(resolvedSnapDir, true)
+}
+
+func trySnapshotDirectoryLock(resolvedSnapDir string, create bool) (*flock.Flock, error) {
 	lockPath := filepath.Join(filepath.Clean(resolvedSnapDir), ".history-reference-migration.lock")
 	if lockInfo, statErr := os.Lstat(lockPath); statErr == nil && !lockInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("refusing non-regular snapshot writer lock file %q", lockPath)
 	} else if statErr != nil && !os.IsNotExist(statErr) {
 		return nil, fmt.Errorf("inspect snapshot writer lock file %q: %w", lockPath, statErr)
 	}
-	snapLock := flock.New(lockPath)
+	var snapLock *flock.Flock
+	if create {
+		snapLock = flock.New(lockPath)
+	} else {
+		snapLock = flock.New(lockPath, flock.SetFlag(os.O_RDONLY))
+	}
 	locked, lockErr := snapLock.TryLock()
+	if !create && errors.Is(lockErr, os.ErrNotExist) {
+		_ = snapLock.Close()
+		return nil, nil
+	}
 	if lockErr != nil {
 		_ = snapLock.Close()
 		return nil, fmt.Errorf("acquire snapshot writer lock %q: %w", lockPath, lockErr)

@@ -49,7 +49,7 @@ type offlineHistoryReport struct {
 }
 
 func offlineHistoryWorkBudget(plan statepruning.OfflineHistoryPlan) (uint64, error) {
-	if plan.Blocks == 0 {
+	if plan.Blocks == 0 && !plan.StageRepairNeeded && len(plan.ReclaimedPrefixRefs) == 0 {
 		return 0, nil
 	}
 	// VerificationBytes describes scratch for the entire covering trio, which

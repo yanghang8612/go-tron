@@ -1097,6 +1097,40 @@ func TestRewindResetsProposalAndVersionPassCaches(t *testing.T) {
 	}
 }
 
+// AccountStore.delete records a zero-valued operation even though ordinary
+// zero-net repository puts are skipped. Verify SDB-17 first, then reproduce
+// the older atrace-only layout so CHAIN-03 still exercises cleanup without
+// an operation from which to discover the owner.
+func seedLegacyZeroBalanceDeletion(t *testing.T, db ethdb.KeyValueStore, height int64, addr tcommon.Address) {
+	t.Helper()
+	trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(db, height)
+	if err != nil || !ok {
+		t.Fatalf("trace at %d: %t %v", height, ok, err)
+	}
+	deletes := 0
+	for _, tx := range trace.GetTransactionBalanceTrace() {
+		retained := tx.Operation[:0]
+		for _, op := range tx.Operation {
+			if string(op.Address) == string(addr[:]) {
+				if op.Amount != 0 {
+					t.Fatalf("nonzero delete operation at %d: %v", height, op)
+				}
+				deletes++
+				continue
+			}
+			op.OperationIdentifier = int64(len(retained))
+			retained = append(retained, op)
+		}
+		tx.Operation = retained
+	}
+	if deletes != 1 {
+		t.Fatalf("delete operations at %d: got %d, want 1", height, deletes)
+	}
+	if err := rawdb.WriteBlockBalanceTrace(db, height, trace); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash verifies CHAIN-03:
 // 1. incrementalUnwindTo removes bh-, bnh-, atrace-, and hsc- for unwound orphan blocks.
 // 2. BlockChain.GetBlockByHash verifies block.Hash() == hash and returns nil on mismatch.
@@ -1165,7 +1199,7 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	// Deploy a zero-balance contract in block 1 whose runtime bytecode executes
 	// PUSH20 <owner[1:21]> SELFDESTRUCT. Triggering it in block 2 deletes the
 	// zero-balance contract: statedb.DeleteAccount records an atrace- row for
-	// contractAddr with ZERO non-zero operation in BlockBalanceTrace!
+	// contractAddr and a zero-amount delete operation.
 	runtimeCode := make([]byte, 0, 22)
 	runtimeCode = append(runtimeCode, 0x73) // PUSH20
 	runtimeCode = append(runtimeCode, owner[1:]...)
@@ -1253,7 +1287,7 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	bc.WaitForFlushSettled()
 
 	// Ensure orphan metadata families exist before unwind, INCLUDING the
-	// zero-balance touched-without-operation contractAddr atrace- row!
+	// zero-balance legacy contractAddr atrace- row!
 	bnhKey2 := binary.BigEndian.AppendUint64([]byte("bnh-"), 2)
 	if rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()) == nil {
 		t.Fatal("precondition: bh- missing for b2Orphan")
@@ -1266,32 +1300,19 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	}
 	// Precondition: zero-balance self-destruct wrote an atrace- row at block 2
 	// for contractAddr (marshaled as 0-byte proto3 AccountTrace{Balance:0},
-	// visible via ReadAccountTraceAtOrBefore and IterateAccountTraceRows) while
-	// BlockBalanceTrace contains NO operation referencing contractAddr!
+	// visible via ReadAccountTraceAtOrBefore and IterateAccountTraceRows).
 	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil || !ok || atBlock != 2 || bal != 0 {
 		t.Fatalf("precondition: zero-balance self-destruct atrace- missing for contractAddr at block 2: atBlock=%d bal=%d ok=%v err=%v",
 			atBlock, bal, ok, err)
 	}
-	// Confirm contractAddr has NO operation in BlockBalanceTrace (so operation-only
-	// owner harvesting would miss it!).
-	if btrace, ok, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, 2); err != nil || !ok {
-		t.Fatalf("precondition: ReadBlockBalanceTraceStrict(2) ok=%v err=%v", ok, err)
-	} else {
-		for _, txTrace := range btrace.GetTransactionBalanceTrace() {
-			for _, op := range txTrace.GetOperation() {
-				if string(op.GetAddress()) == string(contractAddr.Bytes()) {
-					t.Fatalf("precondition violated: zero-balance contractAddr unexpectedly appeared in BlockBalanceTrace operation %+v", op)
-				}
-			}
-		}
-	}
+	seedLegacyZeroBalanceDeletion(t, bc.db, 2, contractAddr)
 	// Incremental unwind to block 1 (RequireIncremental proves incrementalUnwindTo ran).
 	if err := bc.RestartSyncFromHeightWithOptions(1, genesis, nil, nil, RestartSyncOptions{RequireIncremental: true}); err != nil {
 		t.Fatalf("RestartSyncFromHeightWithOptions(1): %v", err)
 	}
 
 	// Assert ALL four orphan metadata families were cleaned, INCLUDING the
-	// zero-balance touched-without-operation contractAddr atrace- row!
+	// zero-balance legacy contractAddr atrace- row!
 	if got := rawdb.ReadBlockNumber(bc.chaindb, b2Orphan.Hash()); got != nil {
 		t.Fatalf("leaked bh- for unwound orphan: got num=%d", *got)
 	}
@@ -1304,7 +1325,7 @@ func TestIncrementalUnwindDeletesOrphanMetadataAndGetBlockByHashChecksHash(t *te
 	if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(bc.db, contractAddr.Bytes(), 2); err != nil {
 		t.Fatalf("ReadAccountTraceAtOrBefore after unwind: %v", err)
 	} else if ok && atBlock == 2 {
-		t.Fatalf("leaked zero-balance atrace- for touched-without-operation contractAddr at unwound block 2: balance=%d", bal)
+		t.Fatalf("leaked zero-balance atrace- for legacy contractAddr at unwound block 2: balance=%d", bal)
 	}
 	var remainingAt2 int
 	if err := rawdb.IterateAccountTraceRows(bc.db, 2, 2, func(_ []byte, _ int64, _ int64) (bool, error) {
@@ -1449,21 +1470,6 @@ func TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork(t *
 		return createTx, triggerTx, contractAddr
 	}
 
-	assertNoOpInBlockBalanceTrace := func(t *testing.T, db ethdb.KeyValueReader, height int64, contractAddr tcommon.Address) {
-		t.Helper()
-		btrace, ok, err := rawdb.ReadBlockBalanceTraceStrict(db, height)
-		if err != nil || !ok {
-			t.Fatalf("precondition: ReadBlockBalanceTraceStrict(%d) ok=%v err=%v", height, ok, err)
-		}
-		for _, txTrace := range btrace.GetTransactionBalanceTrace() {
-			for _, op := range txTrace.GetOperation() {
-				if string(op.GetAddress()) == string(contractAddr.Bytes()) {
-					t.Fatalf("precondition violated: zero-balance contractAddr unexpectedly appeared in BlockBalanceTrace op at block %d", height)
-				}
-			}
-		}
-	}
-
 	t.Run("solidified_only_shutdown_cleans_zero_balance_atrace", func(t *testing.T) {
 		keys := make([]*ecdsa.PrivateKey, 3)
 		addrs := make([]tcommon.Address, 3)
@@ -1597,7 +1603,7 @@ func TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork(t *
 		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 6); err != nil || !ok || atBlock != 6 || bal != 0 {
 			t.Fatalf("precondition: zero-balance atrace- missing at block 6: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
 		}
-		assertNoOpInBlockBalanceTrace(t, diskdb, 6, contractAddr)
+		seedLegacyZeroBalanceDeletion(t, diskdb, 6, contractAddr)
 
 		// Solidified-only graceful close runs cleanupOrphanedMetadataAboveHead(cut).
 		bc.SetFlushSolidifiedOnClose(true)
@@ -1789,7 +1795,7 @@ func TestZeroBalanceSelfDestructAccountTraceCleanupAcrossShutdownAndLiveFork(t *
 		if atBlock, bal, ok, err := rawdb.ReadAccountTraceAtOrBefore(diskdb, contractAddr.Bytes(), 2); err != nil || !ok || atBlock != 2 || bal != 0 {
 			t.Fatalf("precondition: zero-balance atrace- missing at block 2: atBlock=%d bal=%d ok=%v err=%v", atBlock, bal, ok, err)
 		}
-		assertNoOpInBlockBalanceTrace(t, diskdb, 2, contractAddr)
+		seedLegacyZeroBalanceDeletion(t, diskdb, 2, contractAddr)
 
 		// Competing signed longer fork (b2Fork -> b3Fork) branching at LCA=b1 triggers live switchFork.
 		buildForkEmptyBlock := func(num int64, parent *types.Block, ts int64) *types.Block {
@@ -2193,5 +2199,47 @@ func TestConcurrentSwitchForkAndOffLockHeadReaders(t *testing.T) {
 	case rErr := <-errCh:
 		t.Fatalf("concurrent off-lock head reader failed during switchFork: %v", rErr)
 	default:
+	}
+}
+
+func TestPreflightColdRewindRetainedBloomErrors(t *testing.T) {
+	db := rawdb.NewMemoryChainDB()
+	defer db.Close()
+	dir := t.TempDir()
+	data, err := rawdb.EncodeSectionBloomBitSet([]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteSectionBloom(db, 0, 1, data); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := statesnapshots.BuildSectionBloomSegmentFromDB(db, dir, "", 0, rawdb.SectionBloomBlockPerSection-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := statesnapshots.NewManifest(0, 0, []statesnapshots.SegmentRef{ref})
+	if err := statesnapshots.PublishManifest(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := statesnapshots.OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	bc := &BlockChain{db: db, chaindb: db, stateCodeColdHistory: mgr}
+	if err := bc.preflightColdRewind(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteSectionBloom(db, 0, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.preflightColdRewind(1, nil); err == nil || !strings.Contains(err.Error(), "empty retained hot payload") {
+		t.Fatalf("corruption hidden: %v", err)
+	}
+	if err := rawdb.DeleteSectionBloom(db, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.preflightColdRewind(1, nil); err == nil || !strings.Contains(err.Error(), "without retained hot prefix") {
+		t.Fatalf("missing bloom: %v", err)
 	}
 }

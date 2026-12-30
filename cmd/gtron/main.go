@@ -2607,7 +2607,7 @@ func newProductionTxPool(bc *core.BlockChain) *txpool.TxPool {
 		}
 		dp := bc.DynProps()
 		return dp != nil && dp.AllowHardenExchangeCalculation()
-	}, txpool.WithCanonicalHeadTimeFunc(func() int64 {
+	}, txpool.WithDynamicExchangePolicy(), txpool.WithCanonicalHeadTimeFunc(func() int64 {
 		if bc == nil {
 			return 0
 		}

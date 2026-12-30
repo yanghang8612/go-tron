@@ -989,11 +989,17 @@ func (b *TronBackend) BroadcastTransaction(tx *types.Transaction) error {
 	if err != nil {
 		return err
 	}
-	if err := b.pool.Add(normalized); err != nil {
-		if errors.Is(err, txpool.ErrAlreadyKnown) {
-			return fmt.Errorf("%w: %w", ErrDuplicateTransaction, err)
+	var addErr error
+	if b.pool.UsesDynamicExchangePolicy() {
+		addErr = b.pool.AddWithExchangeDecision(normalized, true)
+	} else {
+		addErr = b.pool.Add(normalized)
+	}
+	if addErr != nil {
+		if errors.Is(addErr, txpool.ErrAlreadyKnown) {
+			return fmt.Errorf("%w: %w", ErrDuplicateTransaction, addErr)
 		}
-		return err
+		return addErr
 	}
 	if b.txBroadcast != nil {
 		b.txBroadcast.BroadcastTx(normalized)
@@ -1008,27 +1014,22 @@ func (b *TronBackend) prepareBroadcastPreconditions(tx *types.Transaction, runAc
 	if b.chain == nil {
 		return nil, wrapContractInfraError(errors.New("broadcast: no chain"))
 	}
-	if err := ValidateContractCount(tx); err != nil {
-		return nil, contractValidationFailure(err)
-	}
-	if tx.Contract() == nil {
-		return nil, contractValidationFailure(ErrNoContract)
-	}
-	if err := ValidateTxAuths(tx); err != nil {
-		return nil, err
-	}
-	tx = types.NormalizeJavaTransaction(tx)
-	// Apply both ValidateTxCommon size limits before checking the pool.
-	// Expiration requires the committed timestamp captured in validateBroadcast.
-	sizes := measureTransactionWireSizes(tx)
-	if int64(sizes.full) > transactionMaxByteSize || int64(sizes.withoutRet)+2*maxResultSizeInTx > transactionMaxByteSize {
-		return nil, ErrTxTooLarge
-	}
+	// Wallet checks pending capacity and the transaction ID cache before
+	// validating contract count, size or expiration.
 	if count, capacity, _ := b.pool.Stats(); count >= capacity {
 		return nil, txpool.ErrPoolFull
 	}
-	if b.pool.IsKnown(tx.Hash()) || (len(tx.Proto().RawData.ProtoReflect().GetUnknown()) > 0 && b.pendingByCanonicalID(tx.Hash()) != nil) {
-		return nil, ErrDuplicateTransaction
+	if tx != nil && tx.Proto().GetRawData() != nil {
+		tx = types.NormalizeJavaTransaction(tx)
+		if b.pool.IsKnown(tx.Hash()) || (len(tx.Proto().RawData.ProtoReflect().GetUnknown()) > 0 && b.pendingByCanonicalID(tx.Hash()) != nil) {
+			return nil, ErrDuplicateTransaction
+		}
+	}
+	if err := ValidateContractCount(tx); err != nil {
+		return nil, contractValidationFailure(err)
+	}
+	if err := ValidateTxAuths(tx); err != nil {
+		return nil, err
 	}
 	if err := b.validateBroadcastWithMode(tx, runActuator); err != nil {
 		return nil, err
@@ -1072,17 +1073,26 @@ func (b *TronBackend) validateBroadcastWithMode(tx *types.Transaction, runActuat
 			nextSlotCount += skip
 		}
 	}
-	nextSlotTime := head.Timestamp() + nextSlotCount*3000
-	if err := ValidateTxCommon(tx, nextSlotTime); err != nil {
-		return err
+	nextSlotTime := head.Timestamp() + nextSlotCount*params.BlockProducedInterval
+	if tx.Expiration() < nextSlotTime {
+		return ErrTxExpired
 	}
-	if err := validateBroadcastTAPOS(tx, reader); err != nil {
-		return err
-	}
+	// Match Java error precedence: Wallet.java:591 (expiration) ->
+	// Manager.java:918 (signature count / size) -> Manager.java:1582 (TAPOS) ->
+	// Manager.java:1583 (validateCommon 24h upper bound).
 	for _, sig := range tx.Signatures() {
 		if !ValidateTxSignatureLength(sig) {
 			return ErrInvalidTxSignatureLength
 		}
+	}
+	if maxSigs := dp.TotalSignNum(); maxSigs > 0 && int64(len(tx.Signatures())+len(tx.Proto().GetPqAuthSig())) > maxSigs {
+		return ErrTooManySignatures
+	}
+	if err := validateBroadcastTAPOS(tx, reader); err != nil {
+		return err
+	}
+	if err := ValidateTxCommon(tx, head.Timestamp()); err != nil {
+		return err
 	}
 	if dp.AllowProtoFilterNum() == 1 {
 		if err := checkAdmissionProto(tx); err != nil {
@@ -1114,6 +1124,15 @@ func (b *TronBackend) validateBroadcastWithMode(tx *types.Transaction, runActuat
 	}
 	if err := ValidateTxCloseExchange(tx.ContractType(), dp); err != nil {
 		return contractValidationFailure(err)
+	}
+	if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract && b.pool != nil {
+		if b.pool.UsesDynamicExchangePolicy() {
+			if !dp.AllowHardenExchangeCalculation() {
+				return contractValidationFailure(txpool.ErrExchangeRejected)
+			}
+		} else if !b.pool.HasExchangePolicy() {
+			return contractValidationFailure(txpool.ErrExchangeRejected)
+		}
 	}
 	tx.SetValidatedPermToken(token)
 	kv, ok := reader.(*blockbuffer.ReadSnapshot)
@@ -5154,7 +5173,7 @@ func canonicalTxHashesForBlock(txs []*types.Transaction) []tcommon.Hash {
 
 func populateCanonicalTransactionInfoIDs(blockNum uint64, txs []*types.Transaction, infos []*corepb.TransactionInfo, op string) error {
 	hashes := canonicalTxHashesForBlock(txs)
-	if err := rawdb.ValidateTransactionInfosForHashes(blockNum, hashes, infos, op); err != nil {
+	if err := rawdb.ValidateAndNormalizeTransactionInfosForTransactions(blockNum, txs, hashes, infos, op); err != nil {
 		return err
 	}
 	for i, info := range infos {
@@ -5481,6 +5500,18 @@ func (b *TronBackend) readDurableTransactionReceiptDataStrict(txHash tcommon.Has
 			// Verify canonical Java identity on successful durable lookups in zero extra DB reads.
 			if types.CanonicalJavaTransactionHash(types.NewTransactionFromPB(tx)) != txHash {
 				return nil, nil, nil, 0, nil, false, nil
+			}
+			if block != nil && len(blockInfos) > 0 {
+				if valErr := populateCanonicalTransactionInfoIDs(block.Number(), block.Transactions(), blockInfos, "read transaction info"); valErr != nil {
+					return nil, nil, nil, 0, nil, false, valErr
+				}
+				if idx >= 0 && idx < len(blockInfos) && blockInfos[idx] != nil {
+					info = blockInfos[idx]
+				}
+			} else if info != nil && !bytes.Equal(info.Id, txHash[:]) {
+				cloned := proto.Clone(info).(*corepb.TransactionInfo)
+				cloned.Id = append([]byte(nil), txHash[:]...)
+				info = cloned
 			}
 			return info, types.NormalizeJavaTransactionProtoCopy(tx), block, idx, blockInfos, true, nil
 		}
@@ -12655,114 +12686,17 @@ func attachSessionHotHistory(session *archiveStateSession) {
 	}
 }
 
-type emptyCodeSentinelHistoryDB struct {
-	rawdb.StateKVHistoryReader
-	emptyKey []byte
-}
-
-func (d *emptyCodeSentinelHistoryDB) Has(key []byte) (bool, error) {
-	if bytes.Equal(key, d.emptyKey) {
-		return true, nil
-	}
-	return d.StateKVHistoryReader.Has(key)
-}
-
-func (d *emptyCodeSentinelHistoryDB) Get(key []byte) ([]byte, error) {
-	if bytes.Equal(key, d.emptyKey) {
-		return []byte{0}, nil
-	}
-	return d.StateKVHistoryReader.Get(key)
-}
-
-func (d *emptyCodeSentinelHistoryDB) GetWithPresence(key []byte) ([]byte, bool, error) {
-	if bytes.Equal(key, d.emptyKey) {
-		return []byte{0}, true, nil
-	}
-	if reader, ok := d.StateKVHistoryReader.(interface {
-		GetWithPresence([]byte) ([]byte, bool, error)
-	}); ok {
-		return reader.GetWithPresence(key)
-	}
-	val, err := d.StateKVHistoryReader.Get(key)
-	if err == nil {
-		return val, true, nil
-	}
-	if d.IsKeyNotFound(err) {
-		return nil, false, nil
-	}
-	exists, hasErr := d.StateKVHistoryReader.Has(key)
-	if hasErr != nil {
-		return nil, false, hasErr
-	}
-	if !exists {
-		return nil, false, nil
-	}
-	return nil, false, err
-}
-
-func (d *emptyCodeSentinelHistoryDB) IsKeyNotFound(err error) bool {
-	if c, ok := d.StateKVHistoryReader.(interface{ IsKeyNotFound(error) bool }); ok {
-		return c.IsKeyNotFound(err)
-	}
-	return false
-}
-
-func (d *emptyCodeSentinelHistoryDB) IsPinnedKeyValueView() bool {
-	if m, ok := d.StateKVHistoryReader.(interface{ IsPinnedKeyValueView() bool }); ok {
-		return m.IsPinnedKeyValueView()
-	}
-	return false
-}
-
-func wrapEmptyCodeSentinelHistoryDB(base rawdb.StateKVHistoryReader) rawdb.StateKVHistoryReader {
-	return &emptyCodeSentinelHistoryDB{
-		StateKVHistoryReader: base,
-		emptyKey:             rawdb.StateCodeKey(backendEmptyCodeHash),
-	}
-}
-
-// readHistoricalAccountAt reconstructs the complete historical account at blockNum.
-// When an account legitimately persists Keccak256(nil) without a state-code DB row,
-// PersistentHistoryReader.AccountAt fails on the canonical empty-code absence; fall
-// back to an ephemeral reader whose DB wrapper returns a sentinel byte ONLY for
-// rawdb.StateCodeKey(backendEmptyCodeHash) without touching session.reader's cache.
+// PersistentHistoryReader recognizes the canonical empty runtime without
+// consulting storage. All other code hashes must pass its integrity checks.
 func (b *TronBackend) readHistoricalAccountAt(session *archiveStateSession, addr tcommon.Address, blockNum uint64) (*types.Account, error) {
+	if session.ctx != nil && session.ctx.Err() != nil {
+		return nil, session.ctx.Err()
+	}
 	acc, err := session.reader.AccountAt(addr, blockNum)
-	var missingCodeErr *state.StateCodeMissingError
-	if err == nil || !errors.Is(err, state.ErrStateCodeMissing) || !errors.As(err, &missingCodeErr) || missingCodeErr.Hash != backendEmptyCodeHash || missingCodeErr.BlockNum != blockNum {
-		return acc, err
+	if session.ctx != nil && session.ctx.Err() != nil {
+		return nil, session.ctx.Err()
 	}
-	ctx := session.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	historyDB := session.historyDB
-	if historyDB == nil {
-		if baseKV, ok := session.kv.(rawdb.StateKVHistoryReader); ok {
-			historyDB = rawdb.WithStateHistoryQueryTailCache(baseKV)
-		}
-	}
-	if historyDB == nil {
-		return nil, err
-	}
-	live := session.live
-	if live == nil && b != nil && b.chain != nil {
-		opened, openErr := b.openStateInSession(session.headRoot, session)
-		if openErr != nil {
-			return nil, openErr
-		}
-		live = opened
-	}
-	ephemeralDB := wrapEmptyCodeSentinelHistoryDB(historyDB)
-	ephemeral := state.NewPersistentHistoryReaderWithColdHistory(ephemeralDB, live, session.headNum, session.coldHistory)
-	if session.hotHistory != nil {
-		ephemeral.SetHotHistoryReader(session.hotHistory)
-	}
-	ephemeral.SetContext(ctx)
-	if rangeErr := ephemeral.SetHotHistoryBlockRange(blockNum, session.headNum); rangeErr != nil {
-		return nil, rangeErr
-	}
-	return ephemeral.AccountAt(addr, blockNum)
+	return acc, err
 }
 
 func (s *archiveStateSession) Close() {
@@ -13338,6 +13272,9 @@ func (b *TronBackend) readHistoricalCodeAt(session *archiveStateSession, addr tc
 	statedbCopy.SetHistoricalLatestView(session.reader, blockNum)
 	codeReader, coldCode := attachStrictStateCodeReaders(statedbCopy, baseCodeKV, baseColdCode, coldCutoff)
 	code, codeErr := readContractCodeChecked(statedbCopy, addr, false)
+	if session.ctx != nil && session.ctx.Err() != nil {
+		return nil, session.ctx.Err()
+	}
 	if checkErr := codeReader.Check(coldCode); checkErr != nil {
 		if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) {
 			return nil, checkErr
@@ -14500,7 +14437,7 @@ func scanHotLogsAtBlockWithExpiry(ctx context.Context, db *rawdb.ChainDB, num ui
 			}
 			return nil, nil
 		}
-		if valErr := rawdb.ValidateTransactionInfosForHashes(num, hashes, readInfos, "log query"); valErr != nil {
+		if valErr := rawdb.ValidateAndNormalizeTransactionInfosForRawBlock(num, rawBlock, hashes, readInfos, "log query"); valErr != nil {
 			canonHash, hasCanon, matches, idErr := checkHotLogCanonicalIdentity(ctx, db, num, bh, ts)
 			if idErr != nil {
 				return nil, idErr

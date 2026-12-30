@@ -962,6 +962,10 @@ func TestSnapshotBuildBalanceTracesCmdWritesColdSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openPebbleDB: %v", err)
 	}
+	gen, err := snapshotGenesisFromContext(ctx)
+	requireOpsOK(t, err)
+	_, _, err = corepkg.SetupGenesisBlock(db, gen)
+	requireOpsOK(t, err)
 	owner := common.Address{0x41, 0xaa}
 	block12 := snapshotCmdBlock(12)
 	if err := rawdb.WriteBlock(db, block12); err != nil {
@@ -979,6 +983,8 @@ func TestSnapshotBuildBalanceTracesCmdWritesColdSegment(t *testing.T) {
 	if err := rawdb.WriteAccountTrace(db, owner.Bytes(), 12, 900); err != nil {
 		t.Fatalf("WriteAccountTrace: %v", err)
 	}
+	snapshotCmdSeedMuHashHead(t, db, block12, 12)
+	requireOpsOK(t, rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 12, block12.Hash()))
 	if err := db.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
@@ -1180,6 +1186,10 @@ func TestSnapshotBuildSectionBloomsCmdWritesColdSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openPebbleDB: %v", err)
 	}
+	gen, err := snapshotGenesisFromContext(ctx)
+	requireOpsOK(t, err)
+	_, _, err = corepkg.SetupGenesisBlock(db, gen)
+	requireOpsOK(t, err)
 	rowA := snapshotCmdSectionBloomEncodedBit(t, 5)
 	rowB := snapshotCmdSectionBloomEncodedBit(t, 9)
 	if err := rawdb.WriteSectionBloom(db, 0, 42, rowA); err != nil {
@@ -1189,10 +1199,11 @@ func TestSnapshotBuildSectionBloomsCmdWritesColdSegment(t *testing.T) {
 		t.Fatalf("WriteSectionBloom 1/99: %v", err)
 	}
 	sectionEnd := uint64(rawdb.SectionBloomBlockPerSection*2 - 1)
-	sectionEndHash := common.Hash{0x42}
-	if err := rawdb.WriteStateTxRange(db, sectionEnd, sectionEndHash, sectionEnd, sectionEnd); err != nil {
-		t.Fatalf("WriteStateTxRange section end: %v", err)
-	}
+	endBlock := snapshotCmdBlock(sectionEnd)
+	sectionEndHash := endBlock.Hash()
+	requireOpsOK(t, rawdb.WriteBlock(db, endBlock))
+	snapshotCmdSeedMuHashHead(t, db, endBlock, sectionEnd)
+	requireOpsOK(t, rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, sectionEnd, sectionEndHash))
 	if err := db.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
@@ -2456,8 +2467,26 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// An imported, unowned catalog need not permit lock-file creation.
+	if err := os.Chmod(snapshotDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(snapshotDir, 0o755)
+	before, err := os.ReadDir(snapshotDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := snapshotRestoreCmd(ctx); err != nil {
 		t.Fatalf("snapshotRestoreCmd: %v", err)
+	}
+	after, err := os.ReadDir(snapshotDir)
+	if err != nil || len(before) != len(after) {
+		t.Fatalf("external source changed: %v -> %v (%v)", before, after, err)
+	}
+	for i, e := range after {
+		if e.Name() != before[i].Name() || e.Name() == ".history-reference-migration.lock" {
+			t.Fatalf("unexpected source file %q", e.Name())
+		}
 	}
 
 	db, err := openPebbleDB(ctx, chainDataDir(dataDir))

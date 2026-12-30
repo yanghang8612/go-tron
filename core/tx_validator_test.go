@@ -897,7 +897,9 @@ func TestValidateTxOwnerLengthAndPermissionLimits(t *testing.T) {
 		t.Fatalf("combined signature count: %v", err)
 	}
 	active := types.MakeDefaultActivePermission(owner, dp.ActiveDefaultOperations())
-	s.SetPermissions(owner, active, nil, nil)
+	// SetPermissions normalizes the owner slot on write. Simulate a
+	// malformed stored permission on the materialized account instead.
+	s.GetAccount(owner).SetOwnerPermission(active)
 	if err := ValidateTxEnvelope(buildTransferTx(t, owner, second, 1, 0, k), s, true, dp); !errors.Is(err, ErrPermissionForbidsType) {
 		t.Fatalf("active permission in slot 0: %v", err)
 	}

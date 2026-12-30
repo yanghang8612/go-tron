@@ -3,6 +3,7 @@ package actuator
 import (
 	"bytes"
 	"encoding/hex"
+	"math"
 	"testing"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -541,6 +542,27 @@ func historicalNileShieldedTransferTx(t *testing.T) *types.Transaction {
 }
 
 // TestShieldedTransferExecuteTransparentIn tests shielding ZEN into the pool.
+func TestShieldedTransferBlackholeSenderAtLimit(t *testing.T) {
+	owner := params.BlackholeAddress
+	c := &contractpb.ShieldedTransferContract{TransparentFromAddress: owner[:], FromAmount: 500_000, ReceiveDescription: []*contractpb.ReceiveDescription{shieldedReceive([]byte("cm1"))}, BindingSignature: make([]byte, zcSignatureSize)}
+	ctx := setupShieldedCtx(t, c)
+	ctx.State.CreateAccount(owner, corepb.AccountType_Normal)
+	ctx.State.SetTRC10Balance(owner, zenTokenID, math.MaxInt64)
+	if err := ctx.State.WriteZKProofResult(ctx.Tx.Hash().Bytes(), true); err != nil {
+		t.Fatal(err)
+	}
+	a := &ShieldedTransferActuator{}
+	if err := a.Validate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctx.State.GetTRC10Balance(owner, zenTokenID); got != math.MaxInt64-400_000 {
+		t.Fatalf("post-fee balance %d", got)
+	}
+}
+
 func TestShieldedTransferExecuteTransparentIn(t *testing.T) {
 	owner := tcommon.Address{0x41, 0x01}
 	nullifier := []byte("nullifier_for_spend_desc_______1")

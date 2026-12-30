@@ -2,6 +2,7 @@ package pointread
 
 import (
 	"bytes"
+	"errors"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 )
@@ -59,8 +60,5 @@ func SeekFirst(source ethdb.Iteratee, prefix, start []byte) (key, value []byte, 
 func releaseIterator(it ethdb.Iterator) error {
 	err := it.Error()
 	it.Release()
-	if err != nil {
-		return err
-	}
-	return it.Error()
+	return errors.Join(err, it.Error())
 }

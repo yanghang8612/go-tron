@@ -475,20 +475,29 @@ func (a *ShieldedTransferActuator) Execute(ctx *Context) (*Result, error) {
 	fee := a.calcFee(ctx, c)
 
 	blackhole := ctx.State.BlackholeAddress()
-	if _, ok := checkedAddInt64(ctx.State.GetTRC10Balance(blackhole, zenID), fee); !ok {
-		return nil, &common.ArithmeticOverflowError{Operation: "blackhole ZEN balance overflow"}
-	}
+	// Preflight the credit before mutating either account. If Blackhole
+	// funds the transfer, its debit precedes the fee in Java.
+	balance := ctx.State.GetTRC10Balance(blackhole, zenID)
 	if err := ctx.State.Error(); err != nil {
 		return nil, err
 	}
-
-	// Deduct ZEN from transparent sender. The shielded fee is credited to
-	// Blackhole and removed from the pool adjustment, matching java-tron.
+	var from common.Address
 	if len(c.TransparentFromAddress) > 0 {
-		from, err := checkedAddress(c.TransparentFromAddress, "transparent_from_address")
+		from, err = checkedAddress(c.TransparentFromAddress, "transparent_from_address")
 		if err != nil {
 			return nil, err
 		}
+		if from == blackhole {
+			var ok bool
+			if balance, ok = checkedSubInt64(balance, c.FromAmount); !ok {
+				return nil, &common.ArithmeticOverflowError{Operation: "blackhole ZEN balance overflow"}
+			}
+		}
+	}
+	if _, ok := checkedAddInt64(balance, fee); !ok {
+		return nil, &common.ArithmeticOverflowError{Operation: "blackhole ZEN balance overflow"}
+	}
+	if len(c.TransparentFromAddress) > 0 {
 		if err := ctx.State.SubTRC10Balance(from, zenID, c.FromAmount); err != nil {
 			return nil, err
 		}

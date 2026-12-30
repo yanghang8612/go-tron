@@ -651,7 +651,11 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		}
 		result.V2SkippedCovered = true
 		if opts.Source != nil {
-			notifyEpochFrozen(opts.Source, end, result.ReclaimedHotBytes)
+			if result.ReclaimedHotBytes > 0 {
+				notifyEpochFrozen(opts.Source, end, result.ReclaimedHotBytes)
+			} else {
+				opts.Source.OnEpochFrozen(end)
+			}
 		}
 		if opts.OnCoverageAdvanced != nil {
 			opts.OnCoverageAdvanced(opts.Freezer.V2Coverage())
@@ -1289,6 +1293,10 @@ func (a *epochChunkArena) release() {
 	a.off = 0
 }
 
+func (c *numberedPrefixCursor) readExact(target uint64) ([]byte, bool, error) {
+	return c.readExactInto(target, nil)
+}
+
 func (c *numberedPrefixCursor) readExactInto(target uint64, arena *epochChunkArena) ([]byte, bool, error) {
 	for c.valid && c.curNum < target {
 		c.advance()
@@ -1541,11 +1549,17 @@ func blockHeaderMayHaveDistinctRawHash(rawBody []byte) bool {
 	return false
 }
 
-func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, txScratch []tcommon.Hash) (canonHash tcommon.Hash, rawHash tcommon.Hash, txHashes []tcommon.Hash, err error) {
-	gotNum, blockHash, txHashes, err := coretypes.ExtractBlockWireIdentity(ctx, rawBody, txScratch[:0])
+func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, txScratch []tcommon.Hash) (canonHash tcommon.Hash, rawHash tcommon.Hash, txHashes []tcommon.Hash, decodedBlk *coretypes.Block, err error) {
+	gotNum, blockHash, txHashes, fallbackBlk, err := coretypes.ExtractBlockWireIdentityWithDecodedFallback(ctx, rawBody, txScratch[:0])
 	if err == nil {
 		if gotNum != num {
-			return tcommon.Hash{}, tcommon.Hash{}, txHashes, fmt.Errorf("freezer: block row %d contains block number %d", num, gotNum)
+			return tcommon.Hash{}, tcommon.Hash{}, txHashes, nil, fmt.Errorf("freezer: block row %d contains block number %d", num, gotNum)
+		}
+		if fallbackBlk != nil {
+			if h := fallbackBlk.Hash(); h != (tcommon.Hash{}) && h != blockHash {
+				rawHash = h
+			}
+			return blockHash, rawHash, txHashes, fallbackBlk, nil
 		}
 		if blockHeaderMayHaveDistinctRawHash(rawBody) {
 			if hdr, hdrErr := coretypes.UnmarshalBlockHeader(rawBody); hdrErr == nil && hdr.Number() == num {
@@ -1554,14 +1568,14 @@ func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, 
 				}
 			}
 		}
-		return blockHash, rawHash, txHashes, nil
+		return blockHash, rawHash, txHashes, nil, nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], err
+		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], nil, err
 	}
 	blk, decErr := decodeDirectV2BlockBorrowed(num, rawBody)
 	if decErr != nil {
-		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], decErr
+		return tcommon.Hash{}, tcommon.Hash{}, txScratch[:0], nil, decErr
 	}
 	txs := blk.Transactions()
 	txScratch = txScratch[:0]
@@ -1574,7 +1588,7 @@ func extractEpochBlockIdentity(ctx context.Context, num uint64, rawBody []byte, 
 	if raw := blk.Hash(); raw != (tcommon.Hash{}) && raw != canon {
 		rawHash = raw
 	}
-	return canon, rawHash, txScratch, nil
+	return canon, rawHash, txScratch, blk, nil
 }
 
 func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, externalize bool, txScratch []tcommon.Hash) (epochPreparedBlockItem, []tcommon.Hash) {
@@ -1582,7 +1596,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		num:     raw.num,
 		bodyRaw: raw.bodyRaw,
 	}
-	blockHash, rawBlockHash, txHashes, err := extractEpochBlockIdentity(ctx, raw.num, raw.bodyRaw, txScratch)
+	blockHash, rawBlockHash, txHashes, decodedBlk, err := extractEpochBlockIdentity(ctx, raw.num, raw.bodyRaw, txScratch)
 	if err != nil {
 		out.err = err
 		return out, txHashes
@@ -1607,6 +1621,9 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 	// Stay on the wire fast path unless a receipt may use the alternate
 	// transaction identity. The block validator checks both index hashes.
 	var txs []*coretypes.Transaction
+	if decodedBlk != nil {
+		txs = decodedBlk.Transactions()
+	}
 	decodeTxs := func() error {
 		if txs == nil {
 			block, err := decodeDirectV2BlockBorrowed(raw.num, raw.bodyRaw)
@@ -1631,19 +1648,14 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 	}
 	prepareDecoded := func(ret *corepb.TransactionRet, external bool) ([]byte, error) {
 		if txs == nil {
-			data, err := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, ret, txHashes, raw.txInfoRaw, raw.bodyRaw, external)
-			if err == nil {
-				return data, nil
-			}
+			return rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, ret, txHashes, raw.txInfoRaw, raw.bodyRaw, external)
 		}
-		return prepare(external)
+		return rawdb.PrepareAncientV2TransactionInfosDecodedForBlock(raw.num, ret, txs, raw.txInfoRaw, raw.bodyRaw, external)
 	}
-	if wantEvents && len(raw.txInfoRaw) > 0 {
-		// Wire-only fast path for logless blocks: validates block numbers,
-		// tx hashes, and proto3 wire framing without allocating a TransactionRet
-		// graph. EventLogV8StreamWriter omits logless blocks and log
-		// externalization is an exact no-op.
-		if ok, hasIDField, hasLogField := rawdb.ValidateTransactionRetWireForHashes(raw.num, txHashes, raw.txInfoRaw); ok && !hasLogField {
+	if len(raw.txInfoRaw) > 0 && !rawdb.HasExternalizedTransactionRetEnvelope(raw.txInfoRaw) {
+		// Wire-only fast path whenever neither EventLog V8 emission nor V2 log
+		// externalization requires a decoded TransactionRet graph.
+		if ok, hasIDField, hasLogField := rawdb.ValidateTransactionRetWireForHashes(raw.num, txHashes, raw.txInfoRaw); ok && ((!wantEvents && !externalize) || !hasLogField) {
 			if !hasIDField {
 				out.txInfoPrepared = raw.txInfoRaw
 				return out, txHashes
@@ -1665,6 +1677,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 			out.err = fmt.Errorf("freezer: tx infos row %d contains block number %d", raw.num, ret.BlockNumber)
 			return out, txHashes
 		}
+		normalizeEventIDs := false
 		if err := rawdb.ValidateTransactionInfosForHashes(raw.num, txHashes, ret.Transactioninfo, "chain epoch finalizer"); err != nil {
 			if out.err = decodeTxs(); out.err != nil {
 				return out, txHashes
@@ -1672,11 +1685,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 			if out.err = rawdb.ValidateTransactionInfosForBlock(raw.num, txs, ret.Transactioninfo, "chain epoch finalizer"); out.err != nil {
 				return out, txHashes
 			}
-			for i, info := range ret.Transactioninfo {
-				if len(info.Id) > 0 {
-					info.Id = txHashes[i].Bytes()
-				}
-			}
+			normalizeEventIDs = true
 		}
 		hasLogs := false
 		for _, info := range ret.Transactioninfo {
@@ -1691,11 +1700,23 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 			}
 		}
 		if hasLogs {
-			out.eventInfos = ret.Transactioninfo
+			// Run the non-mutating Ancient V2 receipt codec BEFORE normalizing
+			// ret.Transactioninfo IDs for EventLog V8 so wire-hash compaction
+			// and externalization observe the exact original TransactionRet.
 			prepared, prepErr := prepareDecoded(&ret, externalize)
 			if prepErr != nil {
 				out.err = prepErr
 				return out, txHashes
+			}
+			if wantEvents {
+				if normalizeEventIDs {
+					for i, info := range ret.Transactioninfo {
+						if len(info.Id) > 0 {
+							info.Id = txHashes[i].Bytes()
+						}
+					}
+				}
+				out.eventInfos = ret.Transactioninfo
 			}
 			out.txInfoPrepared = prepared
 		} else {

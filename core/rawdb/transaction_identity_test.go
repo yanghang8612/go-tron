@@ -95,6 +95,10 @@ func TestTransactionAliasesAcrossHotAndRebuiltIndexes(t *testing.T) {
 	if info, ok, err := ReadTransactionInfoStrict(db, hashes[0][:]); err != nil || !ok || info.GetFee() != 99 {
 		t.Fatalf("cold position: %v %v %v", info, ok, err)
 	}
+	info, gotTx, gotBlock, idx, siblings, found, err := ReadTransactionReceiptDataStrict(db, hashes[0][:])
+	if err != nil || !found || info.GetFee() != 99 || !proto.Equal(gotTx, tx.Proto()) || gotBlock == nil || gotBlock.Hash() != block.Hash() || idx != 0 || len(siblings) != 1 || !proto.Equal(siblings[0], info) {
+		t.Fatalf("cold aliased receipt: %v tx=%v block=%v index=%d siblings=%v found=%v err=%v", info, gotTx, gotBlock, idx, siblings, found, err)
+	}
 	requireStorageSuccess(t, db.Delete(blockKey(77)))
 	if _, _, err := ReadTransactionInfoStrict(db, hashes[0][:]); err == nil {
 		t.Fatal("trusted a mismatched explicit ID without a readable body")
@@ -313,5 +317,134 @@ func TestAncientIndexTailGapsAndBasicFallback(t *testing.T) {
 		if n, ok, err := ReadTransactionIndexSinceStrict(db, h[:], 6); err != nil || ok != (num >= 6) || ok && n != num {
 			t.Fatalf("basic %d: %d %v %v", num, n, ok, err)
 		}
+	}
+}
+
+func TestAncientReceiptCacheRejectsCorruptSiblingAfterByBlockPrime(t *testing.T) {
+	pb := newBlockProto(78, 78000)
+	pb.Transactions = []*corepb.Transaction{
+		{RawData: &corepb.TransactionRaw{Timestamp: 10001, Expiration: 20001}},
+		{RawData: &corepb.TransactionRaw{Timestamp: 10002, Expiration: 20002}},
+	}
+	block := types.NewBlockFromPB(pb)
+	raw, err := block.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx0Hash := types.CanonicalJavaTransactionHash(block.Transactions()[0])
+	tx1Hash := types.CanonicalJavaTransactionHash(block.Transactions()[1])
+
+	anc := &countingTxIndexAncientReader{
+		fakeAncient: newFakeAncient(),
+		coverage:    79,
+		candidates: map[[32]byte][]uint64{
+			tx0Hash: {78},
+			tx1Hash: {78},
+		},
+	}
+	anc.put(ancientBlocks, 78, raw)
+	// Receipt 0 has a valid omitted ID, while sibling Receipt 1 has an unrelated 32-byte ID.
+	infosRaw, err := marshalTransactionInfosByBlock(78, []*corepb.TransactionInfo{
+		{BlockNumber: 78, Fee: 10},
+		{BlockNumber: 78, Id: bytes.Repeat([]byte{0xee}, 32), Fee: 20},
+	}, 78000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anc.put(ancientTxInfos, 78, infosRaw)
+	db := NewChainDB(NewMemoryDatabase(), anc)
+
+	// 1. Cold cache ReadTransactionInfoStrict(tx0) rejects corrupt sibling receipt.
+	if _, _, err := ReadTransactionInfoStrict(db, tx0Hash[:]); err == nil {
+		t.Fatal("cold cache ReadTransactionInfoStrict(tx0) unexpectedly succeeded despite corrupt sibling receipt")
+	}
+
+	// 2. Prime cache via ReadTransactionInfosByBlockStrict(78).
+	if _, ok, err := ReadTransactionInfosByBlockStrict(db, 78); err != nil || !ok {
+		t.Fatalf("ReadTransactionInfosByBlockStrict(78) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// 3. Warm cache ReadTransactionInfoStrict(tx0) MUST still reject corrupt sibling receipt.
+	if _, _, err := ReadTransactionInfoStrict(db, tx0Hash[:]); err == nil {
+		t.Fatal("warm cache ReadTransactionInfoStrict(tx0) accepted corrupt sibling receipt after by-block prime")
+	}
+}
+
+func TestValidateAndNormalizeTransactionInfosMixedAlternateIDsAndDecodedForBlock(t *testing.T) {
+	unknown := protowire.AppendVarint(protowire.AppendTag(nil, 200, protowire.VarintType), 1)
+	unknown = protowire.AppendVarint(protowire.AppendTag(unknown, 199, protowire.VarintType), 2)
+	pb := newBlockProto(79, 79000)
+	t0Raw := &corepb.TransactionRaw{Timestamp: 2}
+	t0Raw.ProtoReflect().SetUnknown(unknown)
+	t1Raw := &corepb.TransactionRaw{Timestamp: 3}
+	t1Raw.ProtoReflect().SetUnknown(unknown)
+	pb.Transactions = []*corepb.Transaction{{RawData: t0Raw}, {RawData: t1Raw}}
+	block := types.NewBlockFromPB(pb)
+	body, err := block.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txs := block.Transactions()
+	canon0 := types.CanonicalJavaTransactionHash(txs[0])
+	canon1 := types.CanonicalJavaTransactionHash(txs[1])
+	if txs[0].Hash() == canon0 || txs[1].Hash() == canon1 {
+		t.Fatal("expected distinct Go wire and canonical Java tx hashes")
+	}
+	canonHashes := []common.Hash{canon0, canon1}
+
+	for _, withLogs := range []bool{false, true} {
+		for _, withUnknownReceiptField := range []bool{false, true} {
+			var logs []*corepb.TransactionInfo_Log
+			if withLogs {
+				logs = []*corepb.TransactionInfo_Log{{Address: bytes.Repeat([]byte{0x41}, 21), Data: bytes.Repeat([]byte{0xaa}, 256)}}
+			}
+			info0 := &corepb.TransactionInfo{BlockNumber: 79, Id: txs[0].Hash().Bytes(), Fee: 111, Log: logs}
+			if withUnknownReceiptField {
+				info0.ProtoReflect().SetUnknown(unknown)
+			}
+			infos := []*corepb.TransactionInfo{
+				info0,
+				{BlockNumber: 79, Id: canon1.Bytes(), Fee: 222},
+			}
+			retRaw, err := marshalTransactionInfosByBlock(79, infos, 79000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ret corepb.TransactionRet
+			if err := proto.Unmarshal(retRaw, &ret); err != nil {
+				t.Fatal(err)
+			}
+			snapBefore := proto.Clone(&ret).(*corepb.TransactionRet)
+
+			for _, externalize := range []bool{false, true} {
+				want, wantErr := PrepareAncientV2TransactionInfos(79, txs, retRaw, body, externalize)
+				got, gotErr := PrepareAncientV2TransactionInfosDecodedForBlock(79, &ret, txs, retRaw, body, externalize)
+				if (wantErr != nil) != (gotErr != nil) || !bytes.Equal(want, got) {
+					t.Fatalf("withLogs=%v unknown=%v externalize=%v parity mismatch: wantErr=%v gotErr=%v len(want)=%d len(got)=%d",
+						withLogs, withUnknownReceiptField, externalize, wantErr, gotErr, len(want), len(got))
+				}
+				if !proto.Equal(&ret, snapBefore) {
+					t.Fatal("PrepareAncientV2TransactionInfosDecodedForBlock mutated caller TransactionRet")
+				}
+			}
+
+			// ValidateAndNormalizeTransactionInfosForRawBlock accepts mixed IDs and normalizes to canonical.
+			if err := ValidateAndNormalizeTransactionInfosForRawBlock(79, body, canonHashes, ret.Transactioninfo, "mixed id test"); err != nil {
+				t.Fatalf("ValidateAndNormalizeTransactionInfosForRawBlock(withLogs=%v unknown=%v): %v", withLogs, withUnknownReceiptField, err)
+			}
+			if !bytes.Equal(ret.Transactioninfo[0].Id, canon0[:]) || !bytes.Equal(ret.Transactioninfo[1].Id, canon1[:]) {
+				t.Fatalf("normalized IDs = (%x, %x), want (%x, %x)",
+					ret.Transactioninfo[0].Id, ret.Transactioninfo[1].Id, canon0, canon1)
+			}
+		}
+	}
+
+	// Unrelated 32-byte ID must still fail closed.
+	badInfos := []*corepb.TransactionInfo{
+		{BlockNumber: 79, Id: bytes.Repeat([]byte{0xdd}, 32)},
+		{BlockNumber: 79, Id: canon1.Bytes()},
+	}
+	if err := ValidateAndNormalizeTransactionInfosForRawBlock(79, body, canonHashes, badInfos, "corrupt id test"); err == nil {
+		t.Fatal("expected ValidateAndNormalizeTransactionInfosForRawBlock to reject unrelated 32-byte receipt ID")
 	}
 }

@@ -348,26 +348,74 @@ func PrepareAncientV2TransactionInfosForHashes(number uint64, txHashes []common.
 // EventLog V8 avoid a redundant proto.Unmarshal while keeping ret.Transactioninfo
 // intact for subsequent event-log emission.
 func PrepareAncientV2TransactionInfosDecoded(number uint64, ret *corepb.TransactionRet, txHashes []common.Hash, data, body []byte, externalize bool) ([]byte, error) {
+	return prepareAncientV2TransactionInfosDecodedWithValidator(
+		number,
+		ret,
+		data,
+		body,
+		externalize,
+		func(infos []*corepb.TransactionInfo) error {
+			return ValidateTransactionInfosForHashes(number, txHashes, infos, "chain freezer append")
+		},
+		func(ext bool) ([]byte, error) {
+			return PrepareAncientV2TransactionInfosForHashes(number, txHashes, data, body, ext)
+		},
+	)
+}
+
+// PrepareAncientV2TransactionInfosDecodedForBlock is like
+// PrepareAncientV2TransactionInfosDecoded for callers that have already decoded
+// the authoritative transaction slice (including blocks where receipts carry an
+// alternate non-canonical wire transaction hash).
+func PrepareAncientV2TransactionInfosDecodedForBlock(number uint64, ret *corepb.TransactionRet, txs []*types.Transaction, data, body []byte, externalize bool) ([]byte, error) {
+	return prepareAncientV2TransactionInfosDecodedWithValidator(
+		number,
+		ret,
+		data,
+		body,
+		externalize,
+		func(infos []*corepb.TransactionInfo) error {
+			return ValidateTransactionInfosForBlock(number, txs, infos, "chain freezer append")
+		},
+		func(ext bool) ([]byte, error) {
+			return PrepareAncientV2TransactionInfos(number, txs, data, body, ext)
+		},
+	)
+}
+
+// HasExternalizedTransactionRetEnvelope reports whether data begins with the
+// Ancient V2 externalized-log TransactionRet envelope magic.
+func HasExternalizedTransactionRetEnvelope(data []byte) bool {
+	return bytes.HasPrefix(data, []byte(transactionRetEnvelopeMagic))
+}
+
+func prepareAncientV2TransactionInfosDecodedWithValidator(
+	number uint64,
+	ret *corepb.TransactionRet,
+	data, body []byte,
+	externalize bool,
+	validate func([]*corepb.TransactionInfo) error,
+	fallback func(bool) ([]byte, error),
+) ([]byte, error) {
 	if len(data) == 0 || ret == nil || bytes.HasPrefix(data, []byte(transactionRetEnvelopeMagic)) {
-		return PrepareAncientV2TransactionInfosForHashes(number, txHashes, data, body, externalize)
+		return fallback(externalize)
 	}
 	if ret.BlockNumber != 0 && ret.BlockNumber != int64(number) {
 		return nil, fmt.Errorf("freezer: tx infos row %d contains block number %d", number, ret.BlockNumber)
 	}
-	if err := ValidateTransactionInfosForHashes(number, txHashes, ret.Transactioninfo, "chain freezer append"); err != nil {
+	if err := validate(ret.Transactioninfo); err != nil {
 		return nil, err
 	}
 	if !externalize {
 		return CompactAncientV2Record(ancientTxInfos, number, data, body)
 	}
-	if !transactionRetLayoutOK || !transactionInfoCompactFieldLayoutOK || len(ret.ProtoReflect().GetUnknown()) != 0 {
-		return PrepareAncientV2TransactionInfosForHashes(number, txHashes, data, body, true)
-	}
+	useCloneExternalizer := !transactionRetLayoutOK || !transactionInfoCompactFieldLayoutOK || len(ret.ProtoReflect().GetUnknown()) != 0
 
 	var logCount uint64
 	for _, info := range ret.Transactioninfo {
 		if info == nil || len(info.ProtoReflect().GetUnknown()) != 0 {
-			return PrepareAncientV2TransactionInfosForHashes(number, txHashes, data, body, true)
+			useCloneExternalizer = true
+			continue
 		}
 		if uint64(len(info.Log)) > math.MaxUint64-logCount {
 			return nil, errors.New("rawdb: transaction log count overflow")
@@ -384,6 +432,24 @@ func PrepareAncientV2TransactionInfosDecoded(number uint64, ret *corepb.Transact
 	compact, _, removed, err := compactTransactionInfoIDsForHashes(data, hashes)
 	if err != nil {
 		compact, removed = data, 0
+	}
+	if useCloneExternalizer {
+		// Reuse the already-decoded and validated TransactionRet via an owned
+		// clone so unknown protobuf fields are preserved without re-unmarshaling
+		// data, while keeping caller's ret untouched.
+		clonedRet := proto.Clone(ret).(*corepb.TransactionRet)
+		if removed > 0 {
+			for _, info := range clonedRet.Transactioninfo {
+				if info != nil {
+					info.Id = nil
+				}
+			}
+		}
+		if !transactionInfoLogsMatchHashes(number, clonedRet, hashes) {
+			return compact, nil
+		}
+		external, _, err := externalizeDecodedTransactionInfoLogs(compact, clonedRet)
+		return external, err
 	}
 	if logCount == 0 {
 		return compact, nil

@@ -95,38 +95,49 @@ func WithCanonicalHeadTimeFunc(fn func() int64) Option {
 	}
 }
 
+// WithDynamicExchangePolicy marks the pool's allowExchange callback as reading
+// the chain's AllowHardenExchangeCalculation dynamic property, allowing
+// TronBackend.BroadcastTransaction to evaluate that property inside its pinned
+// committed state view instead of crossing state views on admission.
+func WithDynamicExchangePolicy() Option {
+	return func(pool *TxPool) {
+		pool.dynamicExchangePolicy = true
+	}
+}
+
 // TxPool holds pending transactions waiting to be included in a block.
 type TxPool struct {
-	mu                  sync.RWMutex
-	pending             map[tcommon.Hash]poolEntry
-	wireAliases         map[tcommon.Hash]tcommon.Hash
-	nextSeq             uint64
-	recentMinedA        map[tcommon.Hash]uint64
-	recentMinedB        map[tcommon.Hash]uint64
-	minedSeq            uint64
-	activeReorgs        int
-	pendingShielded     int
-	pendingPQ           int
-	maxSize             int
-	maxBytes            int64
-	totalBytes          int64
-	pendingTimeout      time.Duration
-	lastHeadTimeMs      int64
-	lastHeadNum         uint64
-	lastHeadHash        tcommon.Hash
-	maxHeadNum          uint64
-	forkReplayActive    bool
-	headGen             uint64
-	seenHeadRing        []tcommon.Hash
-	seenHeadPos         int
-	seenHeadSet         map[tcommon.Hash]struct{}
-	lastSweepAt         time.Time
-	nowFunc             func() time.Time
-	allowExchange       func() bool
-	canonicalHeadTimeFn func() int64
-	fullTracker         *gtronlog.DegradationTracker
-	pendingCount        atomic.Int64
-	rejectedFull        atomic.Uint64
+	mu                    sync.RWMutex
+	pending               map[tcommon.Hash]poolEntry
+	wireAliases           map[tcommon.Hash]tcommon.Hash
+	nextSeq               uint64
+	recentMinedA          map[tcommon.Hash]uint64
+	recentMinedB          map[tcommon.Hash]uint64
+	minedSeq              uint64
+	activeReorgs          int
+	pendingShielded       int
+	pendingPQ             int
+	maxSize               int
+	maxBytes              int64
+	totalBytes            int64
+	pendingTimeout        time.Duration
+	lastHeadTimeMs        int64
+	lastHeadNum           uint64
+	lastHeadHash          tcommon.Hash
+	maxHeadNum            uint64
+	forkReplayActive      bool
+	headGen               uint64
+	seenHeadRing          []tcommon.Hash
+	seenHeadPos           int
+	seenHeadSet           map[tcommon.Hash]struct{}
+	lastSweepAt           time.Time
+	nowFunc               func() time.Time
+	allowExchange         func() bool
+	dynamicExchangePolicy bool
+	canonicalHeadTimeFn   func() int64
+	fullTracker           *gtronlog.DegradationTracker
+	pendingCount          atomic.Int64
+	rejectedFull          atomic.Uint64
 }
 
 // New creates a new transaction pool.
@@ -171,7 +182,30 @@ func (pool *TxPool) Add(tx *types.Transaction) error {
 	return pool.admit(stripTransactionRet(tx), nil, nil)
 }
 
+// HasExchangePolicy reports whether the pool was configured with an explicit
+// ExchangeTransactionContract admission callback.
+func (pool *TxPool) HasExchangePolicy() bool {
+	return pool != nil && pool.allowExchange != nil
+}
+
+// UsesDynamicExchangePolicy reports whether the pool's exchange policy tracks
+// AllowHardenExchangeCalculation from DynamicProperties.
+func (pool *TxPool) UsesDynamicExchangePolicy() bool {
+	return pool != nil && pool.dynamicExchangePolicy
+}
+
+// AddWithExchangeDecision admits tx using an exchange-policy decision already
+// evaluated against the caller's pinned committed state view.
+func (pool *TxPool) AddWithExchangeDecision(tx *types.Transaction, allowExchange bool) error {
+	clean := stripTransactionRet(tx)
+	return pool.admitWithPolicy(clean, nil, nil, &allowExchange)
+}
+
 func (pool *TxPool) checkEnvelope(tx *types.Transaction) error {
+	return pool.checkEnvelopeWithPolicy(tx, nil)
+}
+
+func (pool *TxPool) checkEnvelopeWithPolicy(tx *types.Transaction, allowExchangeOverride *bool) error {
 	if tx.Contract() == nil {
 		return ErrNoContract
 	}
@@ -181,9 +215,16 @@ func (pool *TxPool) checkEnvelope(tx *types.Transaction) error {
 	if len(tx.Proto().RawData.Auths) > 0 {
 		return ErrAuthsNotAllowed
 	}
-	if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract &&
-		(pool.allowExchange == nil || !pool.allowExchange()) {
-		return ErrExchangeRejected
+	if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract {
+		allowed := false
+		if allowExchangeOverride != nil {
+			allowed = *allowExchangeOverride
+		} else if pool.allowExchange != nil {
+			allowed = pool.allowExchange()
+		}
+		if !allowed {
+			return ErrExchangeRejected
+		}
 	}
 	return nil
 }
@@ -191,8 +232,12 @@ func (pool *TxPool) checkEnvelope(tx *types.Transaction) error {
 // admit runs policy callbacks outside the mutex. For a dropped transaction
 // the generation check, unmarking and insertion form one critical section.
 func (pool *TxPool) admit(tx *types.Transaction, reorgSeq *uint64, validationErr error) error {
+	return pool.admitWithPolicy(tx, reorgSeq, validationErr, nil)
+}
+
+func (pool *TxPool) admitWithPolicy(tx *types.Transaction, reorgSeq *uint64, validationErr error, allowExchangeOverride *bool) error {
 	if validationErr == nil {
-		validationErr = pool.checkEnvelope(tx)
+		validationErr = pool.checkEnvelopeWithPolicy(tx, allowExchangeOverride)
 	}
 	if validationErr != nil && (reorgSeq == nil || isDuplicateValidationErr(validationErr)) {
 		return validationErr

@@ -909,13 +909,14 @@ func TestArchiveQuery_ProposalsAtUsesSystemProposalHistory(t *testing.T) {
 	if len(list2) != 2 {
 		t.Fatalf("block2 proposal count = %d, want 2", len(list2))
 	}
-	if list2[0].ProposalID != 1 || list2[0].State != "APPROVED" ||
-		len(list2[0].Approvals) != 1 || list2[0].Parameters[0].Value != 31 {
-		t.Fatalf("proposal1 at block2 = %+v, want approved updated proposal", list2[0])
+	// Full lists are newest first. Pagination below uses the Java ID range.
+	if list2[1].ProposalID != 1 || list2[1].State != "APPROVED" ||
+		len(list2[1].Approvals) != 1 || list2[1].Parameters[0].Value != 31 {
+		t.Fatalf("proposal1 at block2 = %+v, want approved updated proposal", list2[1])
 	}
-	if list2[1].ProposalID != 2 || list2[1].State != "CANCELED" ||
-		list2[1].ProposerAddress != hex.EncodeToString(proposer2.Bytes()) {
-		t.Fatalf("proposal2 at block2 = %+v, want canceled second proposal", list2[1])
+	if list2[0].ProposalID != 2 || list2[0].State != "CANCELED" ||
+		list2[0].ProposerAddress != hex.EncodeToString(proposer2.Bytes()) {
+		t.Fatalf("proposal2 at block2 = %+v, want canceled second proposal", list2[0])
 	}
 	page2, err := b.ListProposalsPaginatedAt(1, 1, block2.Number())
 	if err != nil {
@@ -1502,10 +1503,10 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 	bc := b.chain
 	owner := testInsertAddr(50)
 	orderID := []byte("order-1")
-	sellTokenID := []byte("sell")
-	buyTokenID := []byte("buy")
-	otherSellTokenID := []byte("sell-2")
-	otherBuyTokenID := []byte("buy-2")
+	sellTokenID := []byte("1000001")
+	buyTokenID := []byte("1000002")
+	otherSellTokenID := []byte("1000003")
+	otherBuyTokenID := []byte("1000004")
 
 	parent := bc.genesisBlock.Hash()
 	var block1, block2 *types.Block
@@ -1541,7 +1542,7 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 			SellTokenId:             sellTokenID,
 			SellTokenQuantity:       n * 100,
 			BuyTokenId:              buyTokenID,
-			BuyTokenQuantity:        n * 1000,
+			BuyTokenQuantity:        1000,
 			SellTokenQuantityRemain: n * 10,
 			SellTokenQuantityReturn: n,
 			State:                   corepb.MarketOrder_ACTIVE,
@@ -1563,7 +1564,7 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 			BuyTokenId:  buyTokenID,
 			Prices: []*corepb.MarketPrice{{
 				SellTokenQuantity: n * 100,
-				BuyTokenQuantity:  n * 1000,
+				BuyTokenQuantity:  1000,
 			}},
 		}); err != nil {
 			t.Fatalf("write market price list block %d: %v", n, err)
@@ -1580,7 +1581,7 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 				t.Fatalf("write second market price list block %d: %v", n, err)
 			}
 		}
-		pk := rawdb.PriceKey(n*100, n*1000)
+		pk := rawdb.PriceKey(n*100, 1000)
 		if err := statedb.WriteMarketOrderBook(sellTokenID, buyTokenID, pk, &corepb.MarketOrderIdList{
 			Head: orderID,
 			Tail: orderID,
@@ -1612,7 +1613,7 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMarketOrderByIDAt(block2): %v", err)
 	}
-	if order2 == nil || order2.GetSellTokenQuantity() != 200 || order2.GetBuyTokenQuantity() != 2000 {
+	if order2 == nil || order2.GetSellTokenQuantity() != 200 || order2.GetBuyTokenQuantity() != 1000 {
 		t.Fatalf("block2 market order = %+v, want block2 quantities", order2)
 	}
 
@@ -1635,14 +1636,14 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMarketPriceByPairAt(block1): %v", err)
 	}
-	if len(prices1.GetPrices()) != 1 || prices1.GetPrices()[0].GetSellTokenQuantity() != 100 {
+	if len(prices1.GetPrices()) != 1 || prices1.GetPrices()[0].GetSellTokenQuantity() != 1 || prices1.GetPrices()[0].GetBuyTokenQuantity() != 10 {
 		t.Fatalf("block1 market prices = %+v, want block1 price", prices1.GetPrices())
 	}
 	prices2, err := b.GetMarketPriceByPairAt(sellTokenID, buyTokenID, block2.Number())
 	if err != nil {
 		t.Fatalf("GetMarketPriceByPairAt(block2): %v", err)
 	}
-	if len(prices2.GetPrices()) != 1 || prices2.GetPrices()[0].GetSellTokenQuantity() != 200 {
+	if len(prices2.GetPrices()) != 1 || prices2.GetPrices()[0].GetSellTokenQuantity() != 1 || prices2.GetPrices()[0].GetBuyTokenQuantity() != 5 {
 		t.Fatalf("block2 market prices = %+v, want block2 price", prices2.GetPrices())
 	}
 
@@ -1676,7 +1677,7 @@ func TestArchiveQuery_MarketQueriesAtUseSystemMarketHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMarketOrderListByPairAt(block2): %v", err)
 	}
-	if len(pairOrders2) != 1 || pairOrders2[0].GetSellTokenQuantity() != 200 || pairOrders2[0].GetBuyTokenQuantity() != 2000 {
+	if len(pairOrders2) != 1 || pairOrders2[0].GetSellTokenQuantity() != 200 || pairOrders2[0].GetBuyTokenQuantity() != 1000 {
 		t.Fatalf("block2 market pair orders = %+v, want block2 order", pairOrders2)
 	}
 }
@@ -1810,11 +1811,12 @@ func TestArchiveQuery_ListExchangesAtUsesSystemExchangeHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListExchangesAt(block2): %v", err)
 	}
+	// Full lists are newest first. Pagination below uses the Java ID range.
 	if len(block2Exchanges) != 2 ||
-		string(block2Exchanges[0].GetFirstTokenId()) != "1000001" ||
-		block2Exchanges[0].GetFirstTokenBalance() != 300 ||
-		block2Exchanges[1].GetExchangeId() != 2 ||
-		block2Exchanges[1].GetFirstTokenBalance() != 400 {
+		string(block2Exchanges[1].GetFirstTokenId()) != "1000001" ||
+		block2Exchanges[1].GetFirstTokenBalance() != 300 ||
+		block2Exchanges[0].GetExchangeId() != 2 ||
+		block2Exchanges[0].GetFirstTokenBalance() != 400 {
 		t.Fatalf("block2 exchanges = %+v, want V2 post-AllowSameTokenName exchanges", block2Exchanges)
 	}
 	block2Exchange, err := b.GetExchangeByIDAt(1, block2.Number())

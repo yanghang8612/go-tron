@@ -1,7 +1,6 @@
 package snapshots
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -80,17 +79,12 @@ func (r eventLogV3ChainReader) readBlock(number uint64) (eventLogChainIdentity, 
 				return identity, nil, err
 			}
 			// Strict decoding already checks nil rows, block numbers and ID
-			// lengths. The first pass validated every canonical transaction;
-			// the digest above proves those same transactions still apply.
-			if number != 0 || len(infos) != 0 {
-				if len(infos) != len(cached.transactions) {
-					return identity, nil, fmt.Errorf("%w for block %d during V4 cached event-log build: have %d entries for %d transactions", rawdb.ErrIncompleteTransactionInfoCoverage, number, len(infos), len(cached.transactions))
-				}
-				for i, info := range infos {
-					if len(info.Id) != 0 && !bytes.Equal(info.Id, cached.transactions[i][:]) {
-						return identity, nil, fmt.Errorf("snapshots: transaction info id does not match cached canonical transaction at block %d index %d", number, i)
-					}
-				}
+			// lengths. The first pass validated every transaction; the digest
+			// above proves those same transactions still apply, while
+			// ValidateAndNormalizeTransactionInfosForRawBlock normalizes any
+			// retained alternate wire transaction IDs to canonical hashes.
+			if err := rawdb.ValidateAndNormalizeTransactionInfosForRawBlock(number, data, cached.transactions, infos, "V4 cached event-log build"); err != nil {
+				return identity, nil, err
 			}
 			return cached, infos, nil
 		}
@@ -102,7 +96,7 @@ func (r eventLogV3ChainReader) readBlock(number uint64) (eventLogChainIdentity, 
 	if !ok {
 		return identity, nil, fmt.Errorf("snapshots: missing block %d during V4 event-log build", number)
 	}
-	if err := rawdb.ValidateTransactionInfosForHashes(number, txHashes, infos, "V4 event-log segment build"); err != nil {
+	if err := rawdb.ValidateAndNormalizeTransactionInfosForRawBlock(number, data, txHashes, infos, "V4 event-log segment build"); err != nil {
 		return identity, nil, err
 	}
 	identity.blockHash = blockHash

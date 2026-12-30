@@ -889,6 +889,21 @@ func TestETHH07_AllContractTxToValueAndBlockNumberOrHashReset(t *testing.T) {
 	}
 }
 
+type mockOverflowEventBackend struct {
+	noopWSInternalBackend
+	ch       chan<- []FilterBlockEvent
+	overflow atomic.Bool
+}
+
+func (m *mockOverflowEventBackend) SubscribeFilterEvents(ch chan<- []FilterBlockEvent, _ func() bool) {
+	m.ch = ch
+}
+func (m *mockOverflowEventBackend) SubscribeFilterEventsWithOverflow(ch chan<- []FilterBlockEvent, _ func() bool) *atomic.Bool {
+	m.ch = ch
+	return &m.overflow
+}
+func (m *mockOverflowEventBackend) UnsubscribeFilterEvents(chan<- []FilterBlockEvent) {}
+
 func TestAuditB04_UpstreamOverflowDisconnectsWSSubscribersAndSparesNewFilters(t *testing.T) {
 	fm := NewFilterManager(&noopWSInternalBackend{})
 	sm := newSubscriptionManager()
@@ -898,11 +913,13 @@ func TestAuditB04_UpstreamOverflowDisconnectsWSSubscribersAndSparesNewFilters(t 
 	sm.mu.Lock()
 	sm.subs["0xsub1"] = &wsSub{
 		id:       "0xsub1",
+		seq:      sm.nextSubSeq.Add(1),
 		kind:     "newHeads",
 		outCh:    make(chan []byte, 1),
 		overflow: func() { wsOverflowCalls++ },
 	}
 	sm.mu.Unlock()
+	sm.filterMgr.Store(fm)
 
 	oldFilterID, err := fm.NewBlockFilter()
 	if err != nil {
@@ -912,13 +929,22 @@ func TestAuditB04_UpstreamOverflowDisconnectsWSSubscribersAndSparesNewFilters(t 
 	var dropFlag atomic.Bool
 	dropFlag.Store(true)
 	fm.eventOverflow = &dropFlag
+	fm.eventCh = make(chan []FilterBlockEvent, 4)
+	staleBlk := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1}}})
+	fm.eventCh <- []FilterBlockEvent{{Block: staleBlk}}
 
 	// Creating a new filter while eventOverflow is set must poison oldFilterID,
-	// disconnect active wsSub subscribers, and leave newFilterID healthy!
+	// disconnect active wsSub subscribers, drain stale pre-drop queued events,
+	// and leave newFilterID healthy!
 	newFilterID, err := fm.NewBlockFilter()
 	if err != nil {
 		t.Fatalf("NewBlockFilter(new): %v", err)
 	}
+	if len(fm.eventCh) != 0 {
+		t.Fatalf("expected stale pre-drop queued events to be drained, got len=%d", len(fm.eventCh))
+	}
+	// Even an already-dequeued batch from epoch 0 must not leak into newFilterID.
+	fm.publishAtEpoch(FilterBlockEvent{Block: staleBlk}, 0)
 	if wsOverflowCalls != 1 {
 		t.Fatalf("wsOverflowCalls = %d, want 1", wsOverflowCalls)
 	}
@@ -931,5 +957,79 @@ func TestAuditB04_UpstreamOverflowDisconnectsWSSubscribersAndSparesNewFilters(t 
 	}
 	if hashes, ok := changes.([]string); !ok || len(hashes) != 0 {
 		t.Fatalf("newFilterID changes = %#v, want empty []string", changes)
+	}
+
+	// Also verify fresh eth_subscribe during a pending drop drains the old loss
+	// without disconnecting the newly registered WebSocket subscriber.
+	var oldWSOverflow2, newWSOverflow int
+	sm.mu.Lock()
+	sm.subs["0xsub2"] = &wsSub{
+		id:       "0xsub2",
+		seq:      sm.nextSubSeq.Add(1),
+		kind:     "newHeads",
+		outCh:    make(chan []byte, 1),
+		overflow: func() { oldWSOverflow2++ },
+	}
+	sm.mu.Unlock()
+	dropFlag.Store(true)
+	freshSubID, err := sm.handleSubscribe(rpcRequest{Params: json.RawMessage(`["newHeads"]`)}, make(chan []byte, 1), func() { newWSOverflow++ })
+	if err != nil {
+		t.Fatalf("handleSubscribe(newHeads): %v", err)
+	}
+	if oldWSOverflow2 != 1 || newWSOverflow != 0 {
+		t.Fatalf("fresh subscribe overflow counts: old=%d new=%d, want 1/0", oldWSOverflow2, newWSOverflow)
+	}
+	sm.mu.RLock()
+	freshSub := sm.subs[freshSubID]
+	sm.mu.RUnlock()
+	if freshSub == nil || freshSub.closed {
+		t.Fatalf("freshSub = %+v, want active unclosed subscription", freshSub)
+	}
+
+	// Live started FilterManager channel-exhaustion test: fill the 64-item
+	// upstream channel and overflow on item 65, then register a fresh filter and
+	// verify it receives ONLY post-registration block #100 and zero stale 1..64 blocks.
+	ob := &mockOverflowEventBackend{}
+	liveFM := NewFilterManager(ob)
+	liveSM := newSubscriptionManager()
+	liveFM.subMgr = liveSM
+	liveSM.filterMgr.Store(liveFM)
+	liveFM.Start()
+	defer liveFM.Stop()
+
+	for i := int64(1); i <= 80; i++ {
+		blk := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: i}}})
+		select {
+		case ob.ch <- []FilterBlockEvent{{Block: blk}}:
+		default:
+			ob.overflow.Store(true)
+		}
+	}
+	ob.overflow.Store(true)
+	liveFilterID, err := liveFM.NewBlockFilter()
+	if err != nil {
+		t.Fatalf("liveFM.NewBlockFilter: %v", err)
+	}
+	postBlk := types.NewBlockFromPB(&corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 100}}})
+	wantHash := hexHash(types.CanonicalJavaBlockHash(postBlk))
+	ob.ch <- []FilterBlockEvent{{Block: postBlk}}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, err := liveFM.GetFilterChangesChecked(liveFilterID)
+		if err != nil {
+			t.Fatalf("liveFM.GetFilterChangesChecked: %v", err)
+		}
+		hashes := got.([]string)
+		if len(hashes) > 0 {
+			if len(hashes) != 1 || hashes[0] != wantHash {
+				t.Fatalf("liveFilterID received unexpected hashes %v, want [%s] (no stale pre-drop blocks)", hashes, wantHash)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for post-drop block #100 on liveFilterID")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -29,12 +29,12 @@ const (
 // layer, and closes before publishing that layer or starting the next block.
 // It is execution-confined, including its cursor and callback scratch state.
 type StorageReadScope struct {
-	buffer     *Buffer
-	snapshot   *ReadSnapshot
-	cursor     pointread.Cursor
-	active     *layer
-	callback   func([]byte) error
-	result     []byte
+	buffer            *Buffer
+	snapshot          *ReadSnapshot
+	cursor            pointread.Cursor
+	active            *layer
+	callback          func([]byte) error
+	result            []byte
 	keyScratch        [splitReadKeyStackSize]byte
 	valScratch        [storageReadScopeInlineValSize]byte
 	valBuf            []byte

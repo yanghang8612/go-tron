@@ -848,17 +848,31 @@ func ExtractBlockWireHeaderWithTimestamp(ctx context.Context, data []byte) (uint
 // ordered transaction hashes into dst[:0] without allocating a protobuf Block
 // tree on canonical inputs.
 func ExtractBlockWireIdentity(ctx context.Context, data []byte, dst []common.Hash) (uint64, common.Hash, []common.Hash, error) {
-	number, _, blockHash, txHashes, err := ExtractBlockWireIdentityWithTimestamp(ctx, data, dst)
+	number, _, blockHash, txHashes, _, err := extractBlockWireIdentityWithTimestampAndBlock(ctx, data, dst)
 	return number, blockHash, txHashes, err
+}
+
+// ExtractBlockWireIdentityWithDecodedFallback is like ExtractBlockWireIdentity,
+// additionally returning the borrowed decoded *Block whenever non-canonical wire
+// bytes required falling back to UnmarshalBlockBorrowed so callers never need to
+// unmarshal the same block a second time.
+func ExtractBlockWireIdentityWithDecodedFallback(ctx context.Context, data []byte, dst []common.Hash) (uint64, common.Hash, []common.Hash, *Block, error) {
+	number, _, blockHash, txHashes, decodedBlk, err := extractBlockWireIdentityWithTimestampAndBlock(ctx, data, dst)
+	return number, blockHash, txHashes, decodedBlk, err
 }
 
 // ExtractBlockWireIdentityWithTimestamp returns a block's number, millisecond
 // timestamp, canonical BlockID hash, and ordered transaction hashes into
 // dst[:0] without allocating a protobuf Block tree on canonical inputs.
 func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst []common.Hash) (uint64, int64, common.Hash, []common.Hash, error) {
+	number, ts, blockHash, txHashes, _, err := extractBlockWireIdentityWithTimestampAndBlock(ctx, data, dst)
+	return number, ts, blockHash, txHashes, err
+}
+
+func extractBlockWireIdentityWithTimestampAndBlock(ctx context.Context, data []byte, dst []common.Hash) (uint64, int64, common.Hash, []common.Hash, *Block, error) {
 	ctx, canonical, err := canonicalBlockWire(ctx, data)
 	if err != nil {
-		return 0, 0, common.Hash{}, nil, err
+		return 0, 0, common.Hash{}, nil, nil, err
 	}
 	dst = dst[:0]
 	if canonical {
@@ -868,22 +882,22 @@ func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst
 		for len(rest) > 0 {
 			field, wireType, n := protowire.ConsumeTag(rest)
 			if n < 0 {
-				return 0, 0, common.Hash{}, nil, protowire.ParseError(n)
+				return 0, 0, common.Hash{}, nil, nil, protowire.ParseError(n)
 			}
 			rest = rest[n:]
 			if wireType == protowire.BytesType && (field == 1 || field == 2) {
 				value, m := protowire.ConsumeBytes(rest)
 				if m < 0 {
-					return 0, 0, common.Hash{}, nil, protowire.ParseError(m)
+					return 0, 0, common.Hash{}, nil, nil, protowire.ParseError(m)
 				}
 				rest = rest[m:]
 				if field == 1 {
 					if err := ctx.Err(); err != nil {
-						return 0, 0, common.Hash{}, nil, err
+						return 0, 0, common.Hash{}, nil, nil, err
 					}
 					hash, err := transactionHashFromCanonicalWire(value)
 					if err != nil {
-						return 0, 0, common.Hash{}, nil, err
+						return 0, 0, common.Hash{}, nil, nil, err
 					}
 					dst = append(dst, hash)
 				} else {
@@ -894,7 +908,7 @@ func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst
 			}
 			m := protowire.ConsumeFieldValue(field, wireType, rest)
 			if m < 0 {
-				return 0, 0, common.Hash{}, nil, protowire.ParseError(m)
+				return 0, 0, common.Hash{}, nil, nil, protowire.ParseError(m)
 			}
 			rest = rest[m:]
 		}
@@ -904,26 +918,26 @@ func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst
 		if hasHeader {
 			number, timestamp, blockHash, err = parseCanonicalBlockHeaderBytesWithTimestamp(headerBytes)
 			if err != nil {
-				return 0, 0, common.Hash{}, nil, err
+				return 0, 0, common.Hash{}, nil, nil, err
 			}
 		}
-		return number, timestamp, blockHash, dst, nil
+		return number, timestamp, blockHash, dst, nil, nil
 	}
 
 	block, err := UnmarshalBlockBorrowed(data)
 	if err != nil {
-		return 0, 0, common.Hash{}, nil, err
+		return 0, 0, common.Hash{}, nil, nil, err
 	}
 	if testAfterFallbackDecode != nil {
 		testAfterFallbackDecode()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, 0, common.Hash{}, nil, err
+		return 0, 0, common.Hash{}, nil, nil, err
 	}
 	txs := block.Transactions()
 	for i, tx := range txs {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, common.Hash{}, nil, err
+			return 0, 0, common.Hash{}, nil, nil, err
 		}
 		if tx == nil {
 			dst = append(dst, common.Hash{})
@@ -935,16 +949,16 @@ func ExtractBlockWireIdentityWithTimestamp(ctx context.Context, data []byte, dst
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, 0, common.Hash{}, nil, err
+		return 0, 0, common.Hash{}, nil, nil, err
 	}
 	blockHash := CanonicalJavaBlockHash(block)
 	if testAfterFinalHeaderHash != nil {
 		testAfterFinalHeaderHash()
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, 0, common.Hash{}, nil, err
+		return 0, 0, common.Hash{}, nil, nil, err
 	}
-	return block.Number(), block.Timestamp(), blockHash, dst, nil
+	return block.Number(), block.Timestamp(), blockHash, dst, block, nil
 }
 
 // IterateBlockWireIdentity resolves the block's number and hash, then yields

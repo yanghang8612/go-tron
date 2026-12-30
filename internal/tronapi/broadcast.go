@@ -87,25 +87,13 @@ func checkBroadcast(backend Backend, tx *types.Transaction) error {
 			return fmt.Errorf("Signature size is %d", len(sig))
 		}
 	}
+	// The authoritative path owns pool precedence and reads the signature
+	// limit from the same committed state as envelope and actuator validation.
+	if auth, ok := backend.(AuthoritativeBroadcastBackend); ok {
+		return auth.BroadcastTransactionAuthoritative(tx)
+	}
 	if len(pb.GetSignature())+len(pb.GetPqAuthSig()) > backendTotalSignNum(backend) {
 		return errors.New("too many signatures")
-	}
-	if auth, ok := backend.(AuthoritativeBroadcastBackend); ok {
-		if n := len(pb.GetRawData().GetContract()); n != 1 {
-			if n > 1 {
-				return &ContractValidateError{Msg: fmt.Sprintf("tx %x "+contractCountFormat, types.CanonicalJavaTransactionHash(tx).Bytes(), n)}
-			}
-			return contractCountError(n)
-		}
-		const maxSize, resultSize = 500 * 1024, 64
-		sizes := tx.SerializedSizes()
-		if size := sizes.WithoutRet + 2*resultSize; size > maxSize {
-			return fmt.Errorf("Too big transaction with result, TxId %x, the size is %d bytes, maxTxSize %d", types.CanonicalJavaTransactionHash(tx).Bytes(), size, maxSize)
-		}
-		if sizes.Full > maxSize {
-			return fmt.Errorf("Too big transaction, TxId %x, the size is %d bytes, maxTxSize %d", types.CanonicalJavaTransactionHash(tx).Bytes(), sizes.Full, maxSize)
-		}
-		return auth.BroadcastTransactionAuthoritative(tx)
 	}
 	if checker, ok := backend.(BroadcastPreflightBackend); ok {
 		if err := checker.CheckBroadcastPreconditions(tx); err != nil {
@@ -120,6 +108,19 @@ func checkBroadcast(backend Backend, tx *types.Transaction) error {
 			return txpool.ErrAlreadyKnown
 		}
 	}
+	if err := broadcastWireError(tx); err != nil {
+		return err
+	}
+	// Legacy backends may need a separate actuator preflight before the
+	// side-effecting submission.
+	if err := backend.ValidateTransaction(tx); err != nil {
+		return err
+	}
+	return backend.BroadcastTransaction(tx)
+}
+
+func broadcastWireError(tx *types.Transaction) error {
+	pb := tx.Proto()
 	if n := len(pb.GetRawData().GetContract()); n != 1 {
 		if n > 1 {
 			return &ContractValidateError{Msg: fmt.Sprintf("tx %x "+contractCountFormat, types.CanonicalJavaTransactionHash(tx).Bytes(), n)}
@@ -136,16 +137,18 @@ func checkBroadcast(backend Backend, tx *types.Transaction) error {
 	if sizes.Full > maxSize {
 		return fmt.Errorf("Too big transaction, TxId %x, the size is %d bytes, maxTxSize %d", types.CanonicalJavaTransactionHash(tx).Bytes(), sizes.Full, maxSize)
 	}
-	// The current chain's BroadcastTransaction validates the envelope, then
-	// inserts and relays. It does not run actuator.Validate. Never use a
-	// side-effecting submission as a probe for errors in that backend.
-	if err := backend.ValidateTransaction(tx); err != nil {
-		return err
-	}
-	return backend.BroadcastTransaction(tx)
+	return nil
 }
 
 func Broadcast(backend Backend, tx *types.Transaction) *apipb.Return {
 	code, msg := ClassifyBroadcastError(checkBroadcast(backend, tx))
+	// Preserve Wallet's detailed wire diagnostics only after admission has
+	// selected the error. Pool and expiration errors take precedence.
+	if code == apipb.Return_TOO_BIG_TRANSACTION_ERROR ||
+		(code == apipb.Return_CONTRACT_VALIDATE_ERROR && len(tx.Proto().GetRawData().GetContract()) != 1) {
+		if detail := broadcastWireError(tx); detail != nil {
+			_, msg = ClassifyBroadcastError(detail)
+		}
+	}
 	return &apipb.Return{Result: code == apipb.Return_SUCCESS, Code: code, Message: []byte(msg)}
 }

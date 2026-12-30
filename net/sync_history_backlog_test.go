@@ -176,8 +176,18 @@ func TestBackpressureAllDimensionsHoldAndHysteresis(t *testing.T) {
 				}
 			}
 
+			// Disk and Pebble are sampled asynchronously. Wait for this
+			// transition before changing the next dimension's probes.
+			released := make(chan struct{}, 1)
+			cancel := ctrl.OnReleaseWithCancel(func() { released <- struct{}{} })
+			defer cancel()
 			setLow()
 			ctrl.NotifyProgress()
+			select {
+			case <-released:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("no release at low watermark: %+v", ctrl.Snapshot())
+			}
 			if ss.backpressureShouldYieldFast() || ss.StallRecoveryBlocked() {
 				t.Fatalf("failed to release at low watermark: %+v", ss.Status().Backpressure)
 			}

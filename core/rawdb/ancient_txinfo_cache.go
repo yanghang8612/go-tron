@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
@@ -22,9 +23,11 @@ type ancientTxInfoCacheKey struct {
 }
 
 type ancientTxInfoCacheEntry struct {
-	key   ancientTxInfoCacheKey
-	infos []*corepb.TransactionInfo // immutable after publication; always cloned on read
-	bytes int
+	key                ancientTxInfoCacheKey
+	infos              []*corepb.TransactionInfo // immutable after publication; always cloned on read
+	bytes              int
+	validated          bool
+	validatedBlockHash common.Hash
 }
 
 // ancientTxInfoCache caches hydrated immutable ancient block TransactionInfos
@@ -92,15 +95,25 @@ func (c *ancientTxInfoCache) getAt(key ancientTxInfoCacheKey, txIndex int, block
 		return nil, 0, false, nil
 	}
 	c.lru.MoveToFront(elem)
-	src := elem.Value.(*ancientTxInfoCacheEntry).infos
+	ent := elem.Value.(*ancientTxInfoCacheEntry)
+	src := ent.infos
+	validated := ent.validated
+	validatedHash := ent.validatedBlockHash
 	c.mu.Unlock()
-	// The by-number reader can populate the cache without a block. Verify
-	// explicit IDs against the current body before trusting a positional hit.
-	txs := block.Transactions()
-	if txIndex >= 0 && txIndex < len(src) && txIndex < len(txs) {
-		if info := src[txIndex]; info != nil && len(info.Id) != 0 && !matchesTransactionIndexHash(txs[txIndex], info.Id) {
-			return nil, 0, true, errTransactionInfoEntryHashMismatch(key.blockNum, txIndex, info.Id, types.CanonicalJavaTransactionHash(txs[txIndex]), "cached transaction info")
+	// The by-number reader can populate the cache without a block. Validate the
+	// complete cached collection against the current body before trusting any
+	// positional hit so sibling corruption detection never depends on cache state.
+	blockHash := block.Hash()
+	if !validated || validatedHash != blockHash {
+		if err := ValidateTransactionInfosForBlock(key.blockNum, block.Transactions(), src, "read transaction info"); err != nil {
+			return nil, 0, true, err
 		}
+		c.mu.Lock()
+		if cur, ok := c.entries[key]; ok && cur.Value.(*ancientTxInfoCacheEntry) == ent {
+			ent.validated = true
+			ent.validatedBlockHash = blockHash
+		}
+		c.mu.Unlock()
 	}
 	n := len(src)
 	var item *corepb.TransactionInfo
@@ -111,6 +124,14 @@ func (c *ancientTxInfoCache) getAt(key ancientTxInfoCacheKey, txIndex int, block
 }
 
 func (c *ancientTxInfoCache) put(key ancientTxInfoCacheKey, infos []*corepb.TransactionInfo) {
+	c.putEntry(key, infos, false, common.Hash{})
+}
+
+func (c *ancientTxInfoCache) putValidated(key ancientTxInfoCacheKey, infos []*corepb.TransactionInfo, blockHash common.Hash) {
+	c.putEntry(key, infos, true, blockHash)
+}
+
+func (c *ancientTxInfoCache) putEntry(key ancientTxInfoCacheKey, infos []*corepb.TransactionInfo, validated bool, blockHash common.Hash) {
 	if c == nil || len(infos) == 0 {
 		return
 	}
@@ -130,10 +151,18 @@ func (c *ancientTxInfoCache) put(key ancientTxInfoCacheKey, infos []*corepb.Tran
 		c.usedBytes -= old.bytes
 		old.infos = cloned
 		old.bytes = estBytes
+		old.validated = validated
+		old.validatedBlockHash = blockHash
 		c.usedBytes += estBytes
 		c.lru.MoveToFront(elem)
 	} else {
-		ent := &ancientTxInfoCacheEntry{key: key, infos: cloned, bytes: estBytes}
+		ent := &ancientTxInfoCacheEntry{
+			key:                key,
+			infos:              cloned,
+			bytes:              estBytes,
+			validated:          validated,
+			validatedBlockHash: blockHash,
+		}
 		elem := c.lru.PushFront(ent)
 		c.entries[key] = elem
 		c.usedBytes += estBytes

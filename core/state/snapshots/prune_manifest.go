@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -166,6 +167,23 @@ func (d *hotPruneWriter) Delete(key []byte) error {
 	return d.writer.Delete(key)
 }
 
+// ErrRetainedHotRowMissing distinguishes a coverage gap from corrupt data
+// or a failed read. The latter must reach the operator unchanged.
+var ErrRetainedHotRowMissing = errors.New("retained hot row missing")
+
+// Hide ChainDB sidecars so a retiring segment cannot prove its own hot
+// coverage. A present empty balance trace or bloom is corrupt. Account
+// traces use the plain reader because zero balance encodes as empty bytes.
+type retainedPayloadReader struct{ ethdb.KeyValueReader }
+
+func (r retainedPayloadReader) Get(key []byte) ([]byte, error) {
+	data, err := r.KeyValueReader.Get(key)
+	if err == nil && len(data) == 0 {
+		return nil, fmt.Errorf("snapshots: empty retained hot payload at %x", key)
+	}
+	return data, err
+}
+
 // VerifyRetainedHotRows checks that every row in seg at or below maxBlock
 // remains present in hot storage db (bypassing ChainDB cold fallbacks).
 func (m *Manager) VerifyRetainedHotRows(db ethdb.KeyValueReader, seg SegmentRef, maxBlock uint64) error {
@@ -189,7 +207,7 @@ func verifyRetainedHotRows(db ethdb.KeyValueReader, dir string, m *Manifest, seg
 			return err
 		}
 		if !probe.present {
-			return errors.New("retained hot row missing")
+			return ErrRetainedHotRowMissing
 		}
 		return nil
 	}
@@ -200,16 +218,34 @@ func verifyRetainedHotRows(db ethdb.KeyValueReader, dir string, m *Manifest, seg
 			return err
 		}
 		defer cold.Close()
-		for b := seg.FromTxNum; b <= maxBlock; b++ {
-			if err := require(rawdb.DeleteBlockBalanceTrace(probe, int64(b))); err != nil {
+		hot := retainedPayloadReader{db}
+		for b := seg.FromTxNum; b <= min(maxBlock, seg.ToTxNum); b++ {
+			trace, ok, err := rawdb.ReadBlockBalanceTraceStrict(hot, int64(b))
+			if err != nil {
 				return err
 			}
+			if !ok {
+				return ErrRetainedHotRowMissing
+			}
+			if trace.GetBlockIdentifier() == nil || trace.GetBlockIdentifier().GetNumber() != int64(b) {
+				return fmt.Errorf("snapshots: invalid retained balance trace identity at %d", b)
+			}
 		}
-		return cold.IterateAccountTraceRows(func(owner common.Address, b uint64, _ int64) error {
+		return cold.IterateAccountTraceRows(func(owner common.Address, b uint64, want int64) error {
 			if b > maxBlock {
 				return nil
 			}
-			return require(rawdb.DeleteAccountTrace(probe, owner.Bytes(), int64(b)))
+			got, ok, err := rawdb.ReadAccountTraceStrict(struct{ ethdb.KeyValueReader }{db}, owner.Bytes(), int64(b))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrRetainedHotRowMissing
+			}
+			if got != want {
+				return fmt.Errorf("snapshots: retained account trace mismatch at %d for %x", b, owner)
+			}
+			return nil
 		})
 	case SegmentSectionBloom:
 		cold, err := OpenSectionBloomSegment(dir, seg)
@@ -217,11 +253,21 @@ func verifyRetainedHotRows(db ethdb.KeyValueReader, dir string, m *Manifest, seg
 			return err
 		}
 		defer cold.Close()
-		return cold.IterateRows(func(section, bit uint64, _ []byte) error {
+		return cold.IterateRows(func(section, bit uint64, want []byte) error {
 			if section > maxBlock/rawdb.SectionBloomBlockPerSection {
 				return nil
 			}
-			return require(rawdb.DeleteSectionBloom(probe, section, bit))
+			got, ok, err := rawdb.ReadSectionBloomStrict(retainedPayloadReader{db}, section, bit)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrRetainedHotRowMissing
+			}
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("snapshots: retained section bloom mismatch at %d/%d", section, bit)
+			}
+			return nil
 		})
 	case SegmentCallTraceIndex:
 		if coverage, ok, err := rawdb.ReadCallTraceHotCoverage(db); err != nil {

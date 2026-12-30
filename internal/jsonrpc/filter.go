@@ -43,6 +43,7 @@ const (
 
 type filter struct {
 	kind          filterKind
+	createdEpoch  uint64
 	logFilter     *LogFilter // non-nil for filterKindLog
 	compiled      *compiledLogFilter
 	lastPoll      time.Time
@@ -66,6 +67,9 @@ type FilterManager struct {
 	blockCh         chan *types.Block
 	eventCh         chan []FilterBlockEvent
 	eventOverflow   *atomic.Bool
+	dropEpoch       atomic.Uint64
+	syncDrainCh     chan chan struct{}
+	running         atomic.Bool
 	quit            chan struct{}
 	wg              sync.WaitGroup
 	started         bool
@@ -86,6 +90,7 @@ func NewFilterManagerWithLimits(backend Backend, limits LogQueryLimits) *FilterM
 		maxFilters:      defaultMaxFilters,
 		maxPendingItems: defaultMaxPendingItemsPerFilter,
 		blockCh:         make(chan *types.Block, 64),
+		syncDrainCh:     make(chan chan struct{}),
 		quit:            make(chan struct{}),
 	}
 }
@@ -135,6 +140,7 @@ func (fm *FilterManager) Start() {
 	}
 	fm.wg.Add(1)
 	fm.started = true
+	fm.running.Store(true)
 	go fm.run()
 }
 
@@ -164,20 +170,28 @@ func (fm *FilterManager) Stop() {
 
 func (fm *FilterManager) run() {
 	defer fm.wg.Done()
+	defer fm.running.Store(false)
 	gc := time.NewTicker(filterGCInterval)
 	defer gc.Stop()
 	for {
 		select {
 		case <-fm.quit:
 			return
+		case ack := <-fm.syncDrainCh:
+			fm.latchDroppedEventStream()
+			close(ack)
 		case block, ok := <-fm.blockCh:
 			if ok {
 				fm.fanOut(block)
 			}
 		case batch := <-fm.eventCh:
-			fm.latchDroppedEventStream()
+			if fm.eventOverflow != nil && fm.eventOverflow.Load() {
+				fm.latchDroppedEventStream()
+				continue
+			}
+			batchEpoch := fm.dropEpoch.Load()
 			for _, event := range batch {
-				fm.publish(event)
+				fm.publishAtEpoch(event, batchEpoch)
 			}
 		case <-gc.C:
 			fm.latchDroppedEventStream()
@@ -237,6 +251,10 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 }
 
 func (fm *FilterManager) publish(event FilterBlockEvent) {
+	fm.publishAtEpoch(event, fm.dropEpoch.Load())
+}
+
+func (fm *FilterManager) publishAtEpoch(event FilterBlockEvent, epoch uint64) {
 	var hashHex string
 	if !event.Removed && event.Block != nil {
 		hashHex = hexHash(types.CanonicalJavaBlockHash(event.Block))
@@ -244,7 +262,7 @@ func (fm *FilterManager) publish(event FilterBlockEvent) {
 	fm.mu.Lock()
 	maxPending := fm.maxPendingItems
 	for _, f := range fm.filters {
-		if f.overflowed {
+		if f.overflowed || f.createdEpoch > epoch {
 			continue
 		}
 		switch f.kind {
@@ -282,7 +300,7 @@ func (fm *FilterManager) publish(event FilterBlockEvent) {
 	fm.mu.Unlock()
 
 	if fm.subMgr != nil {
-		fm.subMgr.notify(event.Block, event.Logs, event.Removed)
+		fm.subMgr.notifyAtEpoch(event.Block, event.Logs, event.Removed, epoch)
 	}
 }
 
@@ -347,28 +365,35 @@ func (fm *FilterManager) NewLogFilter(lf LogFilter) (string, error) {
 	}
 	compiled := compileLogFilter(&lf)
 	now := time.Now()
+	fm.syncUpstreamOverflow()
 	fm.mu.Lock()
-	dropped := fm.latchDroppedEventStreamLocked()
+	for fm.running.Load() && fm.eventOverflow != nil && fm.eventOverflow.Load() {
+		fm.mu.Unlock()
+		fm.syncUpstreamOverflow()
+		fm.mu.Lock()
+	}
+	dropped, cutoff := fm.latchDroppedEventStreamLocked()
 	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
 		fm.evictExpiredLocked(now)
 		if len(fm.filters) >= fm.maxFilters {
 			maxF := fm.maxFilters
 			fm.mu.Unlock()
 			if dropped && fm.subMgr != nil {
-				fm.subMgr.closeOnUpstreamOverflow()
+				fm.subMgr.closeOnUpstreamOverflow(cutoff)
 			}
 			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", maxF)}
 		}
 	}
 	fm.filters[id] = &filter{
-		kind:      filterKindLog,
-		logFilter: &lf,
-		compiled:  compiled,
-		lastPoll:  now,
+		kind:         filterKindLog,
+		createdEpoch: fm.dropEpoch.Load(),
+		logFilter:    &lf,
+		compiled:     compiled,
+		lastPoll:     now,
 	}
 	fm.mu.Unlock()
 	if dropped && fm.subMgr != nil {
-		fm.subMgr.closeOnUpstreamOverflow()
+		fm.subMgr.closeOnUpstreamOverflow(cutoff)
 	}
 	return id, nil
 }
@@ -380,26 +405,33 @@ func (fm *FilterManager) NewBlockFilter() (string, error) {
 		return "", err
 	}
 	now := time.Now()
+	fm.syncUpstreamOverflow()
 	fm.mu.Lock()
-	dropped := fm.latchDroppedEventStreamLocked()
+	for fm.running.Load() && fm.eventOverflow != nil && fm.eventOverflow.Load() {
+		fm.mu.Unlock()
+		fm.syncUpstreamOverflow()
+		fm.mu.Lock()
+	}
+	dropped, cutoff := fm.latchDroppedEventStreamLocked()
 	if fm.maxFilters > 0 && len(fm.filters) >= fm.maxFilters {
 		fm.evictExpiredLocked(now)
 		if len(fm.filters) >= fm.maxFilters {
 			maxF := fm.maxFilters
 			fm.mu.Unlock()
 			if dropped && fm.subMgr != nil {
-				fm.subMgr.closeOnUpstreamOverflow()
+				fm.subMgr.closeOnUpstreamOverflow(cutoff)
 			}
 			return "", &limitExceededRPCError{message: fmt.Sprintf("filter limit reached: max %d active filters", maxF)}
 		}
 	}
 	fm.filters[id] = &filter{
-		kind:     filterKindBlock,
-		lastPoll: now,
+		kind:         filterKindBlock,
+		createdEpoch: fm.dropEpoch.Load(),
+		lastPoll:     now,
 	}
 	fm.mu.Unlock()
 	if dropped && fm.subMgr != nil {
-		fm.subMgr.closeOnUpstreamOverflow()
+		fm.subMgr.closeOnUpstreamOverflow(cutoff)
 	}
 	return id, nil
 }
@@ -426,9 +458,51 @@ func (fm *FilterManager) UninstallFilter(id string) bool {
 	return true
 }
 
-func (fm *FilterManager) latchDroppedEventStreamLocked() bool {
-	if fm.eventOverflow == nil || !fm.eventOverflow.Swap(false) {
-		return false
+func (fm *FilterManager) drainBufferedEventStream() {
+	if fm.eventCh == nil {
+		return
+	}
+	for {
+		select {
+		case <-fm.eventCh:
+			if fm.eventOverflow != nil && fm.eventOverflow.Swap(false) {
+				fm.dropEpoch.Add(1)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (fm *FilterManager) latchDroppedEventStreamLocked() (bool, uint64) {
+	if fm.subMgr != nil {
+		fm.subMgr.filterMgr.Store(fm)
+	}
+	if fm.eventOverflow == nil {
+		return false, 0
+	}
+	var (
+		swapped bool
+		cutoff  uint64
+	)
+	if sm := fm.subMgr; sm != nil {
+		sm.overflowMu.Lock()
+		swapped = fm.eventOverflow.Swap(false)
+		if swapped {
+			fm.dropEpoch.Add(1)
+			fm.drainBufferedEventStream()
+			cutoff = sm.nextSubSeq.Load()
+		}
+		sm.overflowMu.Unlock()
+	} else {
+		swapped = fm.eventOverflow.Swap(false)
+		if swapped {
+			fm.dropEpoch.Add(1)
+			fm.drainBufferedEventStream()
+		}
+	}
+	if !swapped {
+		return false, 0
 	}
 	limit := fm.maxPendingItems
 	for _, f := range fm.filters {
@@ -440,19 +514,47 @@ func (fm *FilterManager) latchDroppedEventStreamLocked() bool {
 		f.pendingHashes = nil
 		f.pendingLogs = nil
 	}
-	return true
+	return true, cutoff
 }
 
 func (fm *FilterManager) latchDroppedEventStream() {
+	if fm.subMgr != nil {
+		fm.subMgr.filterMgr.Store(fm)
+	}
 	if fm.eventOverflow == nil || !fm.eventOverflow.Load() {
 		return
 	}
 	fm.mu.Lock()
-	dropped := fm.latchDroppedEventStreamLocked()
+	dropped, cutoff := fm.latchDroppedEventStreamLocked()
 	fm.mu.Unlock()
 	if dropped && fm.subMgr != nil {
-		fm.subMgr.closeOnUpstreamOverflow()
+		fm.subMgr.closeOnUpstreamOverflow(cutoff)
 	}
+}
+
+func (fm *FilterManager) syncUpstreamOverflow() {
+	if fm == nil {
+		return
+	}
+	if fm.subMgr != nil {
+		fm.subMgr.filterMgr.Store(fm)
+	}
+	if fm.eventOverflow == nil || !fm.eventOverflow.Load() {
+		return
+	}
+	if fm.running.Load() && fm.syncDrainCh != nil {
+		ack := make(chan struct{})
+		select {
+		case fm.syncDrainCh <- ack:
+			select {
+			case <-ack:
+				return
+			case <-fm.quit:
+			}
+		case <-fm.quit:
+		}
+	}
+	fm.latchDroppedEventStream()
 }
 
 // GetFilterChangesChecked returns and clears accumulated changes since last
@@ -460,11 +562,17 @@ func (fm *FilterManager) latchDroppedEventStream() {
 // returns a -32005 overflow error rather than silently truncated data.
 func (fm *FilterManager) GetFilterChangesChecked(id string) (interface{}, error) {
 	id = normalizeFilterID(id)
+	fm.syncUpstreamOverflow()
 	fm.mu.Lock()
-	dropped := fm.latchDroppedEventStreamLocked()
+	for fm.running.Load() && fm.eventOverflow != nil && fm.eventOverflow.Load() {
+		fm.mu.Unlock()
+		fm.syncUpstreamOverflow()
+		fm.mu.Lock()
+	}
+	dropped, cutoff := fm.latchDroppedEventStreamLocked()
 	notifyDrop := func() {
 		if dropped && fm.subMgr != nil {
-			fm.subMgr.closeOnUpstreamOverflow()
+			fm.subMgr.closeOnUpstreamOverflow(cutoff)
 		}
 	}
 	f, ok := fm.filters[id]

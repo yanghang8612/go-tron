@@ -518,7 +518,10 @@ func TestEpochRunner_StartupCrashRecoveryLaggingTxIndexAndHotPrune(t *testing.T)
 	env.assertHotBlockPresent(1)
 	env.assertHotBlockPresent(segBlocks - 1)
 
-	runner := NewEpochRunner(env.source, env.fz, EpochRunnerConfig{
+	// Recovery cannot measure already committed bytes, even when the
+	// source also supports exact byte notifications for normal finalization.
+	source := &measuredEpochSource{pebbleEpochChainSource: env.source}
+	runner := NewEpochRunner(source, env.fz, EpochRunnerConfig{
 		Enabled:                    true,
 		Interval:                   time.Hour, // startup pass alone must recover both!
 		MarginBlocks:               0,
@@ -572,6 +575,9 @@ func TestEpochRunner_StartupCrashRecoveryLaggingTxIndexAndHotPrune(t *testing.T)
 
 	if err := runner.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+	if calls := source.frozenCalls(); len(calls) != 1 || calls[0] != segBlocks || source.end != 0 || source.bytes != 0 {
+		t.Fatalf("recovery notifications: estimates %v measured (%d,%d)", calls, source.end, source.bytes)
 	}
 }
 

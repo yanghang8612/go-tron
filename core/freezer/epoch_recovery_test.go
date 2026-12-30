@@ -1,6 +1,7 @@
 package freezer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -348,5 +349,87 @@ func TestEpochRecoveryReleasesLeaseOnPanic(t *testing.T) {
 	}()
 	if s.Stats().CPUUsed != 0 {
 		t.Fatal("leaked epoch lease after panic")
+	}
+}
+
+func TestEpochMixedAlternateReceiptIDsConsistentAcrossReaders(t *testing.T) {
+	env := newEpochTestEnv(t, func() bool { return false })
+	env.seedBlocks(0, 16)
+	env.setStageFinish(16)
+	env.source.solidified.Store(16)
+
+	const target = 15
+	var pb corepb.Block
+	if err := proto.Unmarshal(env.blocks[target].rawBlock, &pb); err != nil {
+		t.Fatal(err)
+	}
+	t1Copy := proto.Clone(pb.Transactions[0]).(*corepb.Transaction)
+	t1Copy.RawData.Timestamp += 7
+	pb.Transactions = []*corepb.Transaction{pb.Transactions[0], t1Copy}
+	// Out-of-order unknown fields on both transactions so tx.Hash() != CanonicalJavaTransactionHash(tx).
+	pb.Transactions[0].RawData.ProtoReflect().SetUnknown([]byte{0xc0, 0x0c, 1, 0xb8, 0x0c, 2})
+	pb.Transactions[1].RawData.ProtoReflect().SetUnknown([]byte{0xc0, 0x0c, 3, 0xb8, 0x0c, 4})
+	raw, err := proto.Marshal(&pb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := coretypes.UnmarshalBlock(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txs := block.Transactions()
+	canon0 := coretypes.CanonicalJavaTransactionHash(txs[0])
+	canon1 := coretypes.CanonicalJavaTransactionHash(txs[1])
+	if txs[0].Hash() == canon0 || txs[1].Hash() == canon1 {
+		t.Fatal("expected distinct Go wire and canonical Java tx hashes")
+	}
+	if err := rawdb.WriteBlockEncoded(env.pdb, block, raw); err != nil {
+		t.Fatal(err)
+	}
+	// Mixed-ID logless receipt: T0 carries wire tx.Hash() while T1 carries canonical hash,
+	// preventing all-or-nothing wire ID stripping in Ancient V2.
+	mixedRet := &corepb.TransactionRet{
+		BlockNumber:    target,
+		BlockTimeStamp: block.Timestamp(),
+		Transactioninfo: []*corepb.TransactionInfo{
+			{BlockNumber: target, BlockTimeStamp: block.Timestamp(), Id: txs[0].Hash().Bytes(), Fee: 100},
+			{BlockNumber: target, BlockTimeStamp: block.Timestamp(), Id: canon1.Bytes(), Fee: 200},
+		},
+	}
+	receipt, err := proto.Marshal(mixedRet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteTransactionInfosRaw(env.pdb, target, receipt); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := ChainEpochFinalizeOptions{
+		Count:                      16,
+		FrameBlocks:                4,
+		Workers:                    2,
+		TransactionIndexPrefixBits: 8,
+		BuildEventLogs:             true,
+		ExternalizeV2ReceiptLogs:   true,
+		EventLogPublisher:          env.eventPub,
+		Source:                     env.source,
+		Freezer:                    env.fz,
+	}
+	res, err := FinalizeChainEpoch(context.Background(), opts)
+	if err != nil || !res.V2Committed {
+		t.Fatalf("FinalizeChainEpoch(mixed alternate IDs): res=%+v err=%v", res, err)
+	}
+
+	// Verify Ancient V2 preserved T0's alternate wire ID in storage, and 2-pass
+	// BuildEventLogSegmentFromChain (both first pass and cached pass) succeeds cleanly!
+	chainDB := rawdb.NewChainDB(env.pdb, env.fz)
+	chainDB.SetEventLogReader(env.eventPub.mgr)
+	rawStored, ok, err := rawdb.ReadTransactionInfosByBlockStrict(chainDB, target)
+	if err != nil || !ok || len(rawStored) != 2 || !bytes.Equal(rawStored[0].Id, txs[0].Hash().Bytes()) {
+		t.Fatalf("stored ancient receipts = (%+v, %v, %v), expected retained mixed wire ID on T0", rawStored, ok, err)
+	}
+	rebuildDir := t.TempDir()
+	if _, err := snapshots.BuildEventLogSegmentFromChain(chainDB, rebuildDir, "events-000001-000015.seg", 1, 15); err != nil {
+		t.Fatalf("BuildEventLogSegmentFromChain failed on mixed-ID frozen block: %v", err)
 	}
 }

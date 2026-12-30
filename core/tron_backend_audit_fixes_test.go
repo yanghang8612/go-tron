@@ -6835,9 +6835,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("delete hot child code: %v", err)
 		}
 
-		// (a) 2-CALL cold clean miss (nil, false, nil) AND empty bytes ([]byte{}, true, nil) on call #1
-		//     followed by valid code on call #2 MUST BOTH fail closed on trigger & estimate, AND
-		//     actually invoke the cold provider TWICE (proving call #2 hit did not mask call #1 miss)!
+		// The first missing or invalid child must stop execution. A later
+		// successful cold read must never mask that failure.
 		var ie *tronapi.ContractInfraError
 		for _, mode := range []string{"clean_miss", "empty_bytes"} {
 			for _, op := range []string{"trigger", "estimate"} {
@@ -6872,8 +6871,8 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 				if !errors.As(gotErr, &ie) || !strings.Contains(gotErr.Error(), childCodeHash.Hex()) {
 					t.Fatalf("2-CALL %s/%s err = %v, want *tronapi.ContractInfraError mentioning %s", mode, op, gotErr, childCodeHash.Hex())
 				}
-				if gotCalls := calls.Load(); gotCalls != 2 {
-					t.Fatalf("2-CALL %s/%s cold provider calls = %d, want 2 (proving call #2 succeeded after call #1 miss)", mode, op, gotCalls)
+				if gotCalls := calls.Load(); gotCalls != 1 {
+					t.Fatalf("2-CALL %s/%s cold provider calls = %d, want fail-closed on the first read", mode, op, gotCalls)
 				}
 			}
 		}
@@ -8365,11 +8364,10 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			sameSess.Close()
 			t.Fatalf("P2-R12-08 same-session readHistoricalAccountAt = (%+v, %v), want genesis bal=123456", gotSameAcc, err)
 		}
-		// On the EXACT SAME session, session.reader.CodeAt must NOT have been poisoned with the 1-byte sentinel!
-		wantMissingEmptyErr := fmt.Sprintf("state code %x at block %d is missing", backendEmptyCodeHash, histBlock0)
-		if rawCodeSame, rawErrSame := sameSess.reader.CodeAt(emptyRuntimeAddr, histBlock0); rawErrSame == nil || rawErrSame.Error() != wantMissingEmptyErr {
+		// Empty runtime is a valid, zero-length result in the shared reader.
+		if rawCodeSame, rawErrSame := sameSess.reader.CodeAt(emptyRuntimeAddr, histBlock0); rawErrSame != nil || len(rawCodeSame) != 0 {
 			sameSess.Close()
-			t.Fatalf("P2-R12-08 same-session reader.CodeAt = (%x, %v), want unpoisoned missing error %q", rawCodeSame, rawErrSame, wantMissingEmptyErr)
+			t.Fatalf("P2-R12-08 same-session reader.CodeAt = (%x, %v), want empty runtime", rawCodeSame, rawErrSame)
 		}
 		if verifiedCodeSame, verErrSame := b.readHistoricalCodeAt(sameSess, emptyRuntimeAddr, histBlock0); verErrSame != nil || len(verifiedCodeSame) != 0 {
 			sameSess.Close()
@@ -8613,7 +8611,7 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			assertAccountEnvelopeDecodeErr("P2-R13-03 numeric-head GetStorageAtBlockContext(corrupt, 1)", err)
 		}
 
-		// 2. P2-R13-04: Batched MVCC historical empty-runtime fallback MUST preserve request ctx cancellation!
+		// 2. P2-R13-04: Batched MVCC historical cold reads MUST preserve request ctx cancellation!
 		kv, err := pebbledb.New(t.TempDir(), 16, 16, "", false, pebbledb.DefaultOptions())
 		if err != nil {
 			t.Fatalf("pebbledb.New: %v", err)
@@ -8621,7 +8619,7 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		defer kv.Close()
 		mvccCfg := *params.MainnetChainConfig
 		mvccCfg.HistoryEnabled = true
-		emptyNoMetaAddr := testProcessorAddr(0xdf)
+		coldAddr := testProcessorAddr(0xdf)
 		mvccGenesis := &params.Genesis{
 			Config:    &mvccCfg,
 			Timestamp: 0,
@@ -8641,14 +8639,19 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("state.New mvcc: %v", err)
 		}
-		mst.CreateAccount(emptyNoMetaAddr, corepb.AccountType_Contract)
-		mst.SetCode(emptyNoMetaAddr, []byte{})
+		mst.CreateAccount(coldAddr, corepb.AccountType_Contract)
+		coldCode := []byte{0x60, 0x01, 0x00}
+		coldHash := tcommon.Keccak256(coldCode)
+		mst.SetCode(coldAddr, coldCode)
 		mNewRoot, err := commitGenesisFixture(t, mvccDB, mst)
 		if err != nil {
 			t.Fatalf("commitGenesisFixture mvcc: %v", err)
 		}
 		rawdb.WriteGenesisStateRoot(mvccDB, mNewRoot)
 		rawdb.WriteBlockStateRoot(mvccDB, mgHash, mNewRoot)
+		if err := mvccDB.Delete(rawdb.StateCodeKey(coldHash)); err != nil {
+			t.Fatal(err)
+		}
 		mbc, err := NewBlockChain(mvccDB, state.NewDatabase(mvccDB), &mvccCfg)
 		if err != nil {
 			t.Fatalf("NewBlockChain mvcc: %v", err)
@@ -8668,15 +8671,15 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			t.Fatalf("mbc.InsertBlock(1): %v", err)
 		}
 		mb := NewTronBackend(mbc, nil)
-		// (a) Direct batched-session readHistoricalAccountAt ephemeral retry cancellation:
+		// (a) Direct batched-session readHistoricalAccountAt cold read cancellation:
 		//     proves archiveStateAt populates session.ctx on handled batch sessions so the
-		//     ephemeral sentinel retry itself observes ctx.Err() == context.Canceled!
+		//     nonempty code read itself observes ctx.Err() == context.Canceled!
 		reqCtx1, cancelReq1 := context.WithCancel(context.Background())
 		defer cancelReq1()
 		var directCanceled atomic.Bool
 		mb.SetStateColdHistory(&mockColdStateAndCodeHistory{
 			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
-				if hash == backendEmptyCodeHash && directCanceled.CompareAndSwap(false, true) {
+				if hash == coldHash && directCanceled.CompareAndSwap(false, true) {
 					cancelReq1()
 				}
 				return nil, false, nil
@@ -8695,18 +8698,18 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 			batchSess.Close()
 			t.Fatalf("P2-R13-04 batched archiveStateSession.ctx = %v, want batchCtx1", batchSess.ctx)
 		}
-		_, retryErr := mb.readHistoricalAccountAt(batchSess, emptyNoMetaAddr, 0)
+		_, retryErr := mb.readHistoricalAccountAt(batchSess, coldAddr, 0)
 		batchSess.Close()
 		if !directCanceled.Load() || !errors.Is(retryErr, context.Canceled) {
-			t.Fatalf("P2-R13-04 batched readHistoricalAccountAt ephemeral retry = %v (canceled=%v), want context.Canceled", retryErr, directCanceled.Load())
+			t.Fatalf("P2-R13-04 batched readHistoricalAccountAt cold read = %v (canceled=%v), want context.Canceled", retryErr, directCanceled.Load())
 		}
-		// (b) End-to-end batched EstimateGasAtContext cancellation when empty-code miss triggers during AccountAt:
+		// (b) End-to-end batched EstimateGasAtContext cancellation when cold code read triggers during AccountAt:
 		reqCtx2, cancelReq2 := context.WithCancel(context.Background())
 		defer cancelReq2()
 		var estMisses atomic.Int64
 		mb.SetStateColdHistory(&mockColdStateAndCodeHistory{
 			codeFn: func(hash tcommon.Hash, txNum uint64) ([]byte, bool, error) {
-				if hash == backendEmptyCodeHash {
+				if hash == coldHash {
 					estMisses.Add(1)
 					cancelReq2()
 				}
@@ -8718,12 +8721,12 @@ func TestTronBackend_Round10AuditFixes(t *testing.T) {
 		if bal, err := mb.GetBalanceAtContext(batchCtx2, owner, 1); err != nil || bal != 100_000_000_000 {
 			t.Fatalf("P2-R13-04 prime batch2 GetBalanceAtContext(1) = (%d, %v), want 100_000_000_000", bal, err)
 		}
-		if _, err := mb.EstimateGasAtContext(batchCtx2, &owner, &emptyNoMetaAddr, nil, 100, 0); !errors.Is(err, context.Canceled) {
-			t.Fatalf("P2-R13-04 batched EstimateGasAtContext after cancel on empty-code miss = %v (misses=%d), want context.Canceled",
+		if _, err := mb.EstimateGasAtContext(batchCtx2, &owner, &coldAddr, nil, 100, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P2-R13-04 batched EstimateGasAtContext after cancel on cold code read = %v (misses=%d), want context.Canceled",
 				err, estMisses.Load())
 		}
 		if estMisses.Load() == 0 {
-			t.Fatalf("P2-R13-04 cold-history cancel hook never triggered on canonical empty-code miss")
+			t.Fatalf("P2-R13-04 cold-history cancel hook never triggered on canonical cold code read")
 		}
 
 		// 3. P3-R14-01: After priming a batched MVCC snapshot at head 1 and canceling its parent
@@ -9964,6 +9967,12 @@ func TestTronBackend_Round23DurableIdentityErrorPropagationAndReorgTrace(t *test
 
 	// 2b. P2-R22-03: Fallback-read storage errors (idxErr, blkErr, infoErr) on canonical recovery
 	// MUST propagate instead of returning a clean miss or stale error.
+	// Rawdb now understands both hashes on the first read. Point the
+	// canonical ID at the wrong readable block to force identity recovery,
+	// then fail each actual second read in turn.
+	if err := rawdb.WriteTransactionIndex(mem, canonTxHash[:], 4); err != nil {
+		t.Fatal(err)
+	}
 	fallbackIdxErr := errors.New("injected fallback tx-index error")
 	fallbackBlkErr := errors.New("injected fallback block-body error")
 	fallbackInfoErr := errors.New("injected fallback tx-info error")
@@ -10378,5 +10387,128 @@ func TestTronBackend_Round24ReceiptAliasCorruptIDAndColdPosition(t *testing.T) {
 	gotRaw, _ := proto.Marshal(rcptTx.GetRawData())
 	if hex.EncodeToString(gotRaw) != wantNormTxRawHex {
 		t.Fatalf("P2-R23-03 exact cold pos normalized tx raw = %x, want %s", gotRaw, wantNormTxRawHex)
+	}
+}
+
+func TestTronBackend_MixedAlternateReceiptIDsConsistentAcrossReaders(t *testing.T) {
+	const (
+		ncTx0Hex = "0a087002f80101f00102"
+		ncTx1Hex = "0a087003f80101f00102"
+	)
+
+	mem := ethrawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(mem)
+	owner := testProcessorAddr(1)
+	witness := testProcessorAddr(2)
+	_, _, err := SetupGenesisBlock(mem, &params.Genesis{
+		Config:    params.MainnetChainConfig,
+		Timestamp: 0,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 50_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witness, VoteCount: 100}},
+	})
+	if err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	bc, err := NewBlockChain(mem, sdb, params.MainnetChainConfig)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Close()
+	for n := int64(1); n <= 3; n++ {
+		blk := makeSignedBlockForAuditTest(t, n, n*3000, bc.CurrentBlock().Hash(), witness)
+		if err := bc.InsertBlock(blk); err != nil {
+			t.Fatalf("InsertBlock(%d): %v", n, err)
+		}
+	}
+
+	b0, _ := hex.DecodeString(ncTx0Hex)
+	b1, _ := hex.DecodeString(ncTx1Hex)
+	var pb0, pb1 corepb.Transaction
+	if err := proto.Unmarshal(b0, &pb0); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(b1, &pb1); err != nil {
+		t.Fatal(err)
+	}
+	tx0 := types.NewTransactionFromPB(&pb0)
+	tx1 := types.NewTransactionFromPB(&pb1)
+	canon0 := types.CanonicalJavaTransactionHash(tx0)
+	canon1 := types.CanonicalJavaTransactionHash(tx1)
+	if tx0.Hash() == canon0 || tx1.Hash() == canon1 {
+		t.Fatal("expected distinct ordinary and canonical tx hashes")
+	}
+
+	blk2 := types.NewBlockFromPB(&corepb.Block{
+		BlockHeader: &corepb.BlockHeader{
+			RawData: &corepb.BlockHeaderRaw{
+				Number:         2,
+				Timestamp:      6000,
+				ParentHash:     bc.GetBlockByNumber(1).Hash().Bytes(),
+				WitnessAddress: witness[:],
+			},
+		},
+		Transactions: []*corepb.Transaction{&pb0, &pb1},
+	})
+	if err := rawdb.WriteBlock(mem, blk2); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteTransactionLocation(mem, canon0[:], 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteTransactionLocation(mem, tx0.Hash().Bytes(), 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteTransactionLocation(mem, canon1[:], 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Mixed explicit receipt IDs: T0 uses wire tx0.Hash(), T1 uses canonical canon1.
+	logAddr := bytes.Repeat([]byte{0x41}, 21)
+	if err := rawdb.WriteTransactionInfosByBlock(mem, 2, []*corepb.TransactionInfo{
+		{
+			Id:             tx0.Hash().Bytes(),
+			BlockNumber:    2,
+			BlockTimeStamp: 6000,
+			Fee:            111,
+			Log: []*corepb.TransactionInfo_Log{{
+				Address: logAddr,
+				Topics:  [][]byte{bytes.Repeat([]byte{0x55}, 32)},
+				Data:    []byte{0x01, 0x02},
+			}},
+		},
+		{
+			Id:             canon1.Bytes(),
+			BlockNumber:    2,
+			BlockTimeStamp: 6000,
+			Fee:            222,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := NewTronBackend(bc, nil)
+
+	// 1. Block receipt query accepts mixed IDs and normalizes both to canonical Java IDs.
+	blockInfos, err := backend.GetTransactionInfoByBlockNum(2)
+	if err != nil || len(blockInfos) != 2 {
+		t.Fatalf("GetTransactionInfoByBlockNum(2) = (%+v, %v)", blockInfos, err)
+	}
+	if !bytes.Equal(blockInfos[0].GetId(), canon0[:]) || !bytes.Equal(blockInfos[1].GetId(), canon1[:]) {
+		t.Fatalf("blockInfos IDs = (%x, %x), want (%x, %x)", blockInfos[0].GetId(), blockInfos[1].GetId(), canon0, canon1)
+	}
+
+	// 2. Canonical single-tx query returns normalized canonical info.Id, while ordinary wire-hash query misses cleanly.
+	info0, err := backend.GetTransactionInfoByID(canon0)
+	if err != nil || info0 == nil || !bytes.Equal(info0.GetId(), canon0[:]) || info0.GetFee() != 111 {
+		t.Fatalf("GetTransactionInfoByID(canon0) = (%+v, %v), want fee=111 id=%x", info0, err, canon0)
+	}
+	if aliasInfo, aliasErr := backend.GetTransactionInfoByID(tx0.Hash()); aliasErr == nil || aliasInfo != nil || aliasErr.Error() != "transaction info not found" {
+		t.Fatalf("GetTransactionInfoByID(ordinary Go hash) = (%+v, %v), want transaction info not found", aliasInfo, aliasErr)
+	}
+
+	// 3. Hot log query accepts mixed IDs and emits canonical TransactionHash.
+	from, to := uint64(2), uint64(2)
+	logs, err := backend.GetLogs(jsonrpc.LogFilter{FromBlock: &from, ToBlock: &to})
+	if err != nil || len(logs) != 1 || !strings.EqualFold(logs[0].TransactionHash, "0x"+canon0.Hex()) {
+		t.Fatalf("GetLogs(2..2) = (%+v, %v), want 1 log with TransactionHash=0x%s", logs, err, canon0.Hex())
 	}
 }

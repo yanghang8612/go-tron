@@ -19,6 +19,7 @@ import (
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type rpcTestEnvelope struct {
@@ -207,8 +208,8 @@ func TestRPCBlockExpiryContractsAcrossJSONRPCTronHTTPAndGRPC(t *testing.T) {
 	if blk, err := gs.GetBlockByNum(ctx, &apipb.NumberMessage{Num: 0}); err != nil || blk.GetBlockHeader().GetRawData().GetNumber() != 0 {
 		t.Fatalf("gRPC genesis #0: blk=%v err=%v", blk, err)
 	}
-	if _, err := gs.GetBlockByNum(ctx, &apipb.NumberMessage{Num: 99}); status.Code(err) != codes.NotFound {
-		t.Fatalf("gRPC future #99: code=%v err=%v, want NotFound", status.Code(err), err)
+	if blk, err := gs.GetBlockByNum(ctx, &apipb.NumberMessage{Num: 99}); err != nil || blk == nil || proto.Size(blk) != 0 {
+		t.Fatalf("gRPC future #99: block=%v err=%v, want an empty block and OK", blk, err)
 	}
 	if list, err := gs.GetBlockByLimitNext(ctx, &apipb.BlockLimit{StartNum: 4, EndNum: 6}); err != nil || len(list.GetBlock()) != 2 {
 		t.Fatalf("gRPC retained range [4,6): len=%d err=%v, want 2/nil", len(list.GetBlock()), err)

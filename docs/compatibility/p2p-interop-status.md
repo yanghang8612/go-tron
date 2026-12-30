@@ -65,7 +65,7 @@ is DisconnectReason. These are two separate spaces — intentional in libp2p.
 - `MainnetNetworkID` = 11111
 - `NileNetworkID` = 201910292
 - `ShastaNetworkID` = 1
-- libp2p Parameter default networkId = 0 (when not in config.conf)
+- libp2p Parameter default networkId = 0 (standalone libp2p library default; java-tron NodeConfig defaults p2p.version to 11111)
 - `KademliaOptions.BINS` = 17, `BUCKET_SIZE` = 16, `ALPHA` = 3
 - `KademliaOptions.DISCOVER_CYCLE` = 7200 ms, `WAIT_TIME` = 100 ms
 - `Parameter.MAX_MESSAGE_LENGTH` = 5 MB (TCP), UDP = 2048 bytes
