@@ -8,6 +8,7 @@ import (
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
+	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,9 +38,9 @@ func TestServer_GRPCMetricsRecordedOnLiveCalls(t *testing.T) {
 	if _, err := client.GetChainParameters(context.Background(), &apipb.EmptyMessage{}); err != nil {
 		t.Fatalf("GetChainParameters failed: %v", err)
 	}
-	_, err = client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: -1})
+	err = conn.Invoke(context.Background(), "/protocol.Wallet/GetBlockByNum", []byte{0x0b, 0x0c}, new(corepb.Block), grpc.ForceCodec(rawBytesTestCodec{}))
 	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("GetBlockByNum(-1) err = %v, want InvalidArgument", err)
+		t.Fatalf("GetBlockByNum(malformed) err = %v, want InvalidArgument", err)
 	}
 
 	if got := metrics.GetOrRegisterCounter("grpc/requests", nil).Snapshot().Count(); got < beforeTotal+2 {
@@ -65,7 +66,7 @@ func (*nonUniqueAssetGRPCBackend) GetAssetIssueByNameAt([]byte, uint64) (*contra
 	return nil, tronapi.ErrNonUniqueAsset
 }
 
-func TestF8_GRPCGetAssetIssueByNameNonUniqueMapsToNotFound(t *testing.T) {
+func TestF8_GRPCGetAssetIssueByNameNonUniqueReturnsEmpty(t *testing.T) {
 	srv := grpcapi.NewServer(&nonUniqueAssetGRPCBackend{}, "127.0.0.1:0")
 	if err := srv.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -80,13 +81,13 @@ func TestF8_GRPCGetAssetIssueByNameNonUniqueMapsToNotFound(t *testing.T) {
 
 	walletClient := apipb.NewWalletClient(conn)
 	_, err = walletClient.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("dup")})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("Wallet.GetAssetIssueByName(ErrNonUniqueAsset) = %v, want codes.NotFound", err)
+	if status.Code(err) != codes.OK {
+		t.Fatalf("Wallet.GetAssetIssueByName(ErrNonUniqueAsset) = %v, want codes.OK", err)
 	}
 
 	solidClient := apipb.NewWalletSolidityClient(conn)
 	_, err = solidClient.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("dup")})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("WalletSolidity.GetAssetIssueByName(ErrNonUniqueAsset) = %v, want codes.NotFound", err)
+	if status.Code(err) != codes.OK {
+		t.Fatalf("WalletSolidity.GetAssetIssueByName(ErrNonUniqueAsset) = %v, want codes.OK", err)
 	}
 }

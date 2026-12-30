@@ -292,7 +292,7 @@ func sampleBlockWithTransfer(num int64, witness, owner, to common.Address) *type
 	})
 }
 
-// API-01: Negative offset/limit rejected with HTTP 400 and math.MaxInt limit does not panic.
+// API-01: Negative offset/limit return empty HTTP 200 pages and math.MaxInt limit does not panic.
 func TestHTTP_PaginatedNegativeAndOverflowBounds(t *testing.T) {
 	stub := &auditHTTPStub{
 		solidStubBackend: solidStubBackend{
@@ -317,9 +317,10 @@ func TestHTTP_PaginatedNegativeAndOverflowBounds(t *testing.T) {
 			if err != nil {
 				t.Fatalf("POST %s: %v", ep, err)
 			}
+			data, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("POST %s %s status = %d, want 400", ep, body, resp.StatusCode)
+			if resp.StatusCode != 200 || strings.TrimSpace(string(data)) != "{}" {
+				t.Fatalf("POST %s %s = %d %s, want empty page", ep, body, resp.StatusCode, data)
 			}
 		}
 		// Large limit must not overflow or panic.
@@ -685,6 +686,10 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 	// Strip raw_data_hex so broadcasttransaction MUST reconstruct purely from structured raw_data!
 	delete(fetchedTx, "raw_data_hex")
 	delete(fetchedTx, "txID")
+	if _, present := fetchedTx["visible"]; present {
+		t.Fatal("query transaction includes visible")
+	}
+	fetchedTx["visible"] = true // input addresses were requested as Base58
 	roundTripBody, _ := json.Marshal(fetchedTx)
 	rtRes := postJSON(t, srv.URL+"/wallet/broadcasttransaction", string(roundTripBody))
 	if rtRes["result"] != true || rtRes["txid"] != createdTxID {
@@ -712,18 +717,8 @@ func TestHTTP_BroadcastTransactionStructuredRawDataAndPQAndMaxBytes(t *testing.T
 	wantTS2Raw := []byte{0x70, 0x02}
 	wantTS2Hash := sha256.Sum256(wantTS2Raw)
 	wantTS2Hex := hex.EncodeToString(wantTS2Hash[:])
-	if resBoth["result"] != true || resBoth["txid"] != wantTS2Hex {
-		t.Fatalf("both raw_data+raw_data_hex broadcast = %+v, want txid=%s", resBoth, wantTS2Hex)
-	}
-	if _, hasCode := resBoth["code"]; hasCode {
-		t.Fatalf("P3-R17-04 successful broadcast must omit proto3 default code: %+v", resBoth)
-	}
-	if _, hasMsg := resBoth["message"]; hasMsg {
-		t.Fatalf("P3-R17-04 successful broadcast must omit empty message: %+v", resBoth)
-	}
-	gotBothRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
-	if !bytes.Equal(gotBothRaw, wantTS2Raw) {
-		t.Fatalf("P2-R17-05 broadcast selected raw bytes %x, want 7002", gotBothRaw)
+	if resBoth["code"] != "CONTRACT_VALIDATE_ERROR" || resBoth["txid"] != wantTS2Hex {
+		t.Fatalf("expected missing contract with structured txid %s: %v", wantTS2Hex, resBoth)
 	}
 
 	// (d) Oversized body triggers HTTP 413 Request Entity Too Large.
@@ -1760,8 +1755,8 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 			if hasRes || resConst["code"] != "OTHER_ERROR" || respConst["transaction"] != nil {
 				t.Fatalf("triggerconstantcontract rejected Permission_id=%s resp=%+v, want HTTP 200 OTHER_ERROR (omitted result:false) without transaction", tc.name, respConst)
 			}
-			if _, ok := respConst["execution_time_us"].(float64); !ok {
-				t.Fatalf("triggerconstantcontract rejected Permission_id=%s missing execution_time_us: %+v", tc.name, respConst)
+			if _, ok := respConst["execution_time_us"]; ok {
+				t.Fatalf("triggerconstantcontract rejected Permission_id=%s unexpected execution_time_us: %+v", tc.name, respConst)
 			}
 		}
 
@@ -2346,7 +2341,7 @@ func TestHTTP_Round6PermissionIDErrorCodesAndNonCanonicalDeploy(t *testing.T) {
 	badExtraOut := assertHTTPTriggerOtherError(t, "invalid hex extra_data after simulation", recBadExtra, false,
 		"class org.bouncycastle.util.encoders.DecoderException : exception decoding Hex string: invalid characters encountered in Hex string")
 	// P2-R10-11: Post-simulation conversion error MUST preserve already-populated simulation output
-	// (energy_used, constant_result, execution_time_us) while omitting transaction!
+	// (energy_used, constant_result) while omitting transaction!
 	if gotEU, ok := badExtraOut["energy_used"].(float64); !ok || gotEU != 50 {
 		t.Fatalf("post-sim invalid extra_data dropped energy_used: %+v", badExtraOut)
 	}
@@ -2887,7 +2882,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	}
 
 	// 5. P2-R10-11: Post-simulation Permission_id / extra_data failures preserve populated execution
-	//    output (energy_used, energy_penalty, constant_result, logs, internal_transactions, execution_time_us)
+	//    output (energy_used, energy_penalty, constant_result, logs, internal_transactions)
 	//    without transaction; explicit "extra_data":null fails with NPE; visible container extra_data compacts JSON!
 	for _, tc := range []struct {
 		name      string
@@ -2913,8 +2908,8 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		if itxs, ok := out["internal_transactions"].([]any); !ok || len(itxs) != 1 {
 			t.Fatalf("%s lost internal_transactions: %+v", tc.name, out)
 		}
-		if _, ok := out["execution_time_us"].(float64); !ok {
-			t.Fatalf("%s lost execution_time_us: %+v", tc.name, out)
+		if _, ok := out["execution_time_us"]; ok {
+			t.Fatalf("%s unexpected execution_time_us: %+v", tc.name, out)
 		}
 	}
 	// Visible container-valued extra_data serializes as compact JSON (not raw whitespace/escapes).
@@ -3990,9 +3985,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// P3-R15-02: Raw HTTP size-limit boundary on MaxRequestSize=128:
 	//   - Exact 128-byte request accepted (HTTP 200);
 	//   - Known Content-Length: 129 -> HTTP 413, text/html;charset=iso-8859-1, exact Jetty HTML body;
-	//   - Chunked 129-byte body over real HTTP server -> trigger servlets return HTTP 200 OTHER_ERROR
-	//     with Jetty BadMessageException (413: Request body is too large: 129>128); proposal/unfreeze
-	//     return HTTP 200 {"Error":"body size is too big, the limit is 128"}.
+	//   - Chunked 129-byte bodies return the same HTTP 200 JSON size error across servlets.
 	exact128 := fmt.Sprintf(`{"owner_address":"%s","data":"00","visible":true,"extra_data":"%s"}`, ownerB58, strings.Repeat("a", 31))
 	if len(exact128) != 128 {
 		t.Fatalf("P3-R15-02 fixture len(exact128) = %d, want 128", len(exact128))
@@ -4042,18 +4035,13 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		}
 		return resp.StatusCode, resp.Header.Get("Content-Type"), b
 	}
-	for _, trigEP := range []string{"/wallet/triggerconstantcontract", "/wallet/triggersmartcontract", "/wallet/estimateenergy"} {
-		code, ct, rawResp := sendChunked129(trigEP)
-		var out map[string]any
-		_ = json.Unmarshal(rawResp, &out)
-		recWrap := &httptest.ResponseRecorder{Code: code}
-		assertOtherErrExact("P3-R15-02 chunked 129B "+trigEP, recWrap, out, false,
-			"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 129>128")
-		if ct != "application/json;charset=utf-8" || !bytes.HasSuffix(rawResp, []byte("\n")) {
-			t.Fatalf("P3-R15-02/04 chunked %s ct=%q tail=%q, want application/json;charset=utf-8 + trailing LF", trigEP, ct, rawResp)
+	assertChunkLimit := func(code int, out map[string]any) {
+		t.Helper()
+		if code != http.StatusOK || len(out) != 1 || out["Error"] != "body size is too big, the limit is 128" {
+			t.Fatalf("chunked size error = (%d, %v)", code, out)
 		}
 	}
-	for _, procEP := range []string{"/wallet/proposalcreate", "/wallet/unfreezeasset"} {
+	for _, procEP := range []string{"/wallet/triggerconstantcontract", "/wallet/triggersmartcontract", "/wallet/estimateenergy", "/wallet/proposalcreate", "/wallet/unfreezeasset"} {
 		code, ct, rawResp := sendChunked129(procEP)
 		var out map[string]any
 		_ = json.Unmarshal(rawResp, &out)
@@ -4256,8 +4244,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		code, ct, rawResp := sendChunkedCustom(trigEP, "application/json; charset=UTF-8", body600)
 		var out map[string]any
 		_ = json.Unmarshal(rawResp, &out)
-		assertOtherErrExact("P3-R16-01 chunked 600B "+trigEP, &httptest.ResponseRecorder{Code: code}, out, false,
-			"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 600>128")
+		assertChunkLimit(code, out)
 		if ct != "application/json;charset=utf-8" {
 			t.Fatalf("P3-R16-01 %s ct=%q, want application/json;charset=utf-8", trigEP, ct)
 		}
@@ -4565,10 +4552,10 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	}
 
 	// P2-R17-04: /wallet/broadcasthex MUST NOT enforce Util.checkBodySize on decoded UTF-8 expansion
-	// (89B ISO-8859-1 -> 149B UTF-8 at MaxRequestSize=128 reaches BroadcastTransaction!),
+	// (89B ISO-8859-1 -> 145B UTF-8 at MaxRequestSize=128 reaches BroadcastTransaction!),
 	// while transport-level chunked 129B still returns body size error.
 	stub.lastBroadcastTx = nil
-	latin1BH := `{"transaction":"0a00","x":"` + strings.Repeat(string([]byte{0xe9}), 60) + `"}`
+	latin1BH := `{"transaction":"0a025a00","x":"` + strings.Repeat(string([]byte{0xe9}), 56) + `"}`
 	if len(latin1BH) != 89 {
 		t.Fatalf("P2-R17-04 fixture len(latin1BH) = %d, want 89", len(latin1BH))
 	}
@@ -4579,7 +4566,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	var outBHLatin1 map[string]any
 	_ = json.Unmarshal(recBHLatin1.Body.Bytes(), &outBHLatin1)
 	if recBHLatin1.Code != http.StatusOK || outBHLatin1["result"] != true || stub.lastBroadcastTx == nil {
-		t.Fatalf("P2-R17-04 /wallet/broadcasthex 89B ISO-8859-1->149B UTF-8 = (code=%d, body=%q, broadcasted=%v), want 200 result=true reaching backend",
+		t.Fatalf("P2-R17-04 /wallet/broadcasthex 89B ISO-8859-1->145B UTF-8 = (code=%d, body=%q, broadcasted=%v), want 200 result=true reaching backend",
 			recBHLatin1.Code, recBHLatin1.Body.String(), stub.lastBroadcastTx != nil)
 	}
 	assertSingleTrailingLF("P2-R17-04 broadcasthex latin1", recBHLatin1.Body.String())
@@ -4595,18 +4582,8 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	}
 	stub.lastBroadcastTx = nil
 	recBCConf, outBCConf := postWithCT("/wallet/broadcasttransaction", "application/json", conflictTxJSON)
-	if recBCConf.Code != 200 || outBCConf["result"] != true || outBCConf["txid"] != wantTS2ID {
+	if recBCConf.Code != 200 || outBCConf["code"] != "CONTRACT_VALIDATE_ERROR" || outBCConf["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 		t.Fatalf("P2-R17-05 /wallet/broadcasttransaction conflict = (%d, %+v), want txid=%s", recBCConf.Code, outBCConf, wantTS2ID)
-	}
-	if _, hasCode := outBCConf["code"]; hasCode {
-		t.Fatalf("P3-R17-04 /wallet/broadcasttransaction success must omit code: %+v", outBCConf)
-	}
-	if _, hasMsg := outBCConf["message"]; hasMsg {
-		t.Fatalf("P3-R17-04 /wallet/broadcasttransaction success must omit message: %+v", outBCConf)
-	}
-	gotConfRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
-	if !bytes.Equal(gotConfRaw, []byte{0x70, 0x02}) {
-		t.Fatalf("P2-R17-05 broadcast selected raw bytes = %x, want 7002", gotConfRaw)
 	}
 	for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
 		recSC, outSC := postWithCT(signEP, "application/json", conflictTxJSON)
@@ -4746,8 +4723,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	tcCode, tcCT, tcBody := sendRawHTTP(twoChunkRawReq)
 	var tcOut map[string]any
 	_ = json.Unmarshal(tcBody, &tcOut)
-	assertOtherErrExact("P3-R17-01 two-chunk buffered 129+3 -> 129>128", &httptest.ResponseRecorder{Code: tcCode}, tcOut, false,
-		"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 129>128")
+	assertChunkLimit(tcCode, tcOut)
 	if tcCT != "application/json;charset=utf-8" {
 		t.Fatalf("P3-R17-01 two-chunk ct=%q, want application/json;charset=utf-8", tcCT)
 	}
@@ -4758,8 +4734,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	ocCode, _, ocBody := sendRawHTTP(oneChunk600Req)
 	var ocOut map[string]any
 	_ = json.Unmarshal(ocBody, &ocOut)
-	assertOtherErrExact("P3-R17-01 single-chunk 600B over TCP -> 600>128", &httptest.ResponseRecorder{Code: ocCode}, ocOut, false,
-		"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 600>128")
+	assertChunkLimit(ocCode, ocOut)
 
 	// P3-R17-02: /wallet/getblockbynum, /wallet/getblockbylimitnext, /wallet/getblockbylatestnum
 	// return HTTP 200 {"Error":"body size is too big, the limit is 128"}\n on chunked 129B body.
@@ -4808,7 +4783,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// JsonFormat.printToString(tx, true) nested transaction (no txID/raw_data_hex), and UTF-8 message ("bad").
 	stub.lastBroadcastTx = nil
 	recOddBH, outOddBH := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"a027002"}`)
-	if recOddBH.Code != 200 || outOddBH["result"] != true || outOddBH["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+	if recOddBH.Code != 200 || outOddBH["code"] != "CONTRACT_VALIDATE_ERROR" || outOddBH["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 		t.Fatalf("P3-R17-04 /wallet/broadcasthex odd hex = (%d, %+v), want result=true txid=%s", recOddBH.Code, outOddBH, wantTS2ID)
 	}
 	var nestedOdd map[string]any
@@ -4828,11 +4803,11 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	if rd, _ := nestedOdd["raw_data"].(map[string]any); rd["timestamp"] != float64(2) {
 		t.Fatalf("P3-R17-04 broadcasthex nested raw_data = %+v, want timestamp=2", nestedOdd)
 	}
-	stub.validateErr = errors.New("bad")
-	recBadBH, outBadBH := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a027002"}`)
+	stub.validateErr = &tronapi.ContractValidateError{Msg: "bad"}
+	recBadBH, outBadBH := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a045a007002"}`)
 	stub.validateErr = nil
-	if recBadBH.Code != 200 || outBadBH["result"] != false || outBadBH["message"] != "bad" {
-		t.Fatalf("P3-R17-04 /wallet/broadcasthex error message = (%d, %+v), want UTF-8 'bad' (not hex)", recBadBH.Code, outBadBH)
+	if recBadBH.Code != 200 || outBadBH["result"] != false || outBadBH["message"] != "Contract validate error : bad" {
+		t.Fatalf("P3-R17-04 /wallet/broadcasthex error message = (%d, %+v), want UTF-8 validation message (not hex)", recBadBH.Code, outBadBH)
 	}
 
 	// 7p. Round-19 regressions (P2-R18-02..07, P3-R18-01..05 + §5.2 tightenings):
@@ -4959,8 +4934,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		t.Helper()
 		var out map[string]any
 		_ = json.Unmarshal(body, &out)
-		assertOtherErrExact(label, &httptest.ResponseRecorder{Code: code}, out, false,
-			"class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 129>128")
+		assertChunkLimit(code, out)
 		if ct != "application/json;charset=utf-8" {
 			t.Fatalf("%s ct=%q, want application/json;charset=utf-8", label, ct)
 		}
@@ -5143,6 +5117,9 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	if recOmitTU.Code != 200 || outOmitTU["result"] != true || outOmitTU["txid"] != wantOmitTUID || stub.lastBroadcastTx == nil {
 		t.Fatalf("P2-R18-05 omitted type_url = (%d, %+v), want txid=%s", recOmitTU.Code, outOmitTU, wantOmitTUID)
 	}
+	if outOmitTU["code"] != nil || outOmitTU["message"] != nil {
+		t.Fatalf("success has code or message: %v", outOmitTU)
+	}
 	gotOmitTURaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData())
 	if !bytes.Equal(gotOmitTURaw, wantOmitTURaw) {
 		t.Fatalf("P2-R18-05 omitted type_url raw bytes = %x, want %x", gotOmitTURaw, wantOmitTURaw)
@@ -5151,12 +5128,10 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	stub.lastBroadcastTx = nil
 	recSkipC, outSkipC := postWithCT("/wallet/broadcasttransaction", "application/json",
 		`{"raw_data":{"timestamp":2,"contract":[{}]}}`)
-	if recSkipC.Code != 200 || outSkipC["result"] != true || outSkipC["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+	if recSkipC.Code != 200 || outSkipC["code"] != "CONTRACT_VALIDATE_ERROR" || outSkipC["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 		t.Fatalf("P2-R18-05 malformed contract [{}] = (%d, %+v), want txid=%s", recSkipC.Code, outSkipC, wantTS2ID)
 	}
-	if gotRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData()); !bytes.Equal(gotRaw, []byte{0x70, 0x02}) {
-		t.Fatalf("P2-R18-05 malformed contract raw bytes = %x, want 7002", gotRaw)
-	}
+
 	// (c) Missing raw_data.contract returns HTTP 200 "Field 'contract' is missing" across all 3 endpoints.
 	for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
 		recMC, outMC := postWithCT(txEP, "application/json", `{"raw_data":{"timestamp":2}}`)
@@ -5196,13 +5171,13 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// (e) Odd-length signature ("a" -> 0x0a), ret ([{"fee":1}] -> 2a020801), provider, ContractName (hex & visible UTF-8), Permission_id.
 	stub.lastBroadcastTx = nil
 	recFullFields, outFullFields := postWithCT("/wallet/broadcasttransaction", "application/json",
-		`{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"type_url":"type.googleapis.com/protocol.TransferContract","value":{"amount":1}},"provider":"0a0b","ContractName":"0c0d","Permission_id":2}]},"signature":["a"],"ret":[{"fee":1}]}`)
+		`{"raw_data":{"timestamp":2,"contract":[{"type":"TransferContract","parameter":{"type_url":"type.googleapis.com/protocol.TransferContract","value":{"amount":1}},"provider":"0a0b","ContractName":"0c0d","Permission_id":2}]},"signature":["a`+strings.Repeat("00", 64)+`"],"ret":[{"fee":1}]}`)
 	if recFullFields.Code != 200 || outFullFields["result"] != true || stub.lastBroadcastTx == nil {
 		t.Fatalf("P2-R18-05 full fields visible=false = (%d, %+v)", recFullFields.Code, outFullFields)
 	}
 	pbFull := stub.lastBroadcastTx.Proto()
-	if len(pbFull.Signature) != 1 || !bytes.Equal(pbFull.Signature[0], []byte{0x0a}) {
-		t.Fatalf("P2-R18-05 odd signature = %x, want [0a]", pbFull.Signature)
+	if len(pbFull.Signature) != 1 || !bytes.Equal(pbFull.Signature[0], append([]byte{0x0a}, make([]byte, 64)...)) {
+		t.Fatalf("P2-R18-05 odd signature = %x, want 0a followed by 64 zeroes", pbFull.Signature)
 	}
 	if len(pbFull.Ret) != 1 || pbFull.Ret[0].Fee != 1 {
 		t.Fatalf("P2-R18-05 ret = %+v, want [{Fee:1}]", pbFull.Ret)
@@ -5418,7 +5393,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 	// "00" returns HTTP 200 admission rejection.
 	stub.lastBroadcastTx = nil
 	recBHWS, outBHWS := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a02  7002"}`)
-	if recBHWS.Code != 200 || outBHWS["result"] != true || outBHWS["txid"] != wantTS2ID {
+	if recBHWS.Code != 200 || outBHWS["code"] != "CONTRACT_VALIDATE_ERROR" || outBHWS["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 		t.Fatalf("P3-R18-03 broadcasthex whitespace hex = (%d, %+v), want txid=%s", recBHWS.Code, outBHWS, wantTS2ID)
 	}
 	for _, badHex := range []string{"0X0a027002", "zz"} {
@@ -5432,15 +5407,15 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		t.Fatalf("P3-R18-03 broadcasthex '00' = (%d, %+v), want HTTP 200 admission rejection", recBHAdm.Code, outBHAdm)
 	}
 	// Ordinary /wallet/broadcasttransaction failure omits result & encodes message according to visible.
-	stub.validateErr = errors.New("bad")
-	recBCFailF, outBCFailF := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"contract":[],"timestamp":2}}`)
-	recBCFailT, outBCFailT := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"contract":[],"timestamp":2},"visible":true}`)
+	stub.validateErr = &tronapi.ContractValidateError{Msg: "bad"}
+	recBCFailF, outBCFailF := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"amount":1}}}],"timestamp":2}}`)
+	recBCFailT, outBCFailT := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"amount":1}}}],"timestamp":2},"visible":true}`)
 	stub.validateErr = nil
-	if _, hasRes := outBCFailF["result"]; recBCFailF.Code != 200 || hasRes || outBCFailF["message"] != "626164" {
-		t.Fatalf("P3-R18-03 broadcast fail visible=false = (%d, %+v), want omitted result & hex '626164'", recBCFailF.Code, outBCFailF)
+	if _, hasRes := outBCFailF["result"]; recBCFailF.Code != 200 || hasRes || outBCFailF["message"] != hex.EncodeToString([]byte("Contract validate error : bad")) {
+		t.Fatalf("P3-R18-03 broadcast fail visible=false = (%d, %+v), want omitted result & hex validation message", recBCFailF.Code, outBCFailF)
 	}
-	if _, hasRes := outBCFailT["result"]; recBCFailT.Code != 200 || hasRes || outBCFailT["message"] != "bad" {
-		t.Fatalf("P3-R18-03 broadcast fail visible=true = (%d, %+v), want omitted result & UTF-8 'bad'", recBCFailT.Code, outBCFailT)
+	if _, hasRes := outBCFailT["result"]; recBCFailT.Code != 200 || hasRes || outBCFailT["message"] != "Contract validate error : bad" {
+		t.Fatalf("P3-R18-03 broadcast fail visible=true = (%d, %+v), want omitted result & UTF-8 validation message", recBCFailT.Code, outBCFailT)
 	}
 
 	// P3-R18-04: /wallet/createCommonTransaction returns HTTP 200 on missing/invalid contractType
@@ -5516,7 +5491,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		const wantUnkTxID = "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103"
 		stub.lastBroadcastTx = nil
 		recBHUnk, outBHUnk := postWithCT("/wallet/broadcasthex", "application/json", `{"transaction":"0a087002f80101f00102"}`)
-		if recBHUnk.Code != 200 || outBHUnk["result"] != true || outBHUnk["txid"] != wantUnkTxID {
+		if recBHUnk.Code != 200 || outBHUnk["code"] != "CONTRACT_VALIDATE_ERROR" || outBHUnk["txid"] != wantUnkTxID || stub.lastBroadcastTx != nil {
 			t.Fatalf("P2-R19-07 /wallet/broadcasthex unknown-field txid = (%d, %+v), want txid=%s", recBHUnk.Code, outBHUnk, wantUnkTxID)
 		}
 	}
@@ -5534,12 +5509,10 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		} {
 			stub.lastBroadcastTx = nil
 			recB, outB := postWithCT("/wallet/broadcasttransaction", "application/json", tc.body)
-			if recB.Code != 200 || outB["result"] != true || outB["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+			if recB.Code != 200 || outB["code"] != "CONTRACT_VALIDATE_ERROR" || outB["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 				t.Fatalf("P2-R19-01 broadcast %s = (%d, %+v), want txid=%s", tc.name, recB.Code, outB, wantTS2ID)
 			}
-			if gotRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData()); !bytes.Equal(gotRaw, []byte{0x70, 0x02}) {
-				t.Fatalf("P2-R19-01 broadcast %s raw = %x, want 7002", tc.name, gotRaw)
-			}
+
 			for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
 				recS, outS := postWithCT(signEP, "application/json", tc.body)
 				txExt, _ := outS["transaction"].(map[string]any)
@@ -5568,11 +5541,8 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		wantOddDataID := hex.EncodeToString(wantOddDataSum[:])
 		stub.lastBroadcastTx = nil
 		recOD, outOD := postWithCT("/wallet/broadcasttransaction", "application/json", `{"raw_data":{"timestamp":2,"data":"a","contract":[]}}`)
-		if recOD.Code != 200 || outOD["result"] != true || outOD["txid"] != wantOddDataID || stub.lastBroadcastTx == nil {
+		if recOD.Code != 200 || outOD["code"] != "CONTRACT_VALIDATE_ERROR" || outOD["txid"] != wantOddDataID || stub.lastBroadcastTx != nil {
 			t.Fatalf("P2-R19-01 raw_data.data='a' = (%d, %+v), want txid=%s", recOD.Code, outOD, wantOddDataID)
-		}
-		if gotRaw, _ := proto.Marshal(stub.lastBroadcastTx.Proto().GetRawData()); !bytes.Equal(gotRaw, wantOddDataRaw) {
-			t.Fatalf("P2-R19-01 raw_data.data='a' raw = %x, want 52010a7002", gotRaw)
 		}
 		// (d) Invalid signature:["zz"] -> HTTP 200 Java servlet ParseException ("INVALID hex String"), NOT HTTP 400.
 		for _, txEP := range []string{"/wallet/broadcasttransaction", "/wallet/getsignweight", "/wallet/getapprovedlist"} {
@@ -5588,7 +5558,7 @@ func TestHTTP_Round11JavaParserMergeAndEnvelopeParity(t *testing.T) {
 		const formTxBody = `raw_data=%7B%22contract%22%3A%5B%5D%2C%22timestamp%22%3A2%7D&visible=false`
 		stub.lastBroadcastTx = nil
 		recFB, outFB := postWithCT("/wallet/broadcasttransaction", "application/x-www-form-urlencoded", formTxBody)
-		if recFB.Code != 200 || outFB["result"] != true || outFB["txid"] != wantTS2ID || stub.lastBroadcastTx == nil {
+		if recFB.Code != 200 || outFB["code"] != "CONTRACT_VALIDATE_ERROR" || outFB["txid"] != wantTS2ID || stub.lastBroadcastTx != nil {
 			t.Fatalf("P2-R19-02 form broadcast = (%d, %+v), want txid=%s", recFB.Code, outFB, wantTS2ID)
 		}
 		for _, signEP := range []string{"/wallet/getsignweight", "/wallet/getapprovedlist"} {
@@ -5934,21 +5904,21 @@ func TestHTTP_Round21CodexAuditParity(t *testing.T) {
 		}{
 			{
 				name:        "out_of_order_unknown_varints",
-				txWireHex:   "0a087002f80101f00102",
-				wantRawHex:  "7002f00102f80101",
-				wantTxIDHex: "957d1274e792606da4d0b4fae3cae18fadff6dc379e24532d9618c722d608103",
+				txWireHex:   "0a0c5a0208017002f80101f00102",
+				wantRawHex:  "5a0208017002f00102f80101",
+				wantTxIDHex: "dd334fe464151eea5ee0f2154f8767d23c5848ced04baacc14410578b1ef2dde",
 			},
 			{
 				name:        "nonminimal_unknown_varint",
-				txWireHex:   "0a067002f0018200",
-				wantRawHex:  "7002f00102",
-				wantTxIDHex: "9de626b0e6682e68323aadfc9c1018a18de57ade6f8001eba3ccb90f97411bf2",
+				txWireHex:   "0a0a5a0208017002f0018200",
+				wantRawHex:  "5a0208017002f00102",
+				wantTxIDHex: "f476007b28dbe16ed4ae2043c1b83a064a413291d840419338b558da8aba857f",
 			},
 			{
 				name:        "nonminimal_unknown_length",
-				txWireHex:   "0a077002f201810041",
-				wantRawHex:  "7002f2010141",
-				wantTxIDHex: "c3f3a4899df37ba99d136f942313c0d293538ff092e9609055afc58b731cc63e",
+				txWireHex:   "0a0b5a0208017002f201810041",
+				wantRawHex:  "5a0208017002f2010141",
+				wantTxIDHex: "b3e7b788452ba04543eec2834d9d1b7ec02254d60dc31b782928ee74763b754a",
 			},
 		}
 		for _, tc := range cases {

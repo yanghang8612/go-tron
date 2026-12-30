@@ -68,14 +68,9 @@ type txBuildMeta struct {
 	jsonObj *javaJSONNode
 }
 
-func decodeTxBuildBody(w http.ResponseWriter, r *http.Request, dst any) (txBuildMeta, bool) {
-	raw, err := readServletRequestBody(r)
+func (api *API) decodeTxBuildBody(w http.ResponseWriter, r *http.Request, dst any) (txBuildMeta, bool) {
+	raw, err := api.readDecodedJavaServletBody(r)
 	if err != nil {
-		writeReadBodyError(w, err)
-		return txBuildMeta{}, false
-	}
-	const maxTxBuildBodyBytes = 4 << 20
-	if err := checkJavaBodySize(raw, maxTxBuildBodyBytes); err != nil {
 		writeReadBodyError(w, err)
 		return txBuildMeta{}, false
 	}
@@ -92,10 +87,10 @@ func decodeTxBuildBody(w http.ResponseWriter, r *http.Request, dst any) (txBuild
 		writeHTTPProcessError(w, jErr)
 		return txBuildMeta{}, false
 	}
-	isForm := r != nil && r.Header.Get("Content-Type") == "application/x-www-form-urlencoded"
+
 	// Mirror java-tron Util.getVisiblePost (`Boolean.parseBoolean(getString("visible"))`)
 	// and Jetty form-urlencoded scalar string coercion into Go struct fields.
-	unmarshalRaw := coerceTxBuildFields(raw, jsonObj, dst, isForm)
+	unmarshalRaw := coerceTxBuildFields(raw, jsonObj, dst)
 	if err := json.Unmarshal(unmarshalRaw, dst); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return txBuildMeta{}, false
@@ -103,87 +98,91 @@ func decodeTxBuildBody(w http.ResponseWriter, r *http.Request, dst any) (txBuild
 	return txBuildMeta{jsonObj: jsonObj}, true
 }
 
-func coerceTxBuildFields(raw []byte, obj *javaJSONNode, dst any, isForm bool) []byte {
+func coerceTxBuildFields(raw []byte, obj *javaJSONNode, dst any) []byte {
 	if obj == nil || obj.kind != jObject {
 		return raw
 	}
-	var m map[string]json.RawMessage
-	changed := false
-	ensureMap := func() bool {
-		if m != nil {
-			return true
-		}
-		return json.Unmarshal(raw, &m) == nil
-	}
-	if vis, ok := obj.fields["visible"]; ok && vis != nil && vis.kind == jString {
-		if ensureMap() {
-			if strings.EqualFold(vis.str, "true") {
-				m["visible"] = json.RawMessage("true")
-			} else {
-				m["visible"] = json.RawMessage("false")
-			}
-			changed = true
-		}
-	}
-	if isForm && dst != nil {
-		t := reflect.TypeOf(dst)
-		if t.Kind() == reflect.Pointer {
-			t = t.Elem()
-		}
-		if t.Kind() == reflect.Struct {
-			for i := 0; i < t.NumField(); i++ {
-				f := t.Field(i)
-				tag := f.Tag.Get("json")
-				if tag == "" || tag == "-" {
-					continue
-				}
-				name, _, _ := strings.Cut(tag, ",")
-				if name == "" || name == "visible" {
-					continue
-				}
-				node, ok := obj.fields[name]
-				if !ok || node == nil || node.kind != jString {
-					continue
-				}
-				switch f.Type.Kind() {
-				case reflect.Bool:
-					if strings.EqualFold(node.str, "true") {
-						if ensureMap() {
-							m[name] = json.RawMessage("true")
-							changed = true
-						}
-					} else if strings.EqualFold(node.str, "false") {
-						if ensureMap() {
-							m[name] = json.RawMessage("false")
-							changed = true
-						}
-					}
-				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-					if _, err := strconv.ParseInt(node.str, 10, 64); err == nil {
-						if ensureMap() {
-							m[name] = json.RawMessage(node.str)
-							changed = true
-						}
-					}
-				case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-					if _, err := strconv.ParseUint(node.str, 10, 64); err == nil {
-						if ensureMap() {
-							m[name] = json.RawMessage(node.str)
-							changed = true
-						}
-					}
-				}
-			}
-		}
-	}
-	if !changed {
+	if dst == nil {
 		return raw
 	}
-	patched, err := json.Marshal(m)
-	if err != nil {
-		return raw
+	patched, changed := coerceField(obj, reflect.TypeOf(dst))
+	if changed {
+		return patched
 	}
-	return patched
+	return raw
+}
+
+// Coerce only the integer and boolean fields of the target DTO. In particular,
+// IDs and arbitrary byte strings must not pass through a floating-point number.
+func coerceField(node *javaJSONNode, typ reflect.Type) (json.RawMessage, bool) {
+	if node == nil {
+		return nil, false
+	}
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch node.kind {
+	case jObject:
+		if typ.Kind() != reflect.Struct {
+			break
+		}
+		var fields map[string]json.RawMessage
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			child := node.fields[name]
+			v, changed := coerceField(child, f.Type)
+			if name == "visible" && child != nil && child.kind == jString {
+				v, changed = json.RawMessage(strconv.FormatBool(strings.EqualFold(child.str, "true"))), true
+			}
+			if changed {
+				if fields == nil && json.Unmarshal(node.raw, &fields) != nil {
+					return node.raw, false
+				}
+				fields[name] = v
+			}
+		}
+		if fields != nil {
+			out, err := json.Marshal(fields)
+			return out, err == nil
+		}
+	case jArray:
+		if typ.Kind() != reflect.Slice || typ.Elem().Kind() == reflect.Uint8 {
+			break
+		}
+		var values []json.RawMessage
+		for i, child := range node.elems {
+			if v, changed := coerceField(child, typ.Elem()); changed {
+				if values == nil && json.Unmarshal(node.raw, &values) != nil {
+					return node.raw, false
+				}
+				values[i] = v
+			}
+		}
+		if values != nil {
+			out, err := json.Marshal(values)
+			return out, err == nil
+		}
+	case jString:
+		switch typ.Kind() {
+		case reflect.Bool:
+			if strings.EqualFold(node.str, "true") || strings.EqualFold(node.str, "false") {
+				return json.RawMessage(strings.ToLower(node.str)), true
+			}
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			if num, err := strconv.ParseInt(node.str, 10, 64); err == nil {
+				return json.RawMessage(strconv.FormatInt(num, 10)), true
+			}
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			if num, err := strconv.ParseUint(node.str, 10, 64); err == nil {
+				return json.RawMessage(strconv.FormatUint(num, 10)), true
+			}
+		}
+	}
+	return node.raw, false
 }
 
 // rawJSONContainsUnpairedSurrogate scans a raw JSON slice for any string token
@@ -274,7 +273,7 @@ func (api *API) transferAsset(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -316,7 +315,7 @@ func (api *API) participateAssetIssue(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -356,7 +355,7 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 		URL          string `json:"url"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -382,19 +381,23 @@ func (api *API) createWitness(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
 	var body struct {
 		OwnerAddress string `json:"owner_address"`
+		Support      *bool  `json:"support"`
 		Votes        []struct {
 			VoteAddress string `json:"vote_address"`
 			VoteCount   int64  `json:"vote_count"`
 		} `json:"votes"`
 		Visible bool `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -418,6 +421,7 @@ func (api *API) voteWitnessAccount(w http.ResponseWriter, r *http.Request) {
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_VoteWitnessContract, &contractpb.VoteWitnessContract{
 		OwnerAddress: append([]byte(nil), owner[:]...),
 		Votes:        voteList,
+		Support:      body.Support == nil || *body.Support,
 	}, 0)
 	if err != nil {
 		writeBuildContractError(w, err)
@@ -439,7 +443,7 @@ func (api *API) updateWitness(w http.ResponseWriter, r *http.Request) {
 		UpdateURL    string `json:"update_url"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -473,7 +477,7 @@ func (api *API) withdrawBalance(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -503,7 +507,7 @@ func (api *API) updateBrokerage(w http.ResponseWriter, r *http.Request) {
 		Brokerage    int32  `json:"brokerage"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -536,7 +540,7 @@ func (api *API) freezeBalance(w http.ResponseWriter, r *http.Request) {
 		ReceiverAddress string        `json:"receiver_address"`
 		Visible         bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -573,7 +577,7 @@ func (api *API) unfreezeBalance(w http.ResponseWriter, r *http.Request) {
 		ReceiverAddress string        `json:"receiver_address"`
 		Visible         bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -610,7 +614,7 @@ func (api *API) freezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		Resource      ResourceField `json:"resource"`
 		Visible       bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -642,7 +646,7 @@ func (api *API) unfreezeBalanceV2(w http.ResponseWriter, r *http.Request) {
 		Resource        ResourceField `json:"resource"`
 		Visible         bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -672,7 +676,7 @@ func (api *API) cancelAllUnfreezeV2(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -706,7 +710,7 @@ func (api *API) delegateResource(w http.ResponseWriter, r *http.Request) {
 		LockPeriod      int64         `json:"lock_period"`
 		Visible         bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -744,7 +748,7 @@ func (api *API) undelegateResource(w http.ResponseWriter, r *http.Request) {
 		Resource        ResourceField `json:"resource"`
 		Visible         bool          `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -779,7 +783,7 @@ func (api *API) withdrawExpireUnfreeze(w http.ResponseWriter, r *http.Request) {
 		OwnerAddress string `json:"owner_address"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}

@@ -1635,7 +1635,7 @@ func (s *isolationStubBackend) GetDelegatedResourceAccountIndexAt(addr common.Ad
 func (s *isolationStubBackend) GetDelegatedResourceAccountIndexV2(addr common.Address) (*tronapi.DelegationIndexInfo, error) {
 	s.liveDelegationIndexCalls++
 	return &tronapi.DelegationIndexInfo{
-		Account:     hex.EncodeToString(addr.Bytes()),
+		Account:    hex.EncodeToString(addr.Bytes()),
 		ToAccounts: []string{hex.EncodeToString(common.Address{0x41, 0x7f}.Bytes())},
 	}, nil
 }
@@ -1646,7 +1646,7 @@ func (s *isolationStubBackend) GetDelegatedResourceAccountIndexV2At(addr common.
 		return nil, s.delegationAtErr
 	}
 	return &tronapi.DelegationIndexInfo{
-		Account:     hex.EncodeToString(addr.Bytes()),
+		Account:    hex.EncodeToString(addr.Bytes()),
 		ToAccounts: []string{hex.EncodeToString(common.Address{0x41, 0x8f}.Bytes())},
 	}, nil
 }
@@ -2966,13 +2966,15 @@ func assertAssetRoutesUseBound(t *testing.T, prefix string, stub *isolationStubB
 		t.Fatalf("getassetissuebyaccount status: %d", resp.StatusCode)
 	}
 	var byAccount struct {
-		ID          string `json:"id"`
-		TotalSupply int64  `json:"total_supply"`
+		Assets []struct {
+			ID          string `json:"id"`
+			TotalSupply int64  `json:"total_supply"`
+		} `json:"assetIssue"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&byAccount); err != nil {
 		t.Fatal(err)
 	}
-	if byAccount.ID != "bound-account" || byAccount.TotalSupply != 77 {
+	if len(byAccount.Assets) != 1 || byAccount.Assets[0].ID != "bound-account" || byAccount.Assets[0].TotalSupply != 77 {
 		t.Fatalf("asset by account = %+v, want bound sentinel", byAccount)
 	}
 	if stub.assetAccountAtBlock != wantBlock {
@@ -3118,7 +3120,7 @@ func assertMarketRoutesUseBound(t *testing.T, prefix string, stub *isolationStub
 		t.Fatalf("live GetMarketOrdersByAccount called %d times, want 0", stub.liveMarketOrdersCalls)
 	}
 
-	resp, err = http.Post(prefix+"/getmarketpricebypair", "application/json", strings.NewReader(`{"sell_token_id":"73656c6c","buy_token_id":"627579"}`))
+	resp, err = http.Post(prefix+"/getmarketpricebypair", "application/json", strings.NewReader(`{"sell_token_id":"5f","buy_token_id":"31303030303031"}`))
 	if err != nil {
 		t.Fatalf("getmarketpricebypair request failed: %v", err)
 	}
@@ -3145,7 +3147,7 @@ func assertMarketRoutesUseBound(t *testing.T, prefix string, stub *isolationStub
 		t.Fatalf("live GetMarketPriceByPair called %d times, want 0", stub.liveMarketPriceCalls)
 	}
 
-	resp, err = http.Post(prefix+"/getmarketorderlistbypair", "application/json", strings.NewReader(`{"sell_token_id":"73656c6c","buy_token_id":"627579"}`))
+	resp, err = http.Post(prefix+"/getmarketorderlistbypair", "application/json", strings.NewReader(`{"sell_token_id":"5f","buy_token_id":"31303030303031"}`))
 	if err != nil {
 		t.Fatalf("getmarketorderlistbypair request failed: %v", err)
 	}
@@ -3233,8 +3235,8 @@ func assertMarketRouteErrorsUseBound(t *testing.T, prefix string, stub *isolatio
 	}{
 		{name: "getmarketorderbyid", path: "/getmarketorderbyid", body: `{"value":"6f72646572"}`},
 		{name: "getmarketordersfromaccount", path: "/getmarketordersfromaccount", body: `{"address":"411234567890"}`},
-		{name: "getmarketpricebypair", path: "/getmarketpricebypair", body: `{"sell_token_id":"73656c6c","buy_token_id":"627579"}`},
-		{name: "getmarketorderlistbypair", path: "/getmarketorderlistbypair", body: `{"sell_token_id":"73656c6c","buy_token_id":"627579"}`},
+		{name: "getmarketpricebypair", path: "/getmarketpricebypair", body: `{"sell_token_id":"5f","buy_token_id":"31303030303031"}`},
+		{name: "getmarketorderlistbypair", path: "/getmarketorderlistbypair", body: `{"sell_token_id":"5f","buy_token_id":"31303030303031"}`},
 		{name: "getmarketpairlist", path: "/getmarketpairlist", body: `{}`},
 	}
 	for _, tt := range tests {

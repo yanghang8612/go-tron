@@ -633,7 +633,7 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 
 	// 7. broadcasthex encodes JsonFormat.printToString(tx, true) (without computed txID/raw_data_hex
 	//    and with raw hex Any.value, NOT unpacked object) and raw UTF-8 error message (BroadcastHexServlet.java:53-54, P3-R18-03).
-	be.validateErr = errors.New("bad tx")
+	be.validateErr = &tronapi.ContractValidateError{Msg: "bad tx"}
 	txBytes, _ := proto.Marshal(signedTx)
 	recBH := httptest.NewRecorder()
 	handler.ServeHTTP(recBH, httptest.NewRequest(http.MethodPost, "/wallet/broadcasthex",
@@ -642,7 +642,7 @@ func TestHTTPParityAuditHardening(t *testing.T) {
 	if err := json.Unmarshal(recBH.Body.Bytes(), &bhOut); err != nil {
 		t.Fatal(err)
 	}
-	if bhOut["message"] != "bad tx" {
+	if bhOut["message"] != "Contract validate error : bad tx" {
 		t.Fatalf("broadcasthex message expected UTF-8 'bad tx', got %#v", bhOut["message"])
 	}
 	nestedTxStr, ok := bhOut["transaction"].(string)

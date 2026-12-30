@@ -666,15 +666,15 @@ func newSolidityClient(t *testing.T, backend tronapi.Backend) apipb.WalletSolidi
 	return apipb.NewWalletSolidityClient(conn)
 }
 
-// TestSolidity_GetNowBlock_NoSolidBlock checks that GetNowBlock returns NotFound
+// TestSolidity_GetNowBlock_NoSolidBlock checks that GetNowBlock returns an empty message
 // when the solid block does not exist in the stub chain.
 func TestSolidity_GetNowBlock_NoSolidBlock(t *testing.T) {
 	backend := &solidTestBackend{solidNum: 0} // stub GetBlockByNumber returns b.block (nil)
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -706,14 +706,14 @@ func TestSolidity_GetNowBlock_ReturnsSolidBlock(t *testing.T) {
 }
 
 // TestSolidity_GetBlockByNum_AboveSolid verifies that requesting a block
-// number above the solid boundary returns NotFound.
+// number above the solid boundary returns an empty message.
 func TestSolidity_GetBlockByNum_AboveSolid(t *testing.T) {
 	backend := &solidTestBackend{solidNum: 5}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 10})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for block above solid, got %v", err)
+	got, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 10})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -987,9 +987,9 @@ func TestSolidity_GetTransactionCountByBlockNum_AboveSolid(t *testing.T) {
 	}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetTransactionCountByBlockNum(context.Background(), &apipb.NumberMessage{Num: 10})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for tx count above solid, got %v", err)
+	got, err := client.GetTransactionCountByBlockNum(context.Background(), &apipb.NumberMessage{Num: 10})
+	if err != nil || got == nil || got.GetNum() != -1 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 	if backend.lastNumQueried != 0 {
 		t.Fatalf("backend queried block %d for unsolidified tx count, want no lookup", backend.lastNumQueried)
@@ -1006,9 +1006,9 @@ func TestSolidity_GetTransactionByIdRejectsAboveSolidBeforeBackend(t *testing.T)
 	}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: hash[:]})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for tx above solid, got %v", err)
+	got, err := client.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: hash[:]})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 	if backend.txBlockCalls != 1 {
 		t.Fatalf("GetTransactionBlockNumByID called %d times, want 1", backend.txBlockCalls)
@@ -1035,8 +1035,8 @@ func TestSolidity_GetTransactionByIdWithinSolidReadsBackend(t *testing.T) {
 	if resp.GetRawData().GetTimestamp() != 2 {
 		t.Fatalf("GetTransactionById timestamp = %d, want 2", resp.GetRawData().GetTimestamp())
 	}
-	if backend.txBlockCalls != 1 {
-		t.Fatalf("GetTransactionBlockNumByID called %d times, want 1", backend.txBlockCalls)
+	if backend.txBlockCalls != 2 {
+		t.Fatalf("GetTransactionBlockNumByID called %d times, want 2", backend.txBlockCalls)
 	}
 	if backend.txCalls != 1 {
 		t.Fatalf("GetTransactionByID called %d times, want 1", backend.txCalls)
@@ -1073,9 +1073,9 @@ func TestSolidity_GetTransactionInfoByIdRejectsAboveSolidBeforeBackend(t *testin
 	}
 	client := newSolidityClient(t, backend)
 
-	_, err := client.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: hash[:]})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound for tx info above solid, got %v", err)
+	got, err := client.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: hash[:]})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 	if backend.txBlockCalls != 1 {
 		t.Fatalf("GetTransactionBlockNumByID called %d times, want 1", backend.txBlockCalls)
@@ -1102,8 +1102,8 @@ func TestSolidity_GetTransactionInfoByIdWithinSolidReadsBackend(t *testing.T) {
 	if resp.GetBlockNumber() != 9 {
 		t.Fatalf("GetTransactionInfoById block = %d, want 9", resp.GetBlockNumber())
 	}
-	if backend.txBlockCalls != 1 {
-		t.Fatalf("GetTransactionBlockNumByID called %d times, want 1", backend.txBlockCalls)
+	if backend.txBlockCalls != 2 {
+		t.Fatalf("GetTransactionBlockNumByID called %d times, want 2", backend.txBlockCalls)
 	}
 	if backend.txInfoCalls != 1 {
 		t.Fatalf("GetTransactionInfoByID called %d times, want 1", backend.txInfoCalls)
@@ -1189,7 +1189,7 @@ func TestSolidity_GetAccountBackendErrorReturnsInternal(t *testing.T) {
 	}
 }
 
-func TestSolidity_GetAccountByIdAddressUsesSolidBoundArchivePath(t *testing.T) {
+func TestSolidity_GetAccountByIdIgnoresAddress(t *testing.T) {
 	addr := solidityTestAddress(0x22)
 	accountAt := types.NewAccount(common.BytesToAddress(addr), corepb.AccountType_Normal)
 	accountAt.SetBalance(300)
@@ -1203,11 +1203,8 @@ func TestSolidity_GetAccountByIdAddressUsesSolidBoundArchivePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAccountById: %v", err)
 	}
-	if resp.GetBalance() != 300 {
-		t.Fatalf("GetAccountById balance = %d, want 300", resp.GetBalance())
-	}
-	if backend.lastAccountAt != 77 {
-		t.Fatalf("GetAccountAt block = %d, want solid block 77", backend.lastAccountAt)
+	if proto.Size(resp) != 0 || backend.lastAccountAt != 0 {
+		t.Fatalf("address should not be resolved: %v", resp)
 	}
 	if backend.liveAccountCalls != 0 {
 		t.Fatalf("live GetAccount called %d times, want 0", backend.liveAccountCalls)
@@ -1887,15 +1884,15 @@ func TestSolidity_MarketQueriesUseSolidBoundArchivePath(t *testing.T) {
 			BuyTokenQuantity:  111,
 		}},
 		marketPriceAt: &corepb.MarketPriceList{
-			SellTokenId: []byte("sell"),
-			BuyTokenId:  []byte("buy"),
+			SellTokenId: []byte("_"),
+			BuyTokenId:  []byte("1000001"),
 			Prices:      []*corepb.MarketPrice{{SellTokenQuantity: 12, BuyTokenQuantity: 120}},
 		},
 		marketPairAt: []*corepb.MarketOrder{{
 			OrderId:           []byte("pair-order"),
-			SellTokenId:       []byte("sell"),
+			SellTokenId:       []byte("_"),
 			SellTokenQuantity: 13,
-			BuyTokenId:        []byte("buy"),
+			BuyTokenId:        []byte("1000001"),
 			BuyTokenQuantity:  130,
 		}},
 		marketPairListAt: &corepb.MarketOrderPairList{OrderPair: []*corepb.MarketOrderPair{{
@@ -1934,8 +1931,8 @@ func TestSolidity_MarketQueriesUseSolidBoundArchivePath(t *testing.T) {
 	}
 
 	price, err := client.GetMarketPriceByPair(context.Background(), &corepb.MarketOrderPair{
-		SellTokenId: []byte("sell"),
-		BuyTokenId:  []byte("buy"),
+		SellTokenId: []byte("_"),
+		BuyTokenId:  []byte("1000001"),
 	})
 	if err != nil {
 		t.Fatalf("GetMarketPriceByPair: %v", err)
@@ -1951,8 +1948,8 @@ func TestSolidity_MarketQueriesUseSolidBoundArchivePath(t *testing.T) {
 	}
 
 	pairOrders, err := client.GetMarketOrderListByPair(context.Background(), &corepb.MarketOrderPair{
-		SellTokenId: []byte("sell"),
-		BuyTokenId:  []byte("buy"),
+		SellTokenId: []byte("_"),
+		BuyTokenId:  []byte("1000001"),
 	})
 	if err != nil {
 		t.Fatalf("GetMarketOrderListByPair: %v", err)
@@ -1993,7 +1990,7 @@ func TestSolidity_MarketQueriesSurfaceBackendError(t *testing.T) {
 		},
 	}
 	client := newSolidityClient(t, backend)
-	pair := &corepb.MarketOrderPair{SellTokenId: []byte("sell"), BuyTokenId: []byte("buy")}
+	pair := &corepb.MarketOrderPair{SellTokenId: []byte("_"), BuyTokenId: []byte("1000001")}
 	tests := []struct {
 		name string
 		call func() error
@@ -2075,7 +2072,7 @@ func TestSolidity_GetExchangeByIdUsesSolidBoundArchivePath(t *testing.T) {
 	}
 	client := newSolidityClient(t, backend)
 
-	resp, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte("8")})
+	resp, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte{0, 0, 0, 0, 0, 0, 0, 8}})
 	if err != nil {
 		t.Fatalf("GetExchangeById: %v", err)
 	}
@@ -2107,7 +2104,7 @@ func TestSolidity_ExchangeQueriesSurfaceBackendError(t *testing.T) {
 			return err
 		}},
 		{name: "GetExchangeById", call: func() error {
-			_, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte("8")})
+			_, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte{0, 0, 0, 0, 0, 0, 0, 8}})
 			return err
 		}},
 	}

@@ -2,7 +2,6 @@ package tronapi
 
 import (
 	"bufio"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -296,10 +295,10 @@ func TestC04_KeepAliveChunkedCORSPreflightPreservesChunkTracking(t *testing.T) {
 		"81\r\n" + body129 + "\r\n3\r\n   \r\n0\r\n\r\n"
 
 	for _, tc := range []struct {
-		name       string
-		origin     string
-		wantCode   int
-		wantACAO   string
+		name     string
+		origin   string
+		wantCode int
+		wantACAO string
 	}{
 		{"allowed_preflight", "https://a.com", http.StatusNoContent, "https://a.com"},
 		{"disallowed_preflight", "https://evil.com", http.StatusForbidden, ""},
@@ -346,23 +345,12 @@ func TestC04_KeepAliveChunkedCORSPreflightPreservesChunkTracking(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read POST body: %v", err)
 			}
-			var parsed struct {
-				Result struct {
-					Code    string `json:"code"`
-					Message string `json:"message"`
-				} `json:"result"`
-			}
+			var parsed map[string]string
 			if err := json.Unmarshal(postBody, &parsed); err != nil {
-				t.Fatalf("decode POST body %q: %v", string(postBody), err)
+				t.Fatalf("decode POST body %q: %v", postBody, err)
 			}
-			msgBytes, err := hex.DecodeString(parsed.Result.Message)
-			if err != nil {
-				t.Fatalf("hex decode result.message %q: %v", parsed.Result.Message, err)
-			}
-			const wantMsg = "class org.eclipse.jetty.http.BadMessageException : 413: Request body is too large: 129>128"
-			if parsed.Result.Code != "OTHER_ERROR" || string(msgBytes) != wantMsg {
-				t.Fatalf("post-CORS-preflight 129+3 = (code=%q, msg=%q), want (OTHER_ERROR, %q)",
-					parsed.Result.Code, string(msgBytes), wantMsg)
+			if postResp.StatusCode != 200 || parsed["Error"] != "body size is too big, the limit is 128" {
+				t.Fatalf("post-CORS-preflight 129+3 = %d %s", postResp.StatusCode, postBody)
 			}
 		})
 	}

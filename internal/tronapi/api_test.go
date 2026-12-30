@@ -985,7 +985,7 @@ func TestGetContractPopulatesCodeHashFromBytecode(t *testing.T) {
 	}
 }
 
-func TestTriggerConstantContractIncludesExecutionTimeUs(t *testing.T) {
+func TestTriggerConstantContractOmitsExecutionTimeUs(t *testing.T) {
 	stub := &stubBackend{
 		triggerResult: &tronapi.TriggerResult{
 			EnergyUsed: 100,
@@ -997,8 +997,8 @@ func TestTriggerConstantContractIncludesExecutionTimeUs(t *testing.T) {
 
 	got := postJSON(t, srv.URL+"/wallet/triggerconstantcontract",
 		`{"owner_address":"410000000000000000000000000000000000000001","contract_address":"410000000000000000000000000000000000000002","data":"0x"}`)
-	if _, ok := got["execution_time_us"].(float64); !ok {
-		t.Fatalf("missing numeric execution_time_us in response: %v", got)
+	if _, ok := got["execution_time_us"]; ok {
+		t.Fatalf("unexpected execution_time_us in response: %v", got)
 	}
 }
 
@@ -1406,8 +1406,8 @@ func TestGetTransactionFromPendingNotFound(t *testing.T) {
 
 	result := postJSON(t, srv.URL+"/wallet/gettransactionfrompending",
 		`{"value":"aabbcc"}`)
-	if _, hasError := result["Error"]; !hasError {
-		t.Fatalf("expected Error field in not-found response, got %v", result)
+	if len(result) != 0 {
+		t.Fatalf("expected empty pending response, got %v", result)
 	}
 }
 
@@ -1467,7 +1467,7 @@ func TestListNodes(t *testing.T) {
 	if !ok {
 		t.Fatalf("node address is not an object")
 	}
-	if addr["host"] != "127.0.0.1" {
+	if addr["host"] != hex.EncodeToString([]byte("127.0.0.1")) {
 		t.Fatalf("unexpected host: %v", addr["host"])
 	}
 }
@@ -1827,10 +1827,10 @@ func TestMarketLiveQueriesSurfaceBackendError(t *testing.T) {
 		path string
 		body string
 	}{
-		{name: "order by id", path: "/wallet/getmarketorderbyid", body: `{"value":"order","visible":true}`},
+		{name: "order by id", path: "/wallet/getmarketorderbyid", body: `{"value":"6f72646572","visible":true}`},
 		{name: "orders by account", path: "/wallet/getmarketordersfromaccount", body: `{"address":"4101000000000000000000000000000000000000000000"}`},
-		{name: "price by pair", path: "/wallet/getmarketpricebypair", body: `{"sell_token_id":"sell","buy_token_id":"buy","visible":true}`},
-		{name: "order list by pair", path: "/wallet/getmarketorderlistbypair", body: `{"sell_token_id":"sell","buy_token_id":"buy","visible":true}`},
+		{name: "price by pair", path: "/wallet/getmarketpricebypair", body: `{"sell_token_id":"_","buy_token_id":"1000001","visible":true}`},
+		{name: "order list by pair", path: "/wallet/getmarketorderlistbypair", body: `{"sell_token_id":"_","buy_token_id":"1000001","visible":true}`},
 		{name: "pair list", path: "/wallet/getmarketpairlist", body: `{}`},
 	}
 	for _, tt := range tests {
@@ -1982,8 +1982,8 @@ func TestGetPaginatedProposalList(t *testing.T) {
 	srv := newTestServer(t, stub)
 	defer srv.Close()
 	result := postJSON(t, srv.URL+"/wallet/getpaginatedproposallist", `{"offset":0,"limit":10}`)
-	if _, ok := result["proposals"]; !ok {
-		t.Fatalf("expected proposals key, got %v", result)
+	if len(result) != 0 {
+		t.Fatalf("expected empty page, got %v", result)
 	}
 }
 
@@ -2108,8 +2108,8 @@ func TestGetPaginatedExchangeList(t *testing.T) {
 		t.Fatalf("GET negative offset getpaginatedexchangelist: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("negative offset status = %d, want 400", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("negative offset status = %d, want 200", resp.StatusCode)
 	}
 }
 
@@ -2340,8 +2340,8 @@ func TestValidateAddressValid(t *testing.T) {
 	srv := newTestServer(t, stub)
 	defer srv.Close()
 	result := postJSON(t, srv.URL+"/wallet/validateaddress",
-		`{"address":"411234567890123456789012345678901234567890ab"}`)
-	if result["message"] != "test" {
+		`{"address":"411234567890123456789012345678901234567890"}`)
+	if result["message"] != "Hex string format" || result["result"] != true {
 		t.Fatalf("unexpected message: %v", result)
 	}
 }
@@ -2469,7 +2469,7 @@ func TestBroadcastTransactionValidateError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("message is not valid hex: %v", err)
 	}
-	if string(decoded) != "owner account not found" {
+	if string(decoded) != "Contract validate error : owner account not found" {
 		t.Fatalf("decoded message mismatch: got %q", string(decoded))
 	}
 
@@ -2485,7 +2485,7 @@ func TestBroadcastTransactionValidateError(t *testing.T) {
 	if _, hasResult := visResult["result"]; hasResult {
 		t.Fatalf("visible=true expected omitted 'result' on failure, got %+v", visResult)
 	}
-	if visResult["code"] != "CONTRACT_VALIDATE_ERROR" || visResult["message"] != "owner account not found" {
+	if visResult["code"] != "CONTRACT_VALIDATE_ERROR" || visResult["message"] != "Contract validate error : owner account not found" {
 		t.Fatalf("visible=true failure = %+v, want UTF-8 message 'owner account not found'", visResult)
 	}
 	if stub.lastValidatedTx == nil || len(stub.lastValidatedTx.Proto().GetRawData().GetContract()) != 1 ||

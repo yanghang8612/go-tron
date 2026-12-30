@@ -13,12 +13,12 @@ import (
 func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 	expected := map[string][]string{
 		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAtContext"},
-		"GetAccount":                         {"GetAccountAt"},
-		"GetAccountById":                     {"GetAccountAt", "GetAccountByIdAt"},
+		"GetAccount":                         {"GetAccountAt", "GetAccountAtContext"},
+		"GetAccountById":                     {"GetAccountByIdAt"},
 		"GetAssetIssueById":                  {"GetAssetIssueByIDAt"},
-		"GetAssetIssueListByName":            {"GetAssetIssueListAt"},
-		"GetAssetIssueByName":                {"GetAssetIssueByNameAt"},
-		"GetAssetIssueList":                  {"GetAssetIssueListAt"},
+		"GetAssetIssueListByName":            {"GetAssetIssueListAt", "GetAssetIssueListByNameAtContext", "GetAssetIssueListAtContext"},
+		"GetAssetIssueByName":                {"GetAssetIssueByNameAt", "GetAssetIssueByNameAtContext"},
+		"GetAssetIssueList":                  {"GetAssetIssueListAt", "GetAssetIssueListAtContext"},
 		"GetAvailableUnfreezeCount":          {"GetAvailableUnfreezeCountAt"},
 		"GetBandwidthPrices":                 {"GetBandwidthPricesAt"},
 		"GetBlock":                           {"GetBlockByHash"},
@@ -34,22 +34,22 @@ func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 		"GetDelegatedResourceV2":             {"GetDelegatedResourceV2At"},
 		"GetEnergyPrices":                    {"GetEnergyPricesAt"},
 		"GetExchangeById":                    {"GetExchangeByIDAt"},
-		"GetMarketOrderByAccount":            {"GetMarketOrdersByAccountAt"},
-		"GetMarketOrderById":                 {"GetMarketOrderByIDAt"},
-		"GetMarketOrderListByPair":           {"GetMarketOrderListByPairAt"},
-		"GetMarketPairList":                  {"GetMarketPairListAt"},
-		"GetMarketPriceByPair":               {"GetMarketPriceByPairAt"},
+		"GetMarketOrderByAccount":            {"GetMarketOrdersByAccountAt", "GetMarketOrdersByAccountAtContext"},
+		"GetMarketOrderById":                 {"GetMarketOrderByIDAt", "GetMarketOrderByIDAtContext"},
+		"GetMarketOrderListByPair":           {"GetMarketOrderListByPairAt", "GetMarketOrderListByPairAtContext"},
+		"GetMarketPairList":                  {"GetMarketPairListAt", "GetMarketPairListAtContext"},
+		"GetMarketPriceByPair":               {"GetMarketPriceByPairAt", "GetMarketPriceByPairAtContext"},
 		"GetNowBlock":                        {"GetBlockByNumber"},
 		"GetNowBlock2":                       {"GetBlockByNumber"},
-		"GetPaginatedAssetIssueList":         {"GetAssetIssueListPaginatedAt"},
-		"GetPaginatedNowWitnessList":         {"GetPaginatedNowWitnessListAt"},
-		"GetRewardInfo":                      {"GetRewardAt"},
-		"GetTransactionById":                 {"GetTransactionByID"},
+		"GetPaginatedAssetIssueList":         {"GetAssetIssueListPaginatedAt", "GetAssetIssueListPaginatedAtContext"},
+		"GetPaginatedNowWitnessList":         {"GetPaginatedNowWitnessListAt", "GetPaginatedNowWitnessListAtContext"},
+		"GetRewardInfo":                      {"GetRewardAt", "GetRewardAtContext"},
+		"GetTransactionById":                 {"GetTransactionByID", "GetSolidifiedTransactionByID"},
 		"GetTransactionCountByBlockNum":      {"GetBlockByNumber"},
 		"GetTransactionInfoByBlockNum":       {"GetTransactionInfoByBlockNum"},
-		"GetTransactionInfoById":             {"GetTransactionInfoByID"},
-		"ListExchanges":                      {"ListExchangesAt"},
-		"ListWitnesses":                      {"ListWitnessesAt"},
+		"GetTransactionInfoById":             {"GetTransactionInfoByID", "GetSolidifiedTransactionInfoByID"},
+		"ListExchanges":                      {"ListExchangesAt", "ListExchangesAtContext"},
+		"ListWitnesses":                      {"ListWitnessesAt", "ListWitnessesAtContext"},
 		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAtContext"},
 		"getSolidBlockByNumber":              {"GetBlockByNumber"},
 		"solidNum":                           {"SolidifiedBlockNum"},
@@ -64,13 +64,15 @@ func TestSolidityServerBackendCallsAreAudited(t *testing.T) {
 
 func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 	expectedArchive := map[string][]string{
+		"GetTransactionById":                 {"GetSolidifiedTransactionByID"},
+		"GetTransactionInfoById":             {"GetSolidifiedTransactionInfoByID"},
 		"EstimateEnergy":                     {"EstimateEnergyWithOptionsAtContext"},
-		"GetAccount":                         {"GetAccountAt"},
-		"GetAccountById":                     {"GetAccountAt", "GetAccountByIdAt"},
+		"GetAccount":                         {"GetAccountAt", "GetAccountAtContext"},
+		"GetAccountById":                     {"GetAccountByIdAt"},
 		"GetAssetIssueById":                  {"GetAssetIssueByIDAt"},
-		"GetAssetIssueListByName":            {"GetAssetIssueListAt"},
-		"GetAssetIssueByName":                {"GetAssetIssueByNameAt"},
-		"GetAssetIssueList":                  {"GetAssetIssueListAt"},
+		"GetAssetIssueListByName":            {"GetAssetIssueListAt", "GetAssetIssueListByNameAtContext", "GetAssetIssueListAtContext"},
+		"GetAssetIssueByName":                {"GetAssetIssueByNameAt", "GetAssetIssueByNameAtContext"},
+		"GetAssetIssueList":                  {"GetAssetIssueListAt", "GetAssetIssueListAtContext"},
 		"GetAvailableUnfreezeCount":          {"GetAvailableUnfreezeCountAt"},
 		"GetBandwidthPrices":                 {"GetBandwidthPricesAt"},
 		"GetBrokerageInfo":                   {"GetBrokerageInfoAt"},
@@ -83,16 +85,16 @@ func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 		"GetDelegatedResourceV2":             {"GetDelegatedResourceV2At"},
 		"GetEnergyPrices":                    {"GetEnergyPricesAt"},
 		"GetExchangeById":                    {"GetExchangeByIDAt"},
-		"GetMarketOrderByAccount":            {"GetMarketOrdersByAccountAt"},
-		"GetMarketOrderById":                 {"GetMarketOrderByIDAt"},
-		"GetMarketOrderListByPair":           {"GetMarketOrderListByPairAt"},
-		"GetMarketPairList":                  {"GetMarketPairListAt"},
-		"GetMarketPriceByPair":               {"GetMarketPriceByPairAt"},
-		"GetPaginatedAssetIssueList":         {"GetAssetIssueListPaginatedAt"},
-		"GetPaginatedNowWitnessList":         {"GetPaginatedNowWitnessListAt"},
-		"GetRewardInfo":                      {"GetRewardAt"},
-		"ListExchanges":                      {"ListExchangesAt"},
-		"ListWitnesses":                      {"ListWitnessesAt"},
+		"GetMarketOrderByAccount":            {"GetMarketOrdersByAccountAt", "GetMarketOrdersByAccountAtContext"},
+		"GetMarketOrderById":                 {"GetMarketOrderByIDAt", "GetMarketOrderByIDAtContext"},
+		"GetMarketOrderListByPair":           {"GetMarketOrderListByPairAt", "GetMarketOrderListByPairAtContext"},
+		"GetMarketPairList":                  {"GetMarketPairListAt", "GetMarketPairListAtContext"},
+		"GetMarketPriceByPair":               {"GetMarketPriceByPairAt", "GetMarketPriceByPairAtContext"},
+		"GetPaginatedAssetIssueList":         {"GetAssetIssueListPaginatedAt", "GetAssetIssueListPaginatedAtContext"},
+		"GetPaginatedNowWitnessList":         {"GetPaginatedNowWitnessListAt", "GetPaginatedNowWitnessListAtContext"},
+		"GetRewardInfo":                      {"GetRewardAt", "GetRewardAtContext"},
+		"ListExchanges":                      {"ListExchangesAt", "ListExchangesAtContext"},
+		"ListWitnesses":                      {"ListWitnessesAt", "ListWitnessesAtContext"},
 		"TriggerConstantContract":            {"TriggerConstantContractWithOptionsAtContext"},
 	}
 
@@ -115,7 +117,7 @@ func TestSolidityServerArchiveCallsUseSolidBound(t *testing.T) {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || !isGRPCAPISolidityBackendSelector(sel.X) {
+			if !ok || !isGRPCAPISolidityCallReceiver(sel.X) {
 				return true
 			}
 			if !solidityAuditStringInSlice(sel.Sel.Name, wantCalls) {
@@ -235,7 +237,7 @@ func solidityServerBackendCalls(t *testing.T) map[string][]string {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || !isGRPCAPISolidityBackendSelector(sel.X) {
+			if !ok || !isGRPCAPISolidityCallReceiver(sel.X) {
 				return true
 			}
 			calls[sel.Sel.Name] = struct{}{}
@@ -297,6 +299,25 @@ func solidityAuditExprTypeName(expr ast.Expr) string {
 	default:
 		return ""
 	}
+}
+
+func isGRPCAPISolidityCallReceiver(expr ast.Expr) bool {
+	if isGRPCAPISolidityBackendSelector(expr) {
+		return true
+	}
+	field, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if recv, ok := field.X.(*ast.Ident); ok && recv.Name == "s" {
+		return field.Sel.Name == "solidLookup" || field.Sel.Name == "solidInfoLookup"
+	}
+	opt, ok := field.X.(*ast.SelectorExpr)
+	if !ok || opt.Sel.Name != "ctxOpt" {
+		return false
+	}
+	recv, ok := opt.X.(*ast.Ident)
+	return ok && recv.Name == "s"
 }
 
 func isGRPCAPISolidityBackendSelector(expr ast.Expr) bool {

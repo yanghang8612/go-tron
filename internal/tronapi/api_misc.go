@@ -1,6 +1,7 @@
 package tronapi
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -23,10 +24,16 @@ func formatAddressStringForVisibility(s string, visible bool) string {
 }
 
 func formatProposalInfoForVisibility(p *ProposalInfo, visible bool) *ProposalInfo {
-	if p == nil || !visible {
+	if p == nil {
 		return p
 	}
 	cp := *p
+	if cp.State == "PENDING" {
+		cp.State = ""
+	}
+	if !visible {
+		return &cp
+	}
 	cp.ProposerAddress = formatAddressStringForVisibility(p.ProposerAddress, true)
 	if len(p.Approvals) > 0 {
 		cp.Approvals = make([]string, len(p.Approvals))
@@ -38,12 +45,12 @@ func formatProposalInfoForVisibility(p *ProposalInfo, visible bool) *ProposalInf
 }
 
 func formatProposalInfoListForVisibility(list []*ProposalInfo, visible bool) []*ProposalInfo {
-	if !visible || len(list) == 0 {
+	if len(list) == 0 {
 		return list
 	}
 	out := make([]*ProposalInfo, len(list))
 	for i, p := range list {
-		out[i] = formatProposalInfoForVisibility(p, true)
+		out[i] = formatProposalInfoForVisibility(p, visible)
 	}
 	return out
 }
@@ -65,13 +72,14 @@ func (api *API) handleGetProposalById(w http.ResponseWriter, r *http.Request, bo
 			ID      *int64 `json:"id"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			if idStr == "" && body.ID != nil {
-				idStr = strconv.FormatInt(*body.ID, 10)
-			}
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		if idStr == "" && body.ID != nil {
+			idStr = strconv.FormatInt(*body.ID, 10)
+		}
+		if body.Visible {
+			visible = true
 		}
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
@@ -95,7 +103,7 @@ func (api *API) handleGetProposalById(w http.ResponseWriter, r *http.Request, bo
 			w.Write([]byte("{}"))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if p == nil {
@@ -123,7 +131,7 @@ func (api *API) getPaginatedProposalList(w http.ResponseWriter, r *http.Request)
 }
 
 func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	offset, limit, visible, ok := parsePaginatedRequest(w, r)
+	offset, limit, visible, ok := api.parsePaginatedRequest(w, r)
 	if !ok {
 		return
 	}
@@ -145,11 +153,12 @@ func (api *API) handleGetPaginatedProposalList(w http.ResponseWriter, r *http.Re
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	if proposals == nil {
-		proposals = []*ProposalInfo{}
+	if len(proposals) == 0 {
+		writeEmptyJSON(w)
+		return
 	}
 	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"proposals": formatProposalInfoListForVisibility(proposals, visible)})
 	w.Header().Set("Content-Type", "application/json")
@@ -166,7 +175,7 @@ func (api *API) metricsStub(w http.ResponseWriter, _ *http.Request) {
 // Util.printTransactionFee (Util.java:152-156): returns {"Receipt": <ResourceReceipt>}
 // (or {} when absent).
 func (api *API) getTransactionReceiptById(w http.ResponseWriter, r *http.Request) {
-	hash, visible, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := api.parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
@@ -180,11 +189,31 @@ func (api *API) validateAddress(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Address string `json:"address"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			addr = body.Address
+		if !api.decodeQueryBody(w, r, &body) {
+			return
 		}
+		addr = body.Address
 	}
-	valid, msg := api.backend.ValidateAddress(addr)
+	var raw []byte
+	var err error
+	msg := "Length error"
+	switch len(addr) {
+	case 42:
+		raw, err = hex.DecodeString(addr)
+		msg = "Hex string format"
+	case 34:
+		var parsed common.Address
+		parsed, err = crypto.Base58ToAddress(addr)
+		raw = parsed[:]
+		msg = "Base58check format"
+	case 28:
+		raw, err = base64.StdEncoding.DecodeString(addr)
+		msg = "Base64 format"
+	}
+	valid := err == nil && len(raw) == common.AddressLength && raw[0] == common.AddressPrefixMainnet
+	if !valid && msg != "Length error" {
+		msg = "Invalid address"
+	}
 	data, _ := json.Marshal(map[string]interface{}{
 		"result":  valid,
 		"message": msg,

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/grpcapi"
@@ -714,9 +715,9 @@ func TestTriggerConstantContractCarriesEnergyPenalty(t *testing.T) {
 
 func TestGetNowBlock_NoBlock(t *testing.T) {
 	client := newTestClient(t, &testBackend{block: nil})
-	_, err := client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -738,9 +739,9 @@ func TestGetNowBlock_WithBlock(t *testing.T) {
 
 func TestGetBlockByNum_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{block: nil})
-	_, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 100})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetBlockByNum(context.Background(), &apipb.NumberMessage{Num: 100})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -883,9 +884,9 @@ func TestGetBlockBalanceTrace(t *testing.T) {
 
 func TestGetTransactionById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{tx: nil})
-	_, err := client.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetTransactionById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -986,9 +987,9 @@ func TestGetNowBlock2_WithBlock(t *testing.T) {
 
 func TestGetNowBlock2_NoBlock(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.GetNowBlock2(context.Background(), &apipb.EmptyMessage{})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetNowBlock2(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1159,14 +1160,8 @@ func TestGetBlockDetailFalseOmitsTransactionBody(t *testing.T) {
 	}
 	assertMultiTxBlock2("GetBlockByNum2(2)", byNum2)
 
-	// Negative numeric selector rejected with InvalidArgument.
-	if _, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: "-1"}); status.Code(err) != codes.InvalidArgument ||
-		!strings.Contains(err.Error(), "num must be non-positive number.") {
-		t.Fatalf("GetBlock(-1) = %v, want InvalidArgument 'num must be non-positive number.'", err)
-	}
-
 	// P2-R18-07: Missing / above-head numeric block ("999", missing "5") returns empty BlockExtention + OK.
-	for _, missNum := range []string{"999", "5"} {
+	for _, missNum := range []string{"-1", "999", "5"} {
 		emptyResp, err := client.GetBlock(context.Background(), &apipb.BlockReq{IdOrNum: missNum, Detail: true})
 		if err != nil {
 			t.Fatalf("GetBlock(%q) err = %v, want nil (OK empty BlockExtention)", missNum, err)
@@ -1285,9 +1280,9 @@ func (e *stubGRPCNotFoundErr) NotFound() bool { return e.notFound }
 
 func TestGetBlockById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetBlockById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1342,9 +1337,9 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 		t.Run(tc.name+"/block", func(t *testing.T) {
 			backend := &testBackend{}
 			client := newTestClient(t, backend)
-			_, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: tc.start, EndNum: tc.end})
-			if status.Code(err) != codes.InvalidArgument {
-				t.Fatalf("want InvalidArgument, got %v", err)
+			got, err := client.GetBlockByLimitNext(context.Background(), &apipb.BlockLimit{StartNum: tc.start, EndNum: tc.end})
+			if err != nil || got == nil || proto.Size(got) != 0 {
+				t.Fatalf("unexpected miss response %v, err %v", got, err)
 			}
 			if backend.rangeCalls != 0 {
 				t.Fatalf("GetBlocksByRange called %d times for invalid range, want 0", backend.rangeCalls)
@@ -1353,9 +1348,9 @@ func TestGetBlockByLimitNextRejectsInvalidRangeBeforeBackend(t *testing.T) {
 		t.Run(tc.name+"/extension", func(t *testing.T) {
 			backend := &testBackend{}
 			client := newTestClient(t, backend)
-			_, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: tc.start, EndNum: tc.end})
-			if status.Code(err) != codes.InvalidArgument {
-				t.Fatalf("want InvalidArgument, got %v", err)
+			got, err := client.GetBlockByLimitNext2(context.Background(), &apipb.BlockLimit{StartNum: tc.start, EndNum: tc.end})
+			if err != nil || got == nil || proto.Size(got) != 0 {
+				t.Fatalf("unexpected miss response %v, err %v", got, err)
 			}
 			if backend.rangeCalls != 0 {
 				t.Fatalf("GetBlocksByRange called %d times for invalid range, want 0", backend.rangeCalls)
@@ -1476,9 +1471,9 @@ func TestGetTransactionCountByBlockNum(t *testing.T) {
 
 func TestGetContract_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{contract: nil})
-	_, err := client.GetContract(context.Background(), &apipb.BytesMessage{Value: make([]byte, 21)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetContract(context.Background(), &apipb.BytesMessage{Value: make([]byte, 21)})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1493,9 +1488,9 @@ func TestGetContract_BackendErrorReturnsInternal(t *testing.T) {
 
 func TestGetContract_PreservesNotFoundError(t *testing.T) {
 	client := newTestClient(t, &testBackend{contractErr: errors.New("contract not found")})
-	_, err := client.GetContract(context.Background(), &apipb.BytesMessage{Value: make([]byte, 21)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetContract(context.Background(), &apipb.BytesMessage{Value: make([]byte, 21)})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1567,9 +1562,9 @@ func TestGetPaginatedNowWitnessList(t *testing.T) {
 		t.Fatalf("page = %+v, want second witness", resp.GetWitnesses())
 	}
 
-	_, err = client.GetPaginatedNowWitnessList(context.Background(), &apipb.PaginatedMessage{Offset: -1, Limit: 1})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("negative offset error = %v, want InvalidArgument", err)
+	resp, err = client.GetPaginatedNowWitnessList(context.Background(), &apipb.PaginatedMessage{Offset: -1, Limit: 1})
+	if err != nil || proto.Size(resp) != 0 {
+		t.Fatalf("negative offset response = %v, err %v", resp, err)
 	}
 }
 
@@ -1716,8 +1711,8 @@ func TestAssetIssueLiveQueriesSurfaceBackendError(t *testing.T) {
 func TestGetMarketOrderById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
 	_, err := client.GetMarketOrderById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	if status.Code(err) != codes.Internal || status.Convert(err).Message() != "order not found in store" {
+		t.Fatalf("unexpected market error: %v", err)
 	}
 }
 
@@ -1843,7 +1838,7 @@ func TestGetExchangeById_Found(t *testing.T) {
 			SecondTokenBalance: 700,
 		},
 	})
-	resp, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte("7")})
+	resp, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte{0, 0, 0, 0, 0, 0, 0, 7}})
 	if err != nil {
 		t.Fatalf("GetExchangeById: %v", err)
 	}
@@ -1854,9 +1849,9 @@ func TestGetExchangeById_Found(t *testing.T) {
 
 func TestGetExchangeById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte("7")})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte{0, 0, 0, 0, 0, 0, 0, 7}})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1871,7 +1866,7 @@ func TestExchangeLiveQueriesSurfaceBackendError(t *testing.T) {
 			return err
 		}},
 		{name: "GetExchangeById", call: func() error {
-			_, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte("7")})
+			_, err := client.GetExchangeById(context.Background(), &apipb.BytesMessage{Value: []byte{0, 0, 0, 0, 0, 0, 0, 7}})
 			return err
 		}},
 		{name: "GetPaginatedExchangeList", call: func() error {
@@ -1890,9 +1885,9 @@ func TestExchangeLiveQueriesSurfaceBackendError(t *testing.T) {
 
 func TestGetTransactionInfoById_NotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("want NotFound, got %v", err)
+	got, err := client.GetTransactionInfoById(context.Background(), &apipb.BytesMessage{Value: make([]byte, 32)})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 }
 
@@ -1971,26 +1966,25 @@ func TestTotalTransactionBackendError(t *testing.T) {
 
 func TestCreateTransaction_MissingRequest(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.CreateTransaction(context.Background(), &contractpb.TransferContract{})
-	// Empty addresses produce a stub nil tx from testBackend; server returns internal error
-	if err != nil && status.Code(err) == codes.Internal {
-		return // acceptable – nil tx from stub
+	got, err := client.CreateTransaction(context.Background(), &contractpb.TransferContract{})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("expected empty transaction, got %v err %v", got, err)
 	}
-	// Also acceptable if the server returned a transaction (shouldn't happen with nil stub)
 }
 
-func TestCreateTransaction2_InvalidArgument(t *testing.T) {
+func TestCreateTransaction2_ValidationResult(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.CreateTransaction2(context.Background(), nil)
-	// nil proto becomes an empty message on the wire; no panic expected
-	_ = err
+	got, err := client.CreateTransaction2(context.Background(), &contractpb.TransferContract{})
+	if err != nil || got.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || !strings.HasPrefix(string(got.GetResult().GetMessage()), "Contract validate error : ") {
+		t.Fatalf("expected validation result, got %v err %v", got, err)
+	}
 }
 
 func TestBroadcastTransaction_Success(t *testing.T) {
 	blk := makeBlock(1)
 	client := newTestClient(t, &testBackend{block: blk})
 	resp, err := client.BroadcastTransaction(context.Background(), &corepb.Transaction{
-		RawData: &corepb.TransactionRaw{},
+		RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract}}},
 	})
 	if err != nil {
 		t.Fatalf("BroadcastTransaction: %v", err)
@@ -2000,35 +1994,35 @@ func TestBroadcastTransaction_Success(t *testing.T) {
 	}
 }
 
-func TestFreezeBalanceV2_InvalidArgument(t *testing.T) {
+func TestFreezeBalanceV2_ValidationResult(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.FreezeBalanceV2(context.Background(), &contractpb.FreezeBalanceV2Contract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	got, err := client.FreezeBalanceV2(context.Background(), &contractpb.FreezeBalanceV2Contract{})
+	if err != nil || got.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || !strings.HasPrefix(string(got.GetResult().GetMessage()), "Contract validate error : ") {
+		t.Fatalf("expected validation result, got %v err %v", got, err)
 	}
 }
 
-func TestDelegateResource_InvalidArgument(t *testing.T) {
+func TestDelegateResource_ValidationResult(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.DelegateResource(context.Background(), &contractpb.DelegateResourceContract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	got, err := client.DelegateResource(context.Background(), &contractpb.DelegateResourceContract{})
+	if err != nil || got.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || !strings.HasPrefix(string(got.GetResult().GetMessage()), "Contract validate error : ") {
+		t.Fatalf("expected validation result, got %v err %v", got, err)
 	}
 }
 
-func TestProposalCreate_InvalidArgument(t *testing.T) {
+func TestProposalCreate_ValidationResult(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.ProposalCreate(context.Background(), &contractpb.ProposalCreateContract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	got, err := client.ProposalCreate(context.Background(), &contractpb.ProposalCreateContract{})
+	if err != nil || got.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || !strings.HasPrefix(string(got.GetResult().GetMessage()), "Contract validate error : ") {
+		t.Fatalf("expected validation result, got %v err %v", got, err)
 	}
 }
 
-func TestDeployContract_InvalidArgument(t *testing.T) {
+func TestDeployContract_ValidationResult(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.DeployContract(context.Background(), &contractpb.CreateSmartContract{})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("want InvalidArgument, got %v", err)
+	got, err := client.DeployContract(context.Background(), &contractpb.CreateSmartContract{})
+	if err != nil || got.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR || !strings.HasPrefix(string(got.GetResult().GetMessage()), "Contract validate error : ") {
+		t.Fatalf("expected validation result, got %v err %v", got, err)
 	}
 }
 
@@ -2120,9 +2114,9 @@ func TestGetAssetIssueByNameAndListByName(t *testing.T) {
 
 func TestGetAssetIssueByNameNotFound(t *testing.T) {
 	client := newTestClient(t, &testBackend{})
-	_, err := client.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("MISSING")})
-	if status.Code(err) != codes.NotFound {
-		t.Fatalf("GetAssetIssueByName error = %v, want NotFound", err)
+	got, err := client.GetAssetIssueByName(context.Background(), &apipb.BytesMessage{Value: []byte("MISSING")})
+	if err != nil || got == nil || proto.Size(got) != 0 {
+		t.Fatalf("unexpected miss response %v, err %v", got, err)
 	}
 
 	list, err := client.GetAssetIssueListByName(context.Background(), &apipb.BytesMessage{Value: []byte("MISSING")})
@@ -2211,7 +2205,7 @@ func TestVoteWitnessAccount2RejectsNilVoteAndPreservesDuplicates(t *testing.T) {
 	owner := common.Address{0x41, 0x01}.Bytes()
 	w1 := common.Address{0x41, 0x02}.Bytes()
 
-	// 1) Nil *Vote element must return InvalidArgument instead of panicking!
+	// 1) Nil *Vote element must return a validation result instead of panicking!
 	_, err := client.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
 		OwnerAddress: owner,
 		Votes:        []*contractpb.VoteWitnessContract_Vote{nil},
@@ -2219,11 +2213,11 @@ func TestVoteWitnessAccount2RejectsNilVoteAndPreservesDuplicates(t *testing.T) {
 	// Note: protobuf wire marshal serializes a nil element in repeated message slice
 	// as an empty Vote{} on the client side; calling Server directly tests in-process nil pointer safety.
 	srv := grpcapi.NewServer(be, "")
-	if _, directErr := srv.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
+	if ext, directErr := srv.VoteWitnessAccount2(context.Background(), &contractpb.VoteWitnessContract{
 		OwnerAddress: owner,
 		Votes:        []*contractpb.VoteWitnessContract_Vote{nil},
-	}); status.Code(directErr) != codes.InvalidArgument {
-		t.Fatalf("direct VoteWitnessAccount2(nil vote) err = %v, want InvalidArgument", directErr)
+	}); directErr != nil || ext.GetResult().GetCode() != apipb.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("direct VoteWitnessAccount2(nil vote) err = %v, want validation result", directErr)
 	}
 	_ = err
 
@@ -2287,17 +2281,22 @@ func TestGRPCProtobufAdmissionGuardAndBuilderValidateMapping(t *testing.T) {
 	}
 
 	// 2. Guarded proto codec rejects legacy StartGroup/EndGroup wire tags and >50,000 fields BEFORE unmarshal.
+	counter := metrics.GetOrRegisterCounter("grpc/errors/protocol_Wallet/GetBurnTrx", nil)
+	before := counter.Snapshot().Count()
 	groupPayload := []byte{0x0b, 0x0c} // field 1 StartGroup (wt=3), field 1 EndGroup (wt=4)
 	var out apipb.NumberMessage
 	err = conn.Invoke(context.Background(), "/protocol.Wallet/GetBurnTrx", groupPayload, &out, grpc.CallContentSubtype("proto"), grpc.ForceCodec(rawBytesTestCodec{}))
-	if err == nil || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
 		t.Fatalf("StartGroup gRPC wire payload err = %v, want admission guard rejection", err)
 	}
 
 	manyFields := bytes.Repeat([]byte{0x08, 0x01}, 50001) // 50,001 varint field occurrences
 	err = conn.Invoke(context.Background(), "/protocol.Wallet/GetBurnTrx", manyFields, &out, grpc.CallContentSubtype("proto"), grpc.ForceCodec(rawBytesTestCodec{}))
-	if err == nil || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "protobuf request rejected by admission guard") {
 		t.Fatalf(">50,000-field gRPC wire payload err = %v, want admission guard rejection", err)
+	}
+	if got := counter.Snapshot().Count() - before; got != 2 {
+		t.Fatalf("recorded %d admission errors, want 2", got)
 	}
 }
 

@@ -9,20 +9,19 @@ import (
 	"math"
 	"net"
 	"runtime/debug"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
-	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/internal/ratelimit"
 	"github.com/tronprotocol/go-tron/internal/tronapi"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
-	"github.com/tronprotocol/go-tron/version"
+
 	"github.com/tronprotocol/go-tron/vm"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,32 +36,36 @@ import (
 
 const (
 	DefaultMaxConcurrentStreams = 100
-	defaultMaxGRPCHeaderBytes   = 64 << 10
+	defaultMaxGRPCHeaderBytes   = 8 << 10
 )
 
 // guardedProtoCodec wraps the standard gRPC proto CodecV2 and runs java-tron
 // v4.8.3 GuardedRequestMarshaller wire admission (depth <= 32, fields <= 50,000,
 // no legacy group wire types) on raw incoming buffers BEFORE proto.Unmarshal.
 type guardedProtoCodec struct {
-	base encoding.CodecV2
+	base     encoding.CodecV2
+	rejected sync.Map // request pointer -> wire admission error, consumed before dispatch
 }
 
-func newGuardedProtoCodec() encoding.CodecV2 {
-	return guardedProtoCodec{base: encoding.GetCodecV2("proto")}
+func newGuardedProtoCodec() *guardedProtoCodec {
+	return &guardedProtoCodec{base: encoding.GetCodecV2("proto")}
 }
 
-func (c guardedProtoCodec) Name() string { return "proto" }
+func (c *guardedProtoCodec) Name() string { return "proto" }
 
-func (c guardedProtoCodec) Marshal(v any) (mem.BufferSlice, error) {
+func (c *guardedProtoCodec) Marshal(v any) (mem.BufferSlice, error) {
 	return c.base.Marshal(v)
 }
 
-func (c guardedProtoCodec) Unmarshal(data mem.BufferSlice, v any) error {
+func (c *guardedProtoCodec) Unmarshal(data mem.BufferSlice, v any) error {
 	if pm, ok := v.(proto.Message); ok {
 		raw := data.MaterializeToBuffer(mem.DefaultBufferPool())
 		defer raw.Free()
 		if err := tronapi.CheckProtobufMessageAdmission(raw.ReadOnlyData(), pm.ProtoReflect().Descriptor()); err != nil {
-			return status.Errorf(codes.InvalidArgument, "protobuf request rejected by admission guard: %v", err)
+			// grpc-go rewrites codec errors to Internal. Leave the freshly
+			// allocated message empty and let the interceptor report the status.
+			c.rejected.Store(v, err)
+			return nil
 		}
 	}
 	return c.base.Unmarshal(data, v)
@@ -73,7 +76,11 @@ var log = gtronlog.NewModule("api/grpc")
 // ServerOptions configures optional gRPC server behavior.
 type ServerOptions struct {
 	MaxConcurrentStreams uint32
-	RateLimiter          *ratelimit.Manager
+	MaxRequestSize       int
+	MaxConnectionIdle    time.Duration
+	// SolidityAddr optionally serves WalletSolidity and a solid-bounded Database.
+	SolidityAddr string
+	RateLimiter  *ratelimit.Manager
 }
 
 // Server implements the gRPC Wallet service as a thin adapter over tronapi.Backend.
@@ -83,6 +90,14 @@ type Server struct {
 	apipb.UnimplementedWalletServer
 	backend              tronapi.Backend
 	addr                 string
+	maxRequestSize       int
+	maxConnectionIdle    time.Duration
+	solidityAddr         string
+	mu                   sync.Mutex
+	started, stopped     bool
+	stopDone             chan struct{}
+	solidityListener     net.Listener
+	solidityGRPC         *grpc.Server
 	grpc                 *grpc.Server
 	listener             net.Listener
 	maxConcurrentStreams uint32
@@ -107,7 +122,16 @@ func NewServerWithOptions(backend tronapi.Backend, addr string, opts ServerOptio
 	if limit == 0 {
 		limit = DefaultMaxConcurrentStreams
 	}
+	if opts.MaxRequestSize <= 0 {
+		opts.MaxRequestSize = tronapi.DefaultMaxRequestSize
+	}
+	if opts.MaxConnectionIdle <= 0 {
+		opts.MaxConnectionIdle = time.Minute
+	}
 	return &Server{
+		maxRequestSize:       opts.MaxRequestSize,
+		maxConnectionIdle:    opts.MaxConnectionIdle,
+		solidityAddr:         opts.SolidityAddr,
 		backend:              backend,
 		addr:                 addr,
 		maxConcurrentStreams: limit,
@@ -117,7 +141,12 @@ func NewServerWithOptions(backend tronapi.Backend, addr string, opts ServerOptio
 
 // ListenAddr returns the actual bind address after Start. Useful for port-0 tests.
 func (s *Server) ListenAddr() string {
-	if s == nil || s.listener == nil {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listener == nil {
 		return ""
 	}
 	return s.listener.Addr().String()
@@ -169,7 +198,7 @@ func parseGRPCPagination(in *apipb.PaginatedMessage) (int, int, error) {
 	if in == nil {
 		return 0, 0, status.Error(codes.InvalidArgument, "request required")
 	}
-	if in.Offset < 0 || in.Limit < 0 {
+	if in.Offset < 0 || in.Limit <= 0 {
 		return 0, 0, status.Error(codes.InvalidArgument, "offset and limit must be non-negative")
 	}
 	maxInt := int64(math.MaxInt)
@@ -184,79 +213,114 @@ func parseGRPCPagination(in *apipb.PaginatedMessage) (int, int, error) {
 	return offset, limit, nil
 }
 
-// Start binds the listener and begins serving.
+// SolidityListenAddr returns the optional secondary listener's bound address.
+func (s *Server) SolidityListenAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.solidityListener == nil {
+		return ""
+	}
+	return s.solidityListener.Addr().String()
+}
+
+func (s *Server) newTransport(solid bool) *grpc.Server {
+	known := make(map[string]struct{})
+	codec := newGuardedProtoCodec()
+	opts := []grpc.ServerOption{
+		grpc.ForceServerCodecV2(codec),
+		grpc.MaxConcurrentStreams(s.maxConcurrentStreams),
+		grpc.MaxRecvMsgSize(s.maxRequestSize),
+		grpc.MaxHeaderListSize(defaultMaxGRPCHeaderBytes),
+		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: s.maxConnectionIdle}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 30 * time.Second, PermitWithoutStream: true}),
+		grpc.ChainUnaryInterceptor(unaryMetricsInterceptor(nil, known), codec.unary, unaryPanicRecoveryInterceptor()),
+		grpc.ChainStreamInterceptor(streamMetricsInterceptor(nil, known), codec.stream, streamPanicRecoveryInterceptor()),
+	}
+	if s.rateLimiter.Enabled() {
+		opts = append(opts, grpc.InTapHandle(s.admitRPC), grpc.StatsHandler(permitStats{}))
+	}
+	gs := grpc.NewServer(opts...)
+	apipb.RegisterWalletSolidityServer(gs, NewSolidityServer(s.backend))
+	if solid {
+		apipb.RegisterDatabaseServer(gs, NewSolidityDatabaseServer(s.backend))
+	} else {
+		apipb.RegisterWalletServer(gs, s)
+		apipb.RegisterDatabaseServer(gs, NewDatabaseServer(s.backend))
+	}
+	methods := registeredGRPCMethods(gs)
+	for _, m := range methods {
+		known[m] = struct{}{}
+	}
+	if s.rateLimiter.Enabled() {
+		s.rateLimiter.RegisterKnownGRPCMethods(methods)
+	}
+	return gs
+}
+
+// Start binds both listeners before publishing either one.
 func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.stopped {
+		return errors.New("gRPC server already started or stopped")
+	}
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return fmt.Errorf("grpc listen %s: %w", s.addr, err)
 	}
-	s.listener = ln
-	// Populated below right after service registration and strictly before
-	// s.grpc.Serve(ln) starts reading requests.
-	knownMethods := make(map[string]struct{})
-	unaryInterceptors := []grpc.UnaryServerInterceptor{
-		unaryMetricsInterceptor(nil, knownMethods),
-		unaryPanicRecoveryInterceptor(),
-	}
-	streamInterceptors := []grpc.StreamServerInterceptor{
-		streamMetricsInterceptor(nil, knownMethods),
-		streamPanicRecoveryInterceptor(),
-	}
-	if s.rateLimiter.Enabled() {
-		unaryInterceptors = append(unaryInterceptors, s.rateLimiter.GRPCUnaryInterceptor())
-		streamInterceptors = append(streamInterceptors, s.rateLimiter.GRPCStreamInterceptor())
-	}
-	grpcOpts := []grpc.ServerOption{
-		grpc.ForceServerCodecV2(newGuardedProtoCodec()),
-		grpc.MaxConcurrentStreams(s.maxConcurrentStreams),
-		grpc.MaxRecvMsgSize(tronapi.DefaultMaxRequestSize),
-		grpc.MaxHeaderListSize(defaultMaxGRPCHeaderBytes),
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             30 * time.Second,
-			PermitWithoutStream: true,
-		}),
-		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(streamInterceptors...),
-	}
-	s.grpc = grpc.NewServer(grpcOpts...)
-	apipb.RegisterWalletServer(s.grpc, s)
-	apipb.RegisterWalletSolidityServer(s.grpc, NewSolidityServer(s.backend))
-	apipb.RegisterDatabaseServer(s.grpc, NewDatabaseServer(s.backend))
-	registered := registeredGRPCMethods(s.grpc)
-	for _, m := range registered {
-		knownMethods[m] = struct{}{}
-	}
-	if s.rateLimiter.Enabled() {
-		s.rateLimiter.RegisterKnownGRPCMethods(registered)
-	}
-	go func() {
-		if err := s.grpc.Serve(ln); err != nil {
-			log.Warn("gRPC server stopped", "err", err)
+	if s.solidityAddr != "" {
+		sl, err := net.Listen("tcp", s.solidityAddr)
+		if err != nil {
+			ln.Close()
+			return fmt.Errorf("grpc solidity listen %s: %w", s.solidityAddr, err)
 		}
-	}()
-	log.Info("gRPC listening", "addr", ln.Addr().String())
+		s.solidityListener = sl
+		s.solidityGRPC = s.newTransport(true)
+	}
+	s.started = true
+	s.listener = ln
+	s.grpc = s.newTransport(false)
+	go serveGRPC(s.grpc, ln)
+	if s.solidityGRPC != nil {
+		go serveGRPC(s.solidityGRPC, s.solidityListener)
+	}
 	return nil
 }
 
-// Stop gracefully shuts down the gRPC server, falling back to an immediate stop
-// after 5 seconds so hung client streams cannot block node shutdown indefinitely.
-func (s *Server) Stop() error {
-	if s.grpc != nil {
-		done := make(chan struct{})
-		go func() {
-			s.grpc.GracefulStop()
-			close(done)
-		}()
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-done:
-		case <-timer.C:
-			log.Warn("gRPC graceful stop timed out; forcing immediate stop")
-			s.grpc.Stop()
-			<-done
-		}
+func serveGRPC(gs *grpc.Server, ln net.Listener) {
+	log.Info("gRPC listening", "addr", ln.Addr().String())
+	if err := gs.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		log.Warn("gRPC server stopped", "err", err)
 	}
+}
+
+// Stop drains the two transports concurrently and never holds mu while waiting on RPCs.
+func (s *Server) Stop() error {
+	s.mu.Lock()
+	if s.stopped {
+		done := s.stopDone
+		s.mu.Unlock()
+		<-done
+		return nil
+	}
+	s.stopped = true
+	s.stopDone = make(chan struct{})
+	defer close(s.stopDone)
+	servers := []*grpc.Server{s.grpc, s.solidityGRPC}
+	s.listener, s.solidityListener = nil, nil
+	s.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, gs := range servers {
+		if gs == nil {
+			continue
+		}
+		wg.Go(func() {
+			timer := time.AfterFunc(5*time.Second, gs.Stop)
+			defer timer.Stop()
+			gs.GracefulStop()
+		})
+	}
+	wg.Wait()
 	return nil
 }
 
@@ -264,7 +328,7 @@ func (s *Server) Stop() error {
 func (s *Server) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.Block, error) {
 	block := s.backend.CurrentBlock()
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "no current block")
+		return &corepb.Block{}, nil
 	}
 	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
@@ -272,25 +336,28 @@ func (s *Server) GetNowBlock(_ context.Context, _ *apipb.EmptyMessage) (*corepb.
 // GetBlockByNum returns the block at the given number.
 func (s *Server) GetBlockByNum(_ context.Context, in *apipb.NumberMessage) (*corepb.Block, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &corepb.Block{}, nil
 	}
 	if in.Num < 0 {
-		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+		return &corepb.Block{}, nil
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if blockLookupNotFound(err) {
+			return &corepb.Block{}, nil
+		}
+		return nil, grpcBackendError(err)
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &corepb.Block{}, nil
 	}
 	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
 
 // GetAccount returns the account state for the address carried in in.Address.
 func (s *Server) GetAccount(_ context.Context, in *corepb.Account) (*corepb.Account, error) {
-	if in == nil || len(in.Address) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Address) != common.AddressLength {
+		return &corepb.Account{}, nil
 	}
 	addr := common.BytesToAddress(in.Address)
 	acc, err := s.backend.GetAccount(addr)
@@ -298,7 +365,7 @@ func (s *Server) GetAccount(_ context.Context, in *corepb.Account) (*corepb.Acco
 		if accountLookupNotFound(err) {
 			return &corepb.Account{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if acc == nil {
 		return &corepb.Account{}, nil
@@ -312,7 +379,10 @@ func (s *Server) GetAccountBalance(_ context.Context, in *contractpb.AccountBala
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.Unknown, err.Error())
+	}
+	if resp == nil {
+		return &contractpb.AccountBalanceResponse{}, nil
 	}
 	return resp, nil
 }
@@ -323,26 +393,29 @@ func (s *Server) GetBlockBalanceTrace(_ context.Context, in *contractpb.BlockBal
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.Unknown, err.Error())
+	}
+	if trace == nil {
+		return &contractpb.BlockBalanceTrace{}, nil
 	}
 	return trace, nil
 }
 
 // GetTransactionById returns the transaction with the given 32-byte hash.
 func (s *Server) GetTransactionById(_ context.Context, in *apipb.BytesMessage) (*corepb.Transaction, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "transaction hash required")
+	if in == nil || len(in.Value) != common.HashLength {
+		return &corepb.Transaction{}, nil
 	}
 	txHash := common.BytesToHash(in.Value)
 	tx, err := s.backend.GetTransactionByID(txHash)
 	if err != nil {
 		if transactionLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "transaction not found")
+			return &corepb.Transaction{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if tx == nil {
-		return nil, status.Error(codes.NotFound, "transaction not found")
+		return &corepb.Transaction{}, nil
 	}
 	return types.NormalizeJavaTransactionProtoCopy(tx), nil
 }
@@ -351,7 +424,7 @@ func (s *Server) GetTransactionById(_ context.Context, in *apipb.BytesMessage) (
 func (s *Server) GetChainParameters(_ context.Context, _ *apipb.EmptyMessage) (*corepb.ChainParameters, error) {
 	params, err := s.backend.GetChainParameters()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	cp := make([]*corepb.ChainParameters_ChainParameter, len(params))
 	for i, p := range params {
@@ -400,7 +473,7 @@ func blockToExtentionWithDetail(block *types.Block, detail bool) *apipb.BlockExt
 func (s *Server) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.BlockExtention, error) {
 	block := s.backend.CurrentBlock()
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "no current block")
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtention(block), nil
 }
@@ -408,17 +481,20 @@ func (s *Server) GetNowBlock2(_ context.Context, _ *apipb.EmptyMessage) (*apipb.
 // GetBlockByNum2 returns the block at the given number as a BlockExtention.
 func (s *Server) GetBlockByNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockExtention, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.BlockExtention{}, nil
 	}
 	if in.Num < 0 {
-		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+		return &apipb.BlockExtention{}, nil
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if blockLookupNotFound(err) {
+			return &apipb.BlockExtention{}, nil
+		}
+		return nil, grpcBackendError(err)
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &apipb.BlockExtention{}, nil
 	}
 	return blockToExtention(block), nil
 }
@@ -440,7 +516,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 
 	if num, ok := parseJavaBlockLong(idOrNum); ok {
 		if num < 0 {
-			return nil, status.Error(codes.InvalidArgument, "num must be non-positive number.")
+			return &apipb.BlockExtention{}, nil
 		}
 		if cur := s.backend.CurrentBlock(); cur != nil && uint64(num) > cur.Number() {
 			return &apipb.BlockExtention{}, nil
@@ -453,7 +529,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 			if blockLookupNotFound(err) {
 				return &apipb.BlockExtention{}, nil
 			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBackendError(err)
 		}
 		if block == nil {
 			return &apipb.BlockExtention{}, nil
@@ -481,7 +557,7 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 		if blockLookupNotFound(err) {
 			return &apipb.BlockExtention{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if block == nil {
 		return &apipb.BlockExtention{}, nil
@@ -491,16 +567,19 @@ func (s *Server) GetBlock(_ context.Context, in *apipb.BlockReq) (*apipb.BlockEx
 
 // GetBlockById returns the block matching the given block ID (hash bytes).
 func (s *Server) GetBlockById(_ context.Context, in *apipb.BytesMessage) (*corepb.Block, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "block id required")
+	if in == nil || len(in.Value) != common.HashLength {
+		return &corepb.Block{}, nil
 	}
 	hash := common.BytesToHash(in.Value)
 	block, err := s.backend.GetBlockByHash(hash)
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if blockLookupNotFound(err) {
+			return &corepb.Block{}, nil
+		}
+		return nil, grpcBackendError(err)
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &corepb.Block{}, nil
 	}
 	return types.NormalizeJavaBlockProto(block.Proto()), nil
 }
@@ -508,11 +587,11 @@ func (s *Server) GetBlockById(_ context.Context, in *apipb.BytesMessage) (*corep
 // GetBlockByLimitNext returns all blocks in [startNum, endNum).
 func (s *Server) GetBlockByLimitNext(_ context.Context, in *apipb.BlockLimit) (*apipb.BlockList, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.BlockList{}, nil
 	}
 	start, end, err := validateGRPCBlockLimit(in)
 	if err != nil {
-		return nil, err
+		return &apipb.BlockList{}, nil
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
@@ -522,7 +601,7 @@ func (s *Server) GetBlockByLimitNext(_ context.Context, in *apipb.BlockLimit) (*
 		if blockLookupNotFound(err) {
 			return &apipb.BlockList{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*corepb.Block, len(blocks))
 	for i, b := range blocks {
@@ -534,11 +613,11 @@ func (s *Server) GetBlockByLimitNext(_ context.Context, in *apipb.BlockLimit) (*
 // GetBlockByLimitNext2 returns blocks in [startNum, endNum) as BlockExtention list.
 func (s *Server) GetBlockByLimitNext2(_ context.Context, in *apipb.BlockLimit) (*apipb.BlockListExtention, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.BlockListExtention{}, nil
 	}
 	start, end, err := validateGRPCBlockLimit(in)
 	if err != nil {
-		return nil, err
+		return &apipb.BlockListExtention{}, nil
 	}
 	blocks, err := s.backend.GetBlocksByRange(start, end)
 	if err != nil {
@@ -548,7 +627,7 @@ func (s *Server) GetBlockByLimitNext2(_ context.Context, in *apipb.BlockLimit) (
 		if blockLookupNotFound(err) {
 			return &apipb.BlockListExtention{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
 	for i, b := range blocks {
@@ -567,7 +646,7 @@ func validateGRPCBlockLimit(in *apipb.BlockLimit) (uint64, uint64, error) {
 // GetBlockByLatestNum returns the latest N blocks.
 func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockList, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.BlockList{}, nil
 	}
 	n := in.Num
 	if n <= 0 || n >= 100 {
@@ -590,7 +669,7 @@ func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage)
 		if blockLookupNotFound(err) {
 			return &apipb.BlockList{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*corepb.Block, len(blocks))
 	for i, b := range blocks {
@@ -602,7 +681,7 @@ func (s *Server) GetBlockByLatestNum(_ context.Context, in *apipb.NumberMessage)
 // GetBlockByLatestNum2 returns the latest N blocks as BlockExtention list.
 func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage) (*apipb.BlockListExtention, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.BlockListExtention{}, nil
 	}
 	n := in.Num
 	if n <= 0 || n >= 100 {
@@ -625,7 +704,7 @@ func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage
 		if blockLookupNotFound(err) {
 			return &apipb.BlockListExtention{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*apipb.BlockExtention, len(blocks))
 	for i, b := range blocks {
@@ -637,17 +716,20 @@ func (s *Server) GetBlockByLatestNum2(_ context.Context, in *apipb.NumberMessage
 // GetTransactionCountByBlockNum returns the number of transactions in the block at num.
 func (s *Server) GetTransactionCountByBlockNum(_ context.Context, in *apipb.NumberMessage) (*apipb.NumberMessage, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.NumberMessage{Num: -1}, nil
 	}
 	if in.Num < 0 {
-		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+		return &apipb.NumberMessage{Num: -1}, nil
 	}
 	block, err := s.backend.GetBlockByNumber(uint64(in.Num))
 	if err != nil {
-		return nil, grpcBlockLookupError(err, "block not found")
+		if blockLookupNotFound(err) {
+			return &apipb.NumberMessage{Num: -1}, nil
+		}
+		return nil, grpcBackendError(err)
 	}
 	if block == nil {
-		return nil, status.Error(codes.NotFound, "block not found")
+		return &apipb.NumberMessage{Num: -1}, nil
 	}
 	return &apipb.NumberMessage{Num: int64(len(block.Transactions()))}, nil
 }
@@ -655,55 +737,37 @@ func (s *Server) GetTransactionCountByBlockNum(_ context.Context, in *apipb.Numb
 // GetAccountById returns the account identified by its account ID field.
 // The no-index fallback returns an empty account when the ID is unknown.
 func (s *Server) GetAccountById(_ context.Context, in *corepb.Account) (*corepb.Account, error) {
-	if in == nil {
-		return &corepb.Account{}, nil
-	}
-	// If address bytes are provided use them for the lookup.
-	if len(in.Address) > 0 {
-		addr := common.BytesToAddress(in.Address)
-		acc, err := s.backend.GetAccount(addr)
-		if err != nil {
-			if accountLookupNotFound(err) {
-				return &corepb.Account{}, nil
-			}
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		if acc == nil {
-			return &corepb.Account{}, nil
-		}
-		return tronapi.WireFormatAccount(acc.Proto()), nil
-	}
-	if len(in.AccountId) > 0 {
+	if len(in.GetAccountId()) > 0 {
 		acc, err := s.backend.GetAccountById(in.AccountId)
 		if err != nil {
 			if accountLookupNotFound(err) {
 				return &corepb.Account{}, nil
 			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBackendError(err)
 		}
 		if acc == nil {
 			return &corepb.Account{}, nil
 		}
-		return tronapi.WireFormatAccount(acc.Proto()), nil
+		return tronapi.WireFormatAccountByID(s.backend, acc.Proto()), nil
 	}
 	return &corepb.Account{}, nil
 }
 
 // GetContract returns the smart contract stored at the given address.
 func (s *Server) GetContract(_ context.Context, in *apipb.BytesMessage) (*contractpb.SmartContract, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &contractpb.SmartContract{}, nil
 	}
 	addr := common.BytesToAddress(in.Value)
 	sc, err := s.backend.GetContract(addr)
 	if err != nil {
 		if contractLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "contract not found")
+			return &contractpb.SmartContract{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if sc == nil {
-		return nil, status.Error(codes.NotFound, "contract not found")
+		return &contractpb.SmartContract{}, nil
 	}
 	return sc, nil
 }
@@ -711,32 +775,32 @@ func (s *Server) GetContract(_ context.Context, in *apipb.BytesMessage) (*contra
 // GetContractInfo returns the smart contract along with its deployed runtime
 // bytecode and dynamic-energy ContractState.
 func (s *Server) GetContractInfo(_ context.Context, in *apipb.BytesMessage) (*contractpb.SmartContractDataWrapper, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &contractpb.SmartContractDataWrapper{}, nil
 	}
 	addr := common.BytesToAddress(in.Value)
 	if ci, ok := s.backend.(tronapi.ContractInfoBackend); ok {
 		wrapper, err := ci.GetContractInfo(addr)
 		if err != nil {
 			if contractLookupNotFound(err) {
-				return nil, status.Error(codes.NotFound, "contract not found")
+				return &contractpb.SmartContractDataWrapper{}, nil
 			}
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBackendError(err)
 		}
 		if wrapper == nil {
-			return nil, status.Error(codes.NotFound, "contract not found")
+			return &contractpb.SmartContractDataWrapper{}, nil
 		}
 		return wrapper, nil
 	}
 	sc, err := s.backend.GetContract(addr)
 	if err != nil {
 		if contractLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "contract not found")
+			return &contractpb.SmartContractDataWrapper{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if sc == nil {
-		return nil, status.Error(codes.NotFound, "contract not found")
+		return &contractpb.SmartContractDataWrapper{}, nil
 	}
 	return &contractpb.SmartContractDataWrapper{
 		SmartContract: sc,
@@ -748,21 +812,21 @@ func (s *Server) GetContractInfo(_ context.Context, in *apipb.BytesMessage) (*co
 func (s *Server) ListWitnesses(_ context.Context, _ *apipb.EmptyMessage) (*apipb.WitnessList, error) {
 	witnesses, err := s.backend.ListWitnesses()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return witnessListFromInfos(witnesses), nil
 }
 
 func (s *Server) GetPaginatedNowWitnessList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.WitnessList, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.WitnessList{}, nil
 	}
-	if in.Offset < 0 || in.Limit < 0 {
-		return nil, status.Error(codes.InvalidArgument, "offset and limit must be non-negative")
+	if in.Offset < 0 || in.Limit <= 0 {
+		return &apipb.WitnessList{}, nil
 	}
 	page, err := s.backend.GetPaginatedNowWitnessList(in.Offset, in.Limit)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return witnessListFromInfos(page), nil
 }
@@ -781,7 +845,7 @@ func witnessListFromInfos(witnesses []*tronapi.WitnessInfo) *apipb.WitnessList {
 func (s *Server) GetNextMaintenanceTime(_ context.Context, _ *apipb.EmptyMessage) (*apipb.NumberMessage, error) {
 	next, err := s.backend.NextMaintenanceTime()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.NumberMessage{Num: next}, nil
 }
@@ -790,13 +854,13 @@ func (s *Server) GetNextMaintenanceTime(_ context.Context, _ *apipb.EmptyMessage
 
 // GetAccountResource returns bandwidth and energy usage for an address.
 func (s *Server) GetAccountResource(_ context.Context, in *corepb.Account) (*apipb.AccountResourceMessage, error) {
-	if in == nil || len(in.Address) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Address) != common.AddressLength {
+		return &apipb.AccountResourceMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.Address)
 	res, err := s.backend.GetAccountResource(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if res == nil {
 		return &apipb.AccountResourceMessage{}, nil
@@ -835,14 +899,14 @@ func (s *Server) GetAccountResource(_ context.Context, in *corepb.Account) (*api
 
 // GetDelegatedResourceV2 returns the delegation record from one address to another.
 func (s *Server) GetDelegatedResource(_ context.Context, in *apipb.DelegatedResourceMessage) (*apipb.DelegatedResourceList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetFromAddress()) != common.AddressLength || len(in.GetToAddress()) != common.AddressLength {
+		return &apipb.DelegatedResourceList{}, nil
 	}
 	from := common.BytesToAddress(in.FromAddress)
 	to := common.BytesToAddress(in.ToAddress)
 	infos, err := s.backend.GetDelegatedResource(from, to)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.DelegatedResourceList{
 		DelegatedResource: delegatedResourcesFromInfos(in.FromAddress, in.ToAddress, infos),
@@ -850,14 +914,14 @@ func (s *Server) GetDelegatedResource(_ context.Context, in *apipb.DelegatedReso
 }
 
 func (s *Server) GetDelegatedResourceV2(_ context.Context, in *apipb.DelegatedResourceMessage) (*apipb.DelegatedResourceList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetFromAddress()) != common.AddressLength || len(in.GetToAddress()) != common.AddressLength {
+		return &apipb.DelegatedResourceList{}, nil
 	}
 	from := common.BytesToAddress(in.FromAddress)
 	to := common.BytesToAddress(in.ToAddress)
 	infos, err := s.backend.GetDelegatedResourceV2(from, to)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.DelegatedResourceList{
 		DelegatedResource: delegatedResourcesFromInfos(in.FromAddress, in.ToAddress, infos),
@@ -884,8 +948,8 @@ func delegatedResourcesFromInfos(from, to []byte, infos []*tronapi.DelegatedReso
 
 // GetDelegatedResourceAccountIndexV2 returns the delegation index for an address.
 func (s *Server) GetDelegatedResourceAccountIndex(_ context.Context, in *apipb.BytesMessage) (*corepb.DelegatedResourceAccountIndex, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
 	}
 	if len(in.Value) != common.AddressLength {
 		return &corepb.DelegatedResourceAccountIndex{}, nil
@@ -893,7 +957,7 @@ func (s *Server) GetDelegatedResourceAccountIndex(_ context.Context, in *apipb.B
 	addr := common.BytesToAddress(in.Value)
 	idx, err := s.backend.GetDelegatedResourceAccountIndex(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if idx == nil {
 		return &corepb.DelegatedResourceAccountIndex{Account: in.Value}, nil
@@ -902,8 +966,8 @@ func (s *Server) GetDelegatedResourceAccountIndex(_ context.Context, in *apipb.B
 }
 
 func (s *Server) GetDelegatedResourceAccountIndexV2(_ context.Context, in *apipb.BytesMessage) (*corepb.DelegatedResourceAccountIndex, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &corepb.DelegatedResourceAccountIndex{}, nil
 	}
 	if len(in.Value) != common.AddressLength {
 		return &corepb.DelegatedResourceAccountIndex{}, nil
@@ -911,7 +975,7 @@ func (s *Server) GetDelegatedResourceAccountIndexV2(_ context.Context, in *apipb
 	addr := common.BytesToAddress(in.Value)
 	idx, err := s.backend.GetDelegatedResourceAccountIndexV2(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if idx == nil {
 		return &corepb.DelegatedResourceAccountIndex{Account: in.Value}, nil
@@ -933,14 +997,14 @@ func (s *Server) GetDelegatedResourceAccountIndexV2(_ context.Context, in *apipb
 
 // GetCanDelegatedMaxSize returns the maximum resource an address can still delegate.
 func (s *Server) GetCanDelegatedMaxSize(_ context.Context, in *apipb.CanDelegatedMaxSizeRequestMessage) (*apipb.CanDelegatedMaxSizeResponseMessage, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "owner address required")
+	if in == nil || len(in.OwnerAddress) != common.AddressLength {
+		return &apipb.CanDelegatedMaxSizeResponseMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.OwnerAddress)
 	resource := corepb.ResourceCode(in.Type)
 	info, err := canDelegateWithPQ(s.backend, addr, resource, in.GetPqScheme())
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if info == nil {
 		return &apipb.CanDelegatedMaxSizeResponseMessage{}, nil
@@ -965,13 +1029,13 @@ func canDelegateWithPQ(backend tronapi.Backend, addr common.Address, resource co
 
 // GetAvailableUnfreezeCount returns the number of remaining unfreeze slots.
 func (s *Server) GetAvailableUnfreezeCount(_ context.Context, in *apipb.GetAvailableUnfreezeCountRequestMessage) (*apipb.GetAvailableUnfreezeCountResponseMessage, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "owner address required")
+	if in == nil || len(in.OwnerAddress) != common.AddressLength {
+		return &apipb.GetAvailableUnfreezeCountResponseMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.OwnerAddress)
 	info, err := s.backend.GetAvailableUnfreezeCount(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if info == nil {
 		return &apipb.GetAvailableUnfreezeCountResponseMessage{}, nil
@@ -981,13 +1045,13 @@ func (s *Server) GetAvailableUnfreezeCount(_ context.Context, in *apipb.GetAvail
 
 // GetCanWithdrawUnfreezeAmount returns the withdrawable expired-unfreeze amount.
 func (s *Server) GetCanWithdrawUnfreezeAmount(_ context.Context, in *apipb.CanWithdrawUnfreezeAmountRequestMessage) (*apipb.CanWithdrawUnfreezeAmountResponseMessage, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "owner address required")
+	if in == nil || len(in.OwnerAddress) != common.AddressLength {
+		return &apipb.CanWithdrawUnfreezeAmountResponseMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.OwnerAddress)
 	info, err := s.backend.GetCanWithdrawUnfreezeAmount(addr, in.Timestamp)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if info == nil {
 		return &apipb.CanWithdrawUnfreezeAmountResponseMessage{}, nil
@@ -997,13 +1061,13 @@ func (s *Server) GetCanWithdrawUnfreezeAmount(_ context.Context, in *apipb.CanWi
 
 // GetRewardInfo returns the unclaimed witness reward for the given address.
 func (s *Server) GetRewardInfo(_ context.Context, in *apipb.BytesMessage) (*apipb.NumberMessage, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &apipb.NumberMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.Value)
 	info, err := s.backend.GetReward(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if info == nil {
 		return &apipb.NumberMessage{Num: 0}, nil
@@ -1013,73 +1077,66 @@ func (s *Server) GetRewardInfo(_ context.Context, in *apipb.BytesMessage) (*apip
 
 // GetBrokerageInfo returns the brokerage rate (0–100) for the given witness address.
 func (s *Server) GetBrokerageInfo(_ context.Context, in *apipb.BytesMessage) (*apipb.NumberMessage, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &apipb.NumberMessage{}, nil
 	}
 	addr := common.BytesToAddress(in.Value)
 	rate, err := s.backend.GetBrokerageInfo(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.NumberMessage{Num: rate}, nil
 }
 
 // GetAssetIssueById returns the TRC10 token with the given numeric ID.
 func (s *Server) GetAssetIssueById(_ context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "asset id required")
-	}
-	// Decode numeric ID from ASCII bytes.
-	var id int64
-	for _, b := range in.Value {
-		if b < '0' || b > '9' {
-			return nil, status.Error(codes.InvalidArgument, "asset id must be numeric")
-		}
-		id = id*10 + int64(b-'0')
+	id, ok := tronapi.ParseAssetID(string(in.GetValue()))
+	if !ok {
+		return &contractpb.AssetIssueContract{}, nil
 	}
 	ac, err := s.backend.GetAssetIssueByID(id)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if ac == nil {
-		return nil, status.Error(codes.NotFound, "asset not found")
+		return &contractpb.AssetIssueContract{}, nil
 	}
 	return ac, nil
 }
 
 func (s *Server) GetAssetIssueByName(_ context.Context, in *apipb.BytesMessage) (*contractpb.AssetIssueContract, error) {
 	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "asset name required")
+		return &contractpb.AssetIssueContract{}, nil
 	}
 	ac, err := s.backend.GetAssetIssueByName(in.Value)
 	if err != nil {
 		if errors.Is(err, tronapi.ErrNonUniqueAsset) {
-			return nil, status.Error(codes.NotFound, "asset not found")
+			return &contractpb.AssetIssueContract{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if ac == nil {
-		return nil, status.Error(codes.NotFound, "asset not found")
+		return &contractpb.AssetIssueContract{}, nil
 	}
 	return ac, nil
 }
 
 func (s *Server) GetAssetIssueListByName(ctx context.Context, in *apipb.BytesMessage) (*apipb.AssetIssueList, error) {
 	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "asset name required")
+		return &apipb.AssetIssueList{}, nil
 	}
 	if fast, ok := s.backend.(interface {
 		GetAssetIssueListByNameContext(context.Context, []byte) ([]*contractpb.AssetIssueContract, error)
 	}); ok {
 		matches, err := fast.GetAssetIssueListByNameContext(ctx, in.Value)
 		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBackendError(err)
 		}
 		return &apipb.AssetIssueList{AssetIssue: matches}, nil
 	}
 	all, err := s.backend.GetAssetIssueList()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	var matches []*contractpb.AssetIssueContract
 	for _, asset := range all {
@@ -1092,13 +1149,13 @@ func (s *Server) GetAssetIssueListByName(ctx context.Context, in *apipb.BytesMes
 
 // GetAssetIssueByAccount returns the TRC10 token created by the given account.
 func (s *Server) GetAssetIssueByAccount(_ context.Context, in *corepb.Account) (*apipb.AssetIssueList, error) {
-	if in == nil || len(in.Address) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Address) != common.AddressLength {
+		return &apipb.AssetIssueList{}, nil
 	}
 	addr := common.BytesToAddress(in.Address)
 	ac, err := s.backend.GetAssetIssueByAccount(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if ac == nil {
 		return &apipb.AssetIssueList{}, nil
@@ -1110,7 +1167,7 @@ func (s *Server) GetAssetIssueByAccount(_ context.Context, in *corepb.Account) (
 func (s *Server) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMessage) (*apipb.AssetIssueList, error) {
 	assets, err := s.backend.GetAssetIssueList()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.AssetIssueList{AssetIssue: assets}, nil
 }
@@ -1118,75 +1175,77 @@ func (s *Server) GetAssetIssueList(_ context.Context, _ *apipb.EmptyMessage) (*a
 // GetMarketOrderById returns the market order with the given ID bytes.
 func (s *Server) GetMarketOrderById(_ context.Context, in *apipb.BytesMessage) (*corepb.MarketOrder, error) {
 	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "order id required")
+		return &corepb.MarketOrder{}, nil
 	}
 	order, err := s.backend.GetMarketOrderByID(in.Value)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if order == nil {
-		return nil, status.Error(codes.NotFound, "market order not found")
+		return nil, status.Error(codes.Internal, "order not found in store")
 	}
 	return order, nil
 }
 
 // GetMarketOrderByAccount returns all market orders for the given account.
 func (s *Server) GetMarketOrderByAccount(_ context.Context, in *apipb.BytesMessage) (*corepb.MarketOrderList, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "address required")
+	if in == nil || len(in.Value) != common.AddressLength {
+		return &corepb.MarketOrderList{}, nil
 	}
 	addr := common.BytesToAddress(in.Value)
 	orders, err := s.backend.GetMarketOrdersByAccount(addr)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &corepb.MarketOrderList{Orders: orders}, nil
 }
 
 // GetMarketPriceByPair returns the price list for a sell/buy token pair.
 func (s *Server) GetMarketPriceByPair(_ context.Context, in *corepb.MarketOrderPair) (*corepb.MarketPriceList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if err := tronapi.CheckMarketPairValid(in.GetSellTokenId(), in.GetBuyTokenId()); err != nil {
+		return nil, grpcBackendError(err)
 	}
+
 	pl, err := s.backend.GetMarketPriceByPair(in.SellTokenId, in.BuyTokenId)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if pl == nil {
 		return &corepb.MarketPriceList{}, nil
 	}
-	return pl, nil
+	return tronapi.LimitMarketPrices(pl), nil
 }
 
 // GetMarketOrderListByPair returns all active orders for a sell/buy token pair.
 func (s *Server) GetMarketOrderListByPair(_ context.Context, in *corepb.MarketOrderPair) (*corepb.MarketOrderList, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if err := tronapi.CheckMarketPairValid(in.GetSellTokenId(), in.GetBuyTokenId()); err != nil {
+		return nil, grpcBackendError(err)
 	}
+
 	orders, err := s.backend.GetMarketOrderListByPair(in.SellTokenId, in.BuyTokenId)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
-	return &corepb.MarketOrderList{Orders: orders}, nil
+	return &corepb.MarketOrderList{Orders: orders[:min(len(orders), tronapi.MarketLimit)]}, nil
 }
 
 // GetMarketPairList returns all active market pairs.
 func (s *Server) GetMarketPairList(_ context.Context, _ *apipb.EmptyMessage) (*corepb.MarketOrderPairList, error) {
 	pairs, err := s.backend.GetMarketPairList()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if pairs == nil {
 		return &corepb.MarketOrderPairList{}, nil
 	}
-	return pairs, nil
+	return tronapi.LimitMarketPairs(pairs), nil
 }
 
 // ListNodes returns connected P2P peers as a NodeList.
 func (s *Server) ListNodes(_ context.Context, _ *apipb.EmptyMessage) (*apipb.NodeList, error) {
 	peers, err := s.backend.ListNodes()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	nodes := make([]*apipb.Node, len(peers))
 	for i, p := range peers {
@@ -1202,16 +1261,11 @@ func (s *Server) ListNodes(_ context.Context, _ *apipb.EmptyMessage) (*apipb.Nod
 
 // GetNodeInfo returns basic information about the current node.
 func (s *Server) GetNodeInfo(_ context.Context, _ *apipb.EmptyMessage) (*corepb.NodeInfo, error) {
-	info := s.backend.GetNodeInfo()
-	codeVer := version.ClientCodeVersion()
-	if info.ConfigNodeInfo != nil && info.ConfigNodeInfo.CodeVersion != "" {
-		codeVer = info.ConfigNodeInfo.CodeVersion
-	}
+	info := tronapi.ReadNodeInfo(s.backend)
 	return &corepb.NodeInfo{
-		Block: fmt.Sprintf("Num:%d", info.CurrentBlock),
-		ConfigNodeInfo: &corepb.NodeInfo_ConfigNodeInfo{
-			CodeVersion: codeVer,
-		},
+		Block: info.Block, SolidityBlock: info.SolidityBlock, BeginSyncNum: info.BeginSyncNum,
+		CurrentConnectCount: info.CurrentConnectCount, ActiveConnectCount: info.ActiveConnectCount, PassiveConnectCount: info.PassiveConnectCount,
+		TotalFlow: info.TotalFlow, PeerInfoList: info.PeerList, ConfigNodeInfo: info.ConfigNodeInfo, CheatWitnessInfoMap: info.CheatWitnessInfoMap,
 	}, nil
 }
 
@@ -1219,10 +1273,10 @@ func (s *Server) GetNodeInfo(_ context.Context, _ *apipb.EmptyMessage) (*corepb.
 func (s *Server) ListProposals(_ context.Context, _ *apipb.EmptyMessage) (*apipb.ProposalList, error) {
 	proposals, err := s.backend.ListProposals()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*corepb.Proposal, len(proposals))
-	for i, p := range proposals {
+	for i, p := range tronapi.SortedProposals(proposals) {
 		result[i] = proposalInfoToPB(p)
 	}
 	return &apipb.ProposalList{Proposals: result}, nil
@@ -1232,47 +1286,47 @@ func (s *Server) ListProposals(_ context.Context, _ *apipb.EmptyMessage) (*apipb
 func (s *Server) ListExchanges(_ context.Context, _ *apipb.EmptyMessage) (*apipb.ExchangeList, error) {
 	exchanges, err := s.backend.ListExchanges()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
-	return &apipb.ExchangeList{Exchanges: exchanges}, nil
+	return &apipb.ExchangeList{Exchanges: tronapi.SortedExchanges(exchanges)}, nil
 }
 
 func (s *Server) GetExchangeById(_ context.Context, in *apipb.BytesMessage) (*corepb.Exchange, error) {
-	id, err := parseExchangeIDMessage(in)
+	id, err := parseStoreID(in)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return &corepb.Exchange{}, nil
 	}
 	exchange, err := s.backend.GetExchangeByID(id)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if exchange == nil {
-		return nil, status.Error(codes.NotFound, "exchange not found")
+		return &corepb.Exchange{}, nil
 	}
 	return exchange, nil
 }
 
 // GetTransactionInfoById returns the receipt and log for the given transaction hash.
 func (s *Server) GetTransactionInfoById(_ context.Context, in *apipb.BytesMessage) (*corepb.TransactionInfo, error) {
-	if in == nil || len(in.Value) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "transaction hash required")
+	if in == nil || len(in.Value) != common.HashLength {
+		return &corepb.TransactionInfo{}, nil
 	}
 	hash := common.BytesToHash(in.Value)
 	info, err := s.backend.GetTransactionInfoByID(hash)
 	if err != nil {
 		if transactionLookupNotFound(err) {
-			return nil, status.Error(codes.NotFound, "transaction info not found")
+			return &corepb.TransactionInfo{}, nil
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	if info == nil {
-		return nil, status.Error(codes.NotFound, "transaction info not found")
+		return &corepb.TransactionInfo{}, nil
 	}
 	return info, nil
 }
 
 func transactionLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	msg := strings.TrimSpace(err.Error())
@@ -1284,12 +1338,9 @@ func isPrunedHistoryError(err error) bool {
 	return errors.As(err, &pruned) && pruned.PrunedHistory()
 }
 
-func grpcBlockLookupError(err error, notFoundMsg string) error {
+func grpcBackendError(err error) error {
 	if isPrunedHistoryError(err) {
 		return status.Error(codes.FailedPrecondition, err.Error())
-	}
-	if blockLookupNotFound(err) {
-		return status.Error(codes.NotFound, notFoundMsg)
 	}
 	return status.Error(codes.Internal, err.Error())
 }
@@ -1303,7 +1354,7 @@ func blockLookupNotFound(err error) bool {
 }
 
 func accountLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	msg := strings.TrimSpace(err.Error())
@@ -1311,58 +1362,33 @@ func accountLookupNotFound(err error) bool {
 }
 
 func contractLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	return strings.TrimSpace(err.Error()) == "contract not found"
 }
 
-func parseExchangeIDMessage(in *apipb.BytesMessage) (int64, error) {
-	if in == nil || len(in.Value) == 0 {
-		return 0, fmt.Errorf("exchange id required")
+func parseStoreID(in *apipb.BytesMessage) (int64, error) {
+	if len(in.GetValue()) != 8 {
+		return 0, errors.New("expected an eight-byte store key")
 	}
-	if exchangeIDValueLooksText(in.Value) {
-		id, err := strconv.ParseInt(strings.TrimSpace(string(in.Value)), 10, 64)
-		if err != nil || id <= 0 {
-			return 0, fmt.Errorf("exchange id must be numeric")
-		}
-		return id, nil
-	}
-	if len(in.Value) > 8 {
-		return 0, fmt.Errorf("exchange id must be numeric")
-	}
-	var buf [8]byte
-	copy(buf[8-len(in.Value):], in.Value)
-	id := int64(binary.BigEndian.Uint64(buf[:]))
-	if id <= 0 {
-		return 0, fmt.Errorf("exchange id must be positive")
-	}
-	return id, nil
-}
-
-func exchangeIDValueLooksText(value []byte) bool {
-	for _, b := range value {
-		if b != '\t' && b != '\n' && b != '\r' && (b < ' ' || b > '~') {
-			return false
-		}
-	}
-	return true
+	return int64(binary.BigEndian.Uint64(in.Value)), nil
 }
 
 // GetTransactionInfoByBlockNum returns all transaction receipts in the given block.
 func (s *Server) GetTransactionInfoByBlockNum(_ context.Context, in *apipb.NumberMessage) (*apipb.TransactionInfoList, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+		return &apipb.TransactionInfoList{}, nil
 	}
 	if in.Num < 0 {
-		return nil, status.Error(codes.InvalidArgument, "block number must be non-negative")
+		return &apipb.TransactionInfoList{}, nil
 	}
 	infos, err := s.backend.GetTransactionInfoByBlockNum(uint64(in.Num))
 	if err != nil {
 		if isPrunedHistoryError(err) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.TransactionInfoList{TransactionInfo: infos}, nil
 }
@@ -1379,13 +1405,13 @@ func (s *Server) GetTransactionListFromPending(_ context.Context, _ *apipb.Empty
 	}); ok {
 		ids, err := fast.GetPendingTransactionIDs()
 		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, grpcBackendError(err)
 		}
 		return &apipb.TransactionIdList{TxId: ids}, nil
 	}
 	txs, err := s.backend.GetTransactionListFromPending()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	ids := make([]string, 0, len(txs))
 	for _, tx := range txs {
@@ -1410,7 +1436,7 @@ func (s *Server) TotalTransaction(_ context.Context, _ *apipb.EmptyMessage) (*ap
 func (s *Server) GetBurnTrx(_ context.Context, _ *apipb.EmptyMessage) (*apipb.NumberMessage, error) {
 	burned, err := s.backend.GetBurnTrx()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.NumberMessage{Num: burned}, nil
 }
@@ -1433,125 +1459,57 @@ func txToExtention(tx *corepb.Transaction) *apipb.TransactionExtention {
 }
 
 func txExtFromBuildResult(tx *corepb.Transaction, err error) (*apipb.TransactionExtention, error) {
-	if err != nil {
-		var cve *tronapi.ContractValidateError
-		if errors.As(err, &cve) {
-			return &apipb.TransactionExtention{
-				Result: &apipb.Return{
-					Result:  false,
-					Code:    apipb.Return_CONTRACT_VALIDATE_ERROR,
-					Message: formatGRPCConstantCallErrorMessage(apipb.Return_CONTRACT_VALIDATE_ERROR, cve),
-				},
-			}, nil
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+	if err == nil && tx != nil {
+		return txToExtention(tx), nil
 	}
-	return txToExtention(tx), nil
+	if err == nil {
+		err = errors.New("transaction builder returned no transaction")
+	}
+	code := apipb.Return_OTHER_ERROR
+	var cve *tronapi.ContractValidateError
+	if errors.As(err, &cve) {
+		code = apipb.Return_CONTRACT_VALIDATE_ERROR
+		err = cve
+	}
+	return &apipb.TransactionExtention{Result: &apipb.Return{Code: code, Message: formatGRPCConstantCallErrorMessage(code, err)}}, nil
 }
 
 // CreateTransaction builds a TRX transfer transaction.
 func (s *Server) CreateTransaction(_ context.Context, in *contractpb.TransferContract) (*corepb.Transaction, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength || len(in.GetToAddress()) != common.AddressLength {
+		return &corepb.Transaction{}, nil
 	}
-	owner := common.BytesToAddress(in.OwnerAddress)
-	to := common.BytesToAddress(in.ToAddress)
-	tx, err := s.backend.BuildTransferTransaction(owner, to, in.Amount)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return tx, nil
+	return legacyBuildResult(s.backend.BuildTransferTransaction(common.BytesToAddress(in.OwnerAddress), common.BytesToAddress(in.ToAddress), in.Amount))
 }
 
 // CreateTransaction2 builds a TRX transfer transaction and returns a TransactionExtention.
 func (s *Server) CreateTransaction2(_ context.Context, in *contractpb.TransferContract) (*apipb.TransactionExtention, error) {
-	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
-	owner := common.BytesToAddress(in.OwnerAddress)
-	to := common.BytesToAddress(in.ToAddress)
-	tx, err := s.backend.BuildTransferTransaction(owner, to, in.Amount)
-	return txExtFromBuildResult(tx, err)
-}
-
-func broadcastErrorCode(err error) apipb.ReturnResponseCode {
-	if err == nil {
-		return apipb.Return_SUCCESS
+	if len(in.GetToAddress()) != common.AddressLength {
+		return invalidBuild("Invalid toAddress")
 	}
-	if errors.Is(err, txpool.ErrAlreadyKnown) {
-		return apipb.Return_DUP_TRANSACTION_ERROR
-	}
-	if errors.Is(err, txpool.ErrPoolFull) {
-		return apipb.Return_SERVER_BUSY
-	}
-	if errors.Is(err, txpool.ErrNoContract) || errors.Is(err, txpool.ErrTooManyContracts) ||
-		errors.Is(err, txpool.ErrAuthsNotAllowed) || errors.Is(err, txpool.ErrExchangeRejected) {
-		return apipb.Return_CONTRACT_VALIDATE_ERROR
-	}
-	msg := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(msg, "duplicate signer") || strings.Contains(msg, "signature") ||
-		strings.Contains(msg, "sigerror") || strings.Contains(msg, "permission") ||
-		strings.Contains(msg, "weight") || strings.Contains(msg, "recover signer") ||
-		strings.Contains(msg, "multi-sig"):
-		return apipb.Return_SIGERROR
-	case strings.Contains(msg, "tapos") ||
-		strings.Contains(msg, "ref_block_bytes/ref_block_hash") ||
-		strings.Contains(msg, "references unknown recent block") ||
-		strings.Contains(msg, "ref_block_hash diverges"):
-		return apipb.Return_TAPOS_ERROR
-	case strings.Contains(msg, "already in pool") || strings.Contains(msg, "already exists") ||
-		strings.Contains(msg, "dup transaction") || strings.Contains(msg, "duplicate transaction") ||
-		strings.Contains(msg, "duplicate tx"):
-		return apipb.Return_DUP_TRANSACTION_ERROR
-	case strings.Contains(msg, "expir"):
-		return apipb.Return_TRANSACTION_EXPIRATION_ERROR
-	case strings.Contains(msg, "too big") || strings.Contains(msg, "size exceed") || strings.Contains(msg, "max transaction size"):
-		return apipb.Return_TOO_BIG_TRANSACTION_ERROR
-	case strings.Contains(msg, "bandwidth") || strings.Contains(msg, "net insufficient") || strings.Contains(msg, "resource insufficient"):
-		return apipb.Return_BANDWITH_ERROR
-	case strings.Contains(msg, "pool is full") || strings.Contains(msg, "server busy") || strings.Contains(msg, "too many pending"):
-		return apipb.Return_SERVER_BUSY
-	case strings.Contains(msg, "validate") || strings.Contains(msg, "contract") ||
-		strings.Contains(msg, "invalid") || strings.Contains(msg, "not exist") || strings.Contains(msg, "insufficient"):
-		return apipb.Return_CONTRACT_VALIDATE_ERROR
-	default:
-		return apipb.Return_OTHER_ERROR
-	}
+	return txExtFromBuildResult(s.backend.BuildTransferTransaction(common.BytesToAddress(in.OwnerAddress), common.BytesToAddress(in.ToAddress), in.Amount))
 }
 
 // BroadcastTransaction submits a signed transaction to the network.
 func (s *Server) BroadcastTransaction(_ context.Context, in *corepb.Transaction) (*apipb.Return, error) {
 	if in == nil {
-		return nil, status.Error(codes.InvalidArgument, "transaction required")
+		in = &corepb.Transaction{}
 	}
-	tx := types.NormalizeJavaTransaction(types.NewTransactionFromPB(in))
-	if err := s.backend.ValidateTransaction(tx); err != nil {
-		return &apipb.Return{
-			Result:  false,
-			Code:    broadcastErrorCode(err),
-			Message: []byte(err.Error()),
-		}, nil
-	}
-	if err := s.backend.BroadcastTransaction(tx); err != nil {
-		return &apipb.Return{
-			Result:  false,
-			Code:    broadcastErrorCode(err),
-			Message: []byte(err.Error()),
-		}, nil
-	}
-	return &apipb.Return{Result: true, Code: apipb.Return_SUCCESS}, nil
+	return tronapi.Broadcast(s.backend, types.NormalizeJavaTransaction(types.NewTransactionFromPB(in))), nil
 }
 
 // VoteWitnessAccount2 builds a vote-witness transaction.
 func (s *Server) VoteWitnessAccount2(_ context.Context, in *contractpb.VoteWitnessContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	cleanedVotes := make([]*contractpb.VoteWitnessContract_Vote, 0, len(in.Votes))
 	for _, v := range in.Votes {
 		if v == nil {
-			return nil, status.Error(codes.InvalidArgument, "vote entry must not be nil")
+			return invalidBuild("vote entry must not be nil")
 		}
 		cleanedVotes = append(cleanedVotes, &contractpb.VoteWitnessContract_Vote{
 			VoteAddress: append([]byte(nil), v.VoteAddress...),
@@ -1567,8 +1525,8 @@ func (s *Server) VoteWitnessAccount2(_ context.Context, in *contractpb.VoteWitne
 
 // FreezeBalanceV2 builds a Stake 2.0 freeze transaction.
 func (s *Server) FreezeBalanceV2(_ context.Context, in *contractpb.FreezeBalanceV2Contract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildFreezeBalanceV2Transaction(owner, in.FrozenBalance, in.Resource)
@@ -1577,8 +1535,8 @@ func (s *Server) FreezeBalanceV2(_ context.Context, in *contractpb.FreezeBalance
 
 // UnfreezeBalanceV2 builds a Stake 2.0 unfreeze transaction.
 func (s *Server) UnfreezeBalanceV2(_ context.Context, in *contractpb.UnfreezeBalanceV2Contract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildUnfreezeBalanceV2Transaction(owner, in.UnfreezeBalance, in.Resource)
@@ -1587,10 +1545,13 @@ func (s *Server) UnfreezeBalanceV2(_ context.Context, in *contractpb.UnfreezeBal
 
 // DelegateResource builds a resource delegation transaction.
 func (s *Server) DelegateResource(_ context.Context, in *contractpb.DelegateResourceContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
+	if len(in.ReceiverAddress) != common.AddressLength {
+		return invalidBuild("Invalid receiverAddress")
+	}
 	receiver := common.BytesToAddress(in.ReceiverAddress)
 	tx, err := s.backend.BuildDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource, in.Lock, in.LockPeriod)
 	return txExtFromBuildResult(tx, err)
@@ -1598,10 +1559,13 @@ func (s *Server) DelegateResource(_ context.Context, in *contractpb.DelegateReso
 
 // UnDelegateResource builds a resource undelegation transaction.
 func (s *Server) UnDelegateResource(_ context.Context, in *contractpb.UnDelegateResourceContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
+	if len(in.ReceiverAddress) != common.AddressLength {
+		return invalidBuild("Invalid receiverAddress")
+	}
 	receiver := common.BytesToAddress(in.ReceiverAddress)
 	tx, err := s.backend.BuildUnDelegateResourceTransaction(owner, receiver, in.Balance, in.Resource)
 	return txExtFromBuildResult(tx, err)
@@ -1609,8 +1573,8 @@ func (s *Server) UnDelegateResource(_ context.Context, in *contractpb.UnDelegate
 
 // CancelAllUnfreezeV2 builds a cancel-all-unfreeze transaction.
 func (s *Server) CancelAllUnfreezeV2(_ context.Context, in *contractpb.CancelAllUnfreezeV2Contract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildCancelAllUnfreezeV2Transaction(owner)
@@ -1619,8 +1583,8 @@ func (s *Server) CancelAllUnfreezeV2(_ context.Context, in *contractpb.CancelAll
 
 // WithdrawExpireUnfreeze builds a withdraw-expired-unfreeze transaction.
 func (s *Server) WithdrawExpireUnfreeze(_ context.Context, in *contractpb.WithdrawExpireUnfreezeContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildWithdrawExpireUnfreezeTransaction(owner)
@@ -1629,8 +1593,8 @@ func (s *Server) WithdrawExpireUnfreeze(_ context.Context, in *contractpb.Withdr
 
 // ProposalCreate builds a governance proposal creation transaction.
 func (s *Server) ProposalCreate(_ context.Context, in *contractpb.ProposalCreateContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalCreateTransaction(owner, in.Parameters)
@@ -1639,8 +1603,8 @@ func (s *Server) ProposalCreate(_ context.Context, in *contractpb.ProposalCreate
 
 // ProposalApprove builds a proposal approval transaction.
 func (s *Server) ProposalApprove(_ context.Context, in *contractpb.ProposalApproveContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalApproveTransaction(owner, in.ProposalId, in.IsAddApproval)
@@ -1649,8 +1613,8 @@ func (s *Server) ProposalApprove(_ context.Context, in *contractpb.ProposalAppro
 
 // ProposalDelete builds a proposal deletion transaction.
 func (s *Server) ProposalDelete(_ context.Context, in *contractpb.ProposalDeleteContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
 	owner := common.BytesToAddress(in.OwnerAddress)
 	tx, err := s.backend.BuildProposalDeleteTransaction(owner, in.ProposalId)
@@ -1659,29 +1623,13 @@ func (s *Server) ProposalDelete(_ context.Context, in *contractpb.ProposalDelete
 
 // DeployContract builds a smart-contract deployment transaction.
 func (s *Server) DeployContract(_ context.Context, in *contractpb.CreateSmartContract) (*apipb.TransactionExtention, error) {
-	if in == nil || len(in.OwnerAddress) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "request required")
+	if len(in.GetOwnerAddress()) != common.AddressLength {
+		return invalidBuild("Invalid ownerAddress")
 	}
-	owner := common.BytesToAddress(in.OwnerAddress)
-	newContract := in.NewContract
-	if newContract == nil {
-		return nil, status.Error(codes.InvalidArgument, "new_contract required")
+	if in.NewContract == nil {
+		return invalidBuild("new_contract required")
 	}
-	tx, err := s.backend.BuildDeployContractTransactionWithOptions(
-		owner,
-		tronapi.DeployContractOptions{
-			ABI:                        newContract.GetAbi(),
-			Bytecode:                   newContract.GetBytecode(),
-			FeeLimit:                   0, // feeLimit set by client before signing
-			CallValue:                  newContract.GetCallValue(),
-			Name:                       newContract.GetName(),
-			ConsumeUserResourcePercent: newContract.GetConsumeUserResourcePercent(),
-			OriginEnergyLimit:          newContract.GetOriginEnergyLimit(),
-			TokenID:                    in.GetTokenId(),
-			CallTokenValue:             in.GetCallTokenValue(),
-		},
-	)
-	return txExtFromBuildResult(tx, err)
+	return s.buildContractTxExt(corepb.Transaction_Contract_CreateSmartContract, proto.CloneOf(in))
 }
 
 func triggerCallOptionsFromPB(in *contractpb.TriggerSmartContract, energyLimit int64) tronapi.ContractCallOptions {
@@ -2234,11 +2182,11 @@ func (s *Server) GetTransactionSignWeight(_ context.Context, in *corepb.Transact
 func (s *Server) GetPaginatedProposalList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.ProposalList, error) {
 	offset, limit, err := parseGRPCPagination(in)
 	if err != nil {
-		return nil, err
+		return &apipb.ProposalList{}, nil
 	}
 	proposals, err := s.backend.ListProposalsPaginated(offset, limit)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	result := make([]*corepb.Proposal, len(proposals))
 	for i, p := range proposals {
@@ -2251,11 +2199,11 @@ func (s *Server) GetPaginatedProposalList(_ context.Context, in *apipb.Paginated
 func (s *Server) GetPaginatedAssetIssueList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.AssetIssueList, error) {
 	offset, limit, err := parseGRPCPagination(in)
 	if err != nil {
-		return nil, err
+		return &apipb.AssetIssueList{}, nil
 	}
 	assets, err := s.backend.GetAssetIssueListPaginated(offset, limit)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.AssetIssueList{AssetIssue: assets}, nil
 }
@@ -2264,11 +2212,11 @@ func (s *Server) GetPaginatedAssetIssueList(_ context.Context, in *apipb.Paginat
 func (s *Server) GetPaginatedExchangeList(_ context.Context, in *apipb.PaginatedMessage) (*apipb.ExchangeList, error) {
 	offset, limit, err := parseGRPCPagination(in)
 	if err != nil {
-		return nil, err
+		return &apipb.ExchangeList{}, nil
 	}
 	exchanges, err := s.backend.ListExchangesPaginated(offset, limit)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.ExchangeList{Exchanges: exchanges}, nil
 }
@@ -2277,7 +2225,7 @@ func (s *Server) GetPaginatedExchangeList(_ context.Context, in *apipb.Paginated
 func (s *Server) GetBandwidthPrices(_ context.Context, _ *apipb.EmptyMessage) (*apipb.PricesResponseMessage, error) {
 	prices, err := s.backend.GetBandwidthPrices()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.PricesResponseMessage{Prices: prices}, nil
 }
@@ -2286,7 +2234,7 @@ func (s *Server) GetBandwidthPrices(_ context.Context, _ *apipb.EmptyMessage) (*
 func (s *Server) GetEnergyPrices(_ context.Context, _ *apipb.EmptyMessage) (*apipb.PricesResponseMessage, error) {
 	prices, err := s.backend.GetEnergyPrices()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, grpcBackendError(err)
 	}
 	return &apipb.PricesResponseMessage{Prices: prices}, nil
 }

@@ -47,3 +47,33 @@ func slotToMilliseconds(v int64) int64 {
 	}
 	return v
 }
+
+// AccountByIDFormatter binds the genesis lookup to the node without caching a
+// missing genesis block during startup.
+func AccountByIDFormatter(b Backend) func(*corepb.Account) *corepb.Account {
+	return func(acc *corepb.Account) *corepb.Account { return WireFormatAccountByID(b, acc) }
+}
+
+// WireFormatAccountByID follows Wallet.getAccountById, which does not sort
+// or synthesize FrozenV2 entries. Slots are relative to the genesis timestamp.
+func WireFormatAccountByID(b Backend, acc *corepb.Account) *corepb.Account {
+	if acc == nil {
+		return nil
+	}
+	var genesis int64
+	if provider, ok := b.(GenesisTimestampBackend); ok {
+		genesis = provider.GenesisTimestamp()
+	} else if block, err := b.GetBlockByNumber(0); err == nil && block != nil && block.Number() == 0 {
+		genesis = block.Timestamp()
+	}
+	out := proto.CloneOf(acc)
+	out.LatestConsumeTime = genesis + 3000*out.LatestConsumeTime
+	out.LatestConsumeFreeTime = genesis + 3000*out.LatestConsumeFreeTime
+	if out.AccountResource == nil && genesis != 0 {
+		out.AccountResource = &corepb.Account_AccountResource{}
+	}
+	if out.AccountResource != nil {
+		out.AccountResource.LatestConsumeTimeForEnergy = genesis + 3000*out.AccountResource.LatestConsumeTimeForEnergy
+	}
+	return out
+}

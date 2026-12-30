@@ -380,8 +380,7 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 			Type         int32  `json:"type"`
 			Visible      bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		if !api.decodeQueryBody(w, r, &body) {
 			return
 		}
 		ownerStr = body.OwnerAddress
@@ -413,7 +412,7 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 			writeJSONError(w, http.StatusGone, err)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	maxSize := int64(0)
@@ -668,7 +667,7 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		writeReadBodyError(w, csErr)
 		return
 	}
-	rawWire, readErr := readServletRequestBody(r)
+	rawWire, readErr := api.readLimitedBody(r)
 	if readErr != nil {
 		writeReadBodyError(w, readErr)
 		return
@@ -725,25 +724,10 @@ func (api *API) broadcastHex(w http.ResponseWriter, r *http.Request) {
 		"transaction": txJSONStr,
 	}
 
-	if err := api.backend.ValidateTransaction(tx); err != nil {
-		resp["result"] = false
-		resp["code"] = "CONTRACT_VALIDATE_ERROR"
-		resp["message"] = err.Error()
-		data, _ := json.Marshal(resp)
-		writeJavaServletJSON(w, data)
-		return
-	}
-	if err := api.backend.BroadcastTransaction(tx); err != nil {
-		resp["result"] = false
-		resp["code"] = "OTHER_ERROR"
-		resp["message"] = err.Error()
-		data, _ := json.Marshal(resp)
-		writeJavaServletJSON(w, data)
-		return
-	}
-	resp["result"] = true
-	resp["code"] = "SUCCESS"
-	resp["message"] = ""
+	result := Broadcast(api.backend, tx)
+	resp["result"] = result.Result
+	resp["code"] = result.Code.String()
+	resp["message"] = string(result.Message)
 	data, _ := json.Marshal(resp)
 	writeJavaServletJSON(w, data)
 }
@@ -764,8 +748,7 @@ func (api *API) getContractInfo(w http.ResponseWriter, r *http.Request) {
 			Value   string `json:"value"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		if !api.decodeQueryBody(w, r, &body) {
 			return
 		}
 		value = body.Value
@@ -799,7 +782,7 @@ func (api *API) getContractInfo(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte("{}"))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if wrapper == nil {
@@ -809,7 +792,7 @@ func (api *API) getContractInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := responseTronJSON(w).withVisible(visible).marshal(wrapper)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -821,7 +804,7 @@ func (api *API) getContractInfo(w http.ResponseWriter, r *http.Request) {
 func (api *API) totalTransaction(w http.ResponseWriter, r *http.Request) {
 	total, err := api.backend.TotalTransaction()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	out := map[string]any{}
@@ -908,7 +891,7 @@ func (api *API) getMemoFee(w http.ResponseWriter, r *http.Request) {
 	if mf, ok := api.backend.(MemoFeeBackend); ok {
 		got, err := mf.GetMemoFeePrices()
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeBackendError(w, err)
 			return
 		}
 		if got != "" {
@@ -1246,6 +1229,9 @@ func marshalSignReplyWithComputedTx(opts tronJSON, reply proto.Message, tx *core
 }
 
 func (api *API) getSignWeight(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeJavaServletJSON(w, []byte("{}"))
 		return
@@ -1278,13 +1264,16 @@ func (api *API) getSignWeight(w http.ResponseWriter, r *http.Request) {
 	reply := EvaluateTransactionSignWeightWithRawBytes(api.backend, pbTx, rawBytes)
 	data, err := marshalSignReplyWithComputedTx(responseTronJSON(w).withVisible(visible), reply, pbTx, rawBytes)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	writeJavaServletJSON(w, data)
 }
 
 func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeJavaServletJSON(w, []byte("{}"))
 		return
@@ -1317,7 +1306,7 @@ func (api *API) getApprovedList(w http.ResponseWriter, r *http.Request) {
 	reply := EvaluateTransactionApprovedListWithRawBytes(api.backend, pbTx, rawBytes)
 	data, err := marshalSignReplyWithComputedTx(responseTronJSON(w).withVisible(visible), reply, pbTx, rawBytes)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	writeJavaServletJSON(w, data)
@@ -1412,8 +1401,7 @@ func writeVisibleTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, 
 		return
 	}
 	opts := responseTronJSON(w).withVisible(visible)
-	result := opts.marshalMessage(tx.ProtoReflect())
-	addTxComputedFields(result, tx.ProtoReflect())
+	result := opts.transactionMap(tx)
 	// Match java-tron Util.printCreateTransaction (Util.java:235-239):
 	// always include top-level "visible" (both true and false).
 	result["visible"] = visible

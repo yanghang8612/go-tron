@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -39,6 +37,7 @@ import (
 
 type API struct {
 	backend          Backend
+	accountByID      func(*corepb.Account) *corepb.Account
 	strictSolidified strictSolidifiedBlockBackend
 	archiveOpt       archiveOptionalBackends
 	maxRequestSize   atomic.Int64
@@ -79,7 +78,7 @@ func resolveBound(w http.ResponseWriter, boundFn blockBoundFunc) (uint64, bool) 
 	}
 	blockNum, err := boundFn()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return 0, false
 	}
 	return blockNum, true
@@ -89,6 +88,7 @@ func NewAPI(backend Backend) *API {
 	strictSolid, _ := backend.(strictSolidifiedBlockBackend)
 	return &API{
 		backend:          backend,
+		accountByID:      AccountByIDFormatter(backend),
 		strictSolidified: strictSolid,
 		archiveOpt:       newArchiveOptionalBackends(backend),
 	}
@@ -257,22 +257,49 @@ func hasRequestBody(r *http.Request) bool {
 	return r != nil && r.Body != nil && r.Body != http.NoBody
 }
 
-func parseRequestVisible(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.URL != nil && strings.EqualFold(r.URL.Query().Get("visible"), "true") {
+func isVisibleQuery(r *http.Request) bool {
+	return r != nil && r.URL != nil && strings.EqualFold(r.URL.Query().Get("visible"), "true")
+}
+
+// decodeQueryBody reads to EOF, including any trailing chunks after a complete
+// JSON value, before applying the same PostParams conversion as builders.
+func (api *API) decodeQueryBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if !hasRequestBody(r) {
 		return true
 	}
-	if hasRequestBody(r) {
-		var body struct {
-			Visible bool `json:"visible"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.Visible {
-			return true
-		}
+	raw, err := api.readDecodedJavaServletBody(r)
+	if err != nil {
+		writeReadBodyError(w, err)
+		return false
 	}
-	return false
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	raw, err = decodeHTTPPostParams(r, raw)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return false
+	}
+	obj, err := parseJavaJSONObject(raw)
+	if err != nil {
+		writeHTTPProcessError(w, err)
+		return false
+	}
+	if err = json.Unmarshal(coerceTxBuildFields(raw, obj, dst), dst); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (api *API) parseRequestVisible(w http.ResponseWriter, r *http.Request) (bool, bool) {
+	var body struct {
+		Visible bool `json:"visible"`
+	}
+	if !api.decodeQueryBody(w, r, &body) {
+		return false, false
+	}
+	return body.Visible || isVisibleQuery(r), true
 }
 
 func parseJavaBlockLong(value string) (int64, bool) {
@@ -390,6 +417,13 @@ func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (ui
 		numStr = r.URL.Query().Get("num")
 		visible = strings.EqualFold(r.URL.Query().Get("visible"), "true")
 	}
+	if numStr == "" {
+		return 0, visible, true
+	}
+	if n, ok := parseJavaBlockLong(numStr); ok && n < 0 {
+		writeEmptyJSON(w)
+		return 0, false, false
+	}
 	num, err := strconv.ParseUint(numStr, 10, 64)
 	if err != nil {
 		http.Error(w, "invalid block number", http.StatusBadRequest)
@@ -398,7 +432,7 @@ func (api *API) parseBlockNumRequest(w http.ResponseWriter, r *http.Request) (ui
 	return num, visible, true
 }
 
-func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, limit int, visible bool, ok bool) {
+func (api *API) parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, limit int, visible bool, ok bool) {
 	hasQueryOffset := false
 	hasQueryLimit := false
 	if r != nil && r.URL != nil {
@@ -423,39 +457,27 @@ func parsePaginatedRequest(w http.ResponseWriter, r *http.Request) (offset int, 
 		}
 		visible = strings.EqualFold(q.Get("visible"), "true")
 	}
-	hasBodyLimit := false
+
 	if hasRequestBody(r) {
 		var body struct {
 			Offset  *int `json:"offset"`
 			Limit   *int `json:"limit"`
 			Visible bool `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		if !api.decodeQueryBody(w, r, &body) {
 			return 0, 0, false, false
-		} else if err == nil {
-			if !hasQueryOffset && body.Offset != nil {
-				offset = *body.Offset
-			}
-			if !hasQueryLimit && body.Limit != nil {
-				limit = *body.Limit
-				hasBodyLimit = true
-			}
-			if body.Visible {
-				visible = true
-			}
 		}
+		if !hasQueryOffset && body.Offset != nil {
+			offset = *body.Offset
+		}
+		if !hasQueryLimit && body.Limit != nil {
+			limit = *body.Limit
+		}
+		visible = visible || body.Visible
 	}
-	if offset < 0 {
-		http.Error(w, "invalid offset", http.StatusBadRequest)
+	if offset < 0 || limit <= 0 {
+		writeEmptyJSON(w)
 		return 0, 0, false, false
-	}
-	if limit < 0 {
-		http.Error(w, "invalid limit", http.StatusBadRequest)
-		return 0, 0, false, false
-	}
-	if !hasQueryLimit && !hasBodyLimit {
-		limit = 20
 	}
 	const maxJavaPaginationLimit = 1000
 	if limit > maxJavaPaginationLimit {
@@ -538,7 +560,10 @@ func (api *API) parseBlockRangeRequest(w http.ResponseWriter, r *http.Request) (
 }
 
 func (api *API) getNowBlock(w http.ResponseWriter, r *http.Request) {
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	block := api.backend.CurrentBlock()
 	if block == nil {
 		http.Error(w, "no current block", http.StatusInternalServerError)
@@ -636,7 +661,7 @@ func (api *API) handleGetAccount(w http.ResponseWriter, r *http.Request, boundFn
 		addr = common.BytesToAddress(accReq.Address)
 	} else {
 		addrStr := r.URL.Query().Get("address")
-		visible = r.URL.Query().Get("visible") == "true"
+		visible = isVisibleQuery(r)
 		if addrStr == "" && r.Body != nil && r.Body != http.NoBody {
 			raw, readErr := api.readDecodedJavaServletBody(r)
 			if readErr != nil {
@@ -728,26 +753,13 @@ func (api *API) broadcastTransaction(w http.ResponseWriter, r *http.Request) {
 	tx := types.NormalizeJavaTransaction(types.NewTransactionFromPB(pbTx))
 	txID := types.CanonicalJavaTransactionHash(tx).Hex()
 
-	// Validate business logic synchronously (mirrors java-tron Wallet#broadcastTransaction).
-	// ValidateTransaction returns nil for unsupported contract types (no blocking).
-	if err := api.backend.ValidateTransaction(tx); err != nil {
-		data, _ := marshalBroadcastResultVisible(false, txID, "CONTRACT_VALIDATE_ERROR", err.Error(), visible)
-		writeJavaServletJSON(w, data)
-		return
-	}
-
-	if err := api.backend.BroadcastTransaction(tx); err != nil {
-		data, _ := marshalBroadcastResultVisible(false, txID, "OTHER_ERROR", err.Error(), visible)
-		writeJavaServletJSON(w, data)
-		return
-	}
-
-	data, _ := marshalBroadcastResultVisible(true, txID, "", "", visible)
+	result := Broadcast(api.backend, tx)
+	data, _ := marshalBroadcastResultVisible(result.Result, txID, result.Code.String(), string(result.Message), visible)
 	writeJavaServletJSON(w, data)
 }
 
 func (api *API) getNodeInfo(w http.ResponseWriter, r *http.Request) {
-	info := api.backend.GetNodeInfo()
+	info := ReadNodeInfo(api.backend)
 	data, _ := json.Marshal(info)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
@@ -799,17 +811,18 @@ func (api *API) getContract(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetContract(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	addrStr := r.URL.Query().Get("value")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if addrStr == "" {
 		var body struct {
 			Value   string `json:"value"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			addrStr = body.Value
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		addrStr = body.Value
+		if body.Visible {
+			visible = true
 		}
 	}
 	if addrStr == "" {
@@ -836,7 +849,7 @@ func (api *API) handleGetContract(w http.ResponseWriter, r *http.Request, boundF
 			writeEmptyJSON(w)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if sc == nil {
@@ -865,23 +878,16 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	start := time.Now()
+
 	// Mirror Java request.getReader() precedence: validate Content-Type charset
 	// BEFORE reading chunked request bytes (so unsupported charset beats chunked size).
 	cs, csErr := resolveJavaServletCharset(r)
 	if csErr != nil {
-		writeHTTPTriggerOtherErrorWithResult(w, false, csErr, nil, time.Since(start).Microseconds(), true)
+		writeHTTPTriggerOtherErrorWithResult(w, false, csErr, nil)
 		return
 	}
-	rawBody, err := readServletRequestBody(r)
+	rawBody, err := api.readLimitedBody(r)
 	if err != nil {
-		var bme *jettyBadMessageError
-		if errors.As(err, &bme) {
-			writeHTTPTriggerOtherErrorWithResult(w, false,
-				newJavaHTTPException("org.eclipse.jetty.http.BadMessageException", bme.Error(), false),
-				nil, time.Since(start).Microseconds(), true)
-			return
-		}
 		writeReadBodyError(w, err)
 		return
 	}
@@ -895,7 +901,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 	//     envelope on JSON parse or post-simulation conversion failures.
 	req, visible, parseErr := decodeHTTPTriggerRequestDecoded(decodedBody, false, api.effectiveMaxBodySize())
 	if parseErr != nil {
-		writeHTTPTriggerOtherErrorWithResult(w, visible, parseErr, nil, time.Since(start).Microseconds(), true)
+		writeHTTPTriggerOtherErrorWithResult(w, visible, parseErr, nil)
 		return
 	}
 
@@ -928,6 +934,10 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 			return
 		}
 		result, err = api.backend.TriggerConstantContractWithOptionsAtContext(r.Context(), req.owner, req.contract, req.data, callOpts, blockNum)
+		if isPrunedHistoryError(err) {
+			writeBackendError(w, err)
+			return
+		}
 	}
 
 	var infraErr *ContractInfraError
@@ -937,7 +947,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		// Permission_id and extra_data strictly AFTER simulation succeeds/reverts,
 		// preserving already-populated execution fields on conversion failure.
 		if req.hasPermissionID && permErr != nil {
-			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, result, time.Since(start).Microseconds(), true)
+			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, result)
 			return
 		}
 		var extraDataBytes []byte
@@ -945,7 +955,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 			var edErr error
 			extraDataBytes, edErr = parseJavaExtraDataNode(req.jsonObj, req.visible)
 			if edErr != nil {
-				writeHTTPTriggerOtherErrorWithResult(w, req.visible, edErr, result, time.Since(start).Microseconds(), true)
+				writeHTTPTriggerOtherErrorWithResult(w, req.visible, edErr, result)
 				return
 			}
 		}
@@ -960,8 +970,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 			resultField["message"] = formatHTTPResultMessage(msg, req.visible)
 		}
 		resp := map[string]interface{}{
-			"result":            resultField,
-			"execution_time_us": time.Since(start).Microseconds(),
+			"result": resultField,
 		}
 		if result != nil {
 			populateHTTPTriggerResultFields(w, resp, result, req.visible)
@@ -1005,8 +1014,7 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 		"message": formatHTTPResultMessage(errMsg, req.visible),
 	}
 	resp := map[string]interface{}{
-		"result":            resultField,
-		"execution_time_us": time.Since(start).Microseconds(),
+		"result": resultField,
 	}
 
 	jsonData, _ := json.Marshal(resp)
@@ -1014,18 +1022,23 @@ func (api *API) handleTriggerConstantContract(w http.ResponseWriter, r *http.Req
 }
 
 func writeTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction) {
+	writeQueryTransactionJSON(w, tx, false)
+}
+func writeQueryTransactionJSON(w http.ResponseWriter, tx *corepb.Transaction, visible bool) {
 	if tx == nil {
 		http.Error(w, "nil transaction", http.StatusInternalServerError)
 		return
 	}
-	result := responseTronJSON(w).marshalMessage(tx.ProtoReflect())
-	addTxComputedFields(result, tx.ProtoReflect())
+	result := responseTronJSON(w).withVisible(visible).transactionMap(tx)
 	data, _ := json.Marshal(result)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
 
 func (api *API) createTransaction(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -1036,7 +1049,7 @@ func (api *API) createTransaction(w http.ResponseWriter, r *http.Request) {
 		Amount       int64  `json:"amount"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -1080,7 +1093,7 @@ func (api *API) deployContract(w http.ResponseWriter, r *http.Request) {
 		OriginEnergyLimit          int64           `json:"origin_energy_limit"`
 		Visible                    bool            `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -1174,14 +1187,8 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 		writeHTTPTriggerOtherError(w, false, csErr)
 		return
 	}
-	rawBody, err := readServletRequestBody(r)
+	rawBody, err := api.readLimitedBody(r)
 	if err != nil {
-		var bme *jettyBadMessageError
-		if errors.As(err, &bme) {
-			writeHTTPTriggerOtherError(w, false,
-				newJavaHTTPException("org.eclipse.jetty.http.BadMessageException", bme.Error(), false))
-			return
-		}
 		writeReadBodyError(w, err)
 		return
 	}
@@ -1218,7 +1225,7 @@ func (api *API) triggerSmartContract(w http.ResponseWriter, r *http.Request) {
 	isRevert := !errors.As(err, &infraErr) && ((triggerResult != nil && triggerResult.Reverted) || errors.Is(err, vm.ErrExecutionReverted))
 	if err == nil || isRevert {
 		if req.hasPermissionID && permErr != nil {
-			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, triggerResult, 0, false)
+			writeHTTPTriggerOtherErrorWithResult(w, req.visible, permErr, triggerResult)
 			return
 		}
 		resultField := map[string]interface{}{
@@ -1320,14 +1327,8 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 		writeEstimateEnergyJSON(w, false, 0, "OTHER_ERROR", formatHTTPExceptionMessage(csErr), false)
 		return
 	}
-	rawBody, err := readServletRequestBody(r)
+	rawBody, err := api.readLimitedBody(r)
 	if err != nil {
-		var bme *jettyBadMessageError
-		if errors.As(err, &bme) {
-			writeEstimateEnergyJSON(w, false, 0, "OTHER_ERROR",
-				formatHTTPExceptionMessage(newJavaHTTPException("org.eclipse.jetty.http.BadMessageException", bme.Error(), false)), false)
-			return
-		}
 		writeReadBodyError(w, err)
 		return
 	}
@@ -1360,6 +1361,10 @@ func (api *API) handleEstimateEnergy(w http.ResponseWriter, r *http.Request, bou
 			return
 		}
 		energy, err = api.backend.EstimateEnergyWithOptionsAtContext(r.Context(), req.owner, req.contract, req.data, callOpts, blockNum)
+		if isPrunedHistoryError(err) {
+			writeBackendError(w, err)
+			return
+		}
 	}
 	if err == nil {
 		writeEstimateEnergyJSON(w, true, energy, "", "", req.visible)
@@ -2801,10 +2806,19 @@ func (p *javaJacksonParser) parseValue(depth int) (*javaJSONNode, error) {
 		return nil, invalidJSONBodyErr()
 	}
 	switch p.src[p.pos] {
-	case '{':
-		return p.parseObject(depth)
-	case '[':
-		return p.parseArray(depth)
+	case '{', '[':
+		start := p.pos
+		var node *javaJSONNode
+		var err error
+		if p.src[start] == '{' {
+			node, err = p.parseObject(depth)
+		} else {
+			node, err = p.parseArray(depth)
+		}
+		if err == nil {
+			node.raw = p.src[start:p.pos]
+		}
+		return node, err
 	case '"', '\'':
 		if err := p.addToken(); err != nil {
 			return nil, err
@@ -2936,7 +2950,7 @@ func parseJavaJSONObjectForVisiblePost(rawBody []byte) (*javaJSONNode, error) {
 	if p.pos >= len(p.src) || p.src[p.pos] != '{' {
 		return nil, invalidJSONBodyErr()
 	}
-	obj, err := p.parseObject(0)
+	obj, err := p.parseValue(0)
 	if err != nil {
 		return nil, err
 	}
@@ -5391,6 +5405,17 @@ func decodeJavaServletBody(r *http.Request, raw []byte) ([]byte, error) {
 	return decodeJavaServletBodyWithCharset(cs, raw), nil
 }
 
+// Keep the raw wire limit even when API routes are served by a bare mux.
+// Server installs its own wrapper to track exact HTTP/1 chunk boundaries.
+func (api *API) readLimitedBody(r *http.Request) ([]byte, error) {
+	if r != nil && r.Body != nil && r.Body != http.NoBody {
+		if _, ok := r.Body.(*requestSizeLimitReadCloser); !ok {
+			r.Body = &requestSizeLimitReadCloser{rc: r.Body, limit: int64(api.effectiveMaxBodySize())}
+		}
+	}
+	return readServletRequestBody(r)
+}
+
 // readDecodedJavaServletBody mirrors java-tron's servlet input pipeline:
 // validate Content-Type charset (Request.getReader()) -> read request bytes
 // -> decode & normalize lines -> enforce Util.checkBodySize on UTF-8 byte length.
@@ -5399,7 +5424,7 @@ func (api *API) readDecodedJavaServletBody(r *http.Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := readServletRequestBody(r)
+	raw, err := api.readLimitedBody(r)
 	if err != nil {
 		return nil, err
 	}
@@ -7400,6 +7425,7 @@ func populateHTTPTriggerResultFields(w http.ResponseWriter, resp map[string]inte
 	if len(result.Logs) > 0 {
 		logs := make([]map[string]interface{}, len(result.Logs))
 		opts := responseTronJSON(w).withVisible(visible)
+		opts.inTxExtention = true
 		for i, l := range result.Logs {
 			logs[i] = opts.marshalMessage(l.ProtoReflect())
 		}
@@ -7416,18 +7442,15 @@ func populateHTTPTriggerResultFields(w http.ResponseWriter, resp map[string]inte
 }
 
 func writeHTTPTriggerOtherError(w http.ResponseWriter, visible bool, err error) {
-	writeHTTPTriggerOtherErrorWithResult(w, visible, err, nil, 0, false)
+	writeHTTPTriggerOtherErrorWithResult(w, visible, err, nil)
 }
 
-func writeHTTPTriggerOtherErrorWithResult(w http.ResponseWriter, visible bool, err error, result *TriggerResult, execTimeUs int64, includeExecTime bool) {
+func writeHTTPTriggerOtherErrorWithResult(w http.ResponseWriter, visible bool, err error, result *TriggerResult) {
 	resp := map[string]interface{}{
 		"result": map[string]interface{}{
 			"code":    "OTHER_ERROR",
 			"message": formatHTTPResultMessage(formatHTTPExceptionMessage(err), visible),
 		},
-	}
-	if includeExecTime {
-		resp["execution_time_us"] = execTimeUs
 	}
 	if result != nil {
 		populateHTTPTriggerResultFields(w, resp, result, visible)
@@ -7687,21 +7710,23 @@ func isVMExecutionSentinel(err error) bool {
 }
 
 func (api *API) getTransactionByID(w http.ResponseWriter, r *http.Request) {
-	hash, visible, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := api.parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
 	api.writeTransactionByIDVisible(w, hash, visible)
 }
 
-func parseTransactionIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, bool, bool) {
+func (api *API) parseTransactionIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, bool, bool) {
 	visible := r != nil && r.URL != nil && strings.EqualFold(r.URL.Query().Get("visible"), "true")
 	var body struct {
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
 	if hasRequestBody(r) {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return common.Hash{}, false, false
+		}
 		if body.Visible {
 			visible = true
 		}
@@ -7738,7 +7763,7 @@ func (api *API) writeTransactionByIDVisible(w http.ResponseWriter, hash common.H
 			w.Write([]byte("{}"))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if tx == nil {
@@ -7746,11 +7771,11 @@ func (api *API) writeTransactionByIDVisible(w http.ResponseWriter, hash common.H
 		w.Write([]byte("{}"))
 		return
 	}
-	writeVisibleTransactionJSON(w, tx, visible)
+	writeQueryTransactionJSON(w, tx, visible)
 }
 
 func (api *API) getTransactionInfoByID(w http.ResponseWriter, r *http.Request) {
-	hash, visible, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := api.parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
@@ -7768,7 +7793,7 @@ func (api *API) writeTransactionInfoByIDVisible(w http.ResponseWriter, hash comm
 			writeEmptyJSON(w)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if info == nil {
@@ -7785,7 +7810,7 @@ func (api *API) writeTransactionReceiptByIDVisible(w http.ResponseWriter, hash c
 			writeEmptyJSON(w)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if info == nil || info.Receipt == nil {
@@ -7794,7 +7819,7 @@ func (api *API) writeTransactionReceiptByIDVisible(w http.ResponseWriter, hash c
 	}
 	receiptBytes, err := (tronJSON{visible: visible}).marshal(info.Receipt)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -7806,7 +7831,7 @@ func (api *API) writeTransactionReceiptByIDVisible(w http.ResponseWriter, hash c
 }
 
 func transactionLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	msg := strings.TrimSpace(err.Error())
@@ -7822,7 +7847,7 @@ func blockLookupNotFound(err error) bool {
 }
 
 func accountLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	msg := strings.TrimSpace(err.Error())
@@ -7830,7 +7855,7 @@ func accountLookupNotFound(err error) bool {
 }
 
 func contractLookupNotFound(err error) bool {
-	if err == nil {
+	if err == nil || isPrunedHistoryError(err) {
 		return false
 	}
 	msg := strings.TrimSpace(err.Error())
@@ -7850,13 +7875,13 @@ func (api *API) writeTransactionInfoByBlockNum(w http.ResponseWriter, num uint64
 }
 
 func (api *API) writeTransactionInfoByBlockNumVisible(w http.ResponseWriter, num uint64, visible bool) {
+	if num == 0 {
+		writeEmptyJSON(w)
+		return
+	}
 	infos, err := api.backend.GetTransactionInfoByBlockNum(num)
 	if err != nil {
-		if isPrunedHistoryError(err) {
-			writeJSONError(w, http.StatusGone, err)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	responseTronJSON(w).withVisible(visible).writeMessageArray(w, len(infos), func(i int) proto.Message {
@@ -7865,21 +7890,23 @@ func (api *API) writeTransactionInfoByBlockNumVisible(w http.ResponseWriter, num
 }
 
 func (api *API) getBlockByID(w http.ResponseWriter, r *http.Request) {
-	hash, _, visible, ok := parseBlockIDRequest(w, r)
+	hash, _, visible, ok := api.parseBlockIDRequest(w, r)
 	if !ok {
 		return
 	}
 	api.writeBlockByHashVisible(w, hash, visible)
 }
 
-func parseBlockIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, []byte, bool, bool) {
+func (api *API) parseBlockIDRequest(w http.ResponseWriter, r *http.Request) (common.Hash, []byte, bool, bool) {
 	visible := r != nil && r.URL != nil && strings.EqualFold(r.URL.Query().Get("visible"), "true")
 	var body struct {
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
 	if hasRequestBody(r) {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return common.Hash{}, nil, false, false
+		}
 	}
 	if body.Visible {
 		visible = true
@@ -7986,9 +8013,13 @@ func (api *API) getAccountBalance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetAccountBalance(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, notReadyMessage string) {
-	req, err := parseAccountBalanceRequest(r)
+	visible := isVisibleQuery(r)
+	req, err := api.parseAccountBalanceRequest(w, r, &visible)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req == nil {
 		return
 	}
 	if !balanceTraceIdentifierWithinBound(w, req.GetBlockIdentifier(), boundFn, notReadyMessage) {
@@ -8003,7 +8034,11 @@ func (api *API) handleGetAccountBalance(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeTronJSON(w, resp)
+	if resp != nil {
+		writeTronJSONVisible(w, resp, visible)
+	} else {
+		writeEmptyJSON(w)
+	}
 }
 
 func (api *API) getBlockBalanceTrace(w http.ResponseWriter, r *http.Request) {
@@ -8011,9 +8046,13 @@ func (api *API) getBlockBalanceTrace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetBlockBalanceTrace(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, notReadyMessage string) {
-	id, err := parseBlockBalanceIdentifierRequest(r)
+	visible := isVisibleQuery(r)
+	id, err := api.parseBlockBalanceIdentifierRequest(w, r, &visible)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if id == nil {
 		return
 	}
 	if !balanceTraceIdentifierWithinBound(w, id, boundFn, notReadyMessage) {
@@ -8028,7 +8067,11 @@ func (api *API) handleGetBlockBalanceTrace(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeTronJSON(w, trace)
+	if trace != nil {
+		writeTronJSONVisible(w, trace, visible)
+	} else {
+		writeEmptyJSON(w)
+	}
 }
 
 func balanceTraceIdentifierWithinBound(w http.ResponseWriter, id *contractpb.BlockBalanceTrace_BlockIdentifier, boundFn blockBoundFunc, notReadyMessage string) bool {
@@ -8047,8 +8090,9 @@ func balanceTraceIdentifierWithinBound(w http.ResponseWriter, id *contractpb.Blo
 }
 
 type balanceTraceBlockIDJSON struct {
-	Number int64  `json:"number"`
-	Hash   string `json:"hash"`
+	Visible bool   `json:"visible"`
+	Number  int64  `json:"number"`
+	Hash    string `json:"hash"`
 }
 
 type accountBalanceRequestJSON struct {
@@ -8063,8 +8107,8 @@ type accountIdentifierJSON struct {
 	Address string `json:"address"`
 }
 
-func parseAccountBalanceRequest(r *http.Request) (*contractpb.AccountBalanceRequest, error) {
-	visible := r.URL.Query().Get("visible") == "true"
+func (api *API) parseAccountBalanceRequest(w http.ResponseWriter, r *http.Request, visibility *bool) (*contractpb.AccountBalanceRequest, error) {
+	visible := isVisibleQuery(r)
 	if r.URL.Query().Get("address") != "" {
 		addr, err := parseAddress(r.URL.Query().Get("address"), visible)
 		if err != nil {
@@ -8080,9 +8124,10 @@ func parseAccountBalanceRequest(r *http.Request) (*contractpb.AccountBalanceRequ
 		}, nil
 	}
 	var body accountBalanceRequestJSON
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return nil, err
+	if !api.decodeQueryBody(w, r, &body) {
+		return nil, nil
 	}
+	*visibility = *visibility || body.Visible
 	if body.Visible {
 		visible = true
 	}
@@ -8114,14 +8159,15 @@ func parseAccountBalanceRequest(r *http.Request) (*contractpb.AccountBalanceRequ
 	}, nil
 }
 
-func parseBlockBalanceIdentifierRequest(r *http.Request) (*contractpb.BlockBalanceTrace_BlockIdentifier, error) {
+func (api *API) parseBlockBalanceIdentifierRequest(w http.ResponseWriter, r *http.Request, visibility *bool) (*contractpb.BlockBalanceTrace_BlockIdentifier, error) {
 	if r.URL.Query().Get("number") != "" || r.URL.Query().Get("hash") != "" {
 		return parseBlockBalanceIdentifierValues(r.URL.Query().Get("number"), r.URL.Query().Get("hash"))
 	}
 	var body balanceTraceBlockIDJSON
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return nil, err
+	if !api.decodeQueryBody(w, r, &body) {
+		return nil, nil
 	}
+	*visibility = *visibility || body.Visible
 	return parseBlockBalanceIdentifier(&body)
 }
 
@@ -8172,17 +8218,18 @@ func parseBlockIdentifierHash(hash string) ([]byte, error) {
 // and /walletpbft/ getaccountresource variants. boundFn=nil reads live head.
 func (api *API) handleGetAccountResource(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	addrStr := r.URL.Query().Get("address")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if addrStr == "" {
 		var body struct {
 			Address string `json:"address"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			addrStr = body.Address
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		addrStr = body.Address
+		if body.Visible {
+			visible = true
 		}
 	}
 	if addrStr == "" {
@@ -8209,7 +8256,7 @@ func (api *API) handleGetAccountResource(w http.ResponseWriter, r *http.Request,
 		res, err = api.backend.GetAccountResource(addr)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if res == nil {
@@ -8244,7 +8291,7 @@ func (api *API) handleGetChainParameters(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	resp := map[string]interface{}{
@@ -8260,6 +8307,10 @@ func (api *API) listWitnesses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleListWitnesses(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	var (
 		witnesses []*WitnessInfo
 		err       error
@@ -8278,15 +8329,16 @@ func (api *API) handleListWitnesses(w http.ResponseWriter, r *http.Request, boun
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	resp := map[string]interface{}{
-		"witnesses": witnesses,
+	list := &apipb.WitnessList{}
+	for _, wi := range witnesses {
+		if wi != nil {
+			list.Witnesses = append(list.Witnesses, wi.Proto())
+		}
 	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(resp)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeTronJSONVisible(w, list, visible)
 }
 
 func (api *API) getPaginatedNowWitnessList(w http.ResponseWriter, r *http.Request) {
@@ -8313,8 +8365,7 @@ func (api *API) handleGetPaginatedNowWitnessList(w http.ResponseWriter, r *http.
 			return
 		}
 		body.Visible = strings.EqualFold(query.Get("visible"), "true")
-	} else if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	} else if !api.decodeQueryBody(w, r, &body) {
 		return
 	}
 	if body.Limit <= 0 || body.Offset < 0 {
@@ -8338,11 +8389,11 @@ func (api *API) handleGetPaginatedNowWitnessList(w http.ResponseWriter, r *http.
 	}
 	if errors.Is(err, ErrWitnessMaintenance) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"Error": "class org.tron.core.exception.MaintenanceUnavailableException : " + err.Error()})
+		json.NewEncoder(w).Encode(map[string]string{"Error": err.Error()})
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if len(witnesses) == 0 {
@@ -8382,7 +8433,7 @@ func (api *API) handleGetNextMaintenanceTime(w http.ResponseWriter, r *http.Requ
 		t, err = api.backend.NextMaintenanceTimeAt(blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	resp := map[string]any{"num": responseTronJSON(w).int64(t)}
@@ -8410,7 +8461,7 @@ func (api *API) handleGetBurnTrx(w http.ResponseWriter, r *http.Request, boundFn
 		burned, err = api.backend.GetBurnTrxAt(blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	writeInt64JSON(w, "burnTrxAmount", burned)
@@ -8435,7 +8486,7 @@ func (api *API) handleGetBandwidthPrices(w http.ResponseWriter, r *http.Request,
 		prices, err = api.backend.GetBandwidthPricesAt(blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := json.Marshal(map[string]string{"prices": prices})
@@ -8462,7 +8513,7 @@ func (api *API) handleGetEnergyPrices(w http.ResponseWriter, r *http.Request, bo
 		prices, err = api.backend.GetEnergyPricesAt(blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	data, _ := json.Marshal(map[string]string{"prices": prices})
@@ -8545,7 +8596,7 @@ func (api *API) proposalApprove(w http.ResponseWriter, r *http.Request) {
 		IsAddApproval bool   `json:"is_add_approval"`
 		Visible       bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -8575,7 +8626,7 @@ func (api *API) proposalDelete(w http.ResponseWriter, r *http.Request) {
 		ProposalID   int64  `json:"proposal_id"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -8604,7 +8655,10 @@ func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boun
 		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	var (
 		proposals []*ProposalInfo
 		err       error
@@ -8623,11 +8677,11 @@ func (api *API) handleListProposals(w http.ResponseWriter, r *http.Request, boun
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]any{"proposals": formatProposalInfoListForVisibility(proposals, visible)})
+	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]any{"proposals": formatProposalInfoListForVisibility(SortedProposals(proposals), visible)})
 	w.Write(append(data, '\n'))
 }
 
@@ -8640,7 +8694,7 @@ func (api *API) getDelegatedResource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetDelegatedResource(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	from, to, ok := parseDelegatedResourceRequest(w, r)
+	from, to, visible, ok := api.parseDelegatedResourceRequest(w, r)
 	if !ok {
 		return
 	}
@@ -8658,19 +8712,14 @@ func (api *API) handleGetDelegatedResource(w http.ResponseWriter, r *http.Reques
 		list, err = api.backend.GetDelegatedResource(from, to)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	if list == nil {
-		list = []*DelegatedResourceInfo{}
-	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"delegatedResource": list})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeDelegatedResources(w, list, visible)
 }
 
 func (api *API) handleGetDelegatedResourceV2(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	from, to, ok := parseDelegatedResourceRequest(w, r)
+	from, to, visible, ok := api.parseDelegatedResourceRequest(w, r)
 	if !ok {
 		return
 	}
@@ -8686,38 +8735,62 @@ func (api *API) handleGetDelegatedResourceV2(w http.ResponseWriter, r *http.Requ
 		list, err = api.backend.GetDelegatedResourceV2(from, to)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	if list == nil {
-		list = []*DelegatedResourceInfo{}
-	}
-	data, _ := responseTronJSON(w).marshalInt64Fields(map[string]interface{}{"delegatedResource": list})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	writeDelegatedResources(w, list, visible)
 }
 
-func parseDelegatedResourceRequest(w http.ResponseWriter, r *http.Request) (common.Address, common.Address, bool) {
+func writeDelegatedResources(w http.ResponseWriter, list []*DelegatedResourceInfo, visible bool) {
+	if len(list) == 0 {
+		writeJavaServletJSON(w, []byte(`{"delegatedResource":[]}`))
+		return
+	}
+	records := &apipb.DelegatedResourceList{}
+	for _, v := range list {
+		if v == nil {
+			continue
+		}
+		records.DelegatedResource = append(records.DelegatedResource, &corepb.DelegatedResource{
+			From: common.FromHex(v.FromAddress), To: common.FromHex(v.ToAddress),
+			FrozenBalanceForBandwidth: v.FrozenBalanceForBandwidth, FrozenBalanceForEnergy: v.FrozenBalanceForEnergy,
+			ExpireTimeForBandwidth: v.ExpireTimeForBandwidth, ExpireTimeForEnergy: v.ExpireTimeForEnergy,
+		})
+	}
+	writeTronJSONVisible(w, records, visible)
+}
+
+func (api *API) parseDelegatedResourceRequest(w http.ResponseWriter, r *http.Request) (common.Address, common.Address, bool, bool) {
 	var body struct {
 		FromAddress string `json:"fromAddress"`
 		ToAddress   string `json:"toAddress"`
 		Visible     bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.FromAddress == "" || body.ToAddress == "" {
+	if !api.decodeQueryBody(w, r, &body) {
+		return common.Address{}, common.Address{}, false, false
+	}
+	if body.FromAddress == "" {
+		body.FromAddress = r.URL.Query().Get("fromAddress")
+	}
+	if body.ToAddress == "" {
+		body.ToAddress = r.URL.Query().Get("toAddress")
+	}
+	body.Visible = body.Visible || isVisibleQuery(r)
+	if body.FromAddress == "" || body.ToAddress == "" {
 		http.Error(w, "fromAddress and toAddress required", http.StatusBadRequest)
-		return common.Address{}, common.Address{}, false
+		return common.Address{}, common.Address{}, false, false
 	}
 	from, err := parseAddress(body.FromAddress, body.Visible)
 	if err != nil {
 		httpFieldErr(w, "fromAddress", err)
-		return common.Address{}, common.Address{}, false
+		return common.Address{}, common.Address{}, false, false
 	}
 	to, err := parseAddress(body.ToAddress, body.Visible)
 	if err != nil {
 		httpFieldErr(w, "toAddress", err)
-		return common.Address{}, common.Address{}, false
+		return common.Address{}, common.Address{}, false, false
 	}
-	return from, to, true
+	return from, to, body.Visible, true
 }
 
 func (api *API) getDelegatedResourceAccountIndexV2(w http.ResponseWriter, r *http.Request) {
@@ -8737,7 +8810,7 @@ func writeBackendError(w http.ResponseWriter, err error) {
 }
 
 func (api *API) handleGetDelegatedResourceAccountIndex(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addr, visible, emptyDefault, ok := parseDelegatedResourceAccountIndexRequest(w, r)
+	addr, visible, emptyDefault, ok := api.parseDelegatedResourceAccountIndexRequest(w, r)
 	if !ok {
 		return
 	}
@@ -8769,7 +8842,7 @@ func (api *API) handleGetDelegatedResourceAccountIndex(w http.ResponseWriter, r 
 }
 
 func (api *API) handleGetDelegatedResourceAccountIndexV2(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addr, visible, emptyDefault, ok := parseDelegatedResourceAccountIndexRequest(w, r)
+	addr, visible, emptyDefault, ok := api.parseDelegatedResourceAccountIndexRequest(w, r)
 	if !ok {
 		return
 	}
@@ -8819,16 +8892,18 @@ func (api *API) handleGetDelegatedResourceAccountIndexV2(w http.ResponseWriter, 
 	writeTronJSONVisible(w, pb, visible)
 }
 
-func parseDelegatedResourceAccountIndexRequest(w http.ResponseWriter, r *http.Request) (common.Address, bool, bool, bool) {
+func (api *API) parseDelegatedResourceAccountIndexRequest(w http.ResponseWriter, r *http.Request) (common.Address, bool, bool, bool) {
 	var body struct {
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
+	if !api.decodeQueryBody(w, r, &body) {
+		return common.Address{}, false, false, false
+	}
 	visible := body.Visible
 	if body.Value == "" {
 		body.Value = r.URL.Query().Get("value")
-		if r.URL.Query().Get("visible") == "true" {
+		if isVisibleQuery(r) {
 			visible = true
 		}
 	}
@@ -8866,7 +8941,10 @@ func (api *API) handleCanDelegateResource(w http.ResponseWriter, r *http.Request
 		Type         int32  `json:"type"`
 		Visible      bool   `json:"visible"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OwnerAddress == "" {
+	if !api.decodeQueryBody(w, r, &body) {
+		return
+	}
+	if body.OwnerAddress == "" {
 		http.Error(w, "owner_address required", http.StatusBadRequest)
 		return
 	}
@@ -8900,7 +8978,7 @@ func (api *API) getCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *http.Requ
 
 func (api *API) handleGetCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	ownerStr := r.URL.Query().Get("owner_address")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	var timestamp int64
 	if tsStr := r.URL.Query().Get("timestamp"); tsStr != "" {
 		parsed, err := strconv.ParseInt(tsStr, 10, 64)
@@ -8916,7 +8994,10 @@ func (api *API) handleGetCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *htt
 			Timestamp    int64  `json:"timestamp"`
 			Visible      bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OwnerAddress == "" {
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		if body.OwnerAddress == "" {
 			http.Error(w, "owner_address required", http.StatusBadRequest)
 			return
 		}
@@ -8943,7 +9024,7 @@ func (api *API) handleGetCanWithdrawUnfreezeAmount(w http.ResponseWriter, r *htt
 		writeBackendError(w, err)
 		return
 	}
-	data, _ := json.Marshal(info)
+	data, _ := responseTronJSON(w).marshalInt64Fields(info)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
@@ -8953,14 +9034,19 @@ func (api *API) getAvailableUnfreezeCount(w http.ResponseWriter, r *http.Request
 }
 
 func (api *API) handleGetAvailableUnfreezeCount(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	addrStr := r.URL.Query().Get("owner_address")
-	visible := r.URL.Query().Get("visible") == "true"
+	addrStr := r.URL.Query().Get("ownerAddress")
+	if addrStr == "" {
+		addrStr = r.URL.Query().Get("owner_address")
+	}
+	visible := isVisibleQuery(r)
 	if addrStr == "" {
 		var body struct {
 			OwnerAddress string `json:"owner_address"`
 			Visible      bool   `json:"visible"`
 		}
-		json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 		addrStr = body.OwnerAddress
 		if body.Visible {
 			visible = true
@@ -9000,26 +9086,20 @@ func (api *API) getReward(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetReward(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	addrStr := r.URL.Query().Get("address")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if r.Method == http.MethodGet {
 		if strings.TrimSpace(addrStr) == "" {
 			writeInt64JSON(w, "reward", 0)
 			return
-		}
-		// java-tron's Util.getAddress detects hex and Base58Check on GET
-		// independently of the visible flag.
-		switch {
-		case strings.HasPrefix(addrStr, "41"):
-			visible = false
-		case strings.HasPrefix(addrStr, "T"):
-			visible = true
 		}
 	} else if addrStr == "" {
 		var body struct {
 			Address string `json:"address"`
 			Visible bool   `json:"visible"`
 		}
-		json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 		addrStr = body.Address
 		if body.Visible {
 			visible = true
@@ -9028,6 +9108,11 @@ func (api *API) handleGetReward(w http.ResponseWriter, r *http.Request, boundFn 
 	if addrStr == "" {
 		http.Error(w, "address required", http.StatusBadRequest)
 		return
+	}
+	if strings.HasPrefix(addrStr, "41") {
+		visible = false
+	} else if strings.HasPrefix(addrStr, "T") {
+		visible = true
 	}
 	addr, err := parseAddress(addrStr, visible)
 	if err != nil {
@@ -9070,13 +9155,15 @@ func (api *API) getBrokerage(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetBrokerage(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	addrStr := r.URL.Query().Get("address")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if addrStr == "" {
 		var body struct {
 			Address string `json:"address"`
 			Visible bool   `json:"visible"`
 		}
-		json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 		addrStr = body.Address
 		if body.Visible {
 			visible = true
@@ -9085,6 +9172,11 @@ func (api *API) handleGetBrokerage(w http.ResponseWriter, r *http.Request, bound
 	if addrStr == "" {
 		http.Error(w, "address required", http.StatusBadRequest)
 		return
+	}
+	if strings.HasPrefix(addrStr, "41") {
+		visible = false
+	} else if strings.HasPrefix(addrStr, "T") {
+		visible = true
 	}
 	addr, err := parseAddress(addrStr, visible)
 	if err != nil {
@@ -9112,24 +9204,29 @@ func (api *API) handleGetBrokerage(w http.ResponseWriter, r *http.Request, bound
 
 func (api *API) getTransactionFromPending(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Value string `json:"value"`
+		Value   string `json:"value"`
+		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
+	if !api.decodeQueryBody(w, r, &body) {
+		return
+	}
 	if body.Value == "" {
 		body.Value = r.URL.Query().Get("value")
 	}
 	if body.Value == "" {
-		http.Error(w, "value required", http.StatusBadRequest)
+		writeEmptyJSON(w)
 		return
 	}
 	tx, err := api.backend.GetTransactionFromPending(body.Value)
-	if err != nil {
-		data, _ := json.Marshal(map[string]string{"Error": err.Error()})
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
+	if err != nil && !PendingTransactionMissing(err) {
+		writeBackendError(w, err)
 		return
 	}
-	writeTransactionJSON(w, tx)
+	if tx == nil {
+		writeEmptyJSON(w)
+		return
+	}
+	writeQueryTransactionJSON(w, tx, body.Visible || isVisibleQuery(r))
 }
 
 func (api *API) getTransactionListFromPending(w http.ResponseWriter, r *http.Request) {
@@ -9165,9 +9262,13 @@ func (api *API) getTransactionListFromPending(w http.ResponseWriter, r *http.Req
 }
 
 func (api *API) listNodes(w http.ResponseWriter, r *http.Request) {
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	peers, err := api.backend.ListNodes()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	type nodeAddress struct {
@@ -9179,7 +9280,14 @@ func (api *API) listNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := make([]node, len(peers))
 	for i, p := range peers {
-		nodes[i] = node{Address: nodeAddress{Host: p.Host, Port: p.Port}}
+		if p == nil {
+			continue
+		}
+		host := p.Host
+		if !visible {
+			host = hex.EncodeToString([]byte(host))
+		}
+		nodes[i] = node{Address: nodeAddress{Host: host, Port: p.Port}}
 	}
 	data, _ := json.Marshal(map[string]interface{}{"nodes": nodes})
 	w.Header().Set("Content-Type", "application/json")
@@ -9192,29 +9300,26 @@ func (api *API) getAssetIssueByID(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetAssetIssueByID(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	var body struct {
-		Value interface{} `json:"value"`
+		Value   json.RawMessage `json:"value"`
+		Visible bool            `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
-	var id int64
-	switch v := body.Value.(type) {
-	case float64:
-		id = int64(v)
-	case string:
-		id, _ = strconv.ParseInt(v, 10, 64)
+	if !api.decodeQueryBody(w, r, &body) {
+		return
 	}
-	if id == 0 {
-		// fallback: query param
-		s := r.URL.Query().Get("value")
-		if s == "" {
-			http.Error(w, "value required", http.StatusBadRequest)
-			return
+	raw := r.URL.Query().Get("value")
+	if len(body.Value) > 0 {
+		raw = string(body.Value)
+		if body.Value[0] == '"' {
+			if err := json.Unmarshal(body.Value, &raw); err != nil {
+				writeEmptyJSON(w)
+				return
+			}
 		}
-		var err error
-		id, err = strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			http.Error(w, "invalid token ID", http.StatusBadRequest)
-			return
-		}
+	}
+	id, ok := ParseAssetID(raw)
+	if !ok {
+		writeEmptyJSON(w)
+		return
 	}
 	var asset *contractpb.AssetIssueContract
 	var err error
@@ -9228,7 +9333,7 @@ func (api *API) handleGetAssetIssueByID(w http.ResponseWriter, r *http.Request, 
 		asset, err = api.backend.GetAssetIssueByIDAt(id, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if asset == nil {
@@ -9236,7 +9341,7 @@ func (api *API) handleGetAssetIssueByID(w http.ResponseWriter, r *http.Request, 
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTronJSON(w, asset)
+	writeTronJSONVisible(w, asset, body.Visible || isVisibleQuery(r))
 }
 
 func (api *API) getAssetIssueByName(w http.ResponseWriter, r *http.Request) {
@@ -9248,7 +9353,9 @@ func (api *API) handleGetAssetIssueByName(w http.ResponseWriter, r *http.Request
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
+	if !api.decodeQueryBody(w, r, &body) {
+		return
+	}
 	if body.Value == "" {
 		body.Value = r.URL.Query().Get("value")
 	}
@@ -9256,6 +9363,7 @@ func (api *API) handleGetAssetIssueByName(w http.ResponseWriter, r *http.Request
 		http.Error(w, "value required", http.StatusBadRequest)
 		return
 	}
+	body.Visible = body.Visible || isVisibleQuery(r)
 	nameBytes, err := parseBytes(body.Value, body.Visible)
 	if err != nil {
 		httpFieldErr(w, "value", err)
@@ -9280,7 +9388,7 @@ func (api *API) handleGetAssetIssueByName(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusOK, err)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if asset == nil {
@@ -9288,7 +9396,7 @@ func (api *API) handleGetAssetIssueByName(w http.ResponseWriter, r *http.Request
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTronJSON(w, asset)
+	writeTronJSONVisible(w, asset, body.Visible || isVisibleQuery(r))
 }
 
 func (api *API) getAssetIssueList(w http.ResponseWriter, r *http.Request) {
@@ -9296,7 +9404,10 @@ func (api *API) getAssetIssueList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetAssetIssueList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	var (
 		assets []*contractpb.AssetIssueContract
 		err    error
@@ -9315,7 +9426,7 @@ func (api *API) handleGetAssetIssueList(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "assetIssue", len(assets), func(i int) proto.Message {
@@ -9328,7 +9439,7 @@ func (api *API) getPaginatedAssetIssueList(w http.ResponseWriter, r *http.Reques
 }
 
 func (api *API) handleGetPaginatedAssetIssueList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	offset, limit, visible, ok := parsePaginatedRequest(w, r)
+	offset, limit, visible, ok := api.parsePaginatedRequest(w, r)
 	if !ok {
 		return
 	}
@@ -9350,7 +9461,11 @@ func (api *API) handleGetPaginatedAssetIssueList(w http.ResponseWriter, r *http.
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
+		return
+	}
+	if len(assets) == 0 {
+		writeEmptyJSON(w)
 		return
 	}
 	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "assetIssue", len(assets), func(i int) proto.Message {
@@ -9368,7 +9483,9 @@ func (api *API) handleGetAssetIssueByAccount(w http.ResponseWriter, r *http.Requ
 		Visible bool   `json:"visible"`
 	}
 	if hasRequestBody(r) {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 	}
 	if r != nil && r.URL != nil {
 		if body.Address == "" {
@@ -9398,7 +9515,7 @@ func (api *API) handleGetAssetIssueByAccount(w http.ResponseWriter, r *http.Requ
 		asset, err = api.backend.GetAssetIssueByAccountAt(addr, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if asset == nil {
@@ -9406,7 +9523,7 @@ func (api *API) handleGetAssetIssueByAccount(w http.ResponseWriter, r *http.Requ
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTronJSON(w, asset)
+	writeTronJSONVisible(w, &apipb.AssetIssueList{AssetIssue: []*contractpb.AssetIssueContract{asset}}, body.Visible)
 }
 
 func (api *API) getMarketOrderByID(w http.ResponseWriter, r *http.Request) {
@@ -9418,17 +9535,19 @@ func (api *API) handleGetMarketOrderByID(w http.ResponseWriter, r *http.Request,
 		Value   string `json:"value"`
 		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
+	if !api.decodeQueryBody(w, r, &body) {
+		return
+	}
 	if body.Value == "" {
 		body.Value = r.URL.Query().Get("value")
 	}
-	if body.Value == "" {
-		http.Error(w, "value required", http.StatusBadRequest)
-		return
-	}
-	orderID, err := parseBytes(body.Value, body.Visible)
+	orderID, err := parseBytes(body.Value, false)
 	if err != nil {
 		httpFieldErr(w, "value", err)
+		return
+	}
+	if len(orderID) == 0 {
+		writeEmptyJSON(w)
 		return
 	}
 	var order *corepb.MarketOrder
@@ -9442,15 +9561,14 @@ func (api *API) handleGetMarketOrderByID(w http.ResponseWriter, r *http.Request,
 		order, err = api.backend.GetMarketOrderByIDAt(orderID, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if order == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("{}"))
+		writeJSONError(w, http.StatusOK, errors.New("order not found in store"))
 		return
 	}
-	writeTronJSON(w, order)
+	writeTronJSONVisible(w, order, body.Visible || isVisibleQuery(r))
 }
 
 func (api *API) getMarketOrdersFromAccount(w http.ResponseWriter, r *http.Request) {
@@ -9464,7 +9582,9 @@ func (api *API) handleGetMarketOrdersFromAccount(w http.ResponseWriter, r *http.
 		Visible bool   `json:"visible"`
 	}
 	if r.Body != nil {
-		json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 	}
 	addrStr := body.Value
 	if addrStr == "" {
@@ -9499,11 +9619,11 @@ func (api *API) handleGetMarketOrdersFromAccount(w http.ResponseWriter, r *http.
 		orders, err = api.backend.GetMarketOrdersByAccountAt(addr, blockNum)
 	}
 	if err != nil {
-		if isPrunedHistoryError(err) {
-			writeJSONError(w, http.StatusGone, err)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
+		return
+	}
+	if len(orders) == 0 {
+		writeEmptyJSON(w)
 		return
 	}
 	writeMarketOrderListJSONVisible(w, orders, body.Visible)
@@ -9514,7 +9634,7 @@ func (api *API) getMarketPriceByPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetMarketPriceByPair(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	sell, buy, ok := parseMarketPairRequest(w, r)
+	sell, buy, visible, ok := api.parseMarketPairRequest(w, r)
 	if !ok {
 		return
 	}
@@ -9530,7 +9650,7 @@ func (api *API) handleGetMarketPriceByPair(w http.ResponseWriter, r *http.Reques
 		pl, err = api.backend.GetMarketPriceByPairAt(sell, buy, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if pl == nil {
@@ -9538,7 +9658,7 @@ func (api *API) handleGetMarketPriceByPair(w http.ResponseWriter, r *http.Reques
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTronJSON(w, pl)
+	writeTronJSONVisible(w, LimitMarketPrices(pl), visible)
 }
 
 func (api *API) getMarketOrderListByPair(w http.ResponseWriter, r *http.Request) {
@@ -9546,7 +9666,7 @@ func (api *API) getMarketOrderListByPair(w http.ResponseWriter, r *http.Request)
 }
 
 func (api *API) handleGetMarketOrderListByPair(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	sell, buy, ok := parseMarketPairRequest(w, r)
+	sell, buy, visible, ok := api.parseMarketPairRequest(w, r)
 	if !ok {
 		return
 	}
@@ -9562,14 +9682,10 @@ func (api *API) handleGetMarketOrderListByPair(w http.ResponseWriter, r *http.Re
 		orders, err = api.backend.GetMarketOrderListByPairAt(sell, buy, blockNum)
 	}
 	if err != nil {
-		if isPrunedHistoryError(err) {
-			writeJSONError(w, http.StatusGone, err)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
-	writeMarketOrderListJSON(w, orders)
+	writeTronJSONVisible(w, &corepb.MarketOrderList{Orders: orders[:min(len(orders), MarketLimit)]}, visible)
 }
 
 func (api *API) getMarketPairList(w http.ResponseWriter, r *http.Request) {
@@ -9577,6 +9693,10 @@ func (api *API) getMarketPairList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleGetMarketPairList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	var pairs *corepb.MarketOrderPairList
 	var err error
 	if boundFn == nil {
@@ -9589,41 +9709,46 @@ func (api *API) handleGetMarketPairList(w http.ResponseWriter, r *http.Request, 
 		pairs, err = api.backend.GetMarketPairListAt(blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if pairs == nil {
 		pairs = &corepb.MarketOrderPairList{}
 	}
-	writeTronJSON(w, pairs)
+	writeTronJSONVisible(w, LimitMarketPairs(pairs), visible)
 }
 
-func parseMarketPairRequest(w http.ResponseWriter, r *http.Request) ([]byte, []byte, bool) {
+func (api *API) parseMarketPairRequest(w http.ResponseWriter, r *http.Request) ([]byte, []byte, bool, bool) {
 	var body struct {
-		SellTokenId string `json:"sell_token_id"`
-		BuyTokenId  string `json:"buy_token_id"`
-		Visible     bool   `json:"visible"`
+		Sell    string `json:"sell_token_id"`
+		Buy     string `json:"buy_token_id"`
+		Visible bool   `json:"visible"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
-	if body.SellTokenId == "" || body.BuyTokenId == "" {
-		http.Error(w, "sell_token_id and buy_token_id required", http.StatusBadRequest)
-		return nil, nil, false
+	if !api.decodeQueryBody(w, r, &body) {
+		return nil, nil, false, false
 	}
-	sell, err := parseBytes(body.SellTokenId, body.Visible)
+	if body.Sell == "" {
+		body.Sell = r.URL.Query().Get("sell_token_id")
+	}
+	if body.Buy == "" {
+		body.Buy = r.URL.Query().Get("buy_token_id")
+	}
+	visible := body.Visible || isVisibleQuery(r)
+	sell, err := parseBytes(body.Sell, visible)
 	if err != nil {
 		httpFieldErr(w, "sell_token_id", err)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	buy, err := parseBytes(body.BuyTokenId, body.Visible)
+	buy, err := parseBytes(body.Buy, visible)
 	if err != nil {
 		httpFieldErr(w, "buy_token_id", err)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	return sell, buy, true
-}
-
-func writeMarketOrderListJSON(w http.ResponseWriter, orders []*corepb.MarketOrder) {
-	writeMarketOrderListJSONVisible(w, orders, false)
+	if err := CheckMarketPairValid(sell, buy); err != nil {
+		writeJSONError(w, http.StatusOK, err)
+		return nil, nil, false, false
+	}
+	return sell, buy, visible, true
 }
 
 func writeMarketOrderListJSONVisible(w http.ResponseWriter, orders []*corepb.MarketOrder, visible bool) {

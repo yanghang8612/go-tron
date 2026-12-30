@@ -289,13 +289,13 @@ func (api *API) parseArchiveBlockNumber(w http.ResponseWriter, r *http.Request) 
 	case "solidified":
 		blockNum, err = api.solidBoundNum()
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeBackendError(w, err)
 			return 0, nil, false
 		}
 	case "pbft":
 		blockNum, err = api.pbftBoundNum()
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeBackendError(w, err)
 			return 0, nil, false
 		}
 	default:
@@ -354,8 +354,7 @@ func (api *API) handleArchiveGetContractInfo(w http.ResponseWriter, r *http.Requ
 			Value   string `json:"value"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(cleanReq.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
+		if !api.decodeQueryBody(w, cleanReq, &body) {
 			return
 		}
 		value = body.Value
@@ -392,7 +391,7 @@ func (api *API) handleArchiveGetContractInfo(w http.ResponseWriter, r *http.Requ
 	}
 	data, err := responseTronJSON(w).withVisible(visible).marshal(wrapper)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -84,7 +84,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 	contractCount := len(tx.GetRawData().GetContract())
 	if contractCount > 1 {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
-		res.Result.Message = fmt.Sprintf("Invalid transaction: contract size is %d, expected 1", contractCount)
+		res.Result.Message = fmt.Sprintf("Invalid transaction: "+contractCountFormat, contractCount)
 		return res
 	}
 	pqSigs := tx.GetPqAuthSig()
@@ -97,7 +97,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 	for _, sig := range tx.Signature {
 		if !isValidECDSASignatureLength(sig) {
 			res.Result.Code = apipb.TransactionSignWeight_Result_SIGNATURE_FORMAT_ERROR
-			res.Result.Message = fmt.Sprintf("Signature length must be %d..%d bytes, got %d", minECDSASigLength, maxECDSASigLength, len(sig))
+			res.Result.Message = fmt.Sprintf("Signature size is %d", len(sig))
 			return res
 		}
 	}
@@ -123,7 +123,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 
 	wrapped := types.NewTransactionFromPB(normTx)
 	ownerBytes, _, err := wrapped.ContractOwnerAddress()
-	if err != nil || len(ownerBytes) == 0 {
+	if err != nil || len(ownerBytes) != common.AddressLength {
 		res.Result.Code = apipb.TransactionSignWeight_Result_OTHER_ERROR
 		res.Result.Message = "Invalid transaction: missing owner address"
 		return res
@@ -146,27 +146,42 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 	}
 
 	contract := normTx.GetRawData().GetContract()[0]
-	perm := resolveAccountPermission(acc.Proto(), ownerAddr, contract.PermissionId, contract.Type)
-	if perm == nil {
+	perm := resolveAccountPermission(acc.Proto(), ownerAddr, contract.PermissionId)
+	var reason string
+	switch {
+	case perm == nil:
+		reason = "Permission for this, does not exist!"
+	case contract.PermissionId != 0 && perm.Type != corepb.Permission_Active:
+		reason = "Permission type is wrong!"
+	case contract.PermissionId != 0 && len(perm.Operations) != 32:
+		reason = fmt.Sprintf("operations size must 32, actual: %d", len(perm.Operations))
+	case contract.PermissionId != 0 && !types.OperationAllowed(perm, contract.Type):
+		reason = "Permission denied!"
+	}
+	if reason != "" {
 		res.Result.Code = apipb.TransactionSignWeight_Result_PERMISSION_ERROR
-		res.Result.Message = fmt.Sprintf("Permission id %d does not exist or does not allow contract %s",
-			contract.PermissionId, contract.Type.String())
+		res.Result.Message = reason
 		return res
 	}
 	res.Permission = perm
-
+	if n := len(tx.Signature) + len(pqSigs); n > len(perm.Keys) {
+		res.Result.Code = apipb.TransactionSignWeight_Result_PERMISSION_ERROR
+		res.Result.Message = fmt.Sprintf("Signature count is %d more than key counts of permission : %d", n, len(perm.Keys))
+		return res
+	}
+	var approved [][]byte
 	seen := make(map[common.Address]struct{}, len(tx.Signature)+len(pqSigs))
 	var currentWeight int64
 	addSigner := func(signer common.Address) bool {
 		if _, dup := seen[signer]; dup {
 			res.Result.Code = apipb.TransactionSignWeight_Result_PERMISSION_ERROR
-			res.Result.Message = fmt.Sprintf("Duplicate signature address %s", crypto.AddressToBase58(signer))
+			res.Result.Message = crypto.AddressToBase58(signer) + " has signed twice!"
 			return false
 		}
 		weight := types.KeyWeight(perm, signer)
 		if weight <= 0 {
 			res.Result.Code = apipb.TransactionSignWeight_Result_PERMISSION_ERROR
-			res.Result.Message = fmt.Sprintf("Signature address %s is not in permission", crypto.AddressToBase58(signer))
+			res.Result.Message = fmt.Sprintf("%x is signed by %s but it is not contained of permission.", txHash, crypto.AddressToBase58(signer))
 			return false
 		}
 		if currentWeight > math.MaxInt64-weight {
@@ -175,7 +190,7 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 			return false
 		}
 		seen[signer] = struct{}{}
-		res.ApprovedList = append(res.ApprovedList, append([]byte(nil), signer[:]...))
+		approved = append(approved, append([]byte(nil), signer[:]...))
 		currentWeight += weight
 		return true
 	}
@@ -207,13 +222,13 @@ func EvaluateTransactionSignWeightWithRawBytes(backend Backend, tx *corepb.Trans
 			return res
 		}
 	}
+	res.ApprovedList = approved
 	res.CurrentWeight = currentWeight
 
 	if currentWeight >= perm.Threshold {
 		res.Result.Code = apipb.TransactionSignWeight_Result_ENOUGH_PERMISSION
 	} else {
 		res.Result.Code = apipb.TransactionSignWeight_Result_NOT_ENOUGH_PERMISSION
-		res.Result.Message = "Not enough permission"
 	}
 	return res
 }
@@ -227,120 +242,31 @@ func EvaluateTransactionApprovedList(backend Backend, tx *corepb.Transaction) *a
 // EvaluateTransactionApprovedListWithRawBytes behaves like EvaluateTransactionApprovedList
 // while hashing exact caller-provided raw_data_hex bytes when non-empty.
 func EvaluateTransactionApprovedListWithRawBytes(backend Backend, tx *corepb.Transaction, rawBytes []byte) *apipb.TransactionApprovedList {
-	res := &apipb.TransactionApprovedList{
-		Result: &apipb.TransactionApprovedList_Result{},
+	// Both Wallet methods run the same permission and checkWeight logic.
+	// ApprovedList accepts a valid partial quorum and wraps PermissionException.
+	w := EvaluateTransactionSignWeightWithRawBytes(backend, tx, rawBytes)
+	result := &apipb.TransactionApprovedList_Result{Message: w.Result.Message}
+	switch w.Result.Code {
+	case apipb.TransactionSignWeight_Result_ENOUGH_PERMISSION, apipb.TransactionSignWeight_Result_NOT_ENOUGH_PERMISSION:
+		result.Code = apipb.TransactionApprovedList_Result_SUCCESS
+	case apipb.TransactionSignWeight_Result_SIGNATURE_FORMAT_ERROR:
+		result.Code = apipb.TransactionApprovedList_Result_SIGNATURE_FORMAT_ERROR
+	case apipb.TransactionSignWeight_Result_COMPUTE_ADDRESS_ERROR:
+		result.Code = apipb.TransactionApprovedList_Result_COMPUTE_ADDRESS_ERROR
+	case apipb.TransactionSignWeight_Result_PERMISSION_ERROR:
+		result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
+		result.Message = "class org.tron.core.exception.PermissionException : " + result.Message
+	default:
+		result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
 	}
-	if tx == nil {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = "Invalid transaction: missing raw_data"
-		return res
-	}
-
-	contractCount := len(tx.GetRawData().GetContract())
-	if contractCount > 1 {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = fmt.Sprintf("Invalid transaction: contract size is %d, expected 1", contractCount)
-		return res
-	}
-	pqSigs := tx.GetPqAuthSig()
-	maxSignNum := backendTotalSignNum(backend)
-	if len(tx.Signature)+len(pqSigs) > maxSignNum {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = "too many signatures"
-		return res
-	}
-	for _, sig := range tx.Signature {
-		if !isValidECDSASignatureLength(sig) {
-			res.Result.Code = apipb.TransactionApprovedList_Result_SIGNATURE_FORMAT_ERROR
-			res.Result.Message = fmt.Sprintf("Signature length must be %d..%d bytes, got %d", minECDSASigLength, maxECDSASigLength, len(sig))
-			return res
-		}
-	}
-
-	normTx := types.NormalizeJavaTransactionProtoCopy(tx)
-	txHash, err := resolveTxRawHash(normTx, rawBytes)
-	if err != nil {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = err.Error()
-		return res
-	}
-	res.Transaction = &apipb.TransactionExtention{
-		Transaction: normTx,
-		Txid:        txHash[:],
-		Result:      &apipb.Return{Result: true, Code: apipb.Return_SUCCESS},
-	}
-
-	if contractCount == 0 {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = "Invalid transaction: no valid contract"
-		return res
-	}
-
-	wrapped := types.NewTransactionFromPB(normTx)
-	ownerBytes, _, err := wrapped.ContractOwnerAddress()
-	if err != nil || len(ownerBytes) == 0 {
-		res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-		res.Result.Message = "Invalid transaction: missing owner address"
-		return res
-	}
-	ownerAddr := common.BytesToAddress(ownerBytes)
-	if backend != nil {
-		acc, err := backend.GetAccount(ownerAddr)
-		if err != nil && !accountLookupNotFound(err) {
-			res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-			res.Result.Message = err.Error()
-			return res
-		}
-		if acc == nil {
-			res.Result.Code = apipb.TransactionApprovedList_Result_OTHER_ERROR
-			res.Result.Message = "Account does not exist!"
-			return res
-		}
-	}
-
-	seen := make(map[common.Address]struct{}, len(tx.Signature)+len(pqSigs))
-	for _, sig := range tx.Signature {
-		signer, recErr := recoverTransactionSigner(txHash[:], sig)
-		if recErr != nil {
-			res.Result.Code = apipb.TransactionApprovedList_Result_COMPUTE_ADDRESS_ERROR
-			res.Result.Message = recErr.Error()
-			return res
-		}
-		if _, dup := seen[signer]; dup {
-			continue
-		}
-		seen[signer] = struct{}{}
-		res.ApprovedList = append(res.ApprovedList, append([]byte(nil), signer[:]...))
-	}
-	for _, auth := range pqSigs {
-		signer, pqErr := pq.Address(auth.GetScheme(), auth.GetPublicKey())
-		if pqErr != nil {
-			res.Result.Code = apipb.TransactionApprovedList_Result_COMPUTE_ADDRESS_ERROR
-			res.Result.Message = pqErr.Error()
-			return res
-		}
-		if valErr := pq.Validate(auth, signer, txHash[:]); valErr != nil {
-			res.Result.Code = apipb.TransactionApprovedList_Result_SIGNATURE_FORMAT_ERROR
-			res.Result.Message = valErr.Error()
-			return res
-		}
-		if _, dup := seen[signer]; dup {
-			continue
-		}
-		seen[signer] = struct{}{}
-		res.ApprovedList = append(res.ApprovedList, append([]byte(nil), signer[:]...))
-	}
-	res.Result.Code = apipb.TransactionApprovedList_Result_SUCCESS
-	return res
+	return &apipb.TransactionApprovedList{Transaction: w.Transaction, ApprovedList: w.ApprovedList, Result: result}
 }
 
-// resolveAccountPermission matches consensus permission resolution
-// (core/types/permissions.go + core/tx_validator.go):
-//   - permID == 0: OwnerPermission (or implicit default Owner permission)
-//   - permID == 1: WitnessPermission is NEVER valid for transactions -> nil
-//   - permID >= 2: ActivePermission matching permID whose Operations bitmask
-//     explicitly enables contractType (empty Operations denies all).
-func resolveAccountPermission(acc *corepb.Account, owner common.Address, permID int32, contractType corepb.Transaction_Contract_ContractType) *corepb.Permission {
+const contractCountFormat = "contract size should be exactly 1, this is extend feature ,actual :%d"
+
+// Resolve the permission first so a missing permission, a witness permission
+// and a denied operation produce distinct Wallet errors.
+func resolveAccountPermission(acc *corepb.Account, owner common.Address, permID int32) *corepb.Permission {
 	if permID == 0 {
 		if acc.OwnerPermission != nil {
 			return acc.OwnerPermission
@@ -354,14 +280,10 @@ func resolveAccountPermission(acc *corepb.Account, owner common.Address, permID 
 		}
 	}
 	if permID == 1 {
-		// WitnessPermission signs blocks only, never transaction envelopes.
-		return nil
+		return acc.WitnessPermission
 	}
 	for _, ap := range acc.ActivePermission {
 		if ap != nil && ap.Id == permID {
-			if !types.OperationAllowed(ap, contractType) {
-				return nil
-			}
 			return ap
 		}
 	}

@@ -400,19 +400,34 @@ func unpackAny(typeURL string, value []byte) (proto.Message, error) {
 
 // --- Block / Transaction helpers ---
 
-// MarshalTransactionMap converts a Transaction proto to a TRON HTTP JSON map
-// (with txID, raw_data, raw_data_hex, and optional Base58 visible encoding).
-func MarshalTransactionMap(tx proto.Message, visible bool) map[string]any {
+// MarshalQueryTransactionMap mirrors Util.printTransaction.
+func MarshalQueryTransactionMap(tx proto.Message, visible bool) map[string]any {
+	return (tronJSON{visible: visible}).transactionMap(tx)
+}
+
+func (opts tronJSON) transactionMap(tx proto.Message) map[string]any {
 	if tx == nil {
 		return map[string]any{}
 	}
-	opts := tronJSON{visible: visible}
 	result := opts.marshalMessage(tx.ProtoReflect())
 	addTxComputedFields(result, tx.ProtoReflect())
-	if visible {
-		result["visible"] = true
-	}
 	return result
+}
+
+// MarshalCreateTransactionMap mirrors Util.printCreateTransaction.
+func MarshalCreateTransactionMap(tx proto.Message, visible bool) map[string]any {
+	result := MarshalQueryTransactionMap(tx, visible)
+	result["visible"] = visible
+	return result
+}
+
+// MarshalTransactionMap converts a Transaction proto to a TRON HTTP JSON map
+// (with txID, raw_data, raw_data_hex, and optional Base58 visible encoding).
+func MarshalTransactionMap(tx proto.Message, visible bool) map[string]any {
+	if visible && tx != nil {
+		return MarshalCreateTransactionMap(tx, true)
+	}
+	return MarshalQueryTransactionMap(tx, visible)
 }
 
 func (opts tronJSON) block(msg proto.Message) map[string]any {

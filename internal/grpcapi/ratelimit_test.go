@@ -40,10 +40,10 @@ func TestServer_GRPCRateLimitInterceptor(t *testing.T) {
 	defer conn.Close()
 
 	client := apipb.NewWalletClient(conn)
-	// First call passes interceptor (stub returns NotFound since CurrentBlock is nil).
-	_, err = client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
-	if status.Code(err) == codes.ResourceExhausted {
-		t.Fatalf("first call should not be rate limited, got %v", err)
+	// A missing head still consumes exactly one admission and returns an empty block.
+	block, err := client.GetNowBlock(context.Background(), &apipb.EmptyMessage{})
+	if err != nil || block == nil || block.BlockHeader != nil || mgr.Stats().GRPCAllowed != 1 {
+		t.Fatalf("first call = %v, %v, stats=%+v", block, err, mgr.Stats())
 	}
 
 	// Second call at same instant must be rejected with ResourceExhausted.

@@ -1,7 +1,6 @@
 package tronapi
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -24,7 +23,10 @@ func (api *API) getExchangeByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	var (
 		exchanges []*corepb.Exchange
 		err       error
@@ -43,9 +45,10 @@ func (api *API) handleListExchanges(w http.ResponseWriter, r *http.Request, boun
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
+	exchanges = SortedExchanges(exchanges)
 	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
 		return exchanges[i]
 	})
@@ -59,17 +62,21 @@ func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, bo
 			idStr = r.URL.Query().Get("value")
 		}
 	}
-	if idStr == "" && hasRequestBody(r) {
+	visible := isVisibleQuery(r)
+	if hasRequestBody(r) {
 		var body struct {
-			ID    int64  `json:"id"`
-			Value string `json:"value"`
+			Visible bool   `json:"visible"`
+			ID      int64  `json:"id"`
+			Value   string `json:"value"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			if body.ID != 0 {
-				idStr = strconv.FormatInt(body.ID, 10)
-			} else {
-				idStr = body.Value
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		visible = visible || body.Visible
+		if idStr == "" && body.ID != 0 {
+			idStr = strconv.FormatInt(body.ID, 10)
+		} else if idStr == "" {
+			idStr = body.Value
 		}
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
@@ -88,7 +95,7 @@ func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, bo
 		exchange, err = api.backend.GetExchangeByIDAt(id, blockNum)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if exchange == nil {
@@ -96,11 +103,11 @@ func (api *API) handleGetExchangeByID(w http.ResponseWriter, r *http.Request, bo
 		w.Write([]byte("{}"))
 		return
 	}
-	writeTronJSON(w, exchange)
+	writeTronJSONVisible(w, exchange, visible)
 }
 
 func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	offset, limit, visible, ok := parsePaginatedRequest(w, r)
+	offset, limit, visible, ok := api.parsePaginatedRequest(w, r)
 	if !ok {
 		return
 	}
@@ -122,7 +129,11 @@ func (api *API) handleGetPaginatedExchangeList(w http.ResponseWriter, r *http.Re
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
+		return
+	}
+	if len(exchanges) == 0 {
+		writeEmptyJSON(w)
 		return
 	}
 	responseTronJSON(w).withVisible(visible).writeWrappedMessageArray(w, "exchanges", len(exchanges), func(i int) proto.Message {
@@ -143,7 +154,7 @@ func (api *API) exchangeCreate(w http.ResponseWriter, r *http.Request) {
 		SecondTokenBalance int64  `json:"second_token_balance"`
 		Visible            bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -192,7 +203,7 @@ func (api *API) exchangeInject(w http.ResponseWriter, r *http.Request) {
 		Quant        int64  `json:"quant"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -236,7 +247,7 @@ func (api *API) exchangeTransaction(w http.ResponseWriter, r *http.Request) {
 		Expected     int64  `json:"expected"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -280,7 +291,7 @@ func (api *API) exchangeWithdraw(w http.ResponseWriter, r *http.Request) {
 		Quant        int64  `json:"quant"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -333,7 +344,7 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 		BuyTokenQuantity  int64  `json:"buy_token_quantity"`
 		Visible           bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -361,7 +372,7 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_MarketSellAssetContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {
@@ -371,6 +382,9 @@ func (api *API) marketSellAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -380,7 +394,7 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 		OrderID      string `json:"order_id"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -402,7 +416,7 @@ func (api *API) marketCancelOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := api.backend.BuildContractTransaction(corepb.Transaction_Contract_MarketCancelOrderContract, c, 0)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBuildContractError(w, err)
 		return
 	}
 	if !applyTxBuildMeta(w, tx, meta, body.Visible, true) {

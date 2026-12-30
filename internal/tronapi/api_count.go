@@ -29,7 +29,9 @@ func (api *API) handleGetTransactionCountByBlockNum(w http.ResponseWriter, r *ht
 		var body struct {
 			Num int64 `json:"num"`
 		}
-		err = json.NewDecoder(r.Body).Decode(&body)
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
 		num = body.Num
 	default:
 		w.Header().Set("Allow", "GET, POST")

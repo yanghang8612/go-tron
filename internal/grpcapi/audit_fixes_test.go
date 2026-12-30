@@ -112,24 +112,24 @@ func TestGRPC_PaginationValidationAndPanicRecovery(t *testing.T) {
 		t.Fatalf("server did not recover after panic: blk=%+v err=%v", gotBlk, err)
 	}
 
-	// 2. Negative pagination rejected with InvalidArgument across all paginated endpoints.
+	// 2. Negative pagination returns a default message across all paginated endpoints.
 	badPages := []*apipb.PaginatedMessage{
 		{Offset: -1, Limit: 10},
 		{Offset: 0, Limit: -1},
 		{Offset: -5, Limit: -5},
 	}
 	for _, p := range badPages {
-		if _, err := wallet.GetPaginatedProposalList(context.Background(), p); status.Code(err) != codes.InvalidArgument {
-			t.Fatalf("GetPaginatedProposalList(%+v) code = %v, want InvalidArgument", p, status.Code(err))
+		if got, err := wallet.GetPaginatedProposalList(context.Background(), p); err != nil || proto.Size(got) != 0 {
+			t.Fatalf("GetPaginatedProposalList(%+v) code = %v, want OK with empty message", p, status.Code(err))
 		}
-		if _, err := wallet.GetPaginatedAssetIssueList(context.Background(), p); status.Code(err) != codes.InvalidArgument {
-			t.Fatalf("GetPaginatedAssetIssueList(%+v) code = %v, want InvalidArgument", p, status.Code(err))
+		if got, err := wallet.GetPaginatedAssetIssueList(context.Background(), p); err != nil || proto.Size(got) != 0 {
+			t.Fatalf("GetPaginatedAssetIssueList(%+v) code = %v, want OK with empty message", p, status.Code(err))
 		}
-		if _, err := wallet.GetPaginatedExchangeList(context.Background(), p); status.Code(err) != codes.InvalidArgument {
-			t.Fatalf("GetPaginatedExchangeList(%+v) code = %v, want InvalidArgument", p, status.Code(err))
+		if got, err := wallet.GetPaginatedExchangeList(context.Background(), p); err != nil || proto.Size(got) != 0 {
+			t.Fatalf("GetPaginatedExchangeList(%+v) code = %v, want OK with empty message", p, status.Code(err))
 		}
-		if _, err := solid.GetPaginatedAssetIssueList(context.Background(), p); status.Code(err) != codes.InvalidArgument {
-			t.Fatalf("Solidity.GetPaginatedAssetIssueList(%+v) code = %v, want InvalidArgument", p, status.Code(err))
+		if got, err := solid.GetPaginatedAssetIssueList(context.Background(), p); err != nil || proto.Size(got) != 0 {
+			t.Fatalf("Solidity.GetPaginatedAssetIssueList(%+v) code = %v, want OK with empty message", p, status.Code(err))
 		}
 	}
 
@@ -191,9 +191,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 	contractAddr := append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...)
 
 	t.Run("DeployContract-preserves-ABI-and-token", func(t *testing.T) {
-		backend := &testBackend{
-			deployTx: &corepb.Transaction{RawData: &corepb.TransactionRaw{Timestamp: 42}},
-		}
+		backend := &parityGRPCBackend{}
 		conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
 		wallet := apipb.NewWalletClient(conn)
 
@@ -222,11 +220,12 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		if ext.GetTransaction() == nil || len(ext.GetTxid()) != 32 {
 			t.Fatalf("expected tx + 32-byte txid, got %+v", ext)
 		}
-		if backend.lastDeployOpts.ABI == nil || len(backend.lastDeployOpts.ABI.Entrys) != 1 || backend.lastDeployOpts.ABI.Entrys[0].Name != "foo" {
-			t.Fatalf("DeployContract lost ABI: %+v", backend.lastDeployOpts.ABI)
+		var built contractpb.CreateSmartContract
+		if err := ext.Transaction.RawData.Contract[0].Parameter.UnmarshalTo(&built); err != nil {
+			t.Fatal(err)
 		}
-		if backend.lastDeployOpts.TokenID != 1000001 || backend.lastDeployOpts.CallTokenValue != 777 || backend.lastDeployOpts.CallValue != 500 {
-			t.Fatalf("DeployContract options = %+v", backend.lastDeployOpts)
+		if !proto.Equal(built.NewContract.Abi, abi) || built.TokenId != 1000001 || built.CallTokenValue != 777 || built.NewContract.CallValue != 500 {
+			t.Fatalf("deployment changed: %v", &built)
 		}
 	})
 
@@ -321,7 +320,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 
 		for _, tc := range cases {
 			backend.broadcastErr = tc.err
-			ret, err := wallet.BroadcastTransaction(context.Background(), &corepb.Transaction{RawData: &corepb.TransactionRaw{}})
+			ret, err := wallet.BroadcastTransaction(context.Background(), &corepb.Transaction{RawData: &corepb.TransactionRaw{Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract}}}})
 			if err != nil {
 				t.Fatalf("BroadcastTransaction(%v): %v", tc.err, err)
 			}
@@ -952,7 +951,7 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 		}
 	})
 
-	t.Run("Negative-BlockNum-rejected-on-all-8-RPCs", func(t *testing.T) {
+	t.Run("Negative-BlockNum-defaults-on-all-8-RPCs", func(t *testing.T) {
 		backend := &solidTestBackend{solidNum: 100}
 		conn, _ := startLiveGRPCServer(t, backend, grpcapi.ServerOptions{})
 		wallet := apipb.NewWalletClient(conn)
@@ -961,20 +960,28 @@ func TestGRPC_ParitySubFixesAndCallOptions(t *testing.T) {
 
 		calls := []struct {
 			name string
-			fn   func() error
+			fn   func() (proto.Message, error)
 		}{
-			{"Wallet.GetBlockByNum", func() error { _, err := wallet.GetBlockByNum(context.Background(), neg); return err }},
-			{"Wallet.GetBlockByNum2", func() error { _, err := wallet.GetBlockByNum2(context.Background(), neg); return err }},
-			{"Wallet.GetTransactionCountByBlockNum", func() error { _, err := wallet.GetTransactionCountByBlockNum(context.Background(), neg); return err }},
-			{"Wallet.GetTransactionInfoByBlockNum", func() error { _, err := wallet.GetTransactionInfoByBlockNum(context.Background(), neg); return err }},
-			{"Solidity.GetBlockByNum", func() error { _, err := solid.GetBlockByNum(context.Background(), neg); return err }},
-			{"Solidity.GetBlockByNum2", func() error { _, err := solid.GetBlockByNum2(context.Background(), neg); return err }},
-			{"Solidity.GetTransactionCountByBlockNum", func() error { _, err := solid.GetTransactionCountByBlockNum(context.Background(), neg); return err }},
-			{"Solidity.GetTransactionInfoByBlockNum", func() error { _, err := solid.GetTransactionInfoByBlockNum(context.Background(), neg); return err }},
+			{"Wallet.GetBlockByNum", func() (proto.Message, error) { return wallet.GetBlockByNum(context.Background(), neg) }},
+			{"Wallet.GetBlockByNum2", func() (proto.Message, error) { return wallet.GetBlockByNum2(context.Background(), neg) }},
+			{"Wallet.GetTransactionCountByBlockNum", func() (proto.Message, error) { return wallet.GetTransactionCountByBlockNum(context.Background(), neg) }},
+			{"Wallet.GetTransactionInfoByBlockNum", func() (proto.Message, error) { return wallet.GetTransactionInfoByBlockNum(context.Background(), neg) }},
+			{"Solidity.GetBlockByNum", func() (proto.Message, error) { return solid.GetBlockByNum(context.Background(), neg) }},
+			{"Solidity.GetBlockByNum2", func() (proto.Message, error) { return solid.GetBlockByNum2(context.Background(), neg) }},
+			{"Solidity.GetTransactionCountByBlockNum", func() (proto.Message, error) { return solid.GetTransactionCountByBlockNum(context.Background(), neg) }},
+			{"Solidity.GetTransactionInfoByBlockNum", func() (proto.Message, error) { return solid.GetTransactionInfoByBlockNum(context.Background(), neg) }},
 		}
 		for _, c := range calls {
-			if err := c.fn(); status.Code(err) != codes.InvalidArgument {
-				t.Fatalf("%s(-1) code = %v, want InvalidArgument (err=%v)", c.name, status.Code(err), err)
+			got, err := c.fn()
+			if err != nil {
+				t.Fatalf("%s(-1): %v", c.name, err)
+			}
+			if count, ok := got.(*apipb.NumberMessage); ok {
+				if count.Num != -1 {
+					t.Fatalf("%s(-1)=%v", c.name, got)
+				}
+			} else if proto.Size(got) != 0 {
+				t.Fatalf("%s(-1)=%v", c.name, got)
 			}
 		}
 	})

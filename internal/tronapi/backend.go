@@ -14,12 +14,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// NodeConfigInfo carries a subset of java-tron's NodeInfo.configNodeInfo fields
-// so monitors probing either go-tron or java-tron endpoints can inspect
-// configNodeInfo.codeVersion uniformly and distinguish client implementations.
-type NodeConfigInfo struct {
-	CodeVersion string `json:"codeVersion"`
-}
+// NodeConfigInfo is the standard config payload shared by HTTP and gRPC.
+type NodeConfigInfo = corepb.NodeInfo_ConfigNodeInfo
 
 // ContractValidateError classifies a contract validation failure
 // (java-tron ContractValidateException / VMIllegalException -> CONTRACT_VALIDATE_ERROR).
@@ -97,11 +93,20 @@ func (e *ContractInfraError) Unwrap() error {
 }
 
 type NodeInfo struct {
-	Client          string          `json:"client"`
-	Version         string          `json:"version"`
-	ProtocolVersion string          `json:"protocolVersion,omitempty"`
-	ConfigNodeInfo  *NodeConfigInfo `json:"configNodeInfo,omitempty"`
-	CurrentBlock    uint64          `json:"currentBlock"`
+	Block               string                      `json:"block"`
+	SolidityBlock       string                      `json:"solidityBlock"`
+	BeginSyncNum        int64                       `json:"beginSyncNum"`
+	CurrentConnectCount int32                       `json:"currentConnectCount"`
+	ActiveConnectCount  int32                       `json:"activeConnectCount"`
+	PassiveConnectCount int32                       `json:"passiveConnectCount"`
+	TotalFlow           int64                       `json:"totalFlow"`
+	PeerList            []*corepb.NodeInfo_PeerInfo `json:"peerList"`
+	CheatWitnessInfoMap map[string]string           `json:"cheatWitnessInfoMap,omitempty"`
+	Client              string                      `json:"client"`
+	Version             string                      `json:"version"`
+	ProtocolVersion     string                      `json:"protocolVersion,omitempty"`
+	ConfigNodeInfo      *NodeConfigInfo             `json:"configNodeInfo,omitempty"`
+	CurrentBlock        uint64                      `json:"currentBlock"`
 	// LastInsertTime is the Unix-millisecond timestamp of the last block that
 	// successfully reached the canonical chain. It distinguishes a genuinely
 	// idle node from an API response that merely happens to repeat a height.
@@ -241,21 +246,21 @@ func (m AssetNetMap) MarshalJSON() ([]byte, error) {
 }
 
 type AccountResource struct {
-	FreeNetUsed          int64       `json:"freeNetUsed"`
-	FreeNetLimit         int64       `json:"freeNetLimit"`
-	NetUsed              int64       `json:"NetUsed"`
-	NetLimit             int64       `json:"NetLimit"`
+	FreeNetUsed          int64       `json:"freeNetUsed,omitempty"`
+	FreeNetLimit         int64       `json:"freeNetLimit,omitempty"`
+	NetUsed              int64       `json:"NetUsed,omitempty"`
+	NetLimit             int64       `json:"NetLimit,omitempty"`
 	AssetNetUsed         AssetNetMap `json:"assetNetUsed,omitempty"`
 	AssetNetLimit        AssetNetMap `json:"assetNetLimit,omitempty"`
-	TotalNetLimit        int64       `json:"TotalNetLimit"`
-	TotalNetWeight       int64       `json:"TotalNetWeight"`
+	TotalNetLimit        int64       `json:"TotalNetLimit,omitempty"`
+	TotalNetWeight       int64       `json:"TotalNetWeight,omitempty"`
 	TotalTronPowerWeight int64       `json:"TotalTronPowerWeight,omitempty"`
 	TronPowerUsed        int64       `json:"tronPowerUsed,omitempty"`
 	TronPowerLimit       int64       `json:"tronPowerLimit,omitempty"`
-	EnergyUsed           int64       `json:"EnergyUsed"`
-	EnergyLimit          int64       `json:"EnergyLimit"`
-	TotalEnergyLimit     int64       `json:"TotalEnergyLimit"`
-	TotalEnergyWeight    int64       `json:"TotalEnergyWeight"`
+	EnergyUsed           int64       `json:"EnergyUsed,omitempty"`
+	EnergyLimit          int64       `json:"EnergyLimit,omitempty"`
+	TotalEnergyLimit     int64       `json:"TotalEnergyLimit,omitempty"`
+	TotalEnergyWeight    int64       `json:"TotalEnergyWeight,omitempty"`
 	StorageUsed          int64       `json:"storageUsed,omitempty"`
 	StorageLimit         int64       `json:"storageLimit,omitempty"`
 }
@@ -270,10 +275,10 @@ type ChainParameter struct {
 
 type WitnessInfo struct {
 	PubKey         string `json:"pubKey,omitempty"`
-	Address        string `json:"address"`
-	VoteCount      int64  `json:"voteCount"`
-	URL            string `json:"url"`
-	IsJobs         bool   `json:"isJobs"`
+	Address        string `json:"address,omitempty"`
+	VoteCount      int64  `json:"voteCount,omitempty"`
+	URL            string `json:"url,omitempty"`
+	IsJobs         bool   `json:"isJobs,omitempty"`
 	TotalProduced  int64  `json:"totalProduced,omitempty"`
 	TotalMissed    int64  `json:"totalMissed,omitempty"`
 	LatestBlockNum int64  `json:"latestBlockNum,omitempty"`
@@ -292,13 +297,13 @@ type ProposalParameterEntry struct {
 }
 
 type ProposalInfo struct {
-	ProposalID      int64                    `json:"proposal_id"`
-	ProposerAddress string                   `json:"proposer_address"`
+	ProposalID      int64                    `json:"proposal_id,omitempty"`
+	ProposerAddress string                   `json:"proposer_address,omitempty"`
 	Parameters      []ProposalParameterEntry `json:"parameters"`
-	ExpirationTime  int64                    `json:"expiration_time"`
-	CreateTime      int64                    `json:"create_time"`
+	ExpirationTime  int64                    `json:"expiration_time,omitempty"`
+	CreateTime      int64                    `json:"create_time,omitempty"`
 	Approvals       []string                 `json:"approvals,omitempty"`
-	State           string                   `json:"state"`
+	State           string                   `json:"state,omitempty"`
 }
 
 // PeerInfo describes a connected P2P peer.
@@ -340,12 +345,12 @@ type CanDelegateInfo struct {
 
 // CanWithdrawUnfreezeInfo holds the total withdrawable expired-unfreeze amount.
 type CanWithdrawUnfreezeInfo struct {
-	Amount int64 `json:"amount"`
+	Amount int64 `json:"amount,omitempty"`
 }
 
 // AvailableUnfreezeCountInfo holds the number of remaining unfreeze slots (max 32).
 type AvailableUnfreezeCountInfo struct {
-	Count int64 `json:"count"`
+	Count int64 `json:"count,omitempty"`
 }
 
 // RewardInfo holds unclaimed witness reward (allowance).
@@ -562,3 +567,22 @@ type Backend interface {
 	// Returns nil (skips validation) for unsupported contract types.
 	ValidateTransaction(tx *types.Transaction) error
 }
+
+// BroadcastPreflightBackend can check connectivity, pool capacity, duplicates
+// and the chain-dependent envelope without inserting or gossiping a transaction.
+type BroadcastPreflightBackend interface {
+	CheckBroadcastPreconditions(tx *types.Transaction) error
+}
+
+// SolidityTransactionLookupBackend reads the index and record in one view.
+type SolidityTransactionLookupBackend interface {
+	GetSolidifiedTransactionByID(hash common.Hash, maxBlock uint64) (*corepb.Transaction, error)
+}
+
+// SolidityTransactionInfoLookupBackend allows receipt pinning independently
+// of the transaction store.
+type SolidityTransactionInfoLookupBackend interface {
+	GetSolidifiedTransactionInfoByID(hash common.Hash, maxBlock uint64) (*corepb.TransactionInfo, error)
+}
+
+type GenesisTimestampBackend interface{ GenesisTimestamp() int64 }

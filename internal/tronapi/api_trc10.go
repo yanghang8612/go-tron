@@ -2,7 +2,7 @@ package tronapi
 
 import (
 	"bytes"
-	"encoding/json"
+
 	"net/http"
 	"strings"
 
@@ -40,7 +40,7 @@ func (api *API) createAssetIssue(w http.ResponseWriter, r *http.Request) {
 		ID                      string `json:"id"`
 		Visible                 bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -119,7 +119,7 @@ func (api *API) updateAsset(w http.ResponseWriter, r *http.Request) {
 		NewPublicLimit int64  `json:"new_public_limit"`
 		Visible        bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -173,13 +173,14 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 			Value   string `json:"value"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			if name == "" {
-				name = body.Value
-			}
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		if name == "" {
+			name = body.Value
+		}
+		if body.Visible {
+			visible = true
 		}
 	}
 	nameBytes, err := parseBytes(name, visible)
@@ -226,7 +227,7 @@ func (api *API) handleGetAssetIssueListByName(w http.ResponseWriter, r *http.Req
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	writeAssetIssueList(w, items, visible)
@@ -242,7 +243,7 @@ func (api *API) clearABI(w http.ResponseWriter, r *http.Request) {
 		ContractAddress string `json:"contract_address"`
 		Visible         bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -289,7 +290,7 @@ func (api *API) updateSetting(w http.ResponseWriter, r *http.Request) {
 		ConsumeUserResourcePercent int64  `json:"consume_user_resource_percent"`
 		Visible                    bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -331,7 +332,7 @@ func (api *API) updateEnergyLimit(w http.ResponseWriter, r *http.Request) {
 		OriginEnergyLimit int64  `json:"origin_energy_limit"`
 		Visible           bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}

@@ -2,7 +2,9 @@ package tronapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/tronprotocol/go-tron/core/types"
 	apipb "github.com/tronprotocol/go-tron/proto/api"
@@ -16,11 +18,12 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		OwnerAddress   string `json:"owner_address"`
-		AccountAddress string `json:"account_address"`
-		Visible        bool   `json:"visible"`
+		OwnerAddress   string           `json:"owner_address"`
+		AccountAddress string           `json:"account_address"`
+		Type           accountTypeField `json:"type"`
+		Visible        bool             `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -34,7 +37,12 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		httpFieldErr(w, "account_address", err)
 		return
 	}
-	tx, err := api.backend.BuildCreateAccountTransaction(owner, account)
+	var tx *corepb.Transaction
+	if body.Type != 0 {
+		tx, err = api.backend.BuildContractTransaction(corepb.Transaction_Contract_AccountCreateContract, &contractpb.AccountCreateContract{OwnerAddress: owner[:], AccountAddress: account[:], Type: corepb.AccountType(body.Type)}, 0)
+	} else {
+		tx, err = api.backend.BuildCreateAccountTransaction(owner, account)
+	}
 	if err != nil {
 		writeBuildContractError(w, err)
 		return
@@ -55,7 +63,7 @@ func (api *API) updateAccount(w http.ResponseWriter, r *http.Request) {
 		AccountName  string `json:"account_name"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -90,7 +98,7 @@ func (api *API) setAccountId(w http.ResponseWriter, r *http.Request) {
 		AccountID    string `json:"account_id"`
 		Visible      bool   `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -122,12 +130,12 @@ type permBodyKey struct {
 }
 
 type permBody struct {
-	Type           int32         `json:"type"`
-	Id             int32         `json:"id"`
-	PermissionName string        `json:"permission_name"`
-	Threshold      int64         `json:"threshold"`
-	Operations     string        `json:"operations"`
-	Keys           []permBodyKey `json:"keys"`
+	Type           permissionTypeField `json:"type"`
+	Id             int32               `json:"id"`
+	PermissionName string              `json:"permission_name"`
+	Threshold      int64               `json:"threshold"`
+	Operations     string              `json:"operations"`
+	Keys           []permBodyKey       `json:"keys"`
 }
 
 // buildPermission converts a JSON permBody into the wire-format Permission.
@@ -178,7 +186,7 @@ func (api *API) accountPermissionUpdate(w http.ResponseWriter, r *http.Request) 
 		Actives      []permBody `json:"actives"`
 		Visible      bool       `json:"visible"`
 	}
-	meta, ok := decodeTxBuildBody(w, r, &body)
+	meta, ok := api.decodeTxBuildBody(w, r, &body)
 	if !ok {
 		return
 	}
@@ -229,18 +237,23 @@ func (api *API) getAccountById(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetAccountById(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	accountID := r.URL.Query().Get("account_id")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if accountID == "" {
 		var body struct {
 			AccountID string `json:"account_id"`
 			Visible   bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			accountID = body.AccountID
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
 		}
+		accountID = body.AccountID
+		if body.Visible {
+			visible = true
+		}
+	}
+	if accountID == "" {
+		writeEmptyJSON(w)
+		return
 	}
 	idBytes, err := parseBytes(accountID, visible)
 	if err != nil {
@@ -262,14 +275,14 @@ func (api *API) handleGetAccountById(w http.ResponseWriter, r *http.Request, bou
 			writeEmptyJSON(w)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if acc == nil {
 		writeEmptyJSON(w)
 		return
 	}
-	writeTronJSONVisible(w, WireFormatAccount(acc.Proto()), visible)
+	writeTronJSONVisible(w, api.accountByID(acc.Proto()), visible)
 }
 
 func (api *API) getAccountNet(w http.ResponseWriter, r *http.Request) {
@@ -278,17 +291,18 @@ func (api *API) getAccountNet(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) handleGetAccountNet(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	addrStr := r.URL.Query().Get("address")
-	visible := r.URL.Query().Get("visible") == "true"
+	visible := isVisibleQuery(r)
 	if addrStr == "" {
 		var body struct {
 			Address string `json:"address"`
 			Visible bool   `json:"visible"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
-			addrStr = body.Address
-			if body.Visible {
-				visible = true
-			}
+		if !api.decodeQueryBody(w, r, &body) {
+			return
+		}
+		addrStr = body.Address
+		if body.Visible {
+			visible = true
 		}
 	}
 	if addrStr == "" {
@@ -320,7 +334,7 @@ func (api *API) handleGetAccountNet(w http.ResponseWriter, r *http.Request, boun
 			w.Write([]byte("{}"))
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return
 	}
 	if msg == nil {
@@ -328,4 +342,38 @@ func (api *API) handleGetAccountNet(w http.ResponseWriter, r *http.Request, boun
 		return
 	}
 	writeTronJSONVisible(w, msg, visible)
+}
+
+type accountTypeField int32
+type permissionTypeField int32
+
+func parseEnumField(raw []byte, names map[string]int32) (int32, error) {
+	name := string(raw)
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &name); err != nil {
+			return 0, err
+		}
+		if value, ok := names[name]; ok {
+			return value, nil
+		}
+	}
+	n, err := strconv.ParseInt(name, 10, 32)
+	if err == nil {
+		for _, value := range names {
+			if value == int32(n) {
+				return value, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("unknown enum value %q", name)
+}
+func (v *accountTypeField) UnmarshalJSON(raw []byte) error {
+	n, err := parseEnumField(raw, corepb.AccountType_value)
+	*v = accountTypeField(n)
+	return err
+}
+func (v *permissionTypeField) UnmarshalJSON(raw []byte) error {
+	n, err := parseEnumField(raw, corepb.Permission_PermissionType_value)
+	*v = permissionTypeField(n)
+	return err
 }

@@ -531,7 +531,10 @@ func (api *API) estimatePbftEnergy(w http.ResponseWriter, r *http.Request) {
 // --- Solid-block variants ---
 
 func (api *API) getSolidNowBlock(w http.ResponseWriter, r *http.Request) {
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	boundNum, ok := resolveBound(w, api.solidBoundNum)
 	if !ok {
 		return
@@ -629,7 +632,10 @@ func (api *API) getSolidTxInfoByBlockNum(w http.ResponseWriter, r *http.Request)
 // --- PBFT-block variants ---
 
 func (api *API) getPbftNowBlock(w http.ResponseWriter, r *http.Request) {
-	visible := parseRequestVisible(r)
+	visible, validBody := api.parseRequestVisible(w, r)
+	if !validBody {
+		return
+	}
 	boundNum, ok := resolveBound(w, api.pbftBoundNum)
 	if !ok {
 		return
@@ -725,7 +731,7 @@ func (api *API) getPbftTxInfoByBlockNum(w http.ResponseWriter, r *http.Request) 
 }
 
 func (api *API) handleGetBlockByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc, _ string) {
-	hash, hashBytes, visible, ok := parseBlockIDRequest(w, r)
+	hash, hashBytes, visible, ok := api.parseBlockIDRequest(w, r)
 	if !ok {
 		return
 	}
@@ -777,7 +783,7 @@ func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, 
 	}
 	blockNum, ok, err := api.backend.GetTransactionBlockNumByID(hash)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeBackendError(w, err)
 		return false
 	}
 	if !ok || blockNum > boundNum {
@@ -789,7 +795,7 @@ func (api *API) transactionWithinBound(w http.ResponseWriter, hash common.Hash, 
 }
 
 func (api *API) handleGetTransactionByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, visible, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := api.parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
@@ -800,7 +806,7 @@ func (api *API) handleGetTransactionByIDAtBound(w http.ResponseWriter, r *http.R
 }
 
 func (api *API) handleGetTransactionInfoByIDAtBound(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
-	hash, visible, ok := parseTransactionIDRequest(w, r)
+	hash, visible, ok := api.parseTransactionIDRequest(w, r)
 	if !ok {
 		return
 	}
