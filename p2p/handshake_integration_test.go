@@ -368,7 +368,7 @@ func TestPeerReadLoopInterceptsLibp2pCodes(t *testing.T) {
 	}
 }
 
-// TestPeerKeepalivePingPong verifies that when a PING arrives the peer echoes
+// TestPeerKeepalivePingPong verifies that when a PING arrives the peer sends
 // a PONG back on the same connection.
 func TestPeerKeepalivePingPong(t *testing.T) {
 	c1, c2 := net.Pipe()

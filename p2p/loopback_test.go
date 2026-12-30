@@ -10,11 +10,11 @@ import (
 
 // TestLoopbackServerHandshake verifies that two p2p.Server instances with
 // matching NetworkID/Version can complete the full lifecycle:
-//   1. Both listen on ephemeral ports
-//   2. One dials the other via AddPeer
-//   3. Both sides complete the libp2p handshake
-//   4. OnPeerConnected fires on both sides
-//   5. Clean shutdown — no goroutine leaks
+//  1. Both listen on ephemeral ports
+//  2. One dials the other via AddPeer
+//  3. Both sides complete the libp2p handshake
+//  4. OnPeerConnected fires on both sides
+//  5. Clean shutdown — no goroutine leaks
 //
 // This is a self-compatibility test. It proves our wire format is internally
 // consistent but does NOT prove we talk to java-tron (that's T11's job).

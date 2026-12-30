@@ -284,7 +284,8 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 		}
 		idx := len(nodes) + 1
 		id := bytes.Repeat([]byte{byte(idx)}, discover.NodeIDLen)
-		id[0] = byte(idx >> 8)
+		// Distribute the responders over eight bins so every Pong is admitted.
+		id[0] = 0xee ^ (0x80 >> (idx % 8))
 		id[1] = byte(idx)
 		tn := &tarpitNode{
 			tcpLn:   tcpLn,
@@ -318,12 +319,13 @@ func TestDiscoveryAddDiscoveredPeerNonBlockingAndPromptShutdown(t *testing.T) {
 
 	var discoveredCount atomic.Int32
 	srv := NewServer(ServerConfig{
-		ListenAddr:           "127.0.0.1:0",
-		MaxPeers:             100,
-		NetworkID:            11111,
-		Discovery:            discSvc,
-		DialTimeout:          5 * time.Second,
-		DialThrottleInterval: -1,
+		ListenAddr:               "127.0.0.1:0",
+		MaxPeers:                 100,
+		MaxConnectionsWithSameIP: tarpitCount, // deliberately saturate the worker pool on loopback
+		NetworkID:                11111,
+		Discovery:                discSvc,
+		DialTimeout:              5 * time.Second,
+		DialThrottleInterval:     -1,
 	}, &testHandler{})
 	discSvc.SetOnNewPeer(func(addr string) {
 		srv.AddDiscoveredPeer(addr)

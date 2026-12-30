@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	discoverpb "github.com/tronprotocol/go-tron/proto/core"
@@ -255,7 +257,7 @@ func TestBucketFullLivenessReplacement(t *testing.T) {
 	}
 	defer svc.conn.Close()
 
-	// Fill bucket 511 (first bit differs from all-zero localID) with BucketSize nodes.
+	// Fill bucket 16 (first bit differs from all-zero localID) with BucketSize nodes.
 	base := make([]byte, NodeIDLen)
 	base[0] = 0x80
 	var oldest *Node
@@ -613,4 +615,125 @@ func TestDiscoverSetExternalIPTransitionsAndIPv6OnlyBootstrapRace(t *testing.T) 
 		}
 	}()
 	wg.Wait()
+}
+
+func deliverSolicitedPong(t *testing.T, s *Service, from *net.UDPAddr, ep *discoverpb.Endpoint) {
+	t.Helper()
+	s.pendingPings[from.String()] = &pendingPing{sentAt: time.Now(), ip: from.IP, port: from.Port, expectedID: ep.NodeId}
+	data, err := EncodeMessage(MsgPong, &discoverpb.PongMessage{From: ep, Echo: s.networkID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handlePacket(data, from)
+}
+
+func TestPongAdmissionAndTCPPort(t *testing.T) {
+	var got []string
+	cfg := Config{ListenAddr: "127.0.0.1:0", NodeID: make([]byte, NodeIDLen), NetworkID: 1, OnNewPeer: func(addr string) { got = append(got, addr) }}
+	s := newService(cfg, 19000)
+	if s.localEndpoint().Port != 19000 {
+		t.Fatal("UDP default lost")
+	}
+	cfg.TCPPort = 18888
+	s = newService(cfg, 19000)
+	if s.localEndpoint().Port != 18888 {
+		t.Fatal("wrong advertised port")
+	}
+	from := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 19000}
+	ep := &discoverpb.Endpoint{NodeId: bytes.Repeat([]byte{0x80}, NodeIDLen), Address: []byte("192.0.2.1"), Port: 18888}
+	deliverSolicitedPong(t, s, from, ep)
+	if len(got) != 1 || got[0] != "192.0.2.1:18888" || s.table.Entries()[0].Port != 19000 {
+		t.Fatalf("split ports: got %v table=%v", got, s.table.Entries())
+	}
+	s.SetTCPPort(18889)
+	deliverSolicitedPong(t, s, from, ep)
+	if len(got) != 1 {
+		t.Fatal("unexpected dial for port mismatch")
+	}
+	for i := 1; i <= 2; i++ {
+		from.Port++
+		ep.Port = int32(from.Port)
+		ep.NodeId[63] = byte(i)
+		deliverSolicitedPong(t, s, from, ep)
+	}
+	if len(got) != 2 || got[1] != "192.0.2.1:19001" || s.table.Len() != 2 {
+		t.Fatalf("IP cap: got %v size=%d", got, s.table.Len())
+	}
+	// A queued replacement has not yet passed admission.
+	for i := 0; i < BucketSize-2; i++ {
+		id := bytes.Repeat([]byte{0x88}, NodeIDLen)
+		id[63] = byte(i)
+		s.table.Add(&Node{ID: id, IP: net.IPv4(127, 0, 0, 1), Port: 20000 + i})
+	}
+	from.IP = net.ParseIP("192.0.2.2")
+	deliverSolicitedPong(t, s, from, ep)
+	if len(got) != 2 {
+		t.Fatal("unadmitted replacement dialed")
+	}
+}
+
+func TestDiscoveryObservedFamilyOnly(t *testing.T) {
+	for _, ip := range []string{"2001:db8:1::5", "192.0.2.1"} {
+		s := newService(Config{NodeID: make([]byte, NodeIDLen), EnableIPv6: true}, 18888)
+		for i := 0; i < 3; i++ {
+			ep := &discoverpb.Endpoint{NodeId: bytes.Repeat([]byte{byte(0x80 + i)}, NodeIDLen), Address: []byte(fmt.Sprintf("203.0.113.%d", i+1)), AddressIpv6: []byte(fmt.Sprintf("2001:db8:2::%d", i+1)), Port: int32(18888 + i)}
+			deliverSolicitedPong(t, s, &net.UDPAddr{IP: net.ParseIP(ip), Port: int(ep.Port)}, ep)
+		}
+		if s.table.Len() != maxBucketPerIP {
+			t.Fatalf("IP cap for %s: %d", ip, s.table.Len())
+		}
+		probes := 0
+		s.sendPingFn = func(dst *net.UDPAddr, _, remote *discoverpb.Endpoint, _ int32) error {
+			probes++
+			if dst.IP.String() != ip || string(remote.Address)+string(remote.AddressIpv6) != ip {
+				t.Errorf("probe %v or gossip %v differs from sender %s", dst, remote, ip)
+			}
+			return nil
+		}
+		s.pingAll()
+		if probes != maxBucketPerIP {
+			t.Fatal("missing probes")
+		}
+	}
+	if !ValidEndpoint(&discoverpb.Endpoint{NodeId: make([]byte, NodeIDLen), Address: []byte("255.255.255.255"), Port: 18888}) {
+		t.Fatal("changed Java wire validation")
+	}
+	path := filepath.Join(t.TempDir(), "table.json")
+	table := NewTable(make([]byte, NodeIDLen))
+	table.Add(&Node{ID: randID(), IP: net.ParseIP("192.0.2.5"), IPv6: net.ParseIP("2001:db8::1"), Port: 1000})
+	if err := table.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := NewTable(make([]byte, NodeIDLen)).load(path, true); err != nil || n != 0 {
+		t.Fatalf("old ambiguous address loaded: %d %v", n, err)
+	}
+}
+
+func TestLookupIteratesToConvergenceAndStepLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, limit := range []int{2, kademliaMaxSteps + 1} {
+			s := newService(Config{NodeID: make([]byte, NodeIDLen)}, 18888)
+			add := func(i int) {
+				id := make([]byte, NodeIDLen)
+				id[i/8] = 0x80 >> (i % 8)
+				s.table.Add(&Node{ID: id, IP: net.IPv4(127, 0, 0, 1), Port: 20000 + i})
+			}
+			add(0)
+			rounds := 0
+			start := time.Now()
+			s.lookupRounds(s.localID, func(dst *net.UDPAddr, _ *discoverpb.Endpoint, target []byte) error {
+				if dst.Port != 20000+rounds || !bytes.Equal(target, s.localID) || time.Since(start) != time.Duration(rounds)*kademliaWait {
+					t.Fatalf("wave %d: %s, elapsed %v", rounds, dst, time.Since(start))
+				}
+				rounds++
+				if rounds < limit {
+					add(rounds)
+				}
+				return nil
+			})
+			if rounds != min(limit, kademliaMaxSteps) {
+				t.Fatalf("rounds=%d limit=%d", rounds, limit)
+			}
+		}
+	})
 }

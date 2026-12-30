@@ -210,7 +210,7 @@ func TestUnbondedInboundPingFloodDoesNotStarveOutboundDiscovery(t *testing.T) {
 		t.Fatalf("outbound sendPingAndTrack failed under inbound flood: admitted=%v err=%v", admitted, err)
 	}
 
-	// Fill bucket 511 so addOrProbeBucket triggers a replacement probe.
+	// Fill bucket 16 so addOrProbeBucket triggers a replacement probe.
 	base := make([]byte, NodeIDLen)
 	base[0] = 0x80
 	for i := 1; i < BucketSize; i++ {
@@ -325,7 +325,7 @@ func TestDiscoverPendingReplacementNoOrphanAndSendErrorRollback(t *testing.T) {
 	}
 	defer svc.Stop()
 
-	// Fill bucket 511 to capacity.
+	// Fill bucket 16 to capacity.
 	base := make([]byte, NodeIDLen)
 	base[0] = 0x80
 	for i := 0; i < BucketSize; i++ {

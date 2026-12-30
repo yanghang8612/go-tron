@@ -1,8 +1,10 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -22,6 +24,9 @@ const (
 	defaultLookupTimeout   = 5 * time.Second
 	maxEntryCacheSize      = 2000
 	maxSubtreeVisits       = 1024
+	maxTreeNodes           = 16384
+	initialRetryDelay      = 15 * time.Second
+	maxRetryDelay          = 5 * time.Minute
 	subtreeConcurrency     = 8
 	maxTreeDepth           = 4
 	maxTreesPerSync        = 32
@@ -80,6 +85,8 @@ type Client struct {
 	configuredRoots map[string]struct{}
 	enableIPv4      bool
 	enableIPv6      bool
+	localNodeID     []byte
+	configuredOnly  bool
 	resolver        TXTResolver
 	onNodes         func([]string)
 
@@ -160,6 +167,22 @@ func (c *Client) SetEnableIPv4(enable bool) {
 	c.mu.Unlock()
 }
 
+// SetLocalNodeID excludes our own identity before the callback loses node IDs.
+func (c *Client) SetLocalNodeID(id []byte) {
+	c.mu.Lock()
+	c.localNodeID = bytes.Clone(id)
+	c.mu.Unlock()
+}
+
+// SetConfiguredOnly selects java-tron's Client.startSync policy for periodic
+// discovery. The default and explicit SyncTree calls retain recursive link
+// traversal for callers that use linked trees like Java's RandomIterator.
+func (c *Client) SetConfiguredOnly(enabled bool) {
+	c.mu.Lock()
+	c.configuredOnly = enabled
+	c.mu.Unlock()
+}
+
 // Start launches the periodic DNS sync loop if at least one tree URL is configured.
 func (c *Client) Start() {
 	if c == nil || len(c.treeURLs) == 0 {
@@ -194,18 +217,21 @@ func (c *Client) syncLoop() {
 	case <-c.quit:
 		return
 	}
-	c.syncOnce()
-
 	interval := c.syncInterval
 	if interval <= 0 {
 		interval = defaultSyncInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	retry := initialRetryDelay
 	for {
+		delay = interval
+		if !c.syncOnce() {
+			delay = min(interval, retry)
+			retry = min(retry*2, maxRetryDelay)
+		} else {
+			retry = initialRetryDelay
+		}
 		select {
-		case <-ticker.C:
-			c.syncOnce()
+		case <-time.After(delay):
 		case <-c.quit:
 			return
 		}
@@ -762,12 +788,17 @@ func (c *Client) evictOneTreeStateLocked(currentGen uint64) bool {
 	return false
 }
 
-func (c *Client) syncOnce() {
+// syncOnce returns true only when all roots were refreshed and validated.
+func (c *Client) syncOnce() bool {
+	c.mu.Lock()
+	configuredOnly := c.configuredOnly
+	c.mu.Unlock()
 	type rootSyncResult struct {
 		nodes      []DNSNode
 		provenance []treeSeqRef
 	}
 	var results []rootSyncResult
+	var failed []string
 	baseCtx := c.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -777,24 +808,46 @@ func (c *Client) syncOnce() {
 	defer c.releasePinsAndPrune(pins)
 	for _, url := range c.treeURLs {
 		if baseCtx.Err() != nil {
-			return
+			return false
 		}
 		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
-		nodes, provenance, err := c.syncTreeWithGen(ctx, url, gen, pins)
+		nodes, provenance, err := c.syncTreeWithGen(ctx, url, gen, pins, !configuredOnly)
 		cancel()
 		if baseCtx.Err() != nil {
-			return
+			return false
 		}
 		if err != nil {
+			failed = append(failed, url)
 			log.Debug("DNS tree sync failed", "url", url, "err", err)
 			continue
 		}
 		log.Info("DNS tree sync complete", "url", url, "nodes", len(nodes))
 		results = append(results, rootSyncResult{nodes: nodes, provenance: provenance})
 	}
-	if baseCtx.Err() != nil || len(results) == 0 {
-		return
+	if baseCtx.Err() != nil {
+		return false
 	}
+	// Preserve the last verified local snapshot of a failed root when
+	// other roots succeed. Never republish it below a newer watermark.
+	successes := len(results)
+	for _, url := range failed {
+		link, err := ParseLinkEntry(url)
+		if err != nil {
+			continue
+		}
+		key := canonicalTreeKey(link)
+		c.mu.Lock()
+		if prev, ok := c.treeState[key]; ok && !prev.incomplete && (configuredOnly || len(prev.links) == 0) {
+			prev.lastSeen = max(prev.lastSeen, gen)
+			c.treeState[key] = prev
+			results = append(results, rootSyncResult{nodes: prev.nodes, provenance: []treeSeqRef{{canonKey: key, domain: link.Domain, seq: prev.seq}}})
+		}
+		c.mu.Unlock()
+	}
+	if successes == 0 {
+		return false
+	}
+	validated := 0
 	// Coordinate final provenance validation + onNodes delivery against cross-
 	// goroutine publication and SyncTree returns via deliveryDone under c.mu.
 	// Zero mutexes are held while onNodes or nested reentrant DNS I/O runs;
@@ -827,11 +880,17 @@ func (c *Client) syncOnce() {
 
 		seen := make(map[string]struct{})
 		var addrs []string
-		for _, res := range results {
+		for i, res := range results {
 			if c.validateProvenanceLocked(res.provenance) != nil {
 				continue
 			}
+			if i < successes {
+				validated++
+			}
 			for _, n := range res.nodes {
+				if len(c.localNodeID) > 0 && bytes.Equal(n.ID, c.localNodeID) {
+					continue
+				}
 				addr := n.AddrForFamilies(c.enableIPv4, c.enableIPv6)
 				if addr == "" {
 					continue
@@ -844,10 +903,13 @@ func (c *Client) syncOnce() {
 			}
 		}
 		c.mu.Unlock()
-		if baseCtx.Err() == nil && len(addrs) > 0 && c.onNodes != nil {
+		// A validated empty set is authoritative only after a complete
+		// refresh. Transient errors must not erase the last known peers.
+		if baseCtx.Err() == nil && validated > 0 && (len(addrs) > 0 || validated == len(c.treeURLs)) && c.onNodes != nil {
 			c.onNodes(addrs)
 		}
 	}()
+	return validated == len(c.treeURLs)
 }
 
 func canonicalTreeKey(link *LinkEntry) string {
@@ -866,11 +928,11 @@ func (c *Client) SyncTree(ctx context.Context, treeURL string) ([]DNSNode, error
 	gen := c.nextSyncGen()
 	pins := make(map[string]struct{})
 	defer c.releasePinsAndPrune(pins)
-	nodes, _, err := c.syncTreeWithGen(ctx, treeURL, gen, pins)
+	nodes, _, err := c.syncTreeWithGen(ctx, treeURL, gen, pins, true)
 	return nodes, err
 }
 
-func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64, pins map[string]struct{}) ([]DNSNode, []treeSeqRef, error) {
+func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64, pins map[string]struct{}, followLinks bool) ([]DNSNode, []treeSeqRef, error) {
 	var out []DNSNode
 	var provenance []treeSeqRef
 	seenAddr := make(map[string]struct{})
@@ -888,7 +950,7 @@ func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64
 			}
 		}
 	}
-	if err := c.syncTreeRecursive(ctx, treeURL, 0, gen, seenTrees, seenAddr, edges, pins, &provenance, &out); err != nil {
+	if err := c.syncTreeRecursive(ctx, treeURL, 0, followLinks, gen, seenTrees, seenAddr, edges, pins, &provenance, &out); err != nil {
 		return nil, nil, err
 	}
 	gid := currentGoroutineID()
@@ -925,7 +987,7 @@ func (c *Client) syncTreeWithGen(ctx context.Context, treeURL string, gen uint64
 	return out, provenance, nil
 }
 
-func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth int, gen uint64, seenTrees, seenAddr map[string]struct{}, edges *rootEdgeTracker, pins map[string]struct{}, provenance *[]treeSeqRef, out *[]DNSNode) error {
+func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth int, followLinks bool, gen uint64, seenTrees, seenAddr map[string]struct{}, edges *rootEdgeTracker, pins map[string]struct{}, provenance *[]treeSeqRef, out *[]DNSNode) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -990,8 +1052,14 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 			}
 			if _, ok := seenAddr[addr]; !ok {
 				seenAddr[addr] = struct{}{}
+				if len(*out) >= maxTreeNodes {
+					return errors.New("dns: tree node limit exceeded")
+				}
 				*out = append(*out, n)
 			}
+		}
+		if !followLinks {
+			return nil
 		}
 		for _, linked := range cachedLinks {
 			if ctx.Err() != nil {
@@ -1000,7 +1068,7 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 			if err := c.validateProvenance(*provenance); err != nil {
 				return err
 			}
-			if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, edges, pins, provenance, out); err != nil {
+			if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, true, gen, seenTrees, seenAddr, edges, pins, provenance, out); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -1121,8 +1189,14 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		}
 		if _, ok := seenAddr[addr]; !ok {
 			seenAddr[addr] = struct{}{}
+			if len(*out) >= maxTreeNodes {
+				return errors.New("dns: tree node limit exceeded")
+			}
 			*out = append(*out, n)
 		}
+	}
+	if !followLinks {
+		return nil
 	}
 	for _, linked := range publishLinks {
 		if ctx.Err() != nil {
@@ -1131,7 +1205,7 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 		if err := c.validateProvenance(*provenance); err != nil {
 			return err
 		}
-		if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, gen, seenTrees, seenAddr, edges, pins, provenance, out); err != nil {
+		if err := c.syncTreeRecursive(ctx, linked.URL, depth+1, true, gen, seenTrees, seenAddr, edges, pins, provenance, out); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1143,10 +1217,35 @@ func (c *Client) syncTreeRecursive(ctx context.Context, treeURL string, depth in
 	return nil
 }
 
+// Retry temporary resolver failures up to Java LookUpTxt's five attempts.
+// The parent sync deadline bounds the combined time, including backoff.
+func (c *Client) lookupTXT(ctx context.Context, name string) ([]string, error) {
+	const attempts = 5
+	for attempt := 1; ; attempt++ {
+		lctx, cancel := context.WithTimeout(ctx, defaultLookupTimeout)
+		txts, err := c.resolver.LookupTXT(lctx, name)
+		cancel()
+		if err == nil || ctx.Err() != nil || attempt >= attempts {
+			return txts, err
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			if !dnsErr.IsTimeout && !dnsErr.IsTemporary {
+				return nil, err
+			}
+		} else if !errors.Is(err, context.DeadlineExceeded) && attempt >= 2 {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func (c *Client) resolveRoot(ctx context.Context, link *LinkEntry) (*RootEntry, error) {
-	lctx, cancel := context.WithTimeout(ctx, defaultLookupTimeout)
-	defer cancel()
-	txts, err := c.resolver.LookupTXT(lctx, link.Domain)
+	txts, err := c.lookupTXT(ctx, link.Domain)
 	if err != nil {
 		return nil, fmt.Errorf("dns: lookup root %q: %w", link.Domain, err)
 	}
@@ -1247,6 +1346,9 @@ func (c *Client) walkSubtree(ctx context.Context, domain, rootHash string, expec
 				if expectLinks {
 					return nil, nil, false, fmt.Errorf("dns: unexpected nodes entry in link subtree %s", batch[i])
 				}
+				if len(nodes)+len(e.Nodes) > maxTreeNodes {
+					return nil, nil, false, errors.New("dns: subtree node limit exceeded")
+				}
 				nodes = append(nodes, e.Nodes...)
 			case *LinkEntry:
 				if !expectLinks {
@@ -1275,21 +1377,7 @@ func (c *Client) resolveEntry(ctx context.Context, domain, hash string) (Entry, 
 	c.mu.Unlock()
 
 	fqdn := hash + "." + domain
-	var txts []string
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		lctx, cancel := context.WithTimeout(ctx, defaultLookupTimeout)
-		txts, err = c.resolver.LookupTXT(lctx, fqdn)
-		cancel()
-		if err == nil || ctx.Err() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
+	txts, err := c.lookupTXT(ctx, fqdn)
 	if err != nil {
 		return nil, fmt.Errorf("dns: lookup %q: %w", fqdn, err)
 	}

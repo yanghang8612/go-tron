@@ -24,6 +24,7 @@ const (
 	findNodeTTL             = 30 * time.Second        // window during which Neighbours replies are accepted
 	kademliaAlpha           = 3                       // libp2p KademliaOptions.ALPHA
 	kademliaMaxLoop         = 5                       // libp2p KademliaOptions.MAX_LOOP_NUM
+	kademliaMaxSteps        = 8                       // libp2p KademliaOptions.MAX_STEPS
 	kademliaWait            = 100 * time.Millisecond  // libp2p KademliaOptions.WAIT_TIME
 	maxUDPPacket            = 4096                    // fits dual-stack 16-entry Neighbours frames
 	maxBootstrapSeeds       = 128
@@ -58,6 +59,7 @@ type Service struct {
 	networkID   int32
 	epMu        sync.RWMutex
 	localEP     *discoverpb.Endpoint
+	udpPort     int
 	onNewPeer   func(addr string) // called when a new reachable peer is discovered
 	quit        chan struct{}
 	lifecycleMu sync.Mutex
@@ -121,17 +123,39 @@ func NewService(listenAddr string, nodeID []byte, networkID int32, onNewPeer fun
 // NewServiceWithIPv6 creates a discovery service honoring enableIPv6 for the
 // bound UDP socket address family (udp4 when disabled).
 func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enableIPv6 bool, onNewPeer func(addr string)) (*Service, error) {
-	conn, err := NewConnWithIPv6(listenAddr, enableIPv6)
+	return NewServiceWithConfig(Config{ListenAddr: listenAddr, NodeID: nodeID, NetworkID: networkID, EnableIPv6: enableIPv6, OnNewPeer: onNewPeer})
+}
+
+// Config separates the TCP port advertised on the wire from the UDP socket.
+type Config struct {
+	ListenAddr string
+	NodeID     []byte
+	NetworkID  int32
+	EnableIPv6 bool
+	OnNewPeer  func(string)
+	TCPPort    int // <= 0 uses the bound UDP port
+}
+
+// NewServiceWithConfig opens a UDP socket and configures its advertised endpoint.
+func NewServiceWithConfig(cfg Config) (*Service, error) {
+	if cfg.TCPPort > 65535 {
+		return nil, &net.AddrError{Err: "invalid TCP port", Addr: strconv.Itoa(cfg.TCPPort)}
+	}
+	conn, err := NewConnWithIPv6(cfg.ListenAddr, cfg.EnableIPv6)
 	if err != nil {
 		return nil, err
 	}
 
-	host, portStr, _ := net.SplitHostPort(listenAddr)
-	port, _ := strconv.Atoi(portStr)
+	svc := newService(cfg, conn.LocalAddr().(*net.UDPAddr).Port)
+	svc.conn = conn
+	return svc, nil
+}
+
+func newService(cfg Config, udpPort int) *Service {
+	host, _, _ := net.SplitHostPort(cfg.ListenAddr)
+	port := cfg.TCPPort
 	if port <= 0 {
-		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.Port > 0 {
-			port = ua.Port
-		}
+		port = udpPort
 	}
 
 	ip := net.ParseIP(host)
@@ -140,7 +164,7 @@ func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enabl
 	}
 
 	localEP := &discoverpb.Endpoint{
-		NodeId: nodeID,
+		NodeId: cfg.NodeID,
 		Port:   int32(port),
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -150,12 +174,12 @@ func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enabl
 	}
 
 	svc := &Service{
-		conn:                conn,
-		table:               NewTable(nodeID),
-		localID:             nodeID,
-		networkID:           networkID,
+		table:               NewTable(cfg.NodeID),
+		localID:             cfg.NodeID,
+		networkID:           cfg.NetworkID,
 		localEP:             localEP,
-		onNewPeer:           onNewPeer,
+		udpPort:             udpPort,
+		onNewPeer:           cfg.OnNewPeer,
 		quit:                make(chan struct{}),
 		stopDone:            make(chan struct{}),
 		packetSem:           make(chan struct{}, maxPacketWorkers),
@@ -167,8 +191,18 @@ func NewServiceWithIPv6(listenAddr string, nodeID []byte, networkID int32, enabl
 		inboundPongPerIP:    make(map[string]*pingRateBucket),
 		inboundBondPerIP:    make(map[string]*pingRateBucket),
 	}
-	svc.enableIPv6.Store(enableIPv6)
-	return svc, nil
+	svc.enableIPv6.Store(cfg.EnableIPv6)
+	return svc
+}
+
+// SetTCPPort lets the TCP server supply its actual listen port after binding.
+func (s *Service) SetTCPPort(port int) {
+	if port <= 0 || port > 65535 {
+		return
+	}
+	s.epMu.Lock()
+	s.localEP.Port = int32(port)
+	s.epMu.Unlock()
 }
 
 // SetEnableIPv6 toggles whether IPv6-only neighbours and peers are dialed when
@@ -396,7 +430,7 @@ func (s *Service) Start() {
 	loaded := 0
 	if s.tablePath != "" {
 		var err error
-		loaded, err = s.table.Load(s.tablePath)
+		loaded, err = s.table.load(s.tablePath, true)
 		if err != nil {
 			log.Warn("Failed to load discovery routing table", "path", s.tablePath, "err", err)
 		} else if loaded > 0 {
@@ -487,14 +521,14 @@ func (s *Service) readLoop() {
 	}
 }
 
+// applySenderAddr retains only the family observed on the socket. A claimed
+// address in the other family has no bond and must never become a probe,
+// gossip or persistence target. Local dual-stack endpoints are unaffected.
 func applySenderAddr(sender *Node, from *net.UDPAddr) {
-	if ip4 := from.IP.To4(); ip4 != nil {
-		sender.IP = ip4
-	} else {
+	sender.IP = from.IP
+	sender.IPv6 = nil
+	if from.IP.To4() == nil {
 		sender.IPv6 = from.IP
-		if sender.IP == nil {
-			sender.IP = from.IP
-		}
 	}
 	sender.Port = from.Port
 }
@@ -658,10 +692,14 @@ func (s *Service) handlePacket(data []byte, from *net.UDPAddr) {
 
 		s.markBonded(from.IP, from.Port)
 		s.removeSeed(from.IP, from.Port)
-		s.addOrProbeBucket(sender)
-		// Notify p2p server of new peer candidate
-		if s.onNewPeer != nil {
-			s.onNewPeer(from.String())
+		if !s.addOrProbeBucket(sender) || s.onNewPeer == nil {
+			return
+		}
+		// The table always tracks UDP. Java requires matching ports. Also
+		// support peers sharing our explicitly configured split-port pair.
+		tcp := int(pong.From.Port)
+		if tcp == from.Port || (from.Port == s.udpPort && tcp == int(s.localEndpoint().Port)) {
+			s.onNewPeer(addrKey(from.IP, tcp))
 		}
 
 	case MsgFindNode:
@@ -809,22 +847,50 @@ func (s *Service) nextLookupTarget() []byte {
 	return randomBytes(NodeIDLen)
 }
 
-// lookup asks the kademliaAlpha closest known nodes for neighbours of target.
+// lookup re-reads the closest bucket-sized shortlist after every wave so
+// neighbours that finish bonding during the wait can join the next wave.
 func (s *Service) lookup(target []byte) {
 	if s.conn == nil {
 		return
 	}
-	enableIPv6 := s.enableIPv6.Load()
-	localEP := s.localEndpoint()
-	nodes := s.table.Closest(target, kademliaAlpha)
-	for _, n := range nodes {
-		targetIP := s.preferTargetIP(n, enableIPv6)
-		if targetIP == nil || targetIP.IsUnspecified() {
-			continue
+	s.lookupRounds(target, s.conn.SendFindNode)
+}
+
+func (s *Service) lookupRounds(target []byte, send func(*net.UDPAddr, *discoverpb.Endpoint, []byte) error) {
+	tried := make(map[string]bool)
+	for round := 0; round < kademliaMaxSteps; round++ {
+		sent := 0
+		for _, n := range s.table.Closest(target, BucketSize) {
+			if tried[string(n.ID)] {
+				continue
+			}
+			ip := s.preferTargetIP(n, s.enableIPv6.Load())
+			if ip == nil || ip.IsUnspecified() {
+				continue
+			}
+			select {
+			case <-s.quit:
+				return
+			default:
+			}
+			tried[string(n.ID)] = true
+			s.recordPendingFindNode(ip, n.Port)
+			if err := send(&net.UDPAddr{IP: ip, Port: n.Port}, s.localEndpoint(), target); err != nil {
+				s.consumePendingFindNode(ip, n.Port)
+			}
+			sent++
+			if sent == kademliaAlpha {
+				break
+			}
 		}
-		udpAddr := &net.UDPAddr{IP: targetIP, Port: n.Port}
-		s.recordPendingFindNode(targetIP, n.Port)
-		_ = s.conn.SendFindNode(udpAddr, localEP, target)
+		if sent == 0 || round+1 == kademliaMaxSteps {
+			return
+		}
+		select {
+		case <-s.quit:
+			return
+		case <-time.After(kademliaWait):
+		}
 	}
 }
 
@@ -1129,21 +1195,19 @@ func (s *Service) sendPingAndTrackOpts(target *net.UDPAddr, remoteEP *discoverpb
 // addOrProbeBucket inserts candidate if its bucket has space; if the bucket is
 // full, it atomically records candidate as a replacement alongside a liveness
 // probe to the oldest entry so live incumbents are kept and dead ones are
-// swapped out on pingTimeout.
-func (s *Service) addOrProbeBucket(candidate *Node) {
-	if candidate == nil {
-		return
-	}
+// swapped out on pingTimeout. Only an admitted entry returns true.
+func (s *Service) addOrProbeBucket(candidate *Node) bool {
 	oldest, added := s.table.AddOrCheck(candidate)
 	if added || oldest == nil {
-		return
+		return added
 	}
 	targetIP := s.preferTargetIP(oldest, s.enableIPv6.Load())
 	if targetIP == nil || targetIP.IsUnspecified() {
-		return
+		return false
 	}
 	udpAddr := &net.UDPAddr{IP: targetIP, Port: oldest.Port}
 	_, _ = s.sendPingAndTrackOpts(udpAddr, oldest.Endpoint(), false, candidate)
+	return false
 }
 
 // evictTimedOutPings removes pendingPings entries that have not received a pong

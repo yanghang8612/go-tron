@@ -84,24 +84,16 @@ func TestAppLayerMessageFlow(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(flowDuration)
-	sentPing := false
+	if err := sendWrapped(conn, MsgLibp2pKeepAlivePing, encodeKeepAlive()); err != nil {
+		t.Fatalf("send transport ping: %v", err)
+	}
 	sawPong := false
-	var pingPayload []byte
 
 	for time.Now().Before(deadline) {
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		body, err := ReadFrameBody(conn)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				// Opportunistic libp2p keepalive ping while idle (java-tron
-				// TronMessageFactory does not implement 0x22 P2P_PING and
-				// disconnects with NO_SUCH_MESSAGE if 0x22 is sent).
-				if !sentPing {
-					pingPayload = encodeKeepAlive()
-					if sendErr := sendWrapped(conn, MsgLibp2pKeepAlivePing, pingPayload); sendErr == nil {
-						sentPing = true
-					}
-				}
 				continue
 			}
 			t.Fatalf("unexpected stream close during app-layer flow: %v", err)
@@ -115,17 +107,14 @@ func TestAppLayerMessageFlow(t *testing.T) {
 		// answer peer keepalives so we don't get dropped
 		switch code {
 		case MsgLibp2pKeepAlivePing:
-			_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, payload)
+			_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, encodeKeepAlive())
 		case MsgLibp2pKeepAlivePong:
-			if sentPing {
-				sawPong = true
+			if !validKeepAlive(payload, time.Now()) {
+				t.Fatal("invalid transport PONG")
 			}
+			sawPong = true
 		case MsgPing:
 			_ = sendWrapped(conn, MsgPong, payload)
-		case MsgPong:
-			if sentPing {
-				sawPong = true
-			}
 		case MsgDisconnect:
 			var dm corepb.DisconnectMessage
 			if err := proto.Unmarshal(payload, &dm); err != nil {
@@ -209,7 +198,7 @@ func TestAppLayerMessageFlow(t *testing.T) {
 		t.Errorf("no application-layer messages observed beyond HELLO")
 	}
 
-	if sentPing && !sawPong {
+	if !sawPong {
 		t.Errorf("libp2p KEEP_ALIVE_PING was not answered with KEEP_ALIVE_PONG")
 	}
 }

@@ -12,20 +12,17 @@ import (
 )
 
 const (
-	BucketSize     = 16  // k in Kademlia
-	NumBuckets     = 512 // one per bit of 64-byte key space
-	maxBucketPerIP = 2   // non-loopback Sybil IP / IPv6 /64 cap per bucket
-	maxTablePerIP  = 16  // non-loopback Sybil IP / IPv6 /64 cap across routing table
+	BucketSize     = 16 // k in Kademlia
+	NumBuckets     = 17 // java-tron KademliaOptions.BINS
+	maxBucketPerIP = 2  // non-loopback Sybil IP / IPv6 /64 cap per bucket
+	maxTablePerIP  = 16 // non-loopback Sybil IP / IPv6 /64 cap across routing table
 )
 
 func nodeIPScopeKey(n *Node) string {
 	if n == nil {
 		return ""
 	}
-	ip := n.IP
-	if ip == nil {
-		ip = n.IPv6
-	}
+	ip := n.PreferIP(true)
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
 		return ""
 	}
@@ -60,7 +57,8 @@ func (b *bucket) add(n *Node) {
 	}
 }
 
-// Table is a Kademlia routing table.
+// Table uses Java's log-distance bins. Keep NodeID as the refresh key so
+// distinct verified ports on one host can coexist within both IP caps.
 type Table struct {
 	localID []byte
 	buckets [NumBuckets]*bucket
@@ -77,14 +75,10 @@ func NewTable(localID []byte) *Table {
 }
 
 func bucketIndex(localID, id []byte) int {
-	d := LogDist(localID, id) - 1
-	if d < 0 {
-		return 0
-	}
-	if d >= NumBuckets {
-		return NumBuckets - 1
-	}
-	return d
+	// NodeEntry.distance starts at BINS and subtracts the leading
+	// zero bits of the XOR. NodeTable folds the near tail into bin 0.
+	leading := 8*min(len(localID), len(id)) - LogDist(localID, id)
+	return max(0, NumBuckets-1-leading)
 }
 
 func (t *Table) exceedsIPCapLocked(idx int, n *Node) bool {
@@ -92,26 +86,20 @@ func (t *Table) exceedsIPCapLocked(idx int, n *Node) bool {
 	if scope == "" {
 		return false
 	}
-	bucketCnt := 0
-	for _, e := range t.buckets[idx].entries {
-		if string(e.ID) == string(n.ID) {
-			return false
-		}
-		if nodeIPScopeKey(e) == scope {
-			bucketCnt++
-			if bucketCnt >= maxBucketPerIP {
-				return true
-			}
-		}
-	}
-	totalCnt := 0
-	for _, b := range t.buckets {
+	// Refreshes may change addresses. Exclude the old entry from both
+	// counts, but still check the new address against every other ID.
+	bucketCnt, totalCnt := 0, 0
+	for i, b := range t.buckets {
 		for _, e := range b.entries {
-			if nodeIPScopeKey(e) == scope {
-				totalCnt++
-				if totalCnt >= maxTablePerIP {
-					return true
-				}
+			if string(e.ID) == string(n.ID) || nodeIPScopeKey(e) != scope {
+				continue
+			}
+			totalCnt++
+			if i == idx {
+				bucketCnt++
+			}
+			if bucketCnt >= maxBucketPerIP || totalCnt >= maxTablePerIP {
+				return true
 			}
 		}
 	}
@@ -144,16 +132,15 @@ func (t *Table) AddOrCheck(n *Node) (evictCandidate *Node, added bool) {
 	idx := bucketIndex(t.localID, n.ID)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	b := t.buckets[idx]
-	for i, e := range b.entries {
-		if string(e.ID) == string(n.ID) {
-			b.entries = append(b.entries[:i], b.entries[i+1:]...)
-			b.entries = append([]*Node{n}, b.entries...)
-			return nil, true
-		}
-	}
 	if t.exceedsIPCapLocked(idx, n) {
 		return nil, false
+	}
+	b := t.buckets[idx]
+	for _, e := range b.entries {
+		if string(e.ID) == string(n.ID) {
+			b.add(n)
+			return nil, true
+		}
 	}
 	if len(b.entries) < BucketSize {
 		b.entries = append([]*Node{n}, b.entries...)
@@ -228,6 +215,10 @@ func (t *Table) Save(path string) error {
 // Load populates the table from a JSON snapshot saved by Save. A missing file
 // is not an error and returns (0, nil).
 func (t *Table) Load(path string) (int, error) {
+	return t.load(path, false)
+}
+
+func (t *Table) load(path string, observedOnly bool) (int, error) {
 	if t == nil || path == "" {
 		return 0, nil
 	}
@@ -253,6 +244,12 @@ func (t *Table) Load(path string) (int, error) {
 		if v6 != nil && v6.To4() != nil {
 			v6 = nil
 		}
+		// Old service snapshots may contain a claimed secondary address
+		// with no indication which one actually answered. Relearn those
+		// peers through discovery. General Table.Load retains both fields.
+		if observedOnly && ip != nil && v6 != nil && !ip.Equal(v6) {
+			continue
+		}
 		if ip == nil && v6 != nil {
 			ip = v6
 		}
@@ -260,8 +257,9 @@ func (t *Table) Load(path string) (int, error) {
 		if !ValidNode(n) || string(n.ID) == string(t.localID) {
 			continue
 		}
-		t.Add(n)
-		loaded++
+		if _, added := t.AddOrCheck(n); added {
+			loaded++
+		}
 	}
 	return loaded, nil
 }
@@ -278,8 +276,9 @@ func (t *Table) Closest(target []byte, n int) []*Node {
 	}
 	t.mu.Unlock()
 
-	sort.Slice(result, func(i, j int) bool {
-		return xorCmp(target, result[i].ID, result[j].ID) < 0
+	// Like DistanceComparator, nodes in the same distance class tie.
+	sort.SliceStable(result, func(i, j int) bool {
+		return LogDist(target, result[i].ID) < LogDist(target, result[j].ID)
 	})
 	if len(result) > n {
 		result = result[:n]
@@ -317,27 +316,4 @@ func (t *Table) Len() int {
 		total += len(b.entries)
 	}
 	return total
-}
-
-// xorCmp returns -1 if XOR(target, a) < XOR(target, b), 0 if equal, 1 if greater,
-// comparing the raw byte-by-byte XOR distance in the standard big-endian sense.
-func xorCmp(target, a, b []byte) int {
-	n := len(target)
-	if len(a) < n {
-		n = len(a)
-	}
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		xa := target[i] ^ a[i]
-		xb := target[i] ^ b[i]
-		if xa < xb {
-			return -1
-		}
-		if xa > xb {
-			return 1
-		}
-	}
-	return 0
 }

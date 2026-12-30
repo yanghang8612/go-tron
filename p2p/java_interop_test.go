@@ -688,6 +688,77 @@ func TestJavaTronInteropHelpers(t *testing.T) {
 	}
 }
 
+// mockJavaTransport handles STATUS and HELLO, returning an initiator only
+// when the transport connection should proceed to the application layer.
+func mockJavaTransport(conn net.Conn, peerEP *corepb.Endpoint, networkID int32) *p2ppb.HelloMessage {
+	code, payload, err := ReadMsg(conn)
+	if err != nil {
+		return nil
+	}
+	if code == MsgLibp2pStatus {
+		statusBytes, _ := EncodeStatus(BuildStatusMessage(peerEP, networkID, 30, 1))
+		_ = WriteMsg(conn, MsgLibp2pStatus, statusBytes)
+		return nil
+	}
+	if code != MsgLibp2pHello {
+		return nil
+	}
+	initiator, err := ParseHello(payload)
+	if err != nil {
+		return nil
+	}
+	hello := BuildHelloMessage(peerEP, networkID, DisconnectCodeNormal)
+	hello.Timestamp = initiator.Timestamp
+	if initiator.NetworkId != networkID {
+		hello.Code = DisconnectCodeDifferentVersion
+	}
+	reply, _ := EncodeHello(hello)
+	if err := WriteMsg(conn, MsgLibp2pHello, reply); err != nil || hello.Code != DisconnectCodeNormal {
+		return nil
+	}
+	return initiator
+}
+
+func TestMockJavaTransportReplies(t *testing.T) {
+	ep := buildEndpoint("127.0.0.1", 18888, discover.GenerateNodeID())
+	local := buildEndpoint("127.0.0.1", 18889, discover.GenerateNodeID())
+	for _, test := range []struct {
+		code     byte
+		network  int32
+		wantCode int32
+	}{{MsgLibp2pHello, 1, 0}, {MsgLibp2pHello, 2, 2}, {MsgLibp2pStatus, 1, 0}} {
+		a, b := net.Pipe()
+		_ = b.SetDeadline(time.Now().Add(time.Second))
+		done := make(chan bool, 1)
+		go func() { defer a.Close(); done <- mockJavaTransport(a, ep, 1) != nil }()
+		if test.code == MsgLibp2pStatus {
+			result, err := exchangeStatus(b, local, test.network, 30, 1)
+			if err != nil || result.Status.Version != 0 {
+				t.Fatalf("STATUS: %v %v", result, err)
+			}
+		} else {
+			hello := BuildHelloMessage(local, test.network, 0)
+			hello.Timestamp = 1234
+			wire, _ := EncodeHello(hello)
+			if err := WriteMsg(b, test.code, wire); err != nil {
+				t.Fatal(err)
+			}
+			code, reply, err := ReadMsg(b)
+			if err != nil || code != test.code {
+				t.Fatalf("HELLO: %x %v", code, err)
+			}
+			response, err := ParseHello(reply)
+			if err != nil || response.Code != test.wantCode || response.Timestamp != 1234 {
+				t.Fatalf("HELLO: %v %v", response, err)
+			}
+		}
+		b.Close()
+		if proceed := <-done; proceed != (test.code == MsgLibp2pHello && test.wantCode == 0) {
+			t.Fatalf("unexpected admission: %v", test)
+		}
+	}
+}
+
 func startMockJavaTronV483Peer(t *testing.T, networkID int32, genesisHash []byte, rejectDelay time.Duration) (addr string, block1ID, headID []byte) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -723,38 +794,8 @@ func startMockJavaTronV483Peer(t *testing.T, networkID int32, genesisHash []byte
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				code, payload, err := ReadMsg(conn)
-				if err != nil {
-					return
-				}
-				switch code {
-				case MsgLibp2pStatus:
-					statusBytes, _ := EncodeStatus(&p2ppb.StatusMessage{
-						From:               peerEP,
-						Version:            Libp2pProtocolVersion,
-						MaxConnections:     30,
-						CurrentConnections: 1,
-						NetworkId:          networkID,
-						Timestamp:          time.Now().UnixMilli(),
-					})
-					_ = WriteMsg(conn, MsgLibp2pStatus, statusBytes)
-					return
-				case MsgLibp2pHello:
-				default:
-					return
-				}
-
-				var transportHello p2ppb.HelloMessage
-				if err := proto.Unmarshal(payload, &transportHello); err != nil {
-					return
-				}
-				if transportHello.NetworkId != networkID {
-					reply, _ := EncodeHello(BuildHelloMessage(peerEP, networkID, 1))
-					_ = WriteMsg(conn, MsgLibp2pHello, reply)
-					return
-				}
-				replyTransport, _ := EncodeHello(BuildHelloMessage(peerEP, networkID, 0))
-				if err := WriteMsg(conn, MsgLibp2pHello, replyTransport); err != nil {
+				transportHello := mockJavaTransport(conn, peerEP, networkID)
+				if transportHello == nil {
 					return
 				}
 
@@ -786,7 +827,7 @@ func startMockJavaTronV483Peer(t *testing.T, networkID int32, genesisHash []byte
 					}
 					switch mcode {
 					case MsgLibp2pKeepAlivePing:
-						_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, mpayload)
+						_ = sendWrapped(conn, MsgLibp2pKeepAlivePong, encodeKeepAlive())
 					case MsgLibp2pKeepAlivePong:
 					case MsgLibp2pDisconnect:
 						return

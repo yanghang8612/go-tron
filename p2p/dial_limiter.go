@@ -35,6 +35,19 @@ func (l *dialLimiter) Allow(addr string) bool {
 	if t, ok := l.last[addr]; ok && now.Sub(t) < l.interval {
 		return false
 	}
+	l.recordLocked(addr, now)
+	return true
+}
+
+// A remote TIME_BANNED starts the configured interval at rejection, even
+// when DNS or the handshake consumed much of the original dial interval.
+func (l *dialLimiter) recordRejection(addr string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recordLocked(canonicalPeerAddr(addr), time.Now())
+}
+
+func (l *dialLimiter) recordLocked(addr string, now time.Time) {
 	if _, exists := l.last[addr]; !exists && len(l.last) >= maxDialLimiterEntries {
 		for k, ts := range l.last {
 			if now.Sub(ts) >= l.interval {
@@ -56,5 +69,69 @@ func (l *dialLimiter) Allow(addr string) bool {
 		}
 	}
 	l.last[addr] = now
-	return true
+}
+
+// A single logical dial can race multiple resolved addresses. Each IP scope
+// counts at most once for that dial. Server.mu guards keys and dialingIPs.
+type dialReservation struct {
+	keys map[string]bool // nil after handoff or cancellation
+}
+
+func (s *Server) reserveDial(res *dialReservation, addr string, limited bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if res.keys == nil || s.state == serverStopped {
+		return ErrServerStopped
+	}
+	key := ipLimitKey(addr)
+	if res.keys[key] {
+		return nil
+	}
+	if err := s.dialPolicyLocked(addr, limited); err != nil {
+		return err
+	}
+	res.keys[key] = true
+	s.dialingIPs[key]++
+	return nil
+}
+
+func (s *Server) releaseDial(res *dialReservation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releaseDialLocked(res)
+}
+
+func (s *Server) releaseDialLocked(res *dialReservation) {
+	if res == nil {
+		return
+	}
+	for key := range res.keys {
+		s.dialingIPs[key]--
+		if s.dialingIPs[key] == 0 {
+			delete(s.dialingIPs, key)
+		}
+	}
+	res.keys = nil
+}
+
+func (s *Server) dialPolicyLocked(addr string, limited bool) error {
+	if s.isLocalLocked(addr) {
+		return errDuplicatePeer
+	}
+	if !limited || s.isTrustedHost(addr) {
+		return nil
+	}
+	if s.isIPBannedLocked(addr, time.Now()) {
+		return errIPBanned
+	}
+	if s.countFromIPLocked(addr) >= s.config.MaxConnectionsWithSameIP {
+		return errTooManyFromSameIP
+	}
+	return nil
+}
+
+func (s *Server) allowCandidate(addr string, auto bool) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dialPolicyLocked(addr, auto || s.isSeedNode(addr)) == nil
 }

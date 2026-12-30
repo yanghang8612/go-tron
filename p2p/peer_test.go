@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -350,7 +351,8 @@ func TestPeerAvgLatencyTracking(t *testing.T) {
 	defer c2.Close()
 
 	// 1) Unsolicited PONG must not alter avgLatencyMs or latencyCount.
-	unsolicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, []byte{})
+	ka, _ := EncodeKeepAlive(BuildKeepAlive())
+	unsolicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, ka)
 	if err != nil {
 		t.Fatalf("wrap pong: %v", err)
 	}
@@ -368,7 +370,7 @@ func TestPeerAvgLatencyTracking(t *testing.T) {
 	// 2) Solicited PONG updates cumulative moving average.
 	p.pingSentNanos.Store(time.Now().Add(-30 * time.Millisecond).UnixNano())
 	p.waitForPong.Store(true)
-	solicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, []byte{})
+	solicited, err := WrapPostHandshake(MsgLibp2pKeepAlivePong, ka)
 	if err != nil {
 		t.Fatalf("wrap solicited pong: %v", err)
 	}
@@ -1789,4 +1791,117 @@ func TestWriteBudgetReleasePreservesClosingStateOnEvictedPeer(t *testing.T) {
 	if closingAfter || totalAfter != 400 {
 		t.Fatalf("after releasePeer(pb): closing=%v total=%d, want false/400", closingAfter, totalAfter)
 	}
+}
+
+func TestPeerStartAfterCloseAndConcurrentStart(t *testing.T) {
+	for i := 0; i < 32; i++ {
+		a, b := net.Pipe()
+		p := NewPeer(a, "pipe", false, &testHandler{})
+		var cleanups atomic.Int32
+		p.beforeWriterCleanupHook = func() { cleanups.Add(1) }
+		if i == 0 {
+			p.Close()
+			p.Start()
+			if p.started.Load() {
+				t.Fatal("closed peer started")
+			}
+		} else {
+			var wg sync.WaitGroup
+			wg.Go(p.Start)
+			wg.Go(p.Start)
+			wg.Go(p.Close)
+			wg.Wait()
+		}
+		p.Stop()
+		b.Close()
+		if cleanups.Load() != 1 {
+			t.Fatalf("writer cleanup count = %d", cleanups.Load())
+		}
+	}
+}
+
+func assertControlDisconnect(t *testing.T, opcode byte, data []byte, want p2ppb.DisconnectReason) {
+	t.Helper()
+	a, b := net.Pipe()
+	defer b.Close()
+	_ = b.SetDeadline(time.Now().Add(2 * time.Second))
+	h := &testHandler{}
+	p := NewPeer(a, "pipe", true, h)
+	p.Start()
+	defer p.Stop()
+	if err := writeWrappedFrame(b, opcode, data); err != nil {
+		t.Fatal(err)
+	}
+	code, wire, err := readWrappedFrame(b)
+	if err != nil || code != MsgLibp2pDisconnect {
+		t.Fatalf("opcode %#x: %x %v", opcode, code, err)
+	}
+	dm, err := ParseDisconnect(wire)
+	if err != nil || dm.Reason != want {
+		t.Fatalf("opcode %#x: disconnect %v err=%v want=%v", opcode, dm, err, want)
+	}
+	p.Stop()
+	if len(h.messages) != 0 {
+		t.Fatalf("opcode %#x reached application", opcode)
+	}
+}
+
+func TestPeerRejectsUnknownTransportOpcodes(t *testing.T) {
+	for code := byte(0x80); code < MsgLibp2pDisconnect; code++ {
+		assertControlDisconnect(t, code, []byte{1}, p2ppb.DisconnectReason_NO_SUCH_MESSAGE)
+	}
+}
+
+func TestPeerKeepAliveWireValidation(t *testing.T) {
+	now := time.Now()
+	encode := func(ts int64) []byte {
+		b, _ := EncodeKeepAlive(&p2ppb.KeepAliveMessage{Timestamp: ts})
+		return b
+	}
+	bound := now.Add(NetworkTimeDiff).UnixMilli()
+	if !validKeepAlive(encode(bound), now) || validKeepAlive(encode(bound+1), now) || !validKeepAlive(encode(1), now) {
+		t.Fatal("Java timestamp boundary")
+	}
+	for _, code := range []byte{MsgLibp2pKeepAlivePing, MsgLibp2pKeepAlivePong} {
+		for _, bad := range [][]byte{nil, {0xff}, encode(-1), encode(now.Add(time.Hour).UnixMilli()), make([]byte, maxKeepAlivePayloadSize+1)} {
+			assertControlDisconnect(t, code, bad, p2ppb.DisconnectReason_BAD_MESSAGE)
+		}
+	}
+	a, b := net.Pipe()
+	defer b.Close()
+	_ = b.SetDeadline(time.Now().Add(time.Second))
+	p := NewPeer(a, "pipe", true, &testHandler{})
+	p.Start()
+	defer p.Stop()
+	if err := writeWrappedFrame(b, 0xff, encode(1)); err != nil {
+		t.Fatal(err)
+	}
+	code, payload, err := readWrappedFrame(b)
+	if err != nil || code != 0xfe {
+		t.Fatalf("transport PONG: %x %v", code, err)
+	}
+	ka, err := ParseKeepAlive(payload)
+	if err != nil || ka.Timestamp < now.UnixMilli() || ka.Timestamp > time.Now().UnixMilli() {
+		t.Fatalf("PONG timestamp: %v %v", ka, err)
+	}
+}
+
+func TestPeerKeepAliveSendIdleOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPeer(nil, "pipe", false, &testHandler{})
+		p.lastSeenNanos.Store(time.Now().Add(-time.Hour).UnixNano())
+		p.wg.Add(1)
+		go p.keepaliveLoop()
+		defer p.Stop()
+		time.Sleep(KeepAliveTimeout)
+		synctest.Wait()
+		if p.waitForPong.Load() || len(p.ctrlWriteCh) != 0 {
+			t.Fatal("receive idle triggered ping")
+		}
+		time.Sleep(defaultKeepaliveTick)
+		synctest.Wait()
+		if !p.waitForPong.Load() || len(p.ctrlWriteCh) != 1 {
+			t.Fatal("send idle failed to trigger ping")
+		}
+	})
 }

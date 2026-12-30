@@ -4,8 +4,8 @@ import "time"
 
 const (
 	// Message type codes — match java-tron
-	MsgTx             byte = 0x01
-	MsgBlock          byte = 0x02
+	MsgTx    byte = 0x01
+	MsgBlock byte = 0x02
 	// MsgTrxs (TRXS, 0x03) carries a `protocol.Transactions` proto (a
 	// repeated Transaction list). java-tron's P2pEventHandlerImpl only
 	// dispatches TRXS to the transactions handler — single-TRX (0x01)
@@ -47,8 +47,7 @@ const (
 	// before the peer is considered dead. Matches libp2p KEEP_ALIVE_TIMEOUT.
 	KeepAliveTimeout = 20 * time.Second
 
-	// NetworkTimeDiff is the max tolerated clock skew between peers during
-	// handshake. Matches libp2p NETWORK_TIME_DIFF.
+	// NetworkTimeDiff bounds future timestamps on transport PING and PONG.
 	NetworkTimeDiff = 1 * time.Second
 
 	// Libp2pProtocolVersion is the value sent in HelloMessage.version. Matches

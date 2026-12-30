@@ -74,7 +74,7 @@ const (
 	DisconnectCodeNormal               int32 = 0
 	DisconnectCodeTooManyPeers         int32 = 1
 	DisconnectCodeDifferentVersion     int32 = 2
-	DisconnectCodeTimeBanned             int32 = 3
+	DisconnectCodeTimeBanned           int32 = 3
 	DisconnectCodeDuplicatePeer        int32 = 4
 	DisconnectCodeMaxConnectionsSameIP int32 = 5
 	DisconnectCodeUnknown              int32 = 256
@@ -192,7 +192,8 @@ func ValidateStatus(msg *p2ppb.StatusMessage) bool {
 // ── StatusMessage (STATUS, 0xFC) ──────────────────────────────────────────────
 
 func BuildStatusMessage(localEP *corepb.Endpoint, networkID, maxConn, curConn int32) *p2ppb.StatusMessage {
-	return BuildStatusMessageWithVersion(localEP, networkID, Libp2pProtocolVersion, maxConn, curConn)
+	// StatusMessage.java leaves version unset, independently of HELLO negotiation.
+	return BuildStatusMessageWithVersion(localEP, networkID, 0, maxConn, curConn)
 }
 
 func BuildStatusMessageWithVersion(localEP *corepb.Endpoint, networkID, version, maxConn, curConn int32) *p2ppb.StatusMessage {

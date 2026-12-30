@@ -203,12 +203,47 @@ func TestTableSaveAndLoadRoundTrip(t *testing.T) {
 	}
 
 	id511 := make([]byte, NodeIDLen)
-	id511[0] = 0x40 // LogDist == 511 -> bucket 510
+	id511[0] = 0x40 // LogDist == 511 -> bucket 15
 	id512 := make([]byte, NodeIDLen)
-	id512[0] = 0x80 // LogDist == 512 -> bucket 511
-	if bucketIndex(make([]byte, NodeIDLen), id511) != 510 || bucketIndex(make([]byte, NodeIDLen), id512) != 511 {
+	id512[0] = 0x80 // LogDist == 512 -> bucket 16
+	if bucketIndex(make([]byte, NodeIDLen), id511) != 15 || bucketIndex(make([]byte, NodeIDLen), id512) != 16 {
 		t.Fatalf("bucketIndex mismatch: d511=%d d512=%d",
 			bucketIndex(make([]byte, NodeIDLen), id511),
 			bucketIndex(make([]byte, NodeIDLen), id512))
+	}
+}
+
+func TestTableJavaBinsDistanceAndIPRefresh(t *testing.T) {
+	local := make([]byte, NodeIDLen)
+	table := NewTable(local)
+	for i := 0; i < 17; i++ {
+		id := make([]byte, NodeIDLen)
+		id[i/8] = 0x80 >> (i % 8)
+		if got := bucketIndex(local, id); got != 16-i {
+			t.Fatalf("leading zeros=%d bin=%d", i, got)
+		}
+		ip := net.ParseIP("2001:db8:1::1")
+		ip[15] = byte(i + 1)
+		if _, ok := table.AddOrCheck(&Node{ID: id, IP: ip, Port: 18888}); ok != (i < maxTablePerIP) {
+			t.Fatalf("table admission at %d", i)
+		}
+	}
+	entries := table.Entries()
+	prev := entries[0]
+	n := &Node{ID: randID(), IP: net.ParseIP("2001:db8:2::1"), Port: 18889}
+	table.Add(n)
+	if _, ok := table.AddOrCheck(&Node{ID: n.ID, IP: prev.IP, Port: 18889}); ok {
+		t.Fatal("ID migration bypassed table cap")
+	}
+	if _, ok := table.AddOrCheck(prev); !ok {
+		t.Fatal("refresh counted against itself")
+	}
+	// Equal log distances preserve table order, even if raw XOR differs.
+	table = NewTable(local)
+	for _, b := range []byte{0x81, 0x82} {
+		table.Add(&Node{ID: bytes.Repeat([]byte{b}, NodeIDLen)})
+	}
+	if table.Closest(local, 1)[0].ID[0] != 0x82 {
+		t.Fatal("log distance tie reordered by raw XOR")
 	}
 }

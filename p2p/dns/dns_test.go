@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -172,6 +173,21 @@ func TestSyncTreeMultiLevelLinkedAndSecurityRejects(t *testing.T) {
 	}
 	if nodes[0].Addr(false) != "198.51.100.1:18888" || nodes[1].Addr(true) != "198.51.100.2:18889" || nodes[1].IPv6 != "2001:db8::2" {
 		t.Fatalf("unexpected addresses: %q, %q (ipv6=%q)", nodes[0].Addr(false), nodes[1].Addr(true), nodes[1].IPv6)
+	}
+
+	// Java's bulk path follows only configured trees. Explicit SyncTree
+	// retains the recursive result above even with the bulk policy enabled.
+	var delivered [][]string
+	client.SetConfiguredOnly(true)
+	client.onNodes = func(addrs []string) { delivered = append(delivered, addrs) }
+	client.syncOnce()
+	client.SetLocalNodeID(ep1.NodeId)
+	client.syncOnce()
+	if len(delivered) != 2 || strings.Join(delivered[0], ",") != "198.51.100.1:18888" || len(delivered[1]) != 0 {
+		t.Fatalf("configured tree/identity filtering: %v", delivered)
+	}
+	if again, err := client.SyncTree(context.Background(), treeA); err != nil || len(again) != 2 {
+		t.Fatalf("explicit recursive traversal: %v %v", again, err)
 	}
 
 	// Verify tampered signature is rejected.
@@ -4011,4 +4027,173 @@ func TestDNSNodeAddrDualStackPrefersIPv4(t *testing.T) {
 	if err != nil || len(synced) != 2 {
 		t.Fatalf("IPv6-only Client SyncTree = (%v, %v), want 2 nodes", synced, err)
 	}
+}
+
+func TestParseNodesEntryResourceLimits(t *testing.T) {
+	if _, err := ParseNodesEntry(NodesPrefix + strings.Repeat("\"", maxNodesEntryBytes)); err == nil {
+		t.Fatal("oversize TXT accepted before quote removal")
+	}
+	eps := make([]*corepb.Endpoint, maxNodesPerEntry)
+	for i := range eps {
+		eps[i] = &corepb.Endpoint{Address: []byte("198.51.100.1"), Port: 18888}
+	}
+	if e, err := ParseNodesEntry(makeNodesRecord(t, eps...)); err != nil || len(e.Nodes) != maxNodesPerEntry {
+		t.Fatalf("at cap: %v %v", e, err)
+	}
+	if _, err := ParseNodesEntry(makeNodesRecord(t, append(eps, &corepb.Endpoint{})...)); err == nil {
+		t.Fatal("filtered endpoint bypassed wire count")
+	}
+	// Assemble individually valid cached leaves larger than the tree budget.
+	c := NewClient(nil, false, nil)
+	var hashes []string
+	for i := 0; i <= maxTreeNodes/maxNodesPerEntry; i++ {
+		hash := EntryHash(fmt.Sprint(i))
+		hashes = append(hashes, hash)
+		c.cache["test:"+hash] = &NodesEntry{Nodes: make([]DNSNode, maxNodesPerEntry)}
+	}
+	top := EntryHash("top")
+	c.cache["test:"+top] = &BranchEntry{Children: hashes}
+	if _, _, _, err := c.walkSubtree(context.Background(), "test", top, false); err == nil {
+		t.Fatal("tree node budget exceeded")
+	}
+}
+
+func TestParseRootSequenceAndSplitTreeRoot(t *testing.T) {
+	key, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, l := EntryHash("e"), EntryHash("l")
+	if _, err := ParseRootEntry(makeSignedRootRecord(t, key, e, l, -1), &key.PublicKey); err == nil {
+		t.Fatal("accepted negative first sequence")
+	}
+	for _, seq := range []int32{0, 7} {
+		txt := makeSignedRootRecord(t, key, e, l, seq)
+		wire, err := decodeBase64URL(strings.TrimPrefix(txt, RootPrefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, tag := protowire.ConsumeTag(wire)
+		root, n := protowire.ConsumeBytes(wire[tag:])
+		sig := wire[tag+n:]
+		_, _, field := protowire.ConsumeField(root)
+		var split []byte
+		for _, chunk := range [][]byte{root[:field], root[field:]} {
+			split = protowire.AppendBytes(protowire.AppendTag(split, 1, protowire.BytesType), chunk)
+		}
+		got, err := ParseRootEntry(RootPrefix+base64.RawURLEncoding.EncodeToString(append(split, sig...)), &key.PublicKey)
+		if err != nil || got.ERoot != e || got.LRoot != l || got.Seq != seq {
+			t.Fatalf("split root = %v err=%v", got, err)
+		}
+	}
+}
+
+func TestDNSRefreshFailureRecoveryAndEmptySet(t *testing.T) {
+	key, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&key.PublicKey)) + "@"
+	empty := EntryHash(BranchPrefix)
+	records := mockTXTResolver{}
+	set := func(domain, ip string, seq int32) {
+		leaf := BranchPrefix
+		if ip != "" {
+			leaf = makeNodesRecord(t, &corepb.Endpoint{Address: []byte(ip), Port: 18888})
+		}
+		records[domain] = []string{makeSignedRootRecord(t, key, EntryHash(leaf), empty, seq)}
+		records[EntryHash(leaf)+"."+domain] = []string{leaf}
+		records[empty+"."+domain] = []string{BranchPrefix}
+	}
+	var calls [][]string
+	c := NewClient([]string{prefix + "a.test", prefix + "b.test"}, false, func(addresses []string) { sort.Strings(addresses); calls = append(calls, addresses) })
+	c.SetConfiguredOnly(true)
+	c.resolver = records
+	set("a.test", "192.0.2.1", 1)
+	set("b.test", "192.0.2.2", 1)
+	if !c.syncOnce() || len(calls) != 1 || len(calls[0]) != 2 {
+		t.Fatalf("initial sync: %v", calls)
+	}
+	delete(records, "a.test")
+	set("b.test", "192.0.2.3", 2)
+	if c.syncOnce() || len(calls) != 2 || strings.Join(calls[1], ",") != "192.0.2.1:18888,192.0.2.3:18888" {
+		t.Fatalf("partial sync: %v", calls)
+	}
+	delete(records, "b.test")
+	if c.syncOnce() || len(calls) != 2 {
+		t.Fatalf("failed refresh published: %v", calls)
+	}
+	set("a.test", "", 2)
+	set("b.test", "", 3)
+	if !c.syncOnce() || len(calls) != 3 || len(calls[2]) != 0 {
+		t.Fatalf("empty set not published: %v", calls)
+	}
+}
+
+type recoveringTXTResolver struct {
+	mockTXTResolver
+	recovery time.Time
+}
+
+func (r recoveringTXTResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	if name != "cold.test" && time.Now().Before(r.recovery) {
+		return nil, errors.New("temporary lookup failure")
+	}
+	return r.mockTXTResolver.LookupTXT(ctx, name)
+}
+
+func TestDNSColdStartRetry(t *testing.T) {
+	key, err := ethcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := LinkPrefix + b32NoPad.EncodeToString(ethcrypto.CompressPubkey(&key.PublicKey)) + "@cold.test"
+	hash := EntryHash(BranchPrefix)
+	root := makeSignedRootRecord(t, key, hash, hash, 1)
+	synctest.Test(t, func(t *testing.T) {
+		records := mockTXTResolver{"cold.test": {root}, hash + ".cold.test": {BranchPrefix}}
+		var delivered atomic.Int32
+		c := NewClient([]string{url}, false, func([]string) { delivered.Add(1) })
+		c.resolver = recoveringTXTResolver{records, time.Now().Add(defaultSyncDelay + time.Second)}
+		c.Start()
+		defer c.Stop()
+		time.Sleep(defaultSyncDelay + time.Second)
+		synctest.Wait()
+		if delivered.Load() != 0 {
+			t.Fatal("missing subtree published")
+		}
+
+		time.Sleep(initialRetryDelay)
+		synctest.Wait()
+		if delivered.Load() != 1 {
+			t.Fatalf("cold retry delivered %d times", delivered.Load())
+		}
+		time.Sleep(maxRetryDelay)
+		synctest.Wait()
+		if delivered.Load() != 1 {
+			t.Fatal("did not restore steady-state interval")
+		}
+	})
+}
+
+type temporaryTXTResolver struct{ calls int }
+
+func (r *temporaryTXTResolver) LookupTXT(context.Context, string) ([]string, error) {
+	r.calls++
+	if r.calls < 5 {
+		return nil, &net.DNSError{IsTemporary: true}
+	}
+	return []string{BranchPrefix}, nil
+}
+
+func TestDNSTemporaryLookupRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := new(temporaryTXTResolver)
+		c := NewClient(nil, false, nil)
+		c.resolver = r
+		entry, err := c.resolveEntry(context.Background(), "test", EntryHash(BranchPrefix))
+		if err != nil || entry == nil || r.calls != 5 {
+			t.Fatalf("attempts=%d entry=%v err=%v", r.calls, entry, err)
+		}
+	})
 }

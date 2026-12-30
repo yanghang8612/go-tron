@@ -377,6 +377,13 @@ func (p *Peer) DisconnectCause() string {
 
 // Start launches the read, write, and keepalive goroutines.
 func (p *Peer) Start() {
+	// Serialize the transition with Close so cleanup belongs either to
+	// the pre-start closer or to the writer, and Stop cannot miss wg.Add.
+	p.deadlineMu.Lock()
+	defer p.deadlineMu.Unlock()
+	if p.closed.Load() || p.goodbye.Load() || p.started.Load() {
+		return
+	}
 	p.started.Store(true)
 	p.wg.Add(3)
 	if p.peerWG != nil {
@@ -465,7 +472,10 @@ func (p *Peer) Close() {
 	if p == nil {
 		return
 	}
-	if p.closed.CompareAndSwap(false, true) {
+	p.deadlineMu.Lock()
+	wonClose := p.closed.CompareAndSwap(false, true)
+	p.deadlineMu.Unlock()
+	if wonClose {
 		p.closeConnNow()
 	}
 }
@@ -712,6 +722,14 @@ func (p *Peer) GoodbyeAndClose(reason p2ppb.DisconnectReason) {
 	p.Close()
 }
 
+func validKeepAlive(payload []byte, now time.Time) bool {
+	if len(payload) > maxKeepAlivePayloadSize {
+		return false
+	}
+	ka, err := ParseKeepAlive(payload)
+	return err == nil && ka.Timestamp > 0 && ka.Timestamp <= now.Add(NetworkTimeDiff).UnixMilli()
+}
+
 func (p *Peer) readLoop() {
 	defer p.doneLoop()
 	defer p.disconnect()
@@ -763,12 +781,14 @@ func (p *Peer) readLoop() {
 			code = body[0]
 			payload = append([]byte(nil), body[1:]...)
 		}
-		switch code {
-		case MsgLibp2pKeepAlivePing:
-			if len(payload) > maxKeepAlivePayloadSize {
-				p.RecordDisconnectCause("oversized keepalive ping")
+		if code == MsgLibp2pKeepAlivePing || code == MsgLibp2pKeepAlivePong {
+			if !validKeepAlive(payload, time.Now()) {
+				p.GoodbyeAndClose(p2ppb.DisconnectReason_BAD_MESSAGE)
 				return
 			}
+		}
+		switch code {
+		case MsgLibp2pKeepAlivePing:
 			now := time.Now()
 			if dt := now.Sub(lastPingRefill).Seconds(); dt > 0 {
 				pingTokens += dt * inboundKeepAlivePingRate
@@ -782,27 +802,10 @@ func (p *Peer) readLoop() {
 				return
 			}
 			pingTokens -= 1.0
-			if len(payload) > 0 {
-				if _, err := ParseKeepAlive(payload); err != nil {
-					p.RecordDisconnectCause("invalid keepalive ping")
-					return
-				}
-			}
 			p.lastSeenNanos.Store(now.UnixNano())
-			// Echo back as pong — include the caller's timestamp payload so the
-			// remote can measure RTT if desired.
-			p.sendControl(MsgLibp2pKeepAlivePong, payload)
+			pong, _ := EncodeKeepAlive(BuildKeepAlive())
+			p.sendControl(MsgLibp2pKeepAlivePong, pong)
 		case MsgLibp2pKeepAlivePong:
-			if len(payload) > maxKeepAlivePayloadSize {
-				p.RecordDisconnectCause("oversized keepalive pong")
-				return
-			}
-			if len(payload) > 0 {
-				if _, err := ParseKeepAlive(payload); err != nil {
-					p.RecordDisconnectCause("invalid keepalive pong")
-					return
-				}
-			}
 			p.lastSeenNanos.Store(time.Now().UnixNano())
 			if p.waitForPong.CompareAndSwap(true, false) {
 				if sent := p.pingSentNanos.Load(); sent > 0 {
@@ -832,6 +835,11 @@ func (p *Peer) readLoop() {
 			return
 		default:
 			if p.closed.Load() || p.goodbye.Load() {
+				return
+			}
+			// ChannelManager treats negative Java bytes as transport frames.
+			if code >= 0x80 {
+				p.GoodbyeAndClose(p2ppb.DisconnectReason_NO_SUCH_MESSAGE)
 				return
 			}
 			p.lastSeenNanos.Store(time.Now().UnixNano())
@@ -995,8 +1003,7 @@ func (p *Peer) keepaliveLoop() {
 			}
 
 			lastSend := time.Unix(0, p.lastSendNanos.Load())
-			lastSeen := time.Unix(0, p.lastSeenNanos.Load())
-			if now.Sub(lastSend) > idleTimeout || now.Sub(lastSeen) > idleTimeout {
+			if now.Sub(lastSend) > idleTimeout {
 				ka := BuildKeepAlive()
 				if payload, err := EncodeKeepAlive(ka); err == nil {
 					// Register waitForPong before sending so a fast PONG cannot race

@@ -1605,3 +1605,235 @@ func TestServerMaxOutboundPeersReservesInboundSlots(t *testing.T) {
 		t.Fatalf("PeerCount after explicit AddPeer = %d, want 4", got)
 	}
 }
+
+// startPipeHandshake keeps the full transport and admission path, with an
+// explicit endpoint for net.Pipe (whose RemoteAddr has no IP).
+func startPipeHandshake(t *testing.T, s *Server, addr string, inbound bool) (net.Conn, <-chan error) {
+	t.Helper()
+	local, remote := net.Pipe()
+	t.Cleanup(func() { remote.Close(); local.Close() })
+	_ = remote.SetDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan error, 1)
+	go func() { done <- s.addPeerConnWithAuto(local, addr, inbound, !inbound) }()
+	return remote, done
+}
+
+func exchangeInboundHello(t *testing.T, s *Server, addr string, network int32) (int32, error) {
+	t.Helper()
+	conn, done := startPipeHandshake(t, s, addr, true)
+	defer conn.Close()
+	hello := BuildHelloMessage(buildEndpoint("192.0.2.9", 18888, discover.GenerateNodeID()), network, DisconnectCodeNormal)
+	hello.Timestamp = 1234
+	payload, _ := EncodeHello(hello)
+	if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+		t.Fatal(err)
+	}
+	code, reply, err := ReadMsg(conn)
+	if err != nil || code != MsgLibp2pHello {
+		t.Fatalf("reply %x %v", code, err)
+	}
+	got, err := ParseHello(reply)
+	if err != nil || got.Timestamp != hello.Timestamp {
+		t.Fatalf("reply %+v %v", got, err)
+	}
+	return got.Code, <-done
+}
+
+func TestServerIPAdmissionAcrossDirections(t *testing.T) {
+	s := NewServer(ServerConfig{MaxConnectionsWithSameIP: 1}, &testHandler{})
+	defer s.Stop()
+	const host = "192.0.2.8"
+	conn, done := startPipeHandshake(t, s, host+":18888", false)
+	defer conn.Close()
+	if code, _, err := ReadMsg(conn); err != nil || code != MsgLibp2pHello {
+		t.Fatalf("HELLO %x %v", code, err)
+	}
+	check := func() {
+		t.Helper()
+		if err := s.addPeer("[::ffff:192.0.2.8]:18889", true); !errors.Is(err, errTooManyFromSameIP) {
+			t.Fatalf("outbound IP limit: %v", err)
+		}
+		if code, err := exchangeInboundHello(t, s, host+":30000", 0); code != DisconnectCodeMaxConnectionsSameIP || !errors.Is(err, errTooManyFromSameIP) {
+			t.Fatalf("inbound IP limit: code=%d err=%v", code, err)
+		}
+	}
+	check() // outstanding outbound HELLO
+	payload, _ := EncodeHello(BuildHelloMessage(buildEndpoint(host, 18888, discover.GenerateNodeID()), 0, 0))
+	if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("reservation counted against itself: %v", err)
+	}
+	check() // established outbound
+	s.mu.RLock()
+	pending := len(s.dialingIPs)
+	s.mu.RUnlock()
+	if pending != 0 {
+		t.Fatal("reservation leaked")
+	}
+}
+
+func TestServerConcurrentDialReservations(t *testing.T) {
+	s := NewServer(ServerConfig{MaxConnectionsWithSameIP: 2}, &testHandler{})
+	s.peers["[2001:db8:1::1]:1"] = NewPeer(nil, "[2001:db8:1::1]:1", true, nil)
+	var wg sync.WaitGroup
+	results := make(chan *dialReservation, 32)
+	for i := range 32 {
+		wg.Go(func() {
+			res := &dialReservation{keys: make(map[string]bool)}
+			err := s.reserveDial(res, fmt.Sprintf("[2001:db8:1::%x]:2", i+2), true)
+			if err == nil {
+				results <- res
+			} else if !errors.Is(err, errTooManyFromSameIP) {
+				t.Errorf("reserve: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+	if len(results) != 1 {
+		t.Fatalf("reserved %d slots with one existing inbound", len(results))
+	}
+	s.releaseDial(<-results)
+	if !s.allowCandidate("[2001:db8:1::8]:2", true) {
+		t.Fatal("slot not released")
+	}
+}
+
+func TestSeedIsUntrustedBootstrap(t *testing.T) {
+	const seed = "192.0.2.8:18888"
+	s := NewServer(ServerConfig{SeedNodes: []string{seed}, ActiveNodes: []string{"192.0.2.1:18888"}, PassiveNodes: []string{"192.0.2.2"}, TrustIPs: []string{"192.0.2.3"}, MaxPeers: 4, MinActiveConnections: 2}, &testHandler{})
+	for _, a := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		if !s.isTrustedHost(a) {
+			t.Fatalf("trust missing: %s", a)
+		}
+	}
+	p := NewPeer(nil, "192.0.2.8:30000", true, nil)
+	p.remoteListenAddr = seed
+	if s.isTrustedHost(seed) || s.IsTrustedPeer(p) || s.IsTrustedPeer(NewPeer(nil, seed, false, nil)) {
+		t.Fatal("seed grants trust")
+	}
+	if s.inboundPeerLimitLocked(seed, false) != 2 {
+		t.Fatal("seed bypassed outbound reserve")
+	}
+	s.BanIP(seed, time.Minute)
+	if s.allowCandidate(seed, false) || s.allowCandidate("192.0.2.8:18889", true) {
+		t.Fatal("seed bypassed cooldown")
+	}
+}
+
+func TestServerFailedHandshakeCooldownAndStatusException(t *testing.T) {
+	s := NewServer(ServerConfig{InboundBanDuration: time.Minute, Version: 7, TrustIPs: []string{"192.0.2.3"}}, &testHandler{})
+	defer s.Stop()
+	const addr = "192.0.2.2:22222"
+	conn, done := startPipeHandshake(t, s, addr, true)
+	ep := buildEndpoint("192.0.2.2", 18888, discover.GenerateNodeID())
+	request, _ := EncodeStatus(BuildStatusMessage(ep, 0, 10, 1))
+	if err := WriteMsg(conn, MsgLibp2pStatus, request); err != nil {
+		t.Fatal(err)
+	}
+	code, wire, err := ReadMsg(conn)
+	if err != nil || code != MsgLibp2pStatus {
+		t.Fatalf("status: %x %v", code, err)
+	}
+	status, err := ParseStatus(wire)
+	if err != nil || status.Version != 0 {
+		t.Fatalf("STATUS: %v %v", status, err)
+	}
+	if !errors.Is(<-done, errStatusProbeHandled) || !s.allowCandidate(addr, true) {
+		t.Fatal("normal STATUS created a ban")
+	}
+	if code, err := exchangeInboundHello(t, s, addr, 1); code != DisconnectCodeDifferentVersion || err == nil {
+		t.Fatalf("wrong network: %d %v", code, err)
+	}
+	if err := s.addPeer("192.0.2.2:18888", true); !errors.Is(err, errIPBanned) {
+		t.Fatalf("automatic reconnect: %v", err)
+	}
+	if s.isIPBannedLocked(addr, time.Now().Add(61*time.Second)) {
+		t.Fatal("cooldown did not expire")
+	}
+	if _, err := exchangeInboundHello(t, s, "192.0.2.3:30000", 1); err == nil || s.isIPBannedLocked("192.0.2.3", time.Now()) {
+		t.Fatal("trusted failed handshake ban")
+	}
+}
+
+func TestServerTimeBannedDialCooldown(t *testing.T) {
+	for _, dur := range []time.Duration{0, 5 * time.Second} {
+		s := NewServer(ServerConfig{DialThrottleInterval: dur}, &testHandler{})
+		want := dur
+		if want == 0 {
+			want = time.Minute
+		}
+		const addr = "192.0.2.1:1"
+		conn, done := startPipeHandshake(t, s, addr, false)
+		if _, _, err := ReadMsg(conn); err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := EncodeHello(BuildHelloMessage(buildEndpoint("192.0.2.1", 1, discover.GenerateNodeID()), 0, DisconnectCodeTimeBanned))
+		if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err == nil {
+			t.Fatal("accepted TIME_BANNED")
+		}
+		if s.dialLimiter.interval != want || s.dialLimiter.Allow(addr) || len(s.dialingIPs) != 0 {
+			t.Fatal("rejection cooldown or reservation cleanup missing")
+		}
+		s.Stop()
+	}
+}
+
+type admissionHandler struct {
+	testHandler
+	entered chan *Peer
+	resume  chan struct{}
+	reject  bool
+}
+
+func (h *admissionHandler) OnPeerConnected(p *Peer) {
+	h.entered <- p
+	<-h.resume
+	if h.reject {
+		p.Close()
+	}
+}
+
+func TestServerPublishesOnlyStartedPeers(t *testing.T) {
+	for _, reject := range []bool{true, false} {
+		h := &admissionHandler{entered: make(chan *Peer, 1), resume: make(chan struct{}), reject: reject}
+		s := NewServer(ServerConfig{MaxPeers: 1}, h)
+		conn, done := startPipeHandshake(t, s, "192.0.2.4:18888", false)
+		if _, _, err := ReadMsg(conn); err != nil {
+			t.Fatal(err)
+		}
+		ep := buildEndpoint("192.0.2.4", 18888, discover.GenerateNodeID())
+		payload, _ := EncodeHello(BuildHelloMessage(ep, 0, 0))
+		if err := WriteMsg(conn, MsgLibp2pHello, payload); err != nil {
+			t.Fatal(err)
+		}
+		var p *Peer
+		select {
+		case p = <-h.entered:
+		case <-time.After(time.Second):
+			t.Fatal("callback did not run")
+		}
+		if len(s.Peers()) != 0 || s.PeerCount() != 0 || p.started.Load() {
+			t.Error("visible before callback returned")
+		}
+		if !errors.Is(s.addPeer("192.0.2.5:1", true), errPeerCapacity) {
+			t.Error("lost reserved slot")
+		}
+		close(h.resume)
+		err := <-done
+		if reject {
+			if !errors.Is(err, net.ErrClosed) || p.started.Load() || s.PeerCount() != 0 || len(s.peerNodeIDs) != 0 || len(h.disconnected) != 1 {
+				t.Fatal("closed peer published or callback not balanced")
+			}
+		} else if err != nil || !p.started.Load() || s.PeerCount() != 1 {
+			t.Fatalf("healthy peer not started: %v", err)
+		}
+		conn.Close()
+		s.Stop()
+	}
+}

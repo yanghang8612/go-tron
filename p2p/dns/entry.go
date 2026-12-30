@@ -23,8 +23,10 @@ const (
 	BranchPrefix = "tree-branch:"
 	NodesPrefix  = "nodes:"
 
-	hashTruncateLen   = 26
-	maxBranchChildren = 256
+	hashTruncateLen    = 26
+	maxBranchChildren  = 256
+	maxNodesEntryBytes = 8192
+	maxNodesPerEntry   = 128
 )
 
 var b32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -185,7 +187,52 @@ func ParseRootEntry(txt string, expectedPub *ecdsa.PublicKey) (*RootEntry, error
 	if err != nil {
 		return nil, fmt.Errorf("dns: decode root base64url: %w", err)
 	}
-	var treeRootBytes, sigFieldBytes []byte
+	var sigFieldBytes []byte
+	var eRoot, lRoot string
+	var seq int32
+	// Discover.TreeRoot has no generated Go type. Merge each occurrence
+	// into the same fields as protobuf does for singular submessages.
+	// Parse chunks separately so a truncated field cannot cross a boundary.
+	mergeRoot := func(tr []byte) error {
+		for len(tr) > 0 {
+			num, typ, n := protowire.ConsumeTag(tr)
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			tr = tr[n:]
+			switch {
+			case num == 1 && typ == protowire.BytesType:
+				v, m := protowire.ConsumeBytes(tr)
+				if m < 0 {
+					return protowire.ParseError(m)
+				}
+				eRoot = string(v)
+				tr = tr[m:]
+			case num == 2 && typ == protowire.BytesType:
+				v, m := protowire.ConsumeBytes(tr)
+				if m < 0 {
+					return protowire.ParseError(m)
+				}
+				lRoot = string(v)
+				tr = tr[m:]
+			case num == 3 && typ == protowire.VarintType:
+				v, m := protowire.ConsumeVarint(tr)
+				if m < 0 {
+					return protowire.ParseError(m)
+				}
+				seq = int32(v)
+				tr = tr[m:]
+			default:
+				m := protowire.ConsumeFieldValue(num, typ, tr)
+				if m < 0 {
+					return protowire.ParseError(m)
+				}
+				tr = tr[m:]
+			}
+		}
+
+		return nil
+	}
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
@@ -198,7 +245,9 @@ func ParseRootEntry(txt string, expectedPub *ecdsa.PublicKey) (*RootEntry, error
 			if m < 0 {
 				return nil, protowire.ParseError(m)
 			}
-			treeRootBytes = v
+			if err := mergeRoot(v); err != nil {
+				return nil, err
+			}
 			raw = raw[m:]
 		case num == 2 && typ == protowire.BytesType:
 			v, m := protowire.ConsumeBytes(raw)
@@ -216,44 +265,8 @@ func ParseRootEntry(txt string, expectedPub *ecdsa.PublicKey) (*RootEntry, error
 		}
 	}
 
-	var eRoot, lRoot string
-	var seq int32
-	tr := treeRootBytes
-	for len(tr) > 0 {
-		num, typ, n := protowire.ConsumeTag(tr)
-		if n < 0 {
-			return nil, protowire.ParseError(n)
-		}
-		tr = tr[n:]
-		switch {
-		case num == 1 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(tr)
-			if m < 0 {
-				return nil, protowire.ParseError(m)
-			}
-			eRoot = string(v)
-			tr = tr[m:]
-		case num == 2 && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(tr)
-			if m < 0 {
-				return nil, protowire.ParseError(m)
-			}
-			lRoot = string(v)
-			tr = tr[m:]
-		case num == 3 && typ == protowire.VarintType:
-			v, m := protowire.ConsumeVarint(tr)
-			if m < 0 {
-				return nil, protowire.ParseError(m)
-			}
-			seq = int32(v)
-			tr = tr[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, tr)
-			if m < 0 {
-				return nil, protowire.ParseError(m)
-			}
-			tr = tr[m:]
-		}
+	if seq < 0 {
+		return nil, errors.New("dns: negative root sequence")
 	}
 
 	sig, err := decodeBase64URL(string(sigFieldBytes))
@@ -327,6 +340,9 @@ func ParseBranchEntry(txt string) (*BranchEntry, error) {
 
 // ParseNodesEntry parses a `nodes:...` TXT record into DNSNodes.
 func ParseNodesEntry(txt string) (*NodesEntry, error) {
+	if len(txt) > maxNodesEntryBytes {
+		return nil, errors.New("dns: oversized nodes entry")
+	}
 	if !strings.HasPrefix(txt, NodesPrefix) {
 		return nil, errors.New("dns: missing nodes prefix")
 	}
@@ -336,6 +352,7 @@ func ParseNodesEntry(txt string) (*NodesEntry, error) {
 		return nil, fmt.Errorf("dns: decode nodes base64url: %w", err)
 	}
 	var nodes []DNSNode
+	count := 0
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		if n < 0 {
@@ -343,6 +360,11 @@ func ParseNodesEntry(txt string) (*NodesEntry, error) {
 		}
 		raw = raw[n:]
 		if num == 1 && typ == protowire.BytesType {
+			// Count wire endpoints, including those filtered by address policy.
+			count++
+			if count > maxNodesPerEntry {
+				return nil, errors.New("dns: too many endpoints in nodes entry")
+			}
 			epBytes, m := protowire.ConsumeBytes(raw)
 			if m < 0 {
 				return nil, protowire.ParseError(m)

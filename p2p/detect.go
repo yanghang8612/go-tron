@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -34,7 +35,8 @@ type StatusProbeResult struct {
 }
 
 // ProbeStatus performs a one-shot libp2p STATUS (0xFC) handshake-free probe
-// against addr and closes the socket immediately afterward.
+// against addr and closes the socket immediately afterward. The version
+// argument is retained for compatibility. Java leaves STATUS.version unset.
 func ProbeStatus(
 	addr string,
 	localEP *corepb.Endpoint,
@@ -52,7 +54,7 @@ func ProbeStatusCtx(
 	networkID, version, maxConn, curConn int32,
 	timeout time.Duration,
 ) (*StatusProbeResult, error) {
-	return probeStatusCtx(ctx, "tcp", addr, localEP, networkID, version, maxConn, curConn, timeout)
+	return probeStatusCtx(ctx, "tcp", addr, localEP, networkID, maxConn, curConn, timeout)
 }
 
 func probeStatusCtx(
@@ -60,9 +62,12 @@ func probeStatusCtx(
 	network string,
 	addr string,
 	localEP *corepb.Endpoint,
-	networkID, version, maxConn, curConn int32,
+	networkID, maxConn, curConn int32,
 	timeout time.Duration,
 ) (*StatusProbeResult, error) {
+	if matchesEndpoint(addr, localEP) {
+		return nil, errDuplicatePeer
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -89,7 +94,11 @@ func probeStatusCtx(
 	defer stopCancel()
 	_ = conn.SetDeadline(deadline)
 
-	req := BuildStatusMessageWithVersion(localEP, networkID, version, maxConn, curConn)
+	return exchangeStatus(conn, localEP, networkID, maxConn, curConn)
+}
+
+func exchangeStatus(conn net.Conn, localEP *corepb.Endpoint, networkID, maxConn, curConn int32) (*StatusProbeResult, error) {
+	req := BuildStatusMessage(localEP, networkID, maxConn, curConn)
 	payload, err := EncodeStatus(req)
 	if err != nil {
 		return nil, fmt.Errorf("encode status: %w", err)
@@ -114,6 +123,9 @@ func probeStatusCtx(
 	if !ValidateStatus(resp) {
 		return nil, fmt.Errorf("invalid status sender endpoint")
 	}
+	if localEP != nil && bytes.Equal(resp.From.NodeId, localEP.NodeId) {
+		return nil, errDuplicatePeer
+	}
 	if resp.NetworkId != networkID {
 		return nil, fmt.Errorf("status network mismatch: got %d want %d", resp.NetworkId, networkID)
 	}
@@ -131,7 +143,7 @@ func probeStatusCtx(
 }
 
 // ProbePeerStatus queries a remote endpoint's libp2p STATUS (0xFC) using this
-// server's local identity, network ID, version, and current connection counts.
+// server's local identity, network ID and current connection counts.
 func (s *Server) ProbePeerStatus(addr string, timeout time.Duration) (*StatusProbeResult, error) {
 	return s.ProbePeerStatusCtx(context.Background(), addr, timeout)
 }
@@ -140,6 +152,12 @@ func (s *Server) ProbePeerStatus(addr string, timeout time.Duration) (*StatusPro
 func (s *Server) ProbePeerStatusCtx(ctx context.Context, addr string, timeout time.Duration) (*StatusProbeResult, error) {
 	if s == nil {
 		return nil, fmt.Errorf("nil p2p server")
+	}
+	s.mu.RLock()
+	self := s.isLocalLocked(addr)
+	s.mu.RUnlock()
+	if self {
+		return nil, errDuplicatePeer
 	}
 	if !s.config.EnableIPv6 && isIPv6HostPort(addr) {
 		return nil, fmt.Errorf("ipv6 disabled")
@@ -150,14 +168,83 @@ func (s *Server) ProbePeerStatusCtx(ctx context.Context, addr string, timeout ti
 		addr,
 		s.LocalEndpoint(),
 		s.config.NetworkID,
-		s.config.Version,
 		int32(s.config.MaxPeers),
 		int32(s.PeerCount()),
 		timeout,
 	)
 }
 
+func matchesEndpoint(addr string, ep *corepb.Endpoint) bool {
+	if ep == nil {
+		return false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port != strconv.Itoa(int(ep.Port)) {
+		return false
+	}
+	h := normalizeHost(host)
+	return h != "" && (h == normalizeHost(string(ep.Address)) || h == normalizeHost(string(ep.AddressIpv6)))
+}
+
+// Snapshot local addresses once for wildcard listeners. Candidate selection
+// must not resolve hostnames or enumerate interfaces while holding Server.mu.
+func localInterfaceIPs(listen string) map[string]bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil || (host != "" && !net.ParseIP(host).IsUnspecified()) {
+		return nil
+	}
+	ips := make(map[string]bool)
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ip, _, err := net.ParseCIDR(a.String()); err == nil {
+			ips[ip.String()] = true
+		}
+	}
+	return ips
+}
+
+func (s *Server) isLocalLocked(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = normalizeHost(host)
+	listen := s.config.ListenAddr
+	if s.listener != nil {
+		listen = s.listener.Addr().String()
+	}
+	lh, lp, _ := net.SplitHostPort(listen)
+	if port == lp {
+		if host == normalizeHost(lh) || s.localIPs[host] {
+			return true
+		}
+		if s.localIPs != nil && net.ParseIP(host).IsLoopback() {
+			return true
+		}
+		if host == "localhost" && (s.localIPs != nil || net.ParseIP(lh).IsLoopback()) {
+			return true
+		}
+	}
+	if s.config.Port > 0 {
+		lp = strconv.Itoa(int(s.config.Port))
+	}
+	return host != "" && port == lp && (host == normalizeHost(s.config.ExternalIP) || host == normalizeHost(s.config.ExternalIPv6))
+}
+
+func (s *Server) excludeLocal(addrs []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []string
+	for _, addr := range addrs {
+		if !s.isLocalLocked(addr) {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
 type nodeDetectStat struct {
+	dnsOnly    bool
 	addr       string
 	lastProbed time.Time
 	remain     int32
@@ -268,18 +355,42 @@ func normalizeDetectAddr(addr string) string {
 // AddCandidates queues candidate host:port addresses for probing unless they are
 // already tracked or currently quarantined in the bad-node cache.
 func (d *NodeDetector) AddCandidates(addrs []string) {
-	if d == nil || len(addrs) == 0 {
+	if d == nil {
 		return
 	}
-	now := time.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.addCandidatesLocked(addrs, false)
+}
+
+// Remove DNS-only candidates withdrawn by a successful refresh. In-flight
+// probes for removed entries are discarded by ProbeOnce's identity check.
+func (d *NodeDetector) replaceDNSCandidates(addrs []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	keep := make(map[string]bool, len(addrs))
+	for _, addr := range addrs {
+		keep[normalizeDetectAddr(addr)] = true
+	}
+	for addr, st := range d.stats {
+		if st.dnsOnly && !keep[addr] {
+			delete(d.stats, addr)
+		}
+	}
+	d.addCandidatesLocked(addrs, true)
+}
+
+func (d *NodeDetector) addCandidatesLocked(addrs []string, dnsOnly bool) {
+	now := time.Now()
 	for _, addr := range addrs {
 		normAddr := normalizeDetectAddr(addr)
 		if normAddr == "" {
 			continue
 		}
-		if _, exists := d.stats[normAddr]; exists {
+		if st, exists := d.stats[normAddr]; exists {
+			if !dnsOnly {
+				st.dnsOnly = false
+			}
 			continue
 		}
 		if exp, isBad := d.bad[normAddr]; isBad {
@@ -306,7 +417,7 @@ func (d *NodeDetector) AddCandidates(addrs []string) {
 			}
 			delete(d.stats, evictKey)
 		}
-		d.stats[normAddr] = &nodeDetectStat{addr: normAddr}
+		d.stats[normAddr] = &nodeDetectStat{addr: normAddr, dnsOnly: dnsOnly}
 	}
 }
 

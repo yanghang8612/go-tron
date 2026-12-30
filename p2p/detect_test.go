@@ -239,3 +239,67 @@ func TestNodeDetectorProbeOnceDoesNotResurrectEvictedCandidate(t *testing.T) {
 		t.Fatal("replacement candidate missing from det.stats")
 	}
 }
+
+func TestDetectRejectsOwnEndpointAndIdentity(t *testing.T) {
+	ep := buildEndpoint("192.0.2.1", 18888, bytes.Repeat([]byte{1}, 64))
+	if _, err := ProbeStatus("192.0.2.1:18888", ep, 0, 1, 5, 0, time.Second); !errors.Is(err, errDuplicatePeer) {
+		t.Fatalf("self probe: %v", err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	_ = a.SetDeadline(time.Now().Add(time.Second))
+	done := make(chan error, 1)
+	go func() {
+		code, wire, err := ReadMsg(b)
+		if err != nil {
+			done <- err
+			return
+		}
+		st, err := ParseStatus(wire)
+		if err != nil || code != MsgLibp2pStatus || st.Version != 0 {
+			done <- fmt.Errorf("request code=%x status=%v err=%v", code, st, err)
+			return
+		}
+		done <- WriteMsg(b, MsgLibp2pStatus, wire)
+	}()
+	if _, err := exchangeStatus(a, ep, 0, 10, 0); !errors.Is(err, errDuplicatePeer) {
+		t.Fatalf("self node ID: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerDNSWithdrawalAndLocalCandidates(t *testing.T) {
+	self := []string{"127.0.0.1:18000", "[::ffff:192.0.2.1]:18888", "[2001:db8::1]:18888"}
+	s := NewServer(ServerConfig{ListenAddr: self[0], ExternalIP: "192.0.2.1", ExternalIPv6: "2001:db8::1", Port: 18888, NodeDetectEnable: true, SeedNodes: self[:1], BootstrapNodes: self[1:]}, &testHandler{})
+	defer s.Stop()
+	for _, addr := range self {
+		if s.allowCandidate(addr, true) {
+			t.Fatalf("would dial %s", addr)
+		}
+		if _, err := s.ProbePeerStatus(addr, time.Second); !errors.Is(err, errDuplicatePeer) {
+			t.Fatalf("would probe %s: %v", addr, err)
+		}
+		s.AddDiscoveredPeer(addr)
+	}
+	const other = "192.0.2.1:18889"
+	s.onDNSNodes(append(self, other))
+	if got := s.peerCandidates(); len(got) != 1 || got[0] != other {
+		t.Fatalf("candidates: %v", got)
+	}
+	if len(s.detector.stats) != 1 {
+		t.Fatalf("detector retained local endpoints: %v", s.detector.stats)
+	}
+	s.onDNSNodes(nil)
+	if len(s.dnsPeers) != 0 || len(s.detector.stats) != 0 || len(s.peerCandidates()) != 0 {
+		t.Fatal("stale DNS candidates")
+	}
+	s.detector.AddCandidates([]string{other})
+	s.onDNSNodes([]string{other})
+	s.onDNSNodes(nil)
+	if len(s.detector.stats) != 1 {
+		t.Fatal("withdrawal removed independent candidate")
+	}
+}

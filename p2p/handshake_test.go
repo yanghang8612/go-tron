@@ -165,7 +165,7 @@ func TestStatusRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.MaxConnections != 50 || got.CurrentConnections != 5 {
+	if got.Version != 0 || got.MaxConnections != 50 || got.CurrentConnections != 5 {
 		t.Fatalf("status mismatch: %+v", got)
 	}
 }
