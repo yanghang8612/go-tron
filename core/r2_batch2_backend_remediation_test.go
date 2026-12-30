@@ -788,3 +788,22 @@ func TestR2Batch2Blackhole(t *testing.T) {
 		t.Fatalf("genesis sink balance after simulated self-destruct = %x", out)
 	}
 }
+
+func TestR2Batch2CrossTrackExtensionInterfaces(t *testing.T) {
+	b, _ := newContractAuditChain(t, params.MainnetChainConfig, nil, nil)
+	if b.GenesisTimestamp() != b.chain.GenesisTimestamp() {
+		t.Fatalf("GenesisTimestamp = %d, want %d", b.GenesisTimestamp(), b.chain.GenesisTimestamp())
+	}
+	blk1 := makeSignedBlockForAuditTest(t, 1, 3000, b.chain.CurrentBlock().Hash(), testProcessorAddr(2))
+	batch2Check(t, b.chain.InsertBlock(blk1))
+	missingHash := tcommon.Hash{0xaa}
+	if tx, err := b.GetSolidifiedTransactionByID(missingHash, 1); err != nil || tx != nil {
+		t.Fatalf("GetSolidifiedTransactionByID miss = (%v, %v)", tx, err)
+	}
+	if info, err := b.GetSolidifiedTransactionInfoByID(missingHash, 1); err != nil || info != nil {
+		t.Fatalf("GetSolidifiedTransactionInfoByID miss = (%v, %v)", info, err)
+	}
+	if err := b.CheckBroadcastPreconditions(types.NewTransactionFromPB(&corepb.Transaction{})); err == nil {
+		t.Fatal("CheckBroadcastPreconditions expected error on empty transaction")
+	}
+}

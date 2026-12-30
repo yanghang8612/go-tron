@@ -102,6 +102,19 @@ func (p *PbftProducer) AddWitnessAccountKey(owner tcommon.Address, key *ecdsa.Pr
 	p.srAddrs = append(p.srAddrs, owner)
 }
 
+// SetWitnessAddress associates a configured witness owner address with the
+// producer's single signing key (ConsensusService.java:52-81).
+func (p *PbftProducer) SetWitnessAddress(owner tcommon.Address) {
+	if p == nil || owner == (tcommon.Address{}) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.srKeys) == 1 {
+		p.srAddrs[0] = owner
+	}
+}
+
 func (p *PbftProducer) SetSyncService(ss *SyncService) {
 	p.mu.Lock()
 	p.sync = ss

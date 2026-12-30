@@ -702,3 +702,15 @@ func TestPbftSRLRetryGeneration(t *testing.T) {
 		}
 	})
 }
+
+func TestPbftProducerSetWitnessAddressSingleKey(t *testing.T) {
+	r := newPbftRig(t, 1, 1)
+	delegated := common.Address{0x41, 0x77}
+	r.p.SetWitnessAddress(delegated)
+	r.p.mu.Lock()
+	got := r.p.srAddrs[0]
+	r.p.mu.Unlock()
+	if got != delegated {
+		t.Fatalf("SetWitnessAddress = %x, want %x", got, delegated)
+	}
+}

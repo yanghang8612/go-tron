@@ -964,55 +964,76 @@ var (
 	ErrTaposInvalid = errors.New("Tapos check error")
 )
 
+// CheckBroadcastPreconditions validates broadcast pool capacity, duplicates,
+// TAPOS, expiration, unknown protobuf fields (when AllowProtoFilterNum == 1),
+// and envelope signatures against one committed head without mutating TxPool
+// or executing actuator Validate(), matching tronapi.BroadcastPreflightBackend.
+func (b *TronBackend) CheckBroadcastPreconditions(tx *types.Transaction) error {
+	_, err := b.prepareBroadcastPreconditions(tx, false)
+	return err
+}
+
 // BroadcastTransaction performs provisional, stateless admission against
 // one committed head. Queued transactions do not spend balances or change
 // permissions here. Block construction and import execute them in order.
 // RPC handlers should use this directly, without pre-running ValidateTransaction.
 func (b *TronBackend) BroadcastTransaction(tx *types.Transaction) error {
-	if b == nil || b.pool == nil {
-		return errors.New("transaction pool unavailable")
-	}
-	if b.chain == nil {
-		return wrapContractInfraError(errors.New("broadcast: no chain"))
-	}
-	if err := ValidateContractCount(tx); err != nil {
-		return contractValidationFailure(err)
-	}
-	if tx.Contract() == nil {
-		return contractValidationFailure(ErrNoContract)
-	}
-	if err := ValidateTxAuths(tx); err != nil {
+	normalized, err := b.prepareBroadcastPreconditions(tx, true)
+	if err != nil {
 		return err
 	}
-	tx = types.NormalizeJavaTransaction(tx)
-	// Apply both ValidateTxCommon size limits before checking the pool.
-	// Expiration requires the committed timestamp captured in validateBroadcast.
-	sizes := measureTransactionWireSizes(tx)
-	if int64(sizes.full) > transactionMaxByteSize || int64(sizes.withoutRet)+2*maxResultSizeInTx > transactionMaxByteSize {
-		return ErrTxTooLarge
-	}
-	if count, capacity, _ := b.pool.Stats(); count >= capacity {
-		return txpool.ErrPoolFull
-	}
-	if b.pool.IsKnown(tx.Hash()) || (len(tx.Proto().RawData.ProtoReflect().GetUnknown()) > 0 && b.pendingByCanonicalID(tx.Hash()) != nil) {
-		return ErrDuplicateTransaction
-	}
-	if err := b.validateBroadcast(tx); err != nil {
-		return err
-	}
-	if err := b.pool.Add(tx); err != nil {
+	if err := b.pool.Add(normalized); err != nil {
 		if errors.Is(err, txpool.ErrAlreadyKnown) {
 			return fmt.Errorf("%w: %w", ErrDuplicateTransaction, err)
 		}
 		return err
 	}
 	if b.txBroadcast != nil {
-		b.txBroadcast.BroadcastTx(tx)
+		b.txBroadcast.BroadcastTx(normalized)
 	}
 	return nil
 }
 
+func (b *TronBackend) prepareBroadcastPreconditions(tx *types.Transaction, runActuator bool) (*types.Transaction, error) {
+	if b == nil || b.pool == nil {
+		return nil, errors.New("transaction pool unavailable")
+	}
+	if b.chain == nil {
+		return nil, wrapContractInfraError(errors.New("broadcast: no chain"))
+	}
+	if err := ValidateContractCount(tx); err != nil {
+		return nil, contractValidationFailure(err)
+	}
+	if tx.Contract() == nil {
+		return nil, contractValidationFailure(ErrNoContract)
+	}
+	if err := ValidateTxAuths(tx); err != nil {
+		return nil, err
+	}
+	tx = types.NormalizeJavaTransaction(tx)
+	// Apply both ValidateTxCommon size limits before checking the pool.
+	// Expiration requires the committed timestamp captured in validateBroadcast.
+	sizes := measureTransactionWireSizes(tx)
+	if int64(sizes.full) > transactionMaxByteSize || int64(sizes.withoutRet)+2*maxResultSizeInTx > transactionMaxByteSize {
+		return nil, ErrTxTooLarge
+	}
+	if count, capacity, _ := b.pool.Stats(); count >= capacity {
+		return nil, txpool.ErrPoolFull
+	}
+	if b.pool.IsKnown(tx.Hash()) || (len(tx.Proto().RawData.ProtoReflect().GetUnknown()) > 0 && b.pendingByCanonicalID(tx.Hash()) != nil) {
+		return nil, ErrDuplicateTransaction
+	}
+	if err := b.validateBroadcastWithMode(tx, runActuator); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
 func (b *TronBackend) validateBroadcast(tx *types.Transaction) error {
+	return b.validateBroadcastWithMode(tx, true)
+}
+
+func (b *TronBackend) validateBroadcastWithMode(tx *types.Transaction, runActuator bool) error {
 	if b.chain.buffer == nil {
 		return wrapContractInfraError(errors.New("broadcast: committed state unavailable"))
 	}
@@ -1064,6 +1085,9 @@ func (b *TronBackend) validateBroadcast(tx *types.Transaction) error {
 	}
 	if err != nil {
 		return err
+	}
+	if !runActuator {
+		return nil
 	}
 	if err := ValidateTxAccountCreateType(tx); err != nil {
 		return contractValidationFailure(err)
@@ -5656,6 +5680,43 @@ func (b *TronBackend) GetTransactionInfoByID(txHash tcommon.Hash) (*corepb.Trans
 		return nil, fmt.Errorf("transaction info not found")
 	}
 	return info, nil
+}
+
+// GetSolidifiedTransactionByID returns the transaction only when its canonical
+// block number is <= maxBlock within a single generation-stabilized lookup.
+func (b *TronBackend) GetSolidifiedTransactionByID(txHash tcommon.Hash, maxBlock uint64) (*corepb.Transaction, error) {
+	tx, num, ok, err := b.indexedTransactionByID(txHash)
+	if err != nil || !ok || num > maxBlock {
+		return nil, err
+	}
+	return tx, nil
+}
+
+// GetSolidifiedTransactionInfoByID returns the transaction receipt only when
+// its canonical block number is <= maxBlock within a single lookup.
+func (b *TronBackend) GetSolidifiedTransactionInfoByID(txHash tcommon.Hash, maxBlock uint64) (*corepb.TransactionInfo, error) {
+	r, err := b.lookupTransaction(txHash, true)
+	if err != nil || !r.found || r.info == nil {
+		return nil, err
+	}
+	blockNum := uint64(0)
+	if r.block != nil {
+		blockNum = r.block.Number()
+	} else if r.info.BlockNumber > 0 {
+		blockNum = uint64(r.info.BlockNumber)
+	}
+	if blockNum > maxBlock {
+		return nil, nil
+	}
+	return r.info, nil
+}
+
+// GenesisTimestamp returns the genesis block timestamp in milliseconds.
+func (b *TronBackend) GenesisTimestamp() int64 {
+	if b == nil || b.chain == nil {
+		return 0
+	}
+	return b.chain.GenesisTimestamp()
 }
 
 func (b *TronBackend) GetTransactionInfoByBlockNum(blockNum uint64) ([]*corepb.TransactionInfo, error) {
