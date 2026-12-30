@@ -4590,7 +4590,7 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 		var releaseReq1Once sync.Once
 		releaseReq1Fn := func() { releaseReq1Once.Do(func() { close(releaseReq1) }) }
 		var reqCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := snapshotRecorderClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := reqCount.Add(1)
 			if n == 1 {
 				close(req1Entered)
@@ -4608,9 +4608,6 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(payload)
 		}))
-		defer srv.Close()
-		// Register handler release AFTER defer srv.Close() (LIFO) so any early
-		// t.Fatal always unblocks the active handler BEFORE srv.Close() waits!
 		defer releaseReq1Fn()
 
 		type fetchRes struct {
@@ -4641,7 +4638,7 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 		defer func() { testBeforeFetchDestLockWaitHook = prevDestHook }()
 
 		go func() {
-			dl, n, err := fetchSnapshotSegmentWithScope(ctx, srv.Client(), srv.URL, dir, ref, scopeA)
+			dl, n, err := fetchSnapshotSegmentWithScope(ctx, client, "http://snapshot.test", dir, ref, scopeA)
 			resA <- fetchRes{dl, n, err}
 		}()
 		select {
@@ -4650,7 +4647,7 @@ func TestStorage11_12_Round8_ComprehensiveVerification(t *testing.T) {
 			t.Fatal("Fetch A did not reach HTTP server")
 		}
 		go func() {
-			dl, n, err := fetchSnapshotSegmentWithScope(ctx, srv.Client(), srv.URL, dir, ref, scopeB)
+			dl, n, err := fetchSnapshotSegmentWithScope(ctx, client, "http://snapshot.test", dir, ref, scopeB)
 			resB <- fetchRes{dl, n, err}
 		}()
 		select {
@@ -6760,11 +6757,10 @@ func TestStorage11_12_Round11_ComprehensiveVerification(t *testing.T) {
 		}
 
 		var httpHits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := snapshotRecorderClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			httpHits.Add(1)
 			_, _ = w.Write(payload)
 		}))
-		defer srv.Close()
 
 		retargeted := make(chan struct{})
 		releaseWait := make(chan struct{})
@@ -6788,7 +6784,7 @@ func TestStorage11_12_Round11_ComprehensiveVerification(t *testing.T) {
 		}
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, err := fetchSnapshotSegmentWithScope(ctx, srv.Client(), srv.URL+"/tierA/seg.bin", dir, ref, nil)
+			_, _, err := fetchSnapshotSegmentWithScope(ctx, client, "http://snapshot.test"+"/tierA/seg.bin", dir, ref, nil)
 			errCh <- err
 		}()
 
@@ -9080,8 +9076,7 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 			if _, err := PublishSignedSnapshotCatalog(srcDir, priv); err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(http.FileServer(http.Dir(srcDir)))
-			defer srv.Close()
+			client := snapshotRecorderClient(http.FileServer(http.Dir(srcDir)))
 
 			base := t.TempDir()
 			dirA := filepath.Join(base, "dirA")
@@ -9112,11 +9107,11 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 			defer func() { testBeforeManifestRenameHook = prev }()
 
 			_, err = FetchRemoteSnapshot(ctx, FetchRemoteSnapshotOptions{
-				BaseURL:     srv.URL,
+				BaseURL:     "http://snapshot.test",
 				Dir:         rootLink,
 				Expected:    chain,
 				TrustedKeys: []ed25519.PublicKey{pub},
-				HTTPClient:  srv.Client(),
+				HTTPClient:  client,
 			})
 			if err == nil {
 				t.Fatal("expected FetchRemoteSnapshot to fail on rootLink retarget before manifest rename")
@@ -9863,16 +9858,15 @@ func TestStorage11_12_Round14_ComprehensiveVerification(t *testing.T) {
 		if _, err := PublishSignedSnapshotCatalog(srcDir, priv); err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewServer(http.FileServer(http.Dir(srcDir)))
-		defer srv.Close()
+		client := snapshotRecorderClient(http.FileServer(http.Dir(srcDir)))
 
 		dstDir := t.TempDir()
 		res, err := FetchRemoteSnapshot(ctx, FetchRemoteSnapshotOptions{
-			BaseURL:     srv.URL,
+			BaseURL:     "http://snapshot.test",
 			Dir:         dstDir,
 			Expected:    chain,
 			TrustedKeys: []ed25519.PublicKey{pub},
-			HTTPClient:  srv.Client(),
+			HTTPClient:  client,
 		})
 		if err != nil {
 			t.Fatalf("FetchRemoteSnapshot(12 files with abandoned cap=4) failed: %v", err)
@@ -10524,8 +10518,7 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 			if _, err := PublishSignedSnapshotCatalog(srcDir, priv); err != nil {
 				t.Fatal(err)
 			}
-			srv := httptest.NewServer(http.FileServer(http.Dir(srcDir)))
-			defer srv.Close()
+			client := snapshotRecorderClient(http.FileServer(http.Dir(srcDir)))
 
 			base := t.TempDir()
 			realA := filepath.Join(base, "realA")
@@ -10550,7 +10543,7 @@ func TestStorage11_12_Round15_ComprehensiveVerification(t *testing.T) {
 				}
 			}
 			_, err = FetchRemoteSnapshot(ctx, FetchRemoteSnapshotOptions{
-				BaseURL: srv.URL, Dir: link, Expected: chain, TrustedKeys: []ed25519.PublicKey{pub}, HTTPClient: srv.Client(),
+				BaseURL: "http://snapshot.test", Dir: link, Expected: chain, TrustedKeys: []ed25519.PublicKey{pub}, HTTPClient: client,
 			})
 			testBeforeAtomicBytesRenameHook = prev
 			if !swapped || swapErr != nil {

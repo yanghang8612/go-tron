@@ -235,7 +235,12 @@ func (p *historyCompactionProgress) finish(err error) {
 		close(p.stop)
 		<-p.done
 		elapsed := time.Since(p.started)
-		p.metrics.elapsed.Update(elapsed.Nanoseconds())
+		p.metrics.elapsed.Update(0)
+		p.metrics.recordsProcessed.Update(0)
+		p.metrics.recordsTotal.Update(0)
+		p.metrics.sourcesProcessed.Update(0)
+		p.metrics.sourcesTotal.Update(0)
+		p.metrics.remapRows.Update(0)
 		p.metrics.active.Update(0)
 		p.metrics.phase.Update(historyCompactionPhaseIdle)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

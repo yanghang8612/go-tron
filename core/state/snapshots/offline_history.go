@@ -196,14 +196,22 @@ func BuildStateDomainChangeHistorySegmentsFromDBByBlockRangeContext(ctx context.
 			return visit(row)
 		})
 	}
-	result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(ctx, db, dir, SegmentRef{
+	local := newPendingOutputScope(dir)
+	defer local.Release()
+	result, err := buildStateDomainChangeHistoryBinarySegmentsFromDBRangeContext(withExistingPendingOutputScope(ctx, local), db, dir, SegmentRef{
 		Dataset: SegmentDatasetStateDomainChange, Kind: SegmentHistory,
 		FromTxNum: fromTxNum, ToTxNum: toTxNum, Path: relPath,
 	}, cfg, opts, &stateDomainChangeHistoryBlockRange{from: fromBlock, to: toBlock})
 	if err != nil {
 		return nil, err
 	}
-	return result.refs, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		created := local.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+		return nil, err
+	}
+	handoffPendingOutputsToContext(ctx, dir, local, result.refs...)
+	return result.refs, nil
 }
 
 // SyncHistorySegmentDirectories makes immutable names durable before manifest

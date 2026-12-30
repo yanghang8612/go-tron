@@ -27,13 +27,15 @@ type Aggregator struct {
 }
 
 type AggregatorBuildOptions struct {
-	FromTxNum uint64
-	ToTxNum   uint64
-	KVDomains []kvdomains.KVDomain
+	ExpectedChain *ChainIdentity
+	FromTxNum     uint64
+	ToTxNum       uint64
+	KVDomains     []kvdomains.KVDomain
 }
 
 type AggregatorBuildChainFreezerOptions struct {
-	ETL RestoreETLOptions
+	ExpectedChain *ChainIdentity
+	ETL           RestoreETLOptions
 }
 
 type AggregatorBuildDerivedOptions struct {
@@ -74,7 +76,7 @@ func (a *Aggregator) Build(db AggregatorDB, opts AggregatorBuildOptions) (*Aggre
 	if certified, certErr := rawdb.ReadPagedDelegationLayout(db); certErr == nil {
 		pagedCertified = certified
 	}
-	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
+	manifest, err := a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified, syncSnapshotDir, false, nil, nil, opts.ExpectedChain)
 	if err != nil {
 		if !isManifestPostRenameSyncError(err) {
 			created := pending.ReleaseForCleanup()
@@ -291,7 +293,7 @@ func (a *Aggregator) BuildLatestContext(ctx context.Context, db AggregatorDB, op
 		reclaimUnreferencedBuiltOutputs(a.dir, nil, created...)
 		return nil, err
 	}
-	manifest, err := a.integrateWithOptionsPhysicalCheck(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified)
+	manifest, err := a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(opts.FromTxNum, opts.ToTxNum, refs, &pagedCertified, syncSnapshotDir, false, nil, nil, opts.ExpectedChain)
 	if err != nil {
 		if !isManifestPostRenameSyncError(err) {
 			created := pending.ReleaseForCleanup()
@@ -343,7 +345,7 @@ func (a *Aggregator) BuildChainFreezerWithOptions(reader rawdb.AncientReader, fr
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	manifest, err := a.integrateWithPhysicalCheck(visibleStart, visibleEnd, refs)
+	manifest, err := a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd, refs, nil, manifestPublishSyncDir, false, nil, nil, opts.ExpectedChain)
 	if err != nil {
 		if isManifestPostRenameSyncError(err) {
 			postRenameUncertain = true
@@ -1301,7 +1303,7 @@ func (a *Aggregator) integrateWithPhysicalCheckCoordinatedAndSync(visibleStart, 
 	return a.integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd, refs, nil, syncDir, coordinatedStaging, validate, afterPublishLocked)
 }
 
-func (a *Aggregator) integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error, coordinatedStaging bool, validate func(current *Manifest) error, afterPublishLocked func(published *Manifest) error) (*Manifest, error) {
+func (a *Aggregator) integrateWithOptionsPhysicalCheckCoordinatedAndSync(visibleStart, visibleEnd uint64, refs []SegmentRef, pagedDelegationCertified *bool, syncDir func(string) error, coordinatedStaging bool, validate func(current *Manifest) error, afterPublishLocked func(published *Manifest) error, expected ...*ChainIdentity) (*Manifest, error) {
 	if a == nil || a.dir == "" {
 		return nil, errors.New("snapshots: nil aggregator or empty directory")
 	}
@@ -1316,6 +1318,21 @@ func (a *Aggregator) integrateWithOptionsPhysicalCheckCoordinatedAndSync(visible
 		old = manifest
 	} else if !os.IsNotExist(err) {
 		return nil, err
+	}
+	if len(expected) > 0 && expected[0] != nil {
+		chain := cloneChainIdentity(expected[0])
+		normalizeChainIdentity(chain)
+		if err := validateChainIdentity(chain); err != nil {
+			return nil, err
+		}
+		if old == nil {
+			old = &Manifest{Chain: chain}
+		} else if old.Chain == nil {
+			old = cloneManifest(old)
+			old.Chain = chain
+		} else if err := old.ValidateChainIdentity(*chain); err != nil {
+			return nil, err
+		}
 	}
 	if validate != nil {
 		if err := validate(old); err != nil {

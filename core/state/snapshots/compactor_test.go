@@ -206,6 +206,20 @@ func TestCompactHistoryDomainMergesDuplicateBlockTxRanges(t *testing.T) {
 	if err := PublishManifest(dir, NewManifest(10, 11, refs)); err != nil {
 		t.Fatalf("publish manifest: %v", err)
 	}
+	mgr, err := OpenManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := mgr.StateTxRangeForBlock(1); err != nil || !ok || *row != *sharedRange {
+		t.Fatalf("split block lookup: %+v %v", row, err)
+	}
+	if row, ok, err := mgr.StateTxRangeForTxNumContext(t.Context(), 11); err != nil || !ok || *row != *sharedRange {
+		t.Fatalf("split tx lookup: %+v %v", row, err)
+	}
+	n := 0
+	if err := mgr.IterateStateTxRangesByBlockRangeContext(t.Context(), 1, 1, func(row *rawdb.StateTxRange) (bool, error) { n++; return true, nil }); err != nil || n != 1 {
+		t.Fatalf("split iteration: %d %v", n, err)
+	}
 	result, err := CompactHistoryDomain(dir, SegmentDatasetStateDomainChange, CompactionConfig{})
 	if err != nil {
 		t.Fatalf("compact split block history: %v", err)

@@ -52,6 +52,9 @@ func TestHistoryCompactionProgressPublishesLiveMetrics(t *testing.T) {
 
 	progress.finish(nil)
 	assertGaugeValue(t, live.active, 0)
+	for _, g := range []*metrics.Gauge{live.recordsProcessed, live.recordsTotal, live.sourcesProcessed, live.sourcesTotal, live.elapsed, live.remapRows} {
+		assertGaugeValue(t, g, 0)
+	}
 	assertGaugeValue(t, live.phase, historyCompactionPhaseIdle)
 }
 

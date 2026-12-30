@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -371,16 +372,7 @@ func BuildCallTraceRoutingShard(ctx context.Context, dir string, sources []Segme
 	fileMeta := mw.Metadata()
 	checksumHex := hex.EncodeToString(fileMeta.checksum[:])
 	relPath := CallTraceRoutingRelPath(fromBlock, toBlock, lookupRootHex)
-	finalAbs := filepath.Join(dir, filepath.FromSlash(relPath))
-	if err := os.Rename(outTmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	outTmpName = ""
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
-		return SegmentRef{}, err
-	}
-
-	return SegmentRef{
+	ref := SegmentRef{
 		Rows:       rows,
 		Dataset:    SegmentDatasetCallTraces,
 		Kind:       SegmentCallTraceRouting,
@@ -390,7 +382,8 @@ func BuildCallTraceRoutingShard(ctx context.Context, dir string, sources []Segme
 		Size:       fileMeta.size,
 		Checksum:   "sha256:" + checksumHex,
 		LookupRoot: "sha256:" + lookupRootHex,
-	}, nil
+	}
+	return installCallTraceOutput(ctx, dir, ref, outTmpName)
 }
 
 // CallTraceRoutingReader is an authenticated, pread-only reader over a .ctr
@@ -471,7 +464,7 @@ func OpenCallTraceRouting(dir string, ref SegmentRef) (*CallTraceRoutingReader, 
 	metaLen := uint64(callTraceRoutingHeaderBytes) + uint64(srcCount)*callTraceRoutingSourceEntry + dirs*callTraceRoutingRootEntry
 	dirOffset := metaLen
 	dataOffset := dirOffset + dirs*callTraceRoutingDirPageBytes
-	if dataOffset+dataBytes != size {
+	if metaLen > math.MaxInt || dataOffset < dirOffset || dataOffset > size || dataBytes != size-dataOffset {
 		_ = f.Close()
 		return nil, errors.New("snapshots: call-trace routing file length mismatch")
 	}
@@ -570,38 +563,10 @@ func (r *CallTraceRoutingReader) Lookup(addr common.AccountID) (CallTraceRouting
 		return CallTraceRoutingEntry{}, false, nil
 	}
 	off := slot * callTraceRoutingDirEntry
-	dataRelOff := binary.BigEndian.Uint64(dirPage[off+8 : off+16])
-	compLen := binary.BigEndian.Uint32(dirPage[off+16 : off+20])
-	rawLenField := binary.BigEndian.Uint32(dirPage[off+20 : off+24])
-	storedRaw := rawLenField&compactRoutingPageStoredRaw != 0
-	rawLen := rawLenField &^ compactRoutingPageStoredRaw
-	wantPageSum := dirPage[off+24 : off+56]
-
-	stored := make([]byte, compLen)
-	if _, err := r.file.ReadAt(stored, int64(r.dataOffset+dataRelOff)); err != nil {
+	raw, err := r.readPage(dirPage, off)
+	if err != nil {
 		return CallTraceRoutingEntry{}, false, err
 	}
-	var raw []byte
-	if storedRaw {
-		raw = stored
-	} else {
-		_, dec, err := cbBetterCodec()
-		if err != nil {
-			return CallTraceRoutingEntry{}, false, err
-		}
-		raw, err = dec.DecodeAll(stored, make([]byte, 0, rawLen))
-		if err != nil {
-			return CallTraceRoutingEntry{}, false, fmt.Errorf("snapshots: decompress call-trace routing page: %w", err)
-		}
-	}
-	if uint32(len(raw)) != rawLen || len(raw)%callTraceRoutingRecBytes != 0 {
-		return CallTraceRoutingEntry{}, false, errors.New("snapshots: corrupt call-trace routing page length")
-	}
-	gotSum := sha256.Sum256(raw)
-	if !bytes.Equal(gotSum[:], wantPageSum) {
-		return CallTraceRoutingEntry{}, false, errors.New("snapshots: call-trace routing data page hash mismatch")
-	}
-
 	recCount := len(raw) / callTraceRoutingRecBytes
 	idx := sort.Search(recCount, func(i int) bool {
 		return binary.BigEndian.Uint64(raw[i*callTraceRoutingRecBytes:i*callTraceRoutingRecBytes+8]) >= kh
@@ -654,6 +619,7 @@ func CheckCallTraceRouting(dir string, ref SegmentRef) error {
 	}
 	defer r.Close()
 	dirPage := make([]byte, callTraceRoutingDirPageBytes)
+	var rows, offset uint64
 	for d := uint64(0); d < r.dirs; d++ {
 		if _, err := r.file.ReadAt(dirPage, int64(r.dirOffset+d*callTraceRoutingDirPageBytes)); err != nil {
 			return err
@@ -662,6 +628,62 @@ func CheckCallTraceRouting(dir string, ref SegmentRef) error {
 		if !bytes.Equal(sum[:], r.roots[d][8:40]) {
 			return fmt.Errorf("snapshots: call-trace routing directory page %d checksum mismatch", d)
 		}
+		n := min(uint64(callTraceRoutingDirEntries), r.pages-d*callTraceRoutingDirEntries)
+		for i := 0; i < int(n); i++ {
+			off := i * callTraceRoutingDirEntry
+			raw, err := r.readPage(dirPage, off)
+			if err != nil {
+				return err
+			}
+			if binary.BigEndian.Uint64(dirPage[off+8:]) != offset || !bytes.Equal(raw[:8], dirPage[off:off+8]) || (i == 0 && !bytes.Equal(raw[:8], r.roots[d][:8])) {
+				return errors.New("snapshots: invalid call-trace routing page boundary")
+			}
+			offset += uint64(binary.BigEndian.Uint32(dirPage[off+16:]))
+			rows += uint64(len(raw) / callTraceRoutingRecBytes)
+		}
+	}
+	if rows != r.rows || offset != r.dataBytes {
+		return errors.New("snapshots: incomplete call-trace routing data")
 	}
 	return nil
+}
+
+func (r *CallTraceRoutingReader) readPage(dirPage []byte, off int) ([]byte, error) {
+	dataRelOff := binary.BigEndian.Uint64(dirPage[off+8 : off+16])
+	compLen := binary.BigEndian.Uint32(dirPage[off+16 : off+20])
+	rawLenField := binary.BigEndian.Uint32(dirPage[off+20 : off+24])
+	storedRaw := rawLenField&compactRoutingPageStoredRaw != 0
+	rawLen := rawLenField &^ compactRoutingPageStoredRaw
+	wantPageSum := dirPage[off+24 : off+56]
+
+	if compLen == 0 || rawLen == 0 || rawLen > callTraceRoutingPageRecords*callTraceRoutingRecBytes || compLen > rawLen ||
+		dataRelOff > r.dataBytes || uint64(compLen) > r.dataBytes-dataRelOff || r.dataOffset > math.MaxInt64 || dataRelOff > math.MaxInt64-r.dataOffset {
+		return nil, errors.New("snapshots: call-trace routing data page outside file")
+	}
+	stored := make([]byte, compLen)
+	if _, err := r.file.ReadAt(stored, int64(r.dataOffset+dataRelOff)); err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if storedRaw {
+		raw = stored
+	} else {
+		_, dec, err := cbBetterCodec()
+		if err != nil {
+			return nil, err
+		}
+		raw, err = dec.DecodeAll(stored, make([]byte, 0, rawLen))
+		if err != nil {
+			return nil, fmt.Errorf("snapshots: decompress call-trace routing page: %w", err)
+		}
+	}
+	if uint32(len(raw)) != rawLen || len(raw)%callTraceRoutingRecBytes != 0 {
+		return nil, errors.New("snapshots: corrupt call-trace routing page length")
+	}
+	gotSum := sha256.Sum256(raw)
+	if !bytes.Equal(gotSum[:], wantPageSum) {
+		return nil, errors.New("snapshots: call-trace routing data page hash mismatch")
+	}
+
+	return raw, nil
 }

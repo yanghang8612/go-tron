@@ -343,27 +343,16 @@ func restoreSnapshotFromVerifiedManifestBoundWithOptions(db ethdb.KeyValueWriter
 		return nil, err
 	}
 	restoredHistory := &RestoreStateDomainHistoryResult{}
-	skipHistory := opts.Profile == FetchProfileFull || opts.Profile == FetchProfileMinimal || opts.Profile == FetchProfileBlocks
+	skipHistory := profileSkipsHistory(opts.Profile)
 	if !skipHistory {
 		restoredHistory, err = mgr.restoreStateDomainHistoryBoundWithOptions(context.Background(), db, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL, true, &binding)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		head, ok, headErr := rawdb.ReadStateCommitmentHead(reader)
-		if headErr != nil {
-			return nil, headErr
-		}
-		if ok && head.TxNum > 0 {
-			if err := staged.WriteSnapshotTxRange(rawdb.StateTxRange{
-				BlockNum:   head.BlockNum,
-				BlockHash:  head.BlockHash,
-				BeginTxNum: head.TxNum,
-				EndTxNum:   head.TxNum,
-			}); err != nil {
-				return nil, err
-			}
-			restoredHistory.TxRangesRestored = 1
+		restoredHistory.TxRangesRestored, err = ensureRestoreCutRange(staged)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if err := binding.verify("verified snapshot restore commit"); err != nil {

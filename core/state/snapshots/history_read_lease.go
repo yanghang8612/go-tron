@@ -30,6 +30,9 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 			release()
 		}
 	}()
+	// Capture before the manifest so an old pinned view can never populate
+	// proofs under the epoch of a later rewind.
+	epoch := m.historyResetEpoch.Load()
 	manifest, err := m.currentManifest()
 	if os.IsNotExist(err) {
 		transferred = true
@@ -46,6 +49,7 @@ func (m *Manager) PinHistoryReadView() (*Manager, func(), error) {
 	// existing path/companion index while the lease pins its files; the public
 	// OpenPinnedManager still detaches externally mutable input.
 	pinned := newPinnedManager(m.dir, manifest, m.chainVerificationCache)
+	pinned.historyResetEpoch.Store(epoch)
 	txBoundsCache := m.getTxRangeBoundsCache()
 	func() {
 		m.mu.RLock()

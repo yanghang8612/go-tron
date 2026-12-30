@@ -533,7 +533,7 @@ func iterateStateDomainChangeBinaryCompactionTxRanges(ctx context.Context, dir s
 			_ = reader.Close()
 			return fmt.Errorf("snapshots: state-domain-change binary segment %q tx range table exceeds int64", source.history.Path)
 		}
-		var previousBlock uint64
+		var previousBlock, previousEnd uint64
 		for i := uint64(0); i < count; i++ {
 			if err := contextError(ctx); err != nil {
 				_ = reader.Close()
@@ -550,7 +550,7 @@ func iterateStateDomainChangeBinaryCompactionTxRanges(ctx context.Context, dir s
 				_ = reader.Close()
 				return fmt.Errorf("snapshots: invalid state-domain-change tx range for block %d in %q", row.BlockNum, source.history.Path)
 			}
-			if i > 0 && row.BlockNum <= previousBlock {
+			if i > 0 && (row.BlockNum <= previousBlock || row.BeginTxNum <= previousEnd) {
 				_ = reader.Close()
 				return fmt.Errorf("snapshots: state-domain-change tx ranges in %q are not sorted", source.history.Path)
 			}
@@ -558,7 +558,7 @@ func iterateStateDomainChangeBinaryCompactionTxRanges(ctx context.Context, dir s
 				_ = reader.Close()
 				return err
 			}
-			previousBlock = row.BlockNum
+			previousBlock, previousEnd = row.BlockNum, row.EndTxNum
 		}
 		if err := reader.Close(); err != nil {
 			return err
@@ -1346,6 +1346,9 @@ func probeStateDomainChangeBinaryTxRangeForBlockContext(ctx context.Context, dir
 	}
 	bounds := stateTxRangeSegmentBounds{
 		firstBlock: firstRow.BlockNum,
+		rowCount:   count,
+		firstTx:    firstRow.BeginTxNum,
+		lastTx:     lastRow.EndTxNum,
 		lastBlock:  lastRow.BlockNum,
 		hasBlocks:  true,
 	}
@@ -1407,6 +1410,9 @@ func iterateStateDomainChangeBinaryTxRangesByBlockRangeContext(ctx context.Conte
 	}
 	bounds := stateTxRangeSegmentBounds{
 		firstBlock: firstRow.BlockNum,
+		rowCount:   count,
+		firstTx:    firstRow.BeginTxNum,
+		lastTx:     lastRow.EndTxNum,
 		lastBlock:  lastRow.BlockNum,
 		hasBlocks:  true,
 	}
@@ -1859,15 +1865,16 @@ func iterateStateDomainChangeBinaryTxRangeTableAt(r io.ReaderAt, fileSize uint64
 	if payloadOffset > math.MaxInt64 {
 		return 0, fmt.Errorf("snapshots: state-domain-change binary segment %q tx range table exceeds int64", ref.Path)
 	}
+	var raw [stateDomainChangeBinaryTxRangeSize]byte
+	var row rawdb.StateTxRange
 	var previousBlock uint64
 	var previousEndTxNum uint64
 	for i := uint64(0); i < count; i++ {
 		offset := stateDomainChangeBinaryTxRangeTableStart(header.version) + 8 + i*stateDomainChangeBinaryTxRangeSize
-		var raw [stateDomainChangeBinaryTxRangeSize]byte
 		if _, err := r.ReadAt(raw[:], int64(offset)); err != nil {
 			return 0, err
 		}
-		row := decodeStateDomainChangeBinaryTxRange(raw[:])
+		decodeStateDomainChangeBinaryTxRangeInto(&row, raw[:])
 		if row.EndTxNum < row.BeginTxNum {
 			return 0, fmt.Errorf("snapshots: state-domain-change binary segment %q tx range for block %d is inverted", ref.Path, row.BlockNum)
 		}
@@ -1880,7 +1887,8 @@ func iterateStateDomainChangeBinaryTxRangeTableAt(r io.ReaderAt, fileSize uint64
 		previousBlock = row.BlockNum
 		previousEndTxNum = row.EndTxNum
 		if fn != nil {
-			cont, err := fn(row)
+			owned := row
+			cont, err := fn(&owned)
 			if err != nil {
 				return 0, err
 			}
@@ -2431,6 +2439,11 @@ func normalizeStateTxRangesForBinary(fromTxNum, toTxNum uint64, changes []*rawdb
 		out = append(out, cloneStateTxRangeForSegment(row))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].BlockNum < out[j].BlockNum })
+	for i := 1; i < len(out); i++ {
+		if out[i].BeginTxNum <= out[i-1].EndTxNum {
+			return nil, fmt.Errorf("snapshots: overlapping tx ranges at block %d", out[i].BlockNum)
+		}
+	}
 	return out, nil
 }
 
@@ -2557,7 +2570,7 @@ func compareBool(a, b bool) int {
 }
 
 func writeLengthPrefixedBytes(buf *bytes.Buffer, data []byte) error {
-	if len(data) > math.MaxUint32 {
+	if uint64(len(data)) > math.MaxUint32 {
 		return fmt.Errorf("snapshots: byte field is too large: %d bytes", len(data))
 	}
 	writeUint32(buf, uint32(len(data)))

@@ -284,6 +284,10 @@ func (s *SectionBloomSegment) SectionBloomBitSet(section, bitIndex uint64) ([]by
 }
 
 func (m *Manager) SectionBloom(section, bitIndex uint64) ([]byte, bool, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
 		return nil, false, err
@@ -312,6 +316,10 @@ func (m *Manager) SectionBloom(section, bitIndex uint64) ([]byte, bool, error) {
 }
 
 func (m *Manager) SectionBloomBitSet(section, bitIndex uint64) ([]byte, bool, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
 		return nil, false, err
@@ -340,6 +348,10 @@ func (m *Manager) SectionBloomBitSet(section, bitIndex uint64) ([]byte, bool, er
 }
 
 func (m *Manager) IterateSectionBloomRows(fromSection, toSection uint64, fn func(section, bitIndex uint64, raw []byte) error) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil || fn == nil {
 		return nil
 	}

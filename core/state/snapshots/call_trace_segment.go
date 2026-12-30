@@ -756,7 +756,7 @@ func BuildCallTraceSegmentFromRawDB(
 			return SegmentRef{}, err
 		}
 	}
-	return builder.finish()
+	return builder.finish(ctx)
 }
 
 type callTraceBigChunkJob struct {
@@ -1374,7 +1374,7 @@ func (b *callTraceSegmentBuilder) writeKey(addr common.AccountID, postings []cal
 	return b.endKey(b.ctx)
 }
 
-func (b *callTraceSegmentBuilder) finish() (SegmentRef, error) {
+func (b *callTraceSegmentBuilder) finish(ctx context.Context) (SegmentRef, error) {
 	if b.bigPipe != nil {
 		pipeErr := b.bigPipe.finish()
 		b.bigPipe = nil
@@ -1546,15 +1546,6 @@ func (b *callTraceSegmentBuilder) finish() (SegmentRef, error) {
 	meta := mw.Metadata()
 	checksumHex := hex.EncodeToString(meta.checksum[:])
 	relPath := CallTraceSegmentRelPath(b.fromBlock, b.toBlock, checksumHex)
-	finalAbs := filepath.Join(b.dir, filepath.FromSlash(relPath))
-	if err := os.Rename(outTmpName, finalAbs); err != nil {
-		return SegmentRef{}, err
-	}
-	outTmpName = ""
-	if err := syncSnapshotDir(filepath.Dir(finalAbs)); err != nil {
-		return SegmentRef{}, err
-	}
-
 	ref := SegmentRef{
 		Rows:             b.postingCount,
 		Dataset:          SegmentDatasetCallTraces,
@@ -1569,7 +1560,7 @@ func (b *callTraceSegmentBuilder) finish() (SegmentRef, error) {
 	if b.sourceBlockHash != (common.Hash{}) {
 		ref.SourceBlockHash = b.sourceBlockHash.Hex()
 	}
-	return ref, nil
+	return installCallTraceOutput(ctx, b.dir, ref, outTmpName)
 }
 
 func buildCallTraceSegmentStream(
@@ -1613,7 +1604,7 @@ func buildCallTraceSegmentStreamWithWorkers(
 			return SegmentRef{}, err
 		}
 	}
-	return builder.finish()
+	return builder.finish(ctx)
 }
 
 func copyTempFileToWriter(f *os.File, dst io.Writer) error {
@@ -1739,7 +1730,7 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			keyDirs[i].crc32c = binary.BigEndian.Uint32(raw[off+40 : off+44])
 			keyDirs[i].aggRole = rawdb.CallTraceRole(raw[off+44])
 			physLen := uint64(keyDirs[i].dataLen &^ callTraceStoredRawBit)
-			if keyDirs[i].dataOff > h.keyDataLen || physLen > h.keyDataLen-keyDirs[i].dataOff ||
+			if keyDirs[i].keyCount == 0 || keyDirs[i].keyCount > callTraceKeyBlockKeys || keyDirs[i].rawLen > callTraceKeyBlockKeys*128 || physLen > uint64(keyDirs[i].rawLen) || keyDirs[i].dataOff > h.keyDataLen || physLen > h.keyDataLen-keyDirs[i].dataOff ||
 				(keyDirs[i].dataLen&callTraceStoredRawBit != 0 && physLen != uint64(keyDirs[i].rawLen)) {
 				_ = f.Close()
 				return nil, errors.New("snapshots: call-trace key block directory bounds mismatch")
@@ -1762,7 +1753,7 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			packedFrames[i].dataLen = binary.BigEndian.Uint32(raw[off+8 : off+12])
 			packedFrames[i].crc32c = binary.BigEndian.Uint32(raw[off+12 : off+16])
 			physLen := uint64(packedFrames[i].dataLen &^ callTraceStoredRawBit)
-			if packedFrames[i].dataOff > h.packedDataLen || physLen > h.packedDataLen-packedFrames[i].dataOff ||
+			if physLen > callTracePackedFrameMax || packedFrames[i].dataOff > h.packedDataLen || physLen > h.packedDataLen-packedFrames[i].dataOff ||
 				(packedFrames[i].dataLen&callTraceStoredRawBit != 0 && physLen > callTracePackedFrameMax) {
 				_ = f.Close()
 				return nil, errors.New("snapshots: call-trace packed frame directory bounds mismatch")
@@ -1791,7 +1782,7 @@ func OpenCallTraceSegment(dir string, ref SegmentRef) (*CallTraceSegment, error)
 			bigChunks[i].aggRole = rawdb.CallTraceRole(raw[off+40])
 			bigChunks[i].crc32c = binary.BigEndian.Uint32(raw[off+44 : off+48])
 			physLen := uint64(bigChunks[i].dataLen &^ callTraceStoredRawBit)
-			if bigChunks[i].dataOff > h.bigChunkDataLen || physLen > h.bigChunkDataLen-bigChunks[i].dataOff ||
+			if bigChunks[i].count > callTraceBigChunkRows || bigChunks[i].rawLen > callTraceBigChunkRows*11 || physLen > uint64(bigChunks[i].rawLen) || bigChunks[i].dataOff > h.bigChunkDataLen || physLen > h.bigChunkDataLen-bigChunks[i].dataOff ||
 				(bigChunks[i].dataLen&callTraceStoredRawBit != 0 && physLen != uint64(bigChunks[i].rawLen)) {
 				_ = f.Close()
 				return nil, errors.New("snapshots: call-trace big chunk directory bounds mismatch")
@@ -2079,6 +2070,9 @@ func (s *CallTraceSegment) readKeyBlockInto(blockIdx int, storedScratch, rawScra
 			}
 			pos += n3
 			e.packedRawOff = pOff
+			if cnt == 0 || cnt > callTraceBigChunkRows || pLen == 0 || pLen > cnt*11 || pOff > math.MaxUint64-pLen || (pOff+pLen-1)/callTracePackedFrameMax >= uint64(len(s.packedFrames)) {
+				return nil, errors.New("snapshots: invalid call-trace packed range")
+			}
 			e.packedRawLen = pLen
 		case callTraceTagBig:
 			cnt, n1 := binary.Uvarint(raw[pos:])
@@ -2101,10 +2095,16 @@ func (s *CallTraceSegment) readKeyBlockInto(blockIdx int, storedScratch, rawScra
 			pos += n3
 			e.firstChunkIdx = firstIdx
 			e.chunkCount = chCnt
+			if !s.validChunkRange(e) {
+				return nil, errors.New("snapshots: invalid call-trace chunk range")
+			}
 		default:
 			return nil, fmt.Errorf("snapshots: unknown call-trace key tag %d", tag)
 		}
 		entries[i] = e
+	}
+	if pos != len(raw) || len(entries) == 0 || entries[0].addr != kd.firstKey {
+		return nil, errors.New("snapshots: call-trace key block boundary mismatch")
 	}
 	return entries, nil
 }
@@ -2315,6 +2315,9 @@ func (s *CallTraceSegment) IterateAddress(
 		return true, nil
 
 	case callTraceTagBig:
+		if !s.validChunkRange(entry) {
+			return false, errors.New("snapshots: invalid call-trace chunk range")
+		}
 		chunks := s.bigChunks[entry.firstChunkIdx : entry.firstChunkIdx+entry.chunkCount]
 		// Binary search first and last overlapping chunks.
 		firstIdx := sort.Search(len(chunks), func(i int) bool { return chunks[i].lastRelTx >= minRel })
@@ -2447,15 +2450,32 @@ func CheckCallTraceSegment(dir string, ref SegmentRef) error {
 	// Verify every key block CRC and ordering.
 	var prev common.AccountID
 	seen := uint64(0)
-	if err := seg.ForEachKey(func(addr common.AccountID, _ rawdb.CallTraceRole) error {
-		if seen > 0 && bytes.Compare(prev[:], addr[:]) >= 0 {
-			return errors.New("snapshots: call-trace segment keys out of order")
+	cursor := ctiKeyCursor{seg: seg, cachedFrameIdx: -1}
+	var scratch []callTracePosting
+	var postings uint64
+	for i := range seg.keyDirs {
+		entries, err := seg.readKeyBlock(i)
+		if err != nil {
+			return err
 		}
-		prev = addr
-		seen++
-		return nil
-	}); err != nil {
-		return err
+		for _, e := range entries {
+			if seen > 0 && bytes.Compare(prev[:], e.addr[:]) >= 0 {
+				return errors.New("snapshots: call-trace segment keys out of order")
+			}
+			prev = e.addr
+			seen++
+			var count uint64
+			if err := cursor.streamPostings(nil, e, &scratch, func(p []callTracePosting) error { count += uint64(len(p)); return nil }); err != nil {
+				return err
+			}
+			if count != e.count {
+				return errors.New("snapshots: call-trace posting count mismatch")
+			}
+			postings += count
+		}
+	}
+	if postings != seg.header.postingCount {
+		return errors.New("snapshots: call-trace segment posting count mismatch")
 	}
 	if seen != seg.header.keyCount {
 		return fmt.Errorf("snapshots: call-trace key count %d != header %d", seen, seg.header.keyCount)
@@ -2892,5 +2912,21 @@ func MergeCallTraceSegmentsWithWorkers(ctx context.Context, dir string, sources 
 			return SegmentRef{}, err
 		}
 	}
-	return builder.finish()
+	return builder.finish(ctx)
+}
+
+func installCallTraceOutput(ctx context.Context, dir string, ref SegmentRef, tmp string) (SegmentRef, error) {
+	scope := newPendingOutputScope(dir)
+	defer scope.Release()
+	if _, err := installImmutableSnapshotFile(dir, ref.Path, tmp, ref.Size, ref.Checksum, scope); err != nil {
+		created := scope.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, nil, created...)
+		return SegmentRef{}, err
+	}
+	handoffPendingOutputsToContext(ctx, dir, scope, ref)
+	return ref, nil
+}
+
+func (s *CallTraceSegment) validChunkRange(e callTraceKeyEntry) bool {
+	return e.chunkCount > 0 && e.firstChunkIdx <= uint64(len(s.bigChunks)) && e.chunkCount <= uint64(len(s.bigChunks))-e.firstChunkIdx
 }

@@ -934,8 +934,8 @@ func collectStateDomainChangeHistoryRecords(db ethdb.Iteratee, cfg DomainCfg, fr
 
 func iterateStateDomainChangeHistoryTxRanges(db ethdb.Iteratee, cfg DomainCfg, fromTxNum, toTxNum uint64, blockRange *stateDomainChangeHistoryBlockRange, fn func(*rawdb.StateTxRange) error) error {
 	var (
-		previousBlock uint64
-		havePrevious  bool
+		previousBlock, previousEnd uint64
+		havePrevious               bool
 	)
 	return iterateStateDomainChangeHistorySourceTxRanges(db, cfg, blockRange, func(row *rawdb.StateTxRange) (bool, error) {
 		if row == nil {
@@ -947,13 +947,13 @@ func iterateStateDomainChangeHistoryTxRanges(db ethdb.Iteratee, cfg DomainCfg, f
 		if row.EndTxNum < fromTxNum || row.BeginTxNum > toTxNum {
 			return true, nil
 		}
-		if havePrevious && row.BlockNum <= previousBlock {
+		if havePrevious && (row.BlockNum <= previousBlock || row.BeginTxNum <= previousEnd) {
 			return false, fmt.Errorf("snapshots: state-domain-change tx ranges are not ordered at block %d", row.BlockNum)
 		}
 		if err := fn(row); err != nil {
 			return false, err
 		}
-		previousBlock = row.BlockNum
+		previousBlock, previousEnd = row.BlockNum, row.EndTxNum
 		havePrevious = true
 		return true, nil
 	})

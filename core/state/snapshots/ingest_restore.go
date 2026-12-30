@@ -7,6 +7,9 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"github.com/gofrs/flock"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"sync"
@@ -51,6 +54,107 @@ type IngestRestoreOptions struct {
 	// ShardCount overrides the power-of-two parallel shard count (1, 2, 4, or 8).
 	// Zero auto-selects from GOMAXPROCS.
 	ShardCount int
+}
+
+// AcquireSnapshotMigrationLock takes the same nonblocking directory lock as
+// offline migrations and the running node. Hold it across verification,
+// restore and publication when using a pinned catalog.
+func AcquireSnapshotMigrationLock(dir string) (func() error, error) {
+	root, err := resolveSnapshotRootStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(root, ".history-reference-migration.lock")
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("snapshots: non-regular migration lock")
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	lock := flock.New(path)
+	ok, err := lock.TryLock()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("snapshots: migration lock held")
+	}
+	return sync.OnceValue(lock.Close), nil
+}
+
+// VerifiedCatalogManifest binds one authenticated profile and generation.
+// The manifest remains private so callers cannot substitute refs after verification.
+type VerifiedCatalogManifest struct {
+	binding  authenticatedSnapshotRootBinding
+	manifest *Manifest
+	report   ManifestVerificationReport
+	profile  FetchProfile
+	window   uint64
+}
+
+func (v *VerifiedCatalogManifest) Manifest() *Manifest { return cloneManifest(v.manifest) }
+
+// PinVerifiedCatalogManifest verifies once under the caller's migration lock.
+func PinVerifiedCatalogManifest(dir string, expected ChainIdentity, keys []ed25519.PublicKey, profile FetchProfile, window uint64) (*VerifiedCatalogManifest, error) {
+	p, err := NormalizeFetchProfile(string(profile))
+	if err != nil {
+		return nil, err
+	}
+	binding, err := captureAuthenticatedSnapshotRootBinding(dir)
+	if err != nil {
+		return nil, err
+	}
+	_, m, r, err := VerifySignedSnapshotCatalogManifestProfile(binding.canonRoot, expected, keys, p, window)
+	if err != nil {
+		return nil, err
+	}
+	if err := binding.verify("catalog verification"); err != nil {
+		return nil, err
+	}
+	return &VerifiedCatalogManifest{binding, cloneManifest(m), *r, p, window}, nil
+}
+
+// RestoreSnapshotWithSSTIngestFromPinnedCatalog uses exactly the pinned
+// generation. The caller must retain the migration lock until return.
+func RestoreSnapshotWithSSTIngestFromPinnedCatalog(db ethdb.KeyValueWriter, v *VerifiedCatalogManifest, opts IngestRestoreOptions) (*RestoreVerifiedSnapshotResult, InFlightMuHashResult, error) {
+	if v == nil || v.manifest == nil {
+		return nil, InFlightMuHashResult{}, errors.New("snapshots: missing verified catalog")
+	}
+	if err := v.binding.verify("pinned restore"); err != nil {
+		return nil, InFlightMuHashResult{}, err
+	}
+	opts.Profile, opts.WindowBlocks = v.profile, v.window
+	before := opts.BeforePublish
+	opts.BeforePublish = func(store ethdb.KeyValueStore, m *Manifest) error {
+		if before != nil {
+			if err := before(store, cloneManifest(m)); err != nil {
+				return err
+			}
+		}
+		// The durable DB marker remains set until root reconciliation and
+		// its directory barrier succeed. No second catalog read is needed.
+		manifestPublicationMu.Lock()
+		defer manifestPublicationMu.Unlock()
+		if err := v.binding.verify("restore publication"); err != nil {
+			return err
+		}
+		dir := v.binding.canonRoot
+		if v.profile == FetchProfileMinimal || v.profile == FetchProfileFull {
+			if err := os.Remove(filepath.Join(dir, ManifestFile)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			bumpProductionManifestWriteEpoch()
+			manifestVisibilityEpoch.Add(1)
+			return syncSnapshotDir(dir)
+		}
+		guard, err := verifyAndSyncPhysicalSegmentRefsWithGuard(dir, m.Segments, nil)
+		if err != nil {
+			return err
+		}
+		return publishManifestLockedWithGuard(dir, cloneManifest(v.manifest), guard)
+	}
+	return restoreSnapshotWithSSTIngestBound(db, v.binding.canonRoot, &v.binding, v.manifest, v.report, opts)
 }
 
 // RestoreSnapshotWithSSTIngestFromVerifiedCatalog verifies the signed snapshot
@@ -169,53 +273,18 @@ func restoreSnapshotWithSSTIngestBound(
 	}
 
 	restoredHistory := &RestoreStateDomainHistoryResult{}
-	skipHistory := opts.Profile == FetchProfileFull || opts.Profile == FetchProfileMinimal || opts.Profile == FetchProfileBlocks
+	skipHistory := profileSkipsHistory(opts.Profile)
 	if !skipHistory {
 		restoredHistory, err = mgr.restoreStateDomainHistoryBoundWithOptions(context.Background(), staged, manifest.VisibleTxStart, manifest.VisibleTxEnd, opts.ETL, true, &binding)
 		if err != nil {
 			return nil, inFlight, err
 		}
-		// Ensure the restored cut block always has a canonical StateTxRange
-		// anchor (e.g. latest-only snapshots with no V7 history segments, or
-		// archive snapshots whose latest cut is ahead of VisibleTxEnd) so
-		// post-restore restarts after syncing new blocks can still verify the
-		// exact restored cut height against StageSnapshotInstall.
-		head, ok, headErr := rawdb.ReadStateCommitmentHead(staged)
-		if headErr != nil {
-			return nil, inFlight, headErr
-		}
-		if ok && head.BlockNum > 0 && head.TxNum > 0 {
-			if _, hasRange, rangeErr := rawdb.ReadStateTxRange(staged, head.BlockNum); rangeErr != nil {
-				return nil, inFlight, rangeErr
-			} else if !hasRange {
-				if err := staged.WriteSnapshotTxRange(rawdb.StateTxRange{
-					BlockNum:   head.BlockNum,
-					BlockHash:  head.BlockHash,
-					BeginTxNum: head.TxNum,
-					EndTxNum:   head.TxNum,
-				}); err != nil {
-					return nil, inFlight, err
-				}
-			}
-		}
 	} else {
-		head, ok, headErr := rawdb.ReadStateCommitmentHead(staged)
-		if headErr != nil {
-			return nil, inFlight, headErr
-		}
-		if ok && head.TxNum > 0 {
-			if err := staged.WriteSnapshotTxRange(rawdb.StateTxRange{
-				BlockNum:   head.BlockNum,
-				BlockHash:  head.BlockHash,
-				BeginTxNum: head.TxNum,
-				EndTxNum:   head.TxNum,
-			}); err != nil {
-				return nil, inFlight, err
-			}
-			restoredHistory.TxRangesRestored = 1
+		restoredHistory.TxRangesRestored, err = ensureRestoreCutRange(staged)
+		if err != nil {
+			return nil, inFlight, err
 		}
 	}
-
 	if err := binding.verify("verified snapshot restore commit"); err != nil {
 		return nil, inFlight, err
 	}
@@ -943,10 +1012,8 @@ func restoreLatestParallelSSTAndMuHashBoundContext(
 	out.Root = common.Hash(finalized.Digest)
 	out.State = finalized.State
 
-	if verifyAgainstManifest {
-		if err := verifyInFlightMuHashBeforeIngest(manifest, txNum, decodedMeta, &out, true); err != nil {
-			return out, err
-		}
+	if err := verifyInFlightMuHashBeforeIngest(manifest, txNum, decodedMeta, &out, verifyAgainstManifest); err != nil {
+		return out, err
 	}
 
 	// 7. Atomically ingest all verified SSTs into Pebble (or flush fallback batches).
@@ -1043,6 +1110,12 @@ func verifyInFlightMuHashBeforeIngest(
 		return fmt.Errorf("snapshots: commitment checkpoint segment present but no latest checkpoint pointer at txNum %d", txNum)
 	}
 
+	if hasLatestCP && !hasHead {
+		if inFlight.Root != latestCP.Root {
+			return errors.New("snapshots: in-flight MuHash3072 differs from checkpoint")
+		}
+		inFlight.Verified = true
+	}
 	if hasHead {
 		if hasRoot && expectedRoot != expectedHead.Root {
 			return errors.New("snapshots: restored latest commitment root / HEAD mismatch")
@@ -1086,26 +1159,25 @@ func isLatestBulkRestoreTargetEmpty(db ethdb.KeyValueWriter) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	selected := map[string]bool{
-		"account_latest":    true,
-		"account_kv_latest": true,
-		"kv_generation":     true,
-		"state_code":        true,
+	reader, ok := db.(ethdb.KeyValueReader)
+	if !ok {
+		return false, nil
 	}
-	for _, rng := range rawdb.DiskSpaceObservationRanges() {
-		if !selected[rng.Name] {
-			continue
-		}
-		it := iteratee.NewIterator(rng.Start, nil)
-		hasAny := it.Next()
-		itErr := it.Error()
-		it.Release()
-		if itErr != nil {
-			return false, itErr
-		}
-		if hasAny {
+	if _, found, err := rawdb.ReadStateCommitmentHead(reader); err != nil || found {
+		return false, err
+	}
+	if _, found, err := rawdb.ReadLatestDomainCommitmentRoot(reader); err != nil || found {
+		return false, err
+	}
+	if err := rawdb.CheckEmptyStateCommitmentSources(iteratee); err != nil {
+		if errors.Is(err, rawdb.ErrStateCommitmentHead) {
 			return false, nil
 		}
+		return false, err
+	}
+	hasCode := false
+	if err := rawdb.IterateStateCode(iteratee, func(rawdb.StateCodeRow) (bool, error) { hasCode = true; return false, nil }); err != nil || hasCode {
+		return false, err
 	}
 	return true, nil
 }

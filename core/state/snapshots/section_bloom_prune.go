@@ -33,13 +33,32 @@ type sectionBloomPruneBounds struct {
 // cold section-bloom segment has been verified and every hot row in the
 // segment's section range has an exact cold match.
 func PruneHotSectionBlooms(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotSectionBloomResult, error) {
-	return pruneHotSectionBlooms(db, dir, manifest, sectionBloomPruneBounds{})
+	return PruneHotSectionBloomsWithOptions(db, dir, manifest, SnapshotPruneOptions{})
+}
+
+func PruneHotSectionBloomsWithOptions(db ethdb.KeyValueStore, dir string, manifest *Manifest, opts SnapshotPruneOptions) (*PruneHotSectionBloomResult, error) {
+	release, err := lockPruneManifest(dir, manifest, SegmentSectionBloom, opts.MigrationLockHeld)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if !opts.WithProgress {
+		return pruneHotSectionBlooms(db, dir, manifest, sectionBloomPruneBounds{})
+	}
+	if err := reconcilePruneResume(db, manifest, rawdb.StageSnapshotSectionBloomPrune); err != nil {
+		return nil, err
+	}
+	return pruneHotSectionBloomsWithProgress(db, dir, manifest)
 }
 
 // PruneHotSectionBloomsWithProgress prunes covered hot section-bloom rows after
 // the persisted StageSnapshotSectionBloomPrune boundary and advances that
 // boundary when a verified cold segment is processed.
 func PruneHotSectionBloomsWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotSectionBloomResult, error) {
+	return PruneHotSectionBloomsWithOptions(db, dir, manifest, SnapshotPruneOptions{WithProgress: true})
+}
+
+func pruneHotSectionBloomsWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotSectionBloomResult, error) {
 	if db == nil {
 		return nil, errors.New("snapshots: nil section bloom prune database")
 	}

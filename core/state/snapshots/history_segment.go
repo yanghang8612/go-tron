@@ -338,6 +338,10 @@ func openStateDomainChangeHistoryChanges(dir string, ref SegmentRef) ([]*rawdb.S
 }
 
 func (m *Manager) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil {
 		return nil
 	}
@@ -397,6 +401,10 @@ func (m *Manager) IterateStateDomainChanges(fromTxNum, toTxNum uint64, fn func(*
 }
 
 func (m *Manager) IterateStateDomainChangesByKey(fromTxNum, toTxNum uint64, flatDomain rawdb.StateFlatDomain, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalKey []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil {
 		return nil
 	}
@@ -561,6 +569,7 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 		historyReadLeaseGate.RLock()
 		defer historyReadLeaseGate.RUnlock()
 	}
+	epoch := m.historyResetEpoch.Load()
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
 		return out, err
@@ -601,7 +610,9 @@ func (m *Manager) FirstStateDomainChangesContext(ctx context.Context, fromTxNum,
 			cacheOK  bool
 		)
 		if hasContiguousCold {
-			cacheGen, cacheOK = cache.ensureEpochBound(manifest.HistoryStagingResetEpoch, manifest.VisibleTxStart, coldMaxTx)
+			cacheGen, cacheOK = cache.ensureEpochBound(manifest.HistoryStagingResetEpoch, manifest.VisibleTxStart, coldMaxTx, epoch)
+		} else {
+			cache.Reset()
 		}
 		hasUncoveredColdGap := rawColdMaxTx > coldMaxTx && toTxNum > coldMaxTx
 		if (!hasContiguousCold && rawColdMaxTx > 0) || (hasContiguousCold && (!cacheOK || hasUncoveredColdGap)) {
@@ -1456,6 +1467,10 @@ func (m *Manager) FindFirstStateDomainChangesByPrefix(
 	domain kvdomains.KVDomain,
 	logicalPrefix []byte,
 ) (map[string]*rawdb.StateDomainChange, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1529,6 +1544,10 @@ func (m *Manager) FindFirstStateDomainChangesByDomains(
 	generation uint64,
 	domains []kvdomains.KVDomain,
 ) (map[kvdomains.KVDomain]map[string]*rawdb.StateDomainChange, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1630,6 +1649,10 @@ func (m *Manager) FindFirstStateDomainChangesByDomains(
 }
 
 func (m *Manager) IterateStateDomainChangesByPrefix(fromTxNum, toTxNum uint64, owner common.Address, generation uint64, domain kvdomains.KVDomain, logicalPrefix []byte, fn func(*rawdb.StateDomainChange) (bool, error)) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil {
 		return nil
 	}
@@ -1682,6 +1705,10 @@ func (m *Manager) RestoreStateDomainHistoryWithOptions(db ethdb.KeyValueWriter, 
 }
 
 func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context, db ethdb.KeyValueWriter, fromTxNum, toTxNum uint64, opts RestoreETLOptions, requireChecksums bool, rootBinding *authenticatedSnapshotRootBinding) (*RestoreStateDomainHistoryResult, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil {
 		return nil, errors.New("snapshots: nil manager")
 	}
@@ -1703,7 +1730,7 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 			fromTxNum, toTxNum, manifest.VisibleTxStart, manifest.VisibleTxEnd)
 	}
 	cfg, ok := DefaultDomainRegistry().Dataset(SegmentDatasetStateDomainChange)
-	if !ok || cfg.WriteHotHistoryRow == nil || cfg.WriteHotHistoryIndex == nil || cfg.WriteHotHistoryTxRange == nil {
+	if !ok || cfg.WriteHotHistoryBlock == nil || cfg.WriteHotHistoryIndex == nil || cfg.WriteHotHistoryTxRange == nil {
 		return nil, errors.New("snapshots: missing state-domain hot history writers")
 	}
 
@@ -1729,10 +1756,29 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 	restoreWriter := ethdb.KeyValueWriter(collector)
 
 	txRanges := make(map[uint64]*rawdb.StateTxRange)
-	onChange := func(change *rawdb.StateDomainChange) (bool, error) {
-		if err := cfg.WriteHotHistoryRow(restoreWriter, change); err != nil {
-			return false, err
+	// Authenticated input is chronological within each segment. Carry the
+	// open block across adjacent tx-sliced segments and emit one seq-0 pack.
+	var pack []*rawdb.StateDomainChange
+	flush := func() error {
+		if len(pack) == 0 {
+			return nil
 		}
+		err := cfg.WriteHotHistoryBlock(restoreWriter, pack)
+		clear(pack)
+		pack = pack[:0]
+		return err
+	}
+	onChange := func(change *rawdb.StateDomainChange) (bool, error) {
+		if len(pack) > 0 && pack[0].BlockNum != change.BlockNum {
+			if change.BlockNum < pack[0].BlockNum {
+				return false, errors.New("snapshots: out of order history restore")
+			}
+			if err := flush(); err != nil {
+				return false, err
+			}
+		}
+		change.Seq = uint64(len(pack)) + 1
+		pack = append(pack, change)
 		if err := cfg.WriteHotHistoryIndex(restoreWriter, change); err != nil {
 			return false, err
 		}
@@ -1743,8 +1789,11 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 		return true, nil
 	}
 	onTxRange := func(row *rawdb.StateTxRange) (bool, error) {
-		if row == nil || row.BeginTxNum < fromTxNum || row.EndTxNum > toTxNum {
+		if row == nil || row.EndTxNum < fromTxNum || row.BeginTxNum > toTxNum {
 			return true, nil
+		}
+		if row.BeginTxNum < fromTxNum || row.EndTxNum > toTxNum {
+			return false, fmt.Errorf("snapshots: restore bounds split block %d [%d,%d]", row.BlockNum, row.BeginTxNum, row.EndTxNum)
 		}
 		return true, mergeStateTxRange(txRanges, cloneStateTxRangeForSegment(row))
 	}
@@ -1752,7 +1801,9 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 	// Authenticate and consume each history segment (records, explicit tx
 	// ranges, index, and V6/V7 accessor) ONCE on its open descriptors under a
 	// single operation-wide root binding before committing collector.Load(db).
-	for _, ref := range manifest.Segments {
+	rows, _ := visibleTxRangeHistoryRows(manifest)
+	for _, idx := range rows {
+		ref := manifest.Segments[idx]
 		if ref.Dataset != SegmentDatasetStateDomainChange || ref.Kind != SegmentHistory || ref.ToTxNum < fromTxNum || ref.FromTxNum > toTxNum {
 			continue
 		}
@@ -1791,6 +1842,9 @@ func (m *Manager) restoreStateDomainHistoryBoundWithOptions(ctx context.Context,
 		}
 	}
 
+	if err := flush(); err != nil {
+		return nil, err
+	}
 	blockNums := make([]uint64, 0, len(txRanges))
 	for blockNum := range txRanges {
 		blockNums = append(blockNums, blockNum)
@@ -2071,7 +2125,7 @@ func (s *StateDomainChangeSegment) Validate() error {
 		if row.EndTxNum < s.FromTxNum || row.BeginTxNum > s.ToTxNum {
 			return fmt.Errorf("snapshots: state tx range for block %d outside segment range [%d,%d]", row.BlockNum, s.FromTxNum, s.ToTxNum)
 		}
-		if i > 0 && row.BlockNum <= s.TxRanges[i-1].BlockNum {
+		if i > 0 && (row.BlockNum <= s.TxRanges[i-1].BlockNum || row.BeginTxNum <= s.TxRanges[i-1].EndTxNum) {
 			return errors.New("snapshots: state tx ranges are not sorted")
 		}
 	}

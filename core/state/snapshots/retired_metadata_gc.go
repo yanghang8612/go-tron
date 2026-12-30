@@ -112,12 +112,17 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 		}
 		return result, nil
 	}
-	rootInfo, deferred := retiredMetadataSweepGuard(dir, fs)
+	rootInfo, deferred := retiredMetadataRootGuard(dir, fs)
 	if deferred != "" {
 		result.Deferred = deferred
 		return result, nil
 	}
 	result.root = rootInfo
+	pins, reason := publishedRetiredMetadataPins(dir, fs)
+	if reason != "" {
+		result.Deferred = reason
+		return result, nil
+	}
 
 	chunks, next := retiredMetadataSweepChunks(old.Retired, cursor, limit)
 	result.Next = next
@@ -138,7 +143,7 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 	parentCache := make(map[string]os.FileInfo, len(chunks))
 	probeCount := 0
 	probeMissingWithParents := func(relPath string) (bool, []string, error) {
-		if relPath == "" {
+		if relPath == "" || pins[relPath] {
 			return false, nil, nil
 		}
 		if missingByPath[relPath] {
@@ -391,6 +396,13 @@ func prepareRetiredMetadataSweepWithFS(ctx context.Context, dir string, old *Man
 }
 
 func retiredMetadataSweepGuard(dir string, fs retiredMetadataSweepFS) (os.FileInfo, string) {
+	rootInfo, reason := retiredMetadataRootGuard(dir, fs)
+	if reason == "" {
+		_, reason = publishedRetiredMetadataPins(dir, fs)
+	}
+	return rootInfo, reason
+}
+func retiredMetadataRootGuard(dir string, fs retiredMetadataSweepFS) (os.FileInfo, string) {
 	rootInfo, err := fs.lstat(dir)
 	if err != nil || rootInfo == nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, retiredMetadataDeferredSnapshotRoot
@@ -402,40 +414,43 @@ func retiredMetadataSweepGuard(dir string, fs retiredMetadataSweepFS) (os.FileIn
 			return rootInfo, retiredMetadataDeferredMigration
 		}
 	}
-	// A legacy catalog leases mutable manifest.json. Immutable catalogs also
-	// have a published generation below, but treating any catalog presence as a
-	// conservative defer closes incomplete-upgrade and catalog-check-error gaps.
-	if _, err := fs.lstat(filepath.Join(dir, SnapshotCatalogFile)); err == nil || !os.IsNotExist(err) {
-		return rootInfo, retiredMetadataDeferredCatalog
-	}
-	if publishedRetiredMetadataLeasePresent(dir, fs) {
-		return rootInfo, retiredMetadataDeferredPublished
-	}
 	return rootInfo, ""
 }
 
-func publishedRetiredMetadataLeasePresent(dir string, fs retiredMetadataSweepFS) bool {
-	root := filepath.Join(dir, SnapshotPublishedDir)
-	info, err := fs.lstat(root)
-	if os.IsNotExist(err) {
-		return false
+// Legacy catalogs lease the exact mutable root. Immutable catalogs and
+// retained generations protect only the segments active in their views.
+func publishedRetiredMetadataPins(dir string, fs retiredMetadataSweepFS) (map[string]bool, string) {
+	var current string
+	if info, err := fs.lstat(filepath.Join(dir, SnapshotCatalogFile)); !os.IsNotExist(err) {
+		if err != nil || info == nil || !info.Mode().IsRegular() {
+			return nil, retiredMetadataDeferredCatalog
+		}
+		cat, err := LoadSnapshotCatalog(dir)
+		if err != nil || cat.ManifestPath == ManifestFile {
+			return nil, retiredMetadataDeferredCatalog
+		}
+		current = cat.ManifestPath
 	}
-	if err != nil || info == nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return true
+	if _, err := fs.readDir(filepath.Join(dir, SnapshotPublishedDir)); err != nil && !os.IsNotExist(err) {
+		return nil, retiredMetadataDeferredPublished
 	}
-	entries, err := fs.readDir(root)
-	if err != nil {
-		return true
+	published, _, _, _, stale, err := loadPublishedSnapshotManifestsWithStamps(dir)
+	if err != nil || stale {
+		return nil, retiredMetadataDeferredPublished
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, "manifest-") && strings.HasSuffix(name, ".json") {
-			// Do not decode every retained generation on each cold pass. Any
-			// possible immutable generation conservatively pauses metadata GC.
-			return true
+	pins := make(map[string]bool)
+	for _, generation := range published {
+		if current == generation.Path {
+			current = ""
+		}
+		for _, seg := range generation.Manifest.Segments {
+			pins[seg.Path] = true
 		}
 	}
-	return false
+	if current != "" {
+		return nil, retiredMetadataDeferredCatalog
+	}
+	return pins, ""
 }
 
 func retiredMetadataParentsPresent(ctx context.Context, root, canonRoot, rel string, lstat func(string) (os.FileInfo, error), cache map[string]os.FileInfo) ([]string, string, bool) {

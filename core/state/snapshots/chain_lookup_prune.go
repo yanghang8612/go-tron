@@ -3,6 +3,7 @@ package snapshots
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -43,7 +44,26 @@ type chainLookupPruneStageBoundary struct {
 // It does not delete b-<num>/tib-<num>; the freezer runner already owns those
 // numbered rows via DeleteFrozenBlockRange.
 func PruneHotChainLookups(db ethdb.KeyValueWriter, dir string, manifest *Manifest) (*PruneHotChainLookupResult, error) {
-	return pruneHotChainLookups(db, dir, manifest, chainLookupPruneBounds{})
+	return PruneHotChainLookupsWithOptions(db, dir, manifest, SnapshotPruneOptions{})
+}
+
+func PruneHotChainLookupsWithOptions(db ethdb.KeyValueWriter, dir string, manifest *Manifest, opts SnapshotPruneOptions) (*PruneHotChainLookupResult, error) {
+	release, err := lockPruneManifest(dir, manifest, SegmentChainFreezer, opts.MigrationLockHeld)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if !opts.WithProgress {
+		return pruneHotChainLookups(db, dir, manifest, chainLookupPruneBounds{})
+	}
+	store, ok := db.(ethdb.KeyValueStore)
+	if !ok {
+		return nil, errors.New("snapshots: progress requires readable database")
+	}
+	if err := reconcilePruneResume(store, manifest, rawdb.StageSnapshotChainLookupPrune); err != nil {
+		return nil, err
+	}
+	return pruneHotChainLookupsWithProgress(store, dir, manifest)
 }
 
 // PruneHotChainLookupsWithProgress deletes covered hot lookup rows after the
@@ -52,6 +72,10 @@ func PruneHotChainLookups(db ethdb.KeyValueWriter, dir string, manifest *Manifes
 // hash-keyed lookup rows are removed only after the local ancient store is
 // known to cover the matching num-keyed block/tx-info rows.
 func PruneHotChainLookupsWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotChainLookupResult, error) {
+	return PruneHotChainLookupsWithOptions(db, dir, manifest, SnapshotPruneOptions{WithProgress: true})
+}
+
+func pruneHotChainLookupsWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotChainLookupResult, error) {
 	if db == nil {
 		return nil, errors.New("snapshots: nil chain lookup prune database")
 	}
@@ -159,6 +183,9 @@ func verifyChainLookupPruneStageBoundary(dir string, manifest *Manifest, stage r
 	}
 	ref, ok := chainFreezerRefCoveringBlock(manifest, boundary.block)
 	if !ok {
+		if stage == rawdb.StageSnapshotChainLookupPrune {
+			return errors.New("snapshots: chain lookup prune stage outside active coverage")
+		}
 		return nil
 	}
 	hash, err := chainFreezerSegmentBlockHash(dir, ref, boundary.block)
@@ -194,15 +221,27 @@ func pruneHotChainLookups(db ethdb.KeyValueWriter, dir string, manifest *Manifes
 		return nil, err
 	}
 	result := new(PruneHotChainLookupResult)
-	for _, freezerRef := range manifest.Segments {
-		if freezerRef.Kind != SegmentChainFreezer {
-			continue
+	refs := make([]SegmentRef, 0)
+	for _, ref := range manifest.Segments {
+		if ref.Kind == SegmentChainFreezer {
+			refs = append(refs, ref)
 		}
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].FromTxNum < refs[j].FromTxNum })
+	var expectedNext uint64
+	if bounds.hasLastPrunedBlock {
+		expectedNext = bounds.lastPrunedBlock + 1
+	}
+	for _, freezerRef := range refs {
 		if bounds.hasLastPrunedBlock && freezerRef.ToTxNum <= bounds.lastPrunedBlock {
 			continue
 		}
 		if bounds.hasMaxBlock && freezerRef.FromTxNum > bounds.maxBlock {
 			continue
+		}
+		// Missing coverage cannot prove absence of hash-keyed hot rows.
+		if bounds.stopOnGap && freezerRef.FromTxNum > expectedNext {
+			break
 		}
 		indexRef, ok := chainIndexRefForFreezer(manifest, freezerRef)
 		if !ok {
@@ -215,20 +254,26 @@ func pruneHotChainLookups(db ethdb.KeyValueWriter, dir string, manifest *Manifes
 		if err := VerifyChainIndexSegmentAgainstChainFreezer(dir, indexRef, freezerRef); err != nil {
 			return nil, err
 		}
-		pruned, err := pruneHotChainLookupsForFreezerSegment(db, dir, freezerRef, result, bounds)
+		pruned, err := pruneHotChainLookupsForFreezerSegment(db, dir, freezerRef, indexRef, result, bounds)
 		if err != nil {
 			return nil, err
 		}
 		if pruned {
 			result.ColdIndexSegments++
+			expectedNext = result.ToBlock + 1
 		}
 	}
 	return result, nil
 }
 
-func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, ref SegmentRef, result *PruneHotChainLookupResult, bounds chainLookupPruneBounds) (bool, error) {
+func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, ref, indexRef SegmentRef, result *PruneHotChainLookupResult, bounds chainLookupPruneBounds) (bool, error) {
+	index, err := OpenChainIndexSegment(dir, indexRef)
+	if err != nil {
+		return false, err
+	}
+	defer index.Close()
 	var pruned bool
-	err := iterateChainFreezerSegmentRows(dir, ref, func(row chainFreezerRow) error {
+	err = iterateChainFreezerSegmentRows(dir, ref, func(row chainFreezerRow) error {
 		if bounds.hasLastPrunedBlock && row.blockNum <= bounds.lastPrunedBlock {
 			return nil
 		}
@@ -255,14 +300,25 @@ func pruneHotChainLookupsForFreezerSegment(db ethdb.KeyValueWriter, dir string, 
 		}
 		result.BlockIndexesDeleted++
 		if len(row.stateRootRaw) == common.HashLength || row.blockNum == 0 {
-			rawdb.DeleteBlockStateRoot(db, blockHash)
+			if err := rawdb.DeleteBlockStateRootStrict(db, blockHash); err != nil {
+				return err
+			}
 			result.StateRootsDeleted++
 		}
 		var txKeyBuf [64]byte
-		for _, tx := range block.Transactions() {
+		for ordinal, tx := range block.Transactions() {
 			hashes, n := rawdb.TransactionIndexHashes(tx)
 			for i := 0; i < n; i++ {
 				txHash := hashes[i]
+				if i > 0 {
+					lookup, ok, err := index.TransactionIndexByHash(txHash)
+					if err != nil {
+						return err
+					}
+					if !ok || lookup.BlockNum != row.blockNum || lookup.TxIndex != uint32(ordinal) {
+						continue
+					}
+				}
 				if err := rawdb.DeleteTransactionIndexInto(db, txKeyBuf[:], txHash[:]); err != nil {
 					return err
 				}

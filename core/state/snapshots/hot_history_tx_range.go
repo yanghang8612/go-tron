@@ -66,7 +66,11 @@ func (cfg DomainCfg) HotHistoryTxNumAtBlockEnd(db ethdb.KeyValueReader, blockNum
 			}
 		}
 		if prunedTx, hasPrune, pruneErr := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); pruneErr == nil && hasPrune && prunedTx > floor {
-			floor = prunedTx
+			// SnapshotHotPrune is a txNum, not a block number. Without its
+			// block watermark it cannot safely bound an earlier query.
+			if pruneBlock, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotPrune); err == nil && ok && pruneBlock <= blockNum {
+				floor = prunedTx
+			}
 		}
 		if idxBlock, hasIdx, idxErr := rawdb.ReadStageProgress(db, rawdb.StageStateHistoryIndex); idxErr == nil && hasIdx && idxBlock > 0 && idxBlock < blockNum {
 			if idxRow, hasIdxRow, rowErr := cfg.HotHistoryTxRangeForBlock(db, idxBlock); rowErr == nil && hasIdxRow {

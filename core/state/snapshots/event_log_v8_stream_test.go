@@ -30,7 +30,7 @@ func buildStreamV8ParityCorpus(fromBlock, toBlock uint64) ([]streamTestBlock, []
 	}
 	topics := make([]common.Hash, 24)
 	for i := range topics {
-		binary.BigEndian.PutUint64(topics[i][0:8], uint64(0xDEAD0000+i))
+		binary.BigEndian.PutUint64(topics[i][0:8], 0xDEAD0000+uint64(i))
 		binary.BigEndian.PutUint64(topics[i][24:32], uint64(i*17+3))
 	}
 
@@ -661,4 +661,47 @@ func TestEventLogV8Stream_MultiChunkInitialSpillByteForByteParity(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestEventLogStreamAuthenticatedEndAndScopedIndexFailure(t *testing.T) {
+	blocks, _ := buildStreamV8ParityCorpus(1, 4)
+	makeWriter := func(dir string, n int) *EventLogV8StreamWriter {
+		w, err := NewEventLogV8StreamWriter(t.Context(), EventLogV8StreamConfig{Dir: dir, FromBlock: 1, ToBlock: 4, SourceBlockHash: blocks[3].hash})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(w.Abort)
+		for _, b := range blocks[:n] {
+			if err := w.AddBlock(b.num, b.hash, b.infos); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w
+	}
+	if _, _, err := makeWriter(t.TempDir(), 3).Finish(t.Context()); err == nil {
+		t.Fatal("missing terminal block accepted")
+	}
+	ev, idx, err := makeWriter(t.TempDir(), 4).Finish(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	w := makeWriter(dir, 4)
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, idx.Path)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, idx.Path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, release := WithPendingOutputScope(t.Context(), dir)
+	defer release()
+	if _, _, err := w.Finish(ctx); err == nil {
+		t.Fatal("index collision accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ev.Path)); !os.IsNotExist(err) {
+		t.Fatalf("failed index left segment: %v", err)
+	}
+	if got, err := os.Stat(filepath.Join(dir, idx.Path)); err != nil || !got.IsDir() {
+		t.Fatal("existing index replaced")
+	}
 }

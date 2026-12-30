@@ -396,11 +396,10 @@ func writeManifestBytesWithSyncAndGuard(dir string, data []byte, syncDir func(st
 		return err
 	}
 	renameTarget := filepath.Join(targetDir, ManifestFile)
-	syncSeq := beginManifestDirPendingSync(targetDir)
 	if err := os.Rename(tmpName, renameTarget); err != nil {
-		abortManifestDirPendingSync(targetDir, syncSeq)
 		return err
 	}
+	syncSeq := beginManifestDirPendingSync(targetDir)
 	bumpProductionManifestWriteEpoch()
 	manifestVisibilityEpoch.Add(1)
 	// The manifest is the publication boundary for cold coverage. Persist the
@@ -438,20 +437,6 @@ func beginManifestDirPendingSync(targetDir string) uint64 {
 	return seq
 }
 
-func abortManifestDirPendingSync(targetDir string, seq uint64) {
-	key := canonicalSnapshotPath(targetDir)
-	pendingManifestSyncMu.Lock()
-	defer pendingManifestSyncMu.Unlock()
-	if pendingManifestSyncLatest[key] == seq && pendingManifestSyncedSeq[key] == seq-1 {
-		if seq == 1 {
-			delete(pendingManifestSyncLatest, key)
-			delete(pendingManifestSyncedSeq, key)
-		} else {
-			pendingManifestSyncLatest[key] = seq - 1
-		}
-	}
-}
-
 func completeManifestDirPendingSync(targetDir string, seq uint64) {
 	key := canonicalSnapshotPath(targetDir)
 	pendingManifestSyncMu.Lock()
@@ -469,6 +454,8 @@ func completeManifestDirPendingSync(targetDir string, seq uint64) {
 // manifest.json rename in dir has durably synced its parent directory entry
 // before destructive hot-history or state-code pruning relies on it.
 func EnsureManifestDirSynced(dir string) error {
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	if dir == "" {
 		return nil
 	}
@@ -493,6 +480,8 @@ func EnsureManifestDirSynced(dir string) error {
 // so a crash between a prior process's os.Rename(tmp, manifest.json) and its
 // directory fsync cannot leave manifest.json unpersisted on power loss.
 func EnsureManifestDirSyncedForce(dir string) error {
+	manifestPublicationMu.Lock()
+	defer manifestPublicationMu.Unlock()
 	if dir == "" {
 		return nil
 	}

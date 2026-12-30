@@ -381,18 +381,9 @@ func verifyChainFreezerSnapshotCompanionsSinglePass(dir string, freezerRef, inde
 			return fmt.Errorf("snapshots: chain-index segment %q missing block hash %x at block %d", indexRef.Path, blockHash, row.blockNum)
 		}
 		blocksSeen++
-		for txIndex, tx := range block.Transactions() {
-			txHash := tx.Hash()
-			lookup, ok, err := index.TransactionIndexByHash(txHash)
-			if err != nil {
-				return err
-			}
-			if !ok || lookup.BlockNum != row.blockNum || lookup.TxIndex != uint32(txIndex) {
-				return fmt.Errorf("snapshots: chain-index segment %q missing tx hash %x at block %d index %d", indexRef.Path, txHash, row.blockNum, txIndex)
-			}
-			txsSeen++
-		}
-		return nil
+		count, err := verifyChainIndexBlockTransactions(index, indexRef, block, row.blockNum)
+		txsSeen += count
+		return err
 	})
 	if err != nil {
 		return err

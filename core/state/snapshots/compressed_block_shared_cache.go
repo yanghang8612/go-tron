@@ -59,7 +59,7 @@ type decodedBlockCacheShard struct {
 // decompressed blocks shared across concurrent readers on ImmutableReadCache.
 type compressedBlockSharedCache struct {
 	maxBytes int
-	shards   [decodedBlockCacheShards]decodedBlockCacheShard
+	shards   []decodedBlockCacheShard
 	total    atomic.Int64
 	hits     atomic.Uint64
 	misses   atomic.Uint64
@@ -71,10 +71,12 @@ func newCompressedBlockSharedCache(maxBytes int) *compressedBlockSharedCache {
 		return nil
 	}
 	c := &compressedBlockSharedCache{maxBytes: maxBytes}
-	perShard := maxBytes / decodedBlockCacheShards
-	if perShard < 1<<20 {
-		perShard = 1 << 20
+	n := decodedBlockCacheShards
+	for n > 1 && maxBytes/n < 1<<20 {
+		n /= 2
 	}
+	c.shards = make([]decodedBlockCacheShard, n)
+	perShard := maxBytes / n
 	for i := range c.shards {
 		c.shards[i] = decodedBlockCacheShard{
 			maxBytes: perShard,
@@ -88,7 +90,7 @@ func newCompressedBlockSharedCache(maxBytes int) *compressedBlockSharedCache {
 
 func (c *compressedBlockSharedCache) shardFor(key decodedBlockCacheKey) *decodedBlockCacheShard {
 	h := key.readerID*0x9e3779b97f4a7c15 ^ uint64(key.blockIdx)*0xbf58476d1ce4e5b9
-	return &c.shards[h&(decodedBlockCacheShards-1)]
+	return &c.shards[h&uint64(len(c.shards)-1)]
 }
 
 func (c *compressedBlockSharedCache) get(readerID uint64, blockIdx int) ([]byte, bool) {

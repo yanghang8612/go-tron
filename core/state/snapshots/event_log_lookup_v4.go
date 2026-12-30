@@ -204,7 +204,7 @@ func buildEventLogLookupV4(dir, base string, keySize int, postings map[string][]
 			b.close()
 			return nil, err
 		}
-		if len(raw) >= int(eventLogLookupV4StoredRaw) {
+		if uint64(len(raw)) >= uint64(eventLogLookupV4StoredRaw) {
 			b.close()
 			return nil, errors.New("snapshots: V5 compact lookup key block exceeds uint32 length limit")
 		}
@@ -284,7 +284,7 @@ func compressEventLogLookupV4KeyBlock(raw []byte) ([]byte, uint32, error) {
 		return nil, 0, err
 	}
 	compressed := enc.EncodeAll(raw, nil)
-	if len(compressed) >= len(raw) || len(compressed) >= int(eventLogLookupV4StoredRaw) {
+	if len(compressed) >= len(raw) || uint64(len(compressed)) >= uint64(eventLogLookupV4StoredRaw) {
 		return raw, rawLength, nil
 	}
 	return compressed, uint32(len(compressed)), nil

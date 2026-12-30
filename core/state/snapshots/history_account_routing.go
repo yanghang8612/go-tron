@@ -1128,6 +1128,21 @@ func buildAccountHistoryRoutingWithPolicy(
 		workers = accountRoutingIdleWorkers
 	}
 
+	// Stage-2 compaction can cross an old shard edge. Give that source
+	// its own shard. Publication retires overlapping pages atomically and
+	// the tail/gap passes refill the remaining disjoint intervals.
+	if allowSealedRewrite {
+		for _, src := range sources {
+			h := src.history
+			idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= h.FromTxNum })
+			if idx < len(shards) && shards[idx].FromTxNum <= h.ToTxNum &&
+				(h.FromTxNum < shards[idx].FromTxNum || h.ToTxNum > shards[idx].ToTxNum) &&
+				src.accessor.Size <= historyRoutingMaxAccessorBytes {
+				return buildAccountHistoryRoutingShard(ctx, dir, sources, h.FromTxNum, h.ToTxNum, 1, nil, accountRoutingDictionaryBudget{remaining: ^uint64(0)}, workers)
+			}
+		}
+	}
+
 	// Priority 1: extend the open frontier tail shard, or start a new disjoint
 	// tail shard when the last shard is sealed (e.g. legacy multi-GB monolith).
 	if len(shards) == 0 {

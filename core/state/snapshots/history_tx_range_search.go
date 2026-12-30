@@ -31,9 +31,11 @@ func stateTxRangeBoundsKeyFor(ref SegmentRef) stateTxRangeBoundsKey {
 }
 
 type stateTxRangeSegmentBounds struct {
-	firstBlock uint64
-	lastBlock  uint64
-	hasBlocks  bool
+	firstBlock      uint64
+	rowCount        uint64
+	firstTx, lastTx uint64
+	lastBlock       uint64
+	hasBlocks       bool
 }
 
 type stateTxRangeBoundsCache struct {
@@ -223,7 +225,50 @@ func stateTxRangeVisibleInSegment(manifest *Manifest, ref SegmentRef, row *rawdb
 	return true
 }
 
+// A tx-sliced block is visible only if every piece carries the identical
+// block identity and full range. The common whole-block path does no extra IO.
+func visibleBlockRange(ctx context.Context, dir string, manifest *Manifest, registry DomainRegistry, ref SegmentRef, row *rawdb.StateTxRange) (bool, error) {
+	if stateTxRangeVisibleInSegment(manifest, ref, row) {
+		return true, nil
+	}
+	if row == nil || row.BeginTxNum < manifest.VisibleTxStart || row.EndTxNum > manifest.VisibleTxEnd {
+		return false, nil
+	}
+	rows, disjoint := visibleTxRangeHistoryRows(manifest)
+	if !disjoint {
+		return false, nil
+	}
+	next := row.BeginTxNum
+	for _, idx := range rows {
+		part := manifest.Segments[idx]
+		if part.ToTxNum < next {
+			continue
+		}
+		if part.FromTxNum > next {
+			break
+		}
+		if part != ref {
+			other, found, err := readStateTxRangeInSegmentContext(ctx, dir, manifest, registry, part, row.BlockNum)
+			if err != nil || !found {
+				return false, err
+			}
+			if *other != *row {
+				return false, fmt.Errorf("snapshots: inconsistent split tx range at block %d", row.BlockNum)
+			}
+		}
+		if part.ToTxNum >= row.EndTxNum {
+			return true, nil
+		}
+		next = part.ToTxNum + 1
+	}
+	return false, nil
+}
+
 func (m *Manager) stateTxRangeForBlockContext(ctx context.Context, blockNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -351,7 +396,9 @@ func stateTxRangeForBlockSearchContext(ctx context.Context, dir string, manifest
 				row = nil
 			}
 		}
-		if stateTxRangeVisibleInSegment(manifest, ref, row) {
+		if visible, err := visibleBlockRange(ctx, dir, manifest, registry, ref, row); err != nil {
+			return nil, false, err
+		} else if visible {
 			return row, true, nil
 		}
 		// Handle degenerate boundary-split segments (synthetic tests only)
@@ -426,8 +473,10 @@ func stateTxRangeForBlockLinearContext(ctx context.Context, dir string, manifest
 			if row == nil || row.BlockNum != blockNum {
 				continue
 			}
-			if !stateTxRangeVisibleInSegment(manifest, ref, row) {
-				continue
+			if visible, err := visibleBlockRange(ctx, dir, manifest, registry, ref, row); err != nil {
+				return nil, false, err
+			} else if !visible {
+				return nil, false, nil
 			}
 			return cloneStateTxRangeForSegment(row), true, nil
 		}
@@ -505,7 +554,12 @@ func probeJSONStateDomainChangeSegmentTxRange(manifest *Manifest, ref SegmentRef
 				bounds.lastBlock = row.BlockNum
 			}
 		}
-		if matched == nil && row.BlockNum == blockNum && stateTxRangeVisibleInSegment(manifest, ref, row) {
+		bounds.rowCount++
+		if bounds.rowCount == 1 {
+			bounds.firstTx = row.BeginTxNum
+		}
+		bounds.lastTx = row.EndTxNum
+		if matched == nil && row.BlockNum == blockNum {
 			matched = cloneStateTxRangeForSegment(row)
 		}
 	}
@@ -537,6 +591,10 @@ func probeJSONStateDomainChangeSegmentTxRange(manifest *Manifest, ref SegmentRef
 // It uses O(log S) segment binary search to locate the first intersecting
 // segment and opens only segments overlapping [fromBlock, toBlock].
 func (m *Manager) IterateStateTxRangesByBlockRangeContext(ctx context.Context, fromBlock, toBlock uint64, fn func(*rawdb.StateTxRange) (bool, error)) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -548,6 +606,15 @@ func (m *Manager) IterateStateTxRangesByBlockRangeContext(ctx context.Context, f
 	}
 	if fn == nil {
 		return nil
+	}
+	var lastBlock uint64
+	var emitted bool
+	visit := func(row *rawdb.StateTxRange) (bool, error) {
+		if emitted && row.BlockNum == lastBlock {
+			return true, nil
+		}
+		lastBlock, emitted = row.BlockNum, true
+		return fn(row)
 	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
@@ -619,7 +686,7 @@ func (m *Manager) IterateStateTxRangesByBlockRangeContext(ctx context.Context, f
 			}
 		}
 		m.notifyTxRangeSegmentProbe(ref)
-		bounds, cont, err := iterateStateTxRangesInSegmentByBlockRangeContext(ctx, m.dir, manifest, registry, ref, fromBlock, toBlock, fn)
+		bounds, cont, err := iterateStateTxRangesInSegmentByBlockRangeContext(ctx, m.dir, manifest, registry, ref, fromBlock, toBlock, visit)
 		if err != nil {
 			return err
 		}
@@ -639,6 +706,10 @@ func (m *Manager) IterateStateTxRangesByBlockRangeContext(ctx context.Context, f
 // within [fromTxNum, toTxNum]. Narrowing candidate segments by manifest
 // [FromTxNum, ToTxNum] avoids probing unrelated segments on disk.
 func (m *Manager) IterateStateTxRangesByBlockAndTxRangeContext(ctx context.Context, fromBlock, toBlock, fromTxNum, toTxNum uint64, fn func(*rawdb.StateTxRange) (bool, error)) error {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -653,6 +724,18 @@ func (m *Manager) IterateStateTxRangesByBlockAndTxRangeContext(ctx context.Conte
 	}
 	if fn == nil {
 		return nil
+	}
+	var lastBlock uint64
+	var emitted bool
+	visit := func(row *rawdb.StateTxRange) (bool, error) {
+		if row.EndTxNum < fromTxNum || row.BeginTxNum > toTxNum {
+			return true, nil
+		}
+		if emitted && row.BlockNum == lastBlock {
+			return true, nil
+		}
+		lastBlock, emitted = row.BlockNum, true
+		return fn(row)
 	}
 	manifest, err := m.currentManifest()
 	if err != nil || manifest == nil {
@@ -696,7 +779,7 @@ func (m *Manager) IterateStateTxRangesByBlockAndTxRangeContext(ctx context.Conte
 			}
 		}
 		m.notifyTxRangeSegmentProbe(ref)
-		bounds, cont, err := iterateStateTxRangesInSegmentByBlockRangeContext(ctx, m.dir, manifest, registry, ref, fromBlock, toBlock, fn)
+		bounds, cont, err := iterateStateTxRangesInSegmentByBlockRangeContext(ctx, m.dir, manifest, registry, ref, fromBlock, toBlock, visit)
 		if err != nil {
 			return err
 		}
@@ -727,7 +810,9 @@ func (m *Manager) segmentTxRangeBoundsContext(ctx context.Context, manifest *Man
 
 func iterateStateTxRangesInSegmentByBlockRangeContext(ctx context.Context, dir string, manifest *Manifest, registry DomainRegistry, ref SegmentRef, fromBlock, toBlock uint64, fn func(*rawdb.StateTxRange) (bool, error)) (stateTxRangeSegmentBounds, bool, error) {
 	visit := func(row *rawdb.StateTxRange) (bool, error) {
-		if !stateTxRangeVisibleInSegment(manifest, ref, row) {
+		if visible, err := visibleBlockRange(ctx, dir, manifest, registry, ref, row); err != nil {
+			return false, err
+		} else if !visible {
 			return true, nil
 		}
 		return fn(row)
@@ -798,9 +883,25 @@ func iterateStateTxRangesInSegmentByBlockRangeContext(ctx context.Context, dir s
 	return bounds, true, nil
 }
 
+// StateTxRangeForTxNumContext returns the visible block containing txNum.
+func (m *Manager) StateTxRangeForTxNumContext(ctx context.Context, txNum uint64) (*rawdb.StateTxRange, bool, error) {
+	if m == nil {
+		return nil, false, nil
+	}
+	if !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return nil, false, err
+	}
+	return stateTxRangeForTxNumInManifest(ctx, m.dir, manifest, txNum)
+}
+
 // stateTxRangeForTxNumInManifest locates the StateTxRange containing txNum in
 // O(log S) RAM binary search over manifest segment [FromTxNum, ToTxNum] bounds
-// and at most 1 segment open.
+// and one segment open for a whole block. Split ranges verify adjacent pieces.
 func stateTxRangeForTxNumInManifest(ctx context.Context, dir string, manifest *Manifest, txNum uint64) (*rawdb.StateTxRange, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -830,7 +931,9 @@ func stateTxRangeForTxNumInManifest(ctx context.Context, dir string, manifest *M
 			if err != nil || !found {
 				return nil, false, err
 			}
-			if !stateTxRangeVisibleInSegment(manifest, ref, row) {
+			if visible, err := visibleBlockRange(ctx, dir, manifest, registry, ref, row); err != nil {
+				return nil, false, err
+			} else if !visible {
 				return nil, false, nil
 			}
 			return row, true, nil
@@ -843,8 +946,10 @@ func stateTxRangeForTxNumInManifest(ctx context.Context, dir string, manifest *M
 			if row == nil || txNum < row.BeginTxNum || txNum > row.EndTxNum {
 				continue
 			}
-			if !stateTxRangeVisibleInSegment(manifest, ref, row) {
-				continue
+			if visible, err := visibleBlockRange(ctx, dir, manifest, registry, ref, row); err != nil {
+				return nil, false, err
+			} else if !visible {
+				return nil, false, nil
 			}
 			return cloneStateTxRangeForSegment(row), true, nil
 		}
@@ -913,7 +1018,7 @@ func (m *Manager) StateHistoryColdBlockCoverage(ctx context.Context) (fromBlock,
 	toBlock = spans[0].LastBlock
 	toTxNum = spans[0].ToTxNum
 	for _, sp := range spans[1:] {
-		if sp.FirstBlock > toBlock+1 {
+		if (sp.FirstBlock > toBlock && sp.FirstBlock-toBlock > 1) || (sp.FromTxNum > toTxNum && sp.FromTxNum-toTxNum > 1) {
 			break
 		}
 		if sp.LastBlock > toBlock {
@@ -941,7 +1046,17 @@ func (m *Manager) StateHistoryColdRetainedPrefix(ctx context.Context, maxBlock u
 	var kept []StateHistoryColdBlockSpan
 	for _, sp := range all {
 		if sp.LastBlock > maxBlock {
-			continue
+			// A split boundary is indivisible. Drop every segment that
+			// depends on the discarded suffix, including chained splits.
+			for len(kept) > 0 && kept[len(kept)-1].LastBlock >= sp.FirstBlock {
+				sp = kept[len(kept)-1]
+				kept = kept[:len(kept)-1]
+			}
+			if len(kept) > 0 {
+				last := kept[len(kept)-1]
+				toBlock, toTxNum = last.LastBlock, last.ToTxNum
+			}
+			break
 		}
 		if len(kept) == 0 {
 			if sp.FirstBlock > 1 {
@@ -952,13 +1067,10 @@ func (m *Manager) StateHistoryColdRetainedPrefix(ctx context.Context, maxBlock u
 			toTxNum = sp.ToTxNum
 			continue
 		}
-		if sp.FirstBlock > toBlock+1 {
+		if (sp.FirstBlock > toBlock && sp.FirstBlock-toBlock > 1) || (sp.FromTxNum > toTxNum && sp.FromTxNum-toTxNum > 1) {
 			break
 		}
 		// Ensure tx continuity across adjacent segments too.
-		if sp.FromTxNum > toTxNum+1 {
-			break
-		}
 		kept = append(kept, sp)
 		if sp.LastBlock > toBlock {
 			toBlock = sp.LastBlock
@@ -974,6 +1086,10 @@ func (m *Manager) StateHistoryColdRetainedPrefix(ctx context.Context, maxBlock u
 }
 
 func (m *Manager) stateHistoryColdBlockSpans(ctx context.Context) ([]StateHistoryColdBlockSpan, error) {
+	if m != nil && !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
 	if m == nil {
 		return nil, nil
 	}
@@ -990,32 +1106,41 @@ func (m *Manager) stateHistoryColdBlockSpans(ctx context.Context) ([]StateHistor
 	registry := DefaultDomainRegistry()
 	boundsCache := m.getTxRangeBoundsCache()
 	var spans []StateHistoryColdBlockSpan
-	for _, seg := range manifest.Segments {
-		if seg.Kind != SegmentHistory || seg.normalizedDataset() != SegmentDatasetStateDomainChange {
+	rows, _ := visibleTxRangeHistoryRows(manifest)
+	for _, idx := range rows {
+		seg := manifest.Segments[idx]
+		if seg.FromTxNum < manifest.VisibleTxStart || seg.ToTxNum > manifest.VisibleTxEnd {
 			continue
 		}
 		bounds, err := m.segmentTxRangeBoundsContext(ctx, manifest, registry, boundsCache, seg)
 		if err != nil {
 			return nil, err
 		}
-		if !bounds.hasBlocks {
-			continue
+		if !bounds.hasBlocks || bounds.rowCount == 0 || bounds.lastBlock-bounds.firstBlock != bounds.rowCount-1 {
+			// Do not certify a sparse segment or bridge it to a later one.
+			break
 		}
-		spans = append(spans, StateHistoryColdBlockSpan{
-			FirstBlock: bounds.firstBlock,
-			LastBlock:  bounds.lastBlock,
-			FromTxNum:  seg.FromTxNum,
-			ToTxNum:    seg.ToTxNum,
-		})
+		if bounds.firstTx < seg.FromTxNum || bounds.lastTx > seg.ToTxNum {
+			complete := true
+			for _, block := range []uint64{bounds.firstBlock, bounds.lastBlock} {
+				row, found, err := readStateTxRangeInSegmentContext(ctx, m.dir, manifest, registry, seg, block)
+				if err != nil {
+					return nil, err
+				}
+				visible, err := visibleBlockRange(ctx, m.dir, manifest, registry, seg, row)
+				if err != nil {
+					return nil, err
+				}
+				if !found || !visible {
+					complete = false
+					break
+				}
+			}
+			if !complete {
+				break
+			}
+		}
+		spans = append(spans, StateHistoryColdBlockSpan{FirstBlock: bounds.firstBlock, LastBlock: bounds.lastBlock, FromTxNum: seg.FromTxNum, ToTxNum: seg.ToTxNum})
 	}
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].FirstBlock != spans[j].FirstBlock {
-			return spans[i].FirstBlock < spans[j].FirstBlock
-		}
-		if spans[i].LastBlock != spans[j].LastBlock {
-			return spans[i].LastBlock > spans[j].LastBlock
-		}
-		return spans[i].FromTxNum < spans[j].FromTxNum
-	})
 	return spans, nil
 }

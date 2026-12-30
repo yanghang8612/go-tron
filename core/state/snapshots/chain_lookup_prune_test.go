@@ -244,6 +244,9 @@ func TestPruneHotChainLookupsWithProgressRejectsUnboundChainFreezerStage(t *test
 		t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{freezerRef, indexRef})
+	if err := PublishManifest(snapshotDir, manifest); err != nil {
+		t.Fatal(err)
+	}
 	hot := rawdb.NewMemoryDatabase()
 	if _, err := RestoreChainFreezerIndexes(hot, snapshotDir, freezerRef); err != nil {
 		t.Fatalf("RestoreChainFreezerIndexes: %v", err)
@@ -282,6 +285,9 @@ func TestPruneHotChainLookupsWithProgressRejectsChainFreezerHashMismatchBeforeDe
 		t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{freezerRef, indexRef})
+	if err := PublishManifest(snapshotDir, manifest); err != nil {
+		t.Fatal(err)
+	}
 	hot := rawdb.NewMemoryDatabase()
 	if _, err := RestoreChainFreezerIndexes(hot, snapshotDir, freezerRef); err != nil {
 		t.Fatalf("RestoreChainFreezerIndexes: %v", err)
@@ -325,6 +331,9 @@ func TestPruneHotChainLookupsWithProgressRejectsChainFreezerStageAheadOfLocalAnc
 		t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{freezerRef, indexRef})
+	if err := PublishManifest(snapshotDir, manifest); err != nil {
+		t.Fatal(err)
+	}
 	hot := rawdb.NewMemoryDatabase()
 	if _, err := RestoreChainFreezerIndexes(hot, snapshotDir, freezerRef); err != nil {
 		t.Fatalf("RestoreChainFreezerIndexes: %v", err)
@@ -364,6 +373,9 @@ func TestPruneHotChainLookupsWithProgressUpgradesUnboundResumeStage(t *testing.T
 		t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{freezerRef, indexRef})
+	if err := PublishManifest(snapshotDir, manifest); err != nil {
+		t.Fatal(err)
+	}
 	hot := rawdb.NewMemoryDatabase()
 	if _, err := RestoreChainFreezerIndexes(hot, snapshotDir, freezerRef); err != nil {
 		t.Fatalf("RestoreChainFreezerIndexes: %v", err)
@@ -411,6 +423,9 @@ func TestPruneHotChainLookupsWithProgressRejectsResumeHashMismatchBeforeDelete(t
 		t.Fatalf("BuildChainIndexSegmentFromChainFreezerSegment: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{freezerRef, indexRef})
+	if err := PublishManifest(snapshotDir, manifest); err != nil {
+		t.Fatal(err)
+	}
 	hot := rawdb.NewMemoryDatabase()
 	if _, err := RestoreChainFreezerIndexes(hot, snapshotDir, freezerRef); err != nil {
 		t.Fatalf("RestoreChainFreezerIndexes: %v", err)

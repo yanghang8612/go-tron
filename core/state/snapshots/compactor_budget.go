@@ -121,7 +121,7 @@ func selectBudgetedHistoryCompactionLeaves(ctx context.Context, candidates []his
 		}
 		overflow := cost.bytes > math.MaxUint64-selection.inputBytes || cost.logicalBytes > math.MaxUint64-selection.inputLogicalBytes || cost.records > math.MaxUint64-selection.inputRecords
 		if overflow || !historyCompactionWithinBudget(cfg, selection.inputBytes+cost.bytes, selection.inputLogicalBytes+cost.logicalBytes, selection.inputRecords+cost.records, uint64(len(selection.candidates)+1)) {
-			if len(selection.candidates) >= 2 {
+			if selection.aggregationSteps >= max(2, cfg.MinSteps) {
 				return selection, true, nil
 			}
 			reset()
@@ -140,7 +140,7 @@ func selectBudgetedHistoryCompactionLeaves(ctx context.Context, candidates []his
 			cfg.MaxInputBytes > 0 && selection.inputBytes == cfg.MaxInputBytes ||
 			cfg.MaxInputLogicalBytes > 0 && selection.inputLogicalBytes == cfg.MaxInputLogicalBytes ||
 			cfg.MaxInputRecords > 0 && selection.inputRecords == cfg.MaxInputRecords {
-			if len(selection.candidates) >= 2 {
+			if selection.aggregationSteps >= max(2, cfg.MinSteps) {
 				return selection, true, nil
 			}
 			reset()

@@ -335,15 +335,29 @@ func FetchRemoteSnapshot(ctx context.Context, opts FetchRemoteSnapshotOptions) (
 		}
 		rootManifest := manifest
 		rootManifestBytes := manifestBytes
-		if len(skippedRefs) > 0 && catalog.ManifestPath != ManifestFile {
+		if len(skippedRefs) > 0 || profileSkipsHistory(profile) {
+			// A legacy signature covers the original root bytes. Preserve a
+			// content-addressed copy for local verification after scoping.
+			if catalog.ManifestPath == ManifestFile {
+				path, err := publishedSnapshotManifestPath(manifest.Generation, catalog.ManifestChecksum)
+				if err != nil {
+					return err
+				}
+				if err := publishImmutableSnapshotManifestWithGuard(canonRoot, path, manifestBytes, guard); err != nil {
+					return err
+				}
+			}
 			scoped := cloneManifest(manifest)
 			scoped.Segments = append([]SegmentRef(nil), selectedRefs...)
 			sortSegments(scoped.Segments)
-			if profile == FetchProfileFull || profile == FetchProfileMinimal || profile == FetchProfileBlocks || profile == FetchProfileLatest {
+			if profileSkipsHistory(profile) {
 				scoped.VisibleTxStart = 0
 				scoped.VisibleTxEnd = 0
 				scoped.Retired = nil
 				scoped.Progress = progressFromRefs(scoped.Segments, 0)
+			}
+			if err := scoped.Validate(); err != nil {
+				return err
 			}
 			encodedScoped, mErr := json.MarshalIndent(scoped, "", "  ")
 			if mErr != nil {
@@ -403,6 +417,16 @@ func VerifySignedSnapshotCatalogManifestProfile(dir string, expected ChainIdenti
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if catalog.ManifestPath == ManifestFile && !strings.EqualFold(checksumBytes(manifestBytes), catalog.ManifestChecksum) {
+		if scoped, decodeErr := decodeProductionManifest(manifestBytes); decodeErr == nil {
+			if path, pathErr := publishedSnapshotManifestPath(scoped.Generation, catalog.ManifestChecksum); pathErr == nil {
+				manifestBytes, err = os.ReadFile(filepath.Join(dir, path))
+				if err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+	}
 	manifest, err := decodeAndVerifyFetchedManifest(manifestBytes, catalog, expected)
 	if err != nil {
 		return nil, nil, nil, err
@@ -426,11 +450,14 @@ func VerifySignedSnapshotCatalogManifestProfile(dir string, expected ChainIdenti
 	scoped := cloneManifest(manifest)
 	scoped.Segments = append([]SegmentRef(nil), selectedRefs...)
 	sortSegments(scoped.Segments)
-	if norm == FetchProfileFull || norm == FetchProfileMinimal || norm == FetchProfileBlocks {
+	if profileSkipsHistory(norm) {
 		scoped.VisibleTxStart = 0
 		scoped.VisibleTxEnd = 0
 		scoped.Retired = nil
 		scoped.Progress = progressFromRefs(scoped.Segments, 0)
+	}
+	if err := scoped.Validate(); err != nil {
+		return nil, nil, nil, err
 	}
 	return catalog, scoped, report, nil
 }
@@ -1160,4 +1187,8 @@ func snapshotRemoteURL(baseURL, relPath string) (string, error) {
 func checksumBytes(data []byte) string {
 	sum := sha256.Sum256(data)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func profileSkipsHistory(p FetchProfile) bool {
+	return p == FetchProfileLatest || p == FetchProfileFull || p == FetchProfileMinimal || p == FetchProfileBlocks
 }

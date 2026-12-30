@@ -58,6 +58,7 @@ type Manager struct {
 	mu                      sync.RWMutex
 	manifest                *Manifest
 	manifestInfo            os.FileInfo
+	historyResetEpoch       atomic.Uint64
 	hasManifest             atomic.Bool
 	absentCheckNanos        atomic.Int64
 	absentCheckEpoch        atomic.Uint64
@@ -1675,8 +1676,22 @@ func (m *Manager) restoreLatestBoundWithOptions(db ethdb.KeyValueWriter, txNum u
 	if len(refs) == 0 {
 		return nil
 	}
+	// Hold the HEAD out of ETL until the target's actual source rows
+	// (including any pre-existing rows) match the embedded commitment.
+	var head *rawdb.StateCommitmentHead
 	restoreWriter := ethdb.KeyValueWriter(collector)
 	for _, ref := range refs {
+		if ref.normalizedDataset() == SegmentDatasetCommitmentHead {
+			expected, ok, err := newPinnedManager(m.dir, manifest, m.chainVerificationCache).GetCommitmentHead(ref.ToTxNum)
+			if err != nil {
+				return err
+			}
+			if !ok || expected.TxNum != ref.ToTxNum {
+				return errors.New("snapshots: missing complete HEAD at latest restore cut")
+			}
+			head = &expected
+			continue
+		}
 		if isLatestBinarySegmentPath(ref.Path) {
 			if err := restoreLatestBinarySegmentToStoreBound(binding, ref, newRawDBLatestHotRestoreStore(restoreWriter)); err != nil {
 				return fmt.Errorf("restore %s segment %q: %w", ref.normalizedDataset(), ref.Path, err)
@@ -1699,6 +1714,25 @@ func (m *Manager) restoreLatestBoundWithOptions(db ethdb.KeyValueWriter, txNum u
 	}
 	if _, err := collector.Load(db); err != nil {
 		return fmt.Errorf("snapshots: load latest restore ETL collector: %w", err)
+	}
+	if head != nil {
+		source, ok := db.(AggregatorDB)
+		if !ok {
+			return errors.New("snapshots: readable target required for latest HEAD verification")
+		}
+		rebuilt, err := RebuildLatestMuHash(source)
+		if err != nil {
+			return err
+		}
+		if common.Hash(rebuilt.Digest) != head.Root || rebuilt.State != head.State {
+			return errors.New("snapshots: restored source collection differs from complete MuHash HEAD")
+		}
+		if root, present, err := rawdb.ReadLatestDomainCommitmentRoot(source); err != nil {
+			return err
+		} else if present && root != head.Root {
+			return errors.New("snapshots: restored latest commitment root / HEAD mismatch")
+		}
+		return rawdb.WriteStateCommitmentHead(db, *head)
 	}
 	return nil
 }

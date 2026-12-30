@@ -36,7 +36,7 @@ const (
 	hashedRoutingMaxMetadataBytes         = 16 << 20
 	hashedRoutingMaxFileBytes             = uint64(8 << 30)
 	hashedRoutingBusyMaxNewSources        = 64
-	hashedRoutingIdleMaxNewSources        = 1024
+	hashedRoutingIdleMaxNewSources        = hashedRoutingShardMaxSources
 	hashedRoutingBusyDictionaryKeys       = uint64(8_000_000)
 	hashedRoutingIdleDictionaryKeys       = uint64(128_000_000)
 	hashedRoutingGapPreemptMinTailSources = 32
@@ -1176,6 +1176,21 @@ func (f *hashedRoutingFamily) buildWithPolicy(
 	workers := 1
 	if idle {
 		workers = hashedRoutingIdleWorkers
+	}
+
+	// Stage-2 compaction can cross an old shard edge. Give that source
+	// its own shard. Publication retires overlapping pages atomically and
+	// the tail/gap passes refill the remaining disjoint intervals.
+	if allowSealedRewrite {
+		for _, src := range sources {
+			h := src.history
+			idx := sort.Search(len(shards), func(i int) bool { return shards[i].ToTxNum >= h.FromTxNum })
+			if idx < len(shards) && shards[idx].FromTxNum <= h.ToTxNum &&
+				(h.FromTxNum < shards[idx].FromTxNum || h.ToTxNum > shards[idx].ToTxNum) &&
+				src.accessor.Size <= historyRoutingMaxAccessorBytes {
+				return f.buildShard(ctx, dir, sources, h.FromTxNum, h.ToTxNum, 1, nil, ^uint64(0), workers, policy.maxSources)
+			}
+		}
 	}
 
 	// Cap fresh/tail/gap shard admission so idle builds (dictBudget=128M) do not

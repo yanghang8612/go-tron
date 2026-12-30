@@ -383,7 +383,7 @@ func (b *eventLogLookupV5Build) finish(pw *eventLogLookupV5PackedFrameWriter) er
 		if err != nil {
 			return err
 		}
-		if len(raw) >= int(eventLogLookupV5StoredRaw) {
+		if uint64(len(raw)) >= uint64(eventLogLookupV5StoredRaw) {
 			return errors.New("snapshots: V6 lookup key block exceeds uint32 length limit")
 		}
 		stored, storedLen, err := compressEventLogLookupV4KeyBlock(raw)

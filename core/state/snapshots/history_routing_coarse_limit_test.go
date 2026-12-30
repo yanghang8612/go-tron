@@ -11,10 +11,10 @@ import (
 
 func TestHistoryRoutingMaxAccessorBytesUnblocksAllFourFamilies(t *testing.T) {
 	if systemHistoryRoutingMaxAccessorBytes < 4<<30 {
-		t.Fatalf("systemHistoryRoutingMaxAccessorBytes = %d, want >= 4 GiB for coarse Stage-2 accessors", systemHistoryRoutingMaxAccessorBytes)
+		t.Fatalf("systemHistoryRoutingMaxAccessorBytes = %d, want >= 4 GiB for coarse Stage-2 accessors", uint64(systemHistoryRoutingMaxAccessorBytes))
 	}
 	if historyRoutingMaxAccessorBytes != systemHistoryRoutingMaxAccessorBytes {
-		t.Fatalf("default historyRoutingMaxAccessorBytes = %d, want %d", historyRoutingMaxAccessorBytes, systemHistoryRoutingMaxAccessorBytes)
+		t.Fatalf("default historyRoutingMaxAccessorBytes = %d, want %d", uint64(historyRoutingMaxAccessorBytes), uint64(systemHistoryRoutingMaxAccessorBytes))
 	}
 
 	dir := t.TempDir()

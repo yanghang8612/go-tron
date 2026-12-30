@@ -326,11 +326,13 @@ func TestSSTIngestDirectRestoreLatestCleansStaleUnshadowedPrefixes(t *testing.T)
 	defer refMemDB.Close()
 	seedPreExisting(refMemDB)
 
-	if err := mgr.RestoreLatest(pebDB, wantHead.TxNum); err != nil {
-		t.Fatalf("mgr.RestoreLatest on pre-populated Pebble DB: %v", err)
-	}
-	if err := mgr.RestoreLatest(refMemDB, wantHead.TxNum); err != nil {
-		t.Fatalf("mgr.RestoreLatest on reference memory DB: %v", err)
+	for _, target := range []ethdb.KeyValueStore{pebDB, refMemDB} {
+		if err := mgr.RestoreLatest(target, wantHead.TxNum); err == nil || !strings.Contains(err.Error(), "MuHash HEAD") {
+			t.Fatalf("expected stale sources to prevent HEAD publication, got %v", err)
+		}
+		if _, ok, err := rawdb.ReadStateCommitmentHead(target); err != nil || ok {
+			t.Fatalf("unverified HEAD: %v %v", ok, err)
+		}
 	}
 
 	if got, ok, err := rawdb.ReadStateAccountLatest(pebDB, staleOwner); err != nil || !ok || !bytes.Equal(got, []byte("stale-account")) {
@@ -454,6 +456,18 @@ func TestSSTIngestRestoreCorruptManifestRootFailClosedBeforeIngest(t *testing.T)
 		t.Fatal(err)
 	}
 
+	mgr, err := OpenManager(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := openTestPebbleForIngestRestore(t, t.TempDir())
+	defer direct.Close()
+	if err := mgr.RestoreLatest(direct, origHead.TxNum); err == nil {
+		t.Fatal("direct restore accepted invalid root")
+	}
+	if report, err := direct.InspectSSTCompression(pebbledb.DefaultSmallBlockCutoffBytes); err != nil || report.TotalFiles != 0 {
+		t.Fatalf("direct ingest before verification: %+v %v", report, err)
+	}
 	root := t.TempDir()
 	dbDir := filepath.Join(root, "chaindata")
 	pebDB := openTestPebbleForIngestRestore(t, dbDir)
@@ -795,11 +809,6 @@ func TestOnlineChainFreezerBuildCatalogToZeroTouchRestore(t *testing.T) {
 		t.Fatalf("PublishSignedSnapshotCatalog: %v", err)
 	}
 	srv := NewHTTPServer(HTTPServerConfig{Addr: "127.0.0.1:0", Dir: srcSnapDir})
-	if err := srv.Start(); err != nil {
-		t.Fatalf("HTTPServer.Start: %v", err)
-	}
-	defer srv.Stop()
-
 	// 4. Zero-touch fetch + SST-ingest + chain-freezer + canonical boundary restore
 	// on a fresh destination node for both "archive" and windowed "full" profiles!
 	for _, tc := range []struct {
@@ -815,7 +824,8 @@ func TestOnlineChainFreezerBuildCatalogToZeroTouchRestore(t *testing.T) {
 			dstRoot := t.TempDir()
 			dstSnapDir := filepath.Join(dstRoot, "state-snapshots")
 			if _, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
-				BaseURL:     "http://" + srv.ListenAddr(),
+				BaseURL:     "http://snapshot.test",
+				HTTPClient:  snapshotRecorderClient(srv),
 				Dir:         dstSnapDir,
 				Expected:    identity,
 				TrustedKeys: []ed25519.PublicKey{pub},

@@ -57,9 +57,8 @@ func isSnapshotScratchTempFile(historyDir, path, name string) bool {
 // CleanupStaleTempFiles removes old hidden *.tmp files below dir, plus legacy
 // non-dot auxiliary routing scratch files directly under dir/history. Snapshot
 // writers create these files beside their final output and atomically rename
-// them only after validation; no manifest may reference the scratch name.
-// Symlinks and unrelated visible/resumable files (including *.partial) are
-// deliberately ignored.
+// them only after validation. Follow validated external tier roots only.
+// Nested symlinks and visible resumable files are ignored.
 func CleanupStaleTempFiles(dir string, olderThan time.Duration) (StaleTempCleanupResult, error) {
 	var result StaleTempCleanupResult
 	if dir == "" {
@@ -67,7 +66,7 @@ func CleanupStaleTempFiles(dir string, olderThan time.Duration) (StaleTempCleanu
 	}
 	historyDir := filepath.Clean(filepath.Join(dir, "history"))
 	cutoff := time.Now().Add(-olderThan)
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+	walk := func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) && path == dir {
 				return nil
@@ -102,6 +101,32 @@ func CleanupStaleTempFiles(dir string, olderThan time.Duration) (StaleTempCleanu
 			result.Bytes += uint64(info.Size())
 		}
 		return nil
-	})
-	return result, err
+	}
+	if err := filepath.WalkDir(dir, walk); err != nil {
+		return result, err
+	}
+	root := canonicalSnapshotPath(dir)
+	for _, tier := range []string{"history", "latest", "log", "chain", "traces", "accessor", "index", "routing", "etl"} {
+		info, err := os.Lstat(filepath.Join(root, tier))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return result, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, external, err := resolveValidatedSnapshotDir(root, tier)
+		if err != nil || !external {
+			continue
+		}
+		if tier == "history" {
+			historyDir = target
+		}
+		if err := filepath.WalkDir(target, walk); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
 }

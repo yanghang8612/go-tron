@@ -549,9 +549,9 @@ func VerifyActiveCallTracesForRetiredContext(
 
 	verifiedIndexes := 0
 	if len(retiredIndexes) > 0 {
-		targetIndexes := activeIndexes
-		if TxRangesCoverAll(retiredIndexes, activeIndexes) {
-			targetIndexes = FilterOverlappingRefs(activeIndexes, retiredIndexes)
+		targetIndexes, err := retiredCallTraceTargets(retiredIndexes, activeIndexes)
+		if err != nil {
+			return err
 		}
 		for _, ref := range targetIndexes {
 			if err := ctx.Err(); err != nil {
@@ -584,4 +584,33 @@ func VerifyActiveCallTracesForRetiredContext(
 		"retired", len(retiredCallTraceRefs),
 		"elapsed", time.Since(started).Round(time.Millisecond))
 	return nil
+}
+
+// Call traces have their own block axis. Expiry and rewind can legitimately
+// discard the prefix and suffix, but never an interior interval.
+func retiredCallTraceTargets(retired, active []SegmentRef) ([]SegmentRef, error) {
+	if len(active) == 0 {
+		return nil, nil
+	}
+	lo, hi := active[0].FromTxNum, active[0].ToTxNum
+	for _, ref := range active {
+		lo = min(lo, ref.FromTxNum)
+		hi = max(hi, ref.ToTxNum)
+	}
+	var kept []SegmentRef
+	for _, ref := range retired {
+		if ref.ToTxNum < lo || ref.FromTxNum > hi {
+			continue
+		}
+		ref.FromTxNum = max(lo, ref.FromTxNum)
+		ref.ToTxNum = min(hi, ref.ToTxNum)
+		kept = append(kept, ref)
+	}
+	if !TxRangesCoverAll(kept, active) {
+		return nil, errors.New("snapshots: uncovered retired call-trace range")
+	}
+	if len(kept) == 0 {
+		return active, nil
+	}
+	return FilterOverlappingRefs(active, kept), nil
 }

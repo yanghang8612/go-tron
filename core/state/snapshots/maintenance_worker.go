@@ -32,7 +32,7 @@ const (
 	DefaultMaintPollInterval        = 500 * time.Millisecond
 	DefaultMaintYieldCheckInterval  = 10 * time.Millisecond
 	DefaultMaintHistoryMaxSteps     = defaultCompactionMaxSteps
-	DefaultMaintRoutingMaxNewSource = systemHistoryRoutingMaxNewSources
+	DefaultMaintRoutingMaxNewSource = accountRoutingShardMaxSources
 )
 
 // ColdMaintenanceWorkerConfig configures ColdMaintenanceWorker running on
@@ -75,7 +75,7 @@ type ColdMaintenanceWorkerConfig struct {
 	DisableRoutingRefresh bool
 	RoutingMemBytes       uint64 // 0 -> 512 MiB
 	RoutingCPUWorkers     int    // 0 -> 2
-	RoutingMaxNewSources  int    // 0 -> 64
+	RoutingMaxNewSources  int    // 0 -> 2048
 
 	// Retired-file unlink & metadata trim controls (LaneMaintenanceAux).
 	DisableRetiredPrune   bool
@@ -196,8 +196,7 @@ type ColdMaintenanceWorker struct {
 	cfg ColdMaintenanceWorkerConfig
 
 	mu             sync.Mutex
-	stepMu         sync.Mutex
-	stepCancel     context.CancelFunc
+	steps          coldStepGate
 	started        bool
 	cancel         context.CancelFunc
 	doneCh         chan struct{}
@@ -284,17 +283,7 @@ func (w *ColdMaintenanceWorker) Pause() func() {
 	if w == nil {
 		return func() {}
 	}
-	w.mu.Lock()
-	cancel := w.stepCancel
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	w.stepMu.Lock()
-	var once sync.Once
-	return func() {
-		once.Do(w.stepMu.Unlock)
-	}
+	return w.steps.pause()
 }
 
 // Stats returns a point-in-time snapshot of maintenance statistics.
@@ -366,22 +355,11 @@ func (w *ColdMaintenanceWorker) StepOnce(ctx context.Context) (ColdMaintenancePa
 	if err := ctx.Err(); err != nil {
 		return ColdMaintenancePassResult{}, err
 	}
-	w.stepMu.Lock()
-	defer w.stepMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	ctx, finish, err := w.steps.begin(ctx)
+	if err != nil {
 		return ColdMaintenancePassResult{}, err
 	}
-	stepCtx, stepCancel := context.WithCancel(ctx)
-	w.mu.Lock()
-	w.stepCancel = stepCancel
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.stepCancel = nil
-		w.mu.Unlock()
-		stepCancel()
-	}()
-	ctx = stepCtx
+	defer finish()
 
 	var out ColdMaintenancePassResult
 	manifest, err := loadProductionManifestReadOnly(w.cfg.Dir)
@@ -758,11 +736,7 @@ func (w *ColdMaintenanceWorker) tryCompactCallTraces(ctx context.Context, manife
 
 	localPending := newPendingOutputScope(w.cfg.Dir)
 	endBuild := beginPendingSnapshotBuild(w.cfg.Dir)
-	mergedRef, mergeErr := MergeCallTraceSegmentsWithWorkers(workCtx, w.cfg.Dir, []SegmentRef{a, b}, lease.CPUWorkers())
-	if mergeErr == nil {
-		localPending.RecordCreatedWithIdentity(mergedRef.Path, mergedRef.Size, mergedRef.Checksum)
-		localPending.PinRefs(mergedRef)
-	}
+	mergedRef, mergeErr := MergeCallTraceSegmentsWithWorkers(withExistingPendingOutputScope(workCtx, localPending), w.cfg.Dir, []SegmentRef{a, b}, lease.CPUWorkers())
 	endBuild()
 	stopWatch()
 	cleanupBuilt := func() {
@@ -866,11 +840,7 @@ func (w *ColdMaintenanceWorker) tryRefreshCallTraceRouting(ctx context.Context, 
 
 	localPending := newPendingOutputScope(w.cfg.Dir)
 	endBuild := beginPendingSnapshotBuild(w.cfg.Dir)
-	rref, buildErr := BuildCallTraceRoutingShard(workCtx, w.cfg.Dir, coldSegs)
-	if buildErr == nil {
-		localPending.RecordCreatedWithIdentity(rref.Path, rref.Size, rref.Checksum)
-		localPending.PinRefs(rref)
-	}
+	rref, buildErr := BuildCallTraceRoutingShard(withExistingPendingOutputScope(workCtx, localPending), w.cfg.Dir, coldSegs)
 	endBuild()
 	stopWatch()
 	cleanupBuilt := func() {
@@ -980,13 +950,13 @@ func (w *ColdMaintenanceWorker) tryRefreshHistoryRouting(ctx context.Context, ma
 	}
 	families := []routingFamilyBuilder{
 		{SegmentSmallSystemHistoryRouting, BuildSmallSystemHistoryRoutingContext},
-		{SegmentMetadataHistoryRouting, BuildMetadataHistoryRoutingContext},
+		{SegmentMetadataHistoryRouting, nil},
 		{SegmentAccountHistoryRouting, BuildAccountHistoryRoutingContext},
 		{SegmentStorageHistoryRouting, BuildStorageHistoryRoutingContext},
 		{SegmentAuxiliaryKVHistoryRouting, BuildAuxKVHistoryRoutingContext},
 	}
 
-	var builtRef SegmentRef
+	var builtRefs []SegmentRef
 	var builtKind SegmentKind
 	for _, fam := range families {
 		if wasPreempted() || lease.ShouldYield() {
@@ -997,7 +967,20 @@ func (w *ColdMaintenanceWorker) tryRefreshHistoryRouting(ctx context.Context, ma
 				return "", false, true, nil
 			}
 		}
-		ref, ok, buildErr := fam.build(buildCtx, w.cfg.Dir, manifest, w.cfg.RoutingMaxNewSources)
+		var buildErr error
+		maxNew := w.cfg.RoutingMaxNewSources
+		if fam.kind == SegmentMetadataHistoryRouting {
+			builtRefs, buildErr = buildMaintenanceMetadataPages(buildCtx, w.cfg.Dir, manifest, maxNew)
+		} else {
+			if fam.kind == SegmentSmallSystemHistoryRouting {
+				maxNew = min(maxNew, systemHistoryRoutingMaxNewSources)
+			}
+			ref, ok, err := fam.build(buildCtx, w.cfg.Dir, manifest, maxNew)
+			buildErr = err
+			if ok {
+				builtRefs = []SegmentRef{ref}
+			}
+		}
 		if buildErr != nil {
 			created := pendingOutputScopeFromContext(buildCtx).ReleaseForCleanup()
 			queueOrReclaimUnreferencedBuiltOutputs(ctx, w.cfg.Dir, manifest, created...)
@@ -1007,8 +990,7 @@ func (w *ColdMaintenanceWorker) tryRefreshHistoryRouting(ctx context.Context, ma
 			}
 			return "", false, false, buildErr
 		}
-		if ok {
-			builtRef = ref
+		if len(builtRefs) > 0 {
 			builtKind = fam.kind
 			break
 		}
@@ -1028,26 +1010,32 @@ func (w *ColdMaintenanceWorker) tryRefreshHistoryRouting(ctx context.Context, ma
 		return "", false, true, nil
 	}
 
-	expectedHistoryRefs := overlappingActiveStateHistoryRefs(manifest, builtRef.FromTxNum, builtRef.ToTxNum)
+	from, to := builtRefs[0].FromTxNum, builtRefs[len(builtRefs)-1].ToTxNum
+	expectedHistoryRefs := overlappingActiveStateHistoryRefs(manifest, from, to)
 	_, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
 		Lane:            maintenance.LaneColdCompaction,
 		Kind:            MutationUpdateRouting,
 		Priority:        PublishImmediate,
-		NewSegments:     []SegmentRef{builtRef},
+		NewSegments:     builtRefs,
 		RequireExisting: true,
 		Validate: func(current *Manifest) error {
 			if current == nil {
 				return errors.New("snapshots: missing manifest for history routing publish")
 			}
-			got := overlappingActiveStateHistoryRefs(current, builtRef.FromTxNum, builtRef.ToTxNum)
+			got := overlappingActiveStateHistoryRefs(current, from, to)
 			if !slices.Equal(got, expectedHistoryRefs) {
 				return fmt.Errorf("snapshots: active state-history segments in [%d,%d] changed during %s routing build",
-					builtRef.FromTxNum, builtRef.ToTxNum, builtKind)
+					from, to, builtKind)
 			}
 			return nil
 		},
 		Apply: func(next *Manifest) error {
-			return applyHistoryRoutingUpdate(next, builtRef)
+			for _, ref := range builtRefs {
+				if err := applyHistoryRoutingUpdate(next, ref); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	})
 	if pubErr != nil {
@@ -1152,6 +1140,9 @@ func (w *ColdMaintenanceWorker) tryPruneRetired(ctx context.Context, manifest *M
 		w.mu.Unlock()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return deleted, 0, false, err
+	}
 	if w.cfg.DisableRetiredTrim || wasPreempted() {
 		return deleted, 0, wasPreempted(), nil
 	}
@@ -1201,7 +1192,7 @@ func (w *ColdMaintenanceWorker) tryPruneRetired(ctx context.Context, manifest *M
 			}
 			// Revalidate root and required parent directory identities strictly
 			// under manifestPublicationMu (matching retired_metadata_gc.go).
-			root, deferred := retiredMetadataSweepGuard(w.cfg.Dir, retiredMetadataOS)
+			root, deferred := retiredMetadataRootGuard(w.cfg.Dir, retiredMetadataOS)
 			if deferred != "" || sweep.root == nil || root == nil || !os.SameFile(sweep.root, root) {
 				return errNoHistoryToExpire
 			}
@@ -1223,10 +1214,14 @@ func (w *ColdMaintenanceWorker) tryPruneRetired(ctx context.Context, manifest *M
 				}
 			}
 
+			pins, reason := publishedRetiredMetadataPins(w.cfg.Dir, retiredMetadataOS)
+			if reason != "" {
+				return errNoHistoryToExpire
+			}
 			verifiedRemoved := make(map[string]struct{}, len(sweep.removedPaths))
 			allVerified = true
 			for _, relPath := range sweep.removedPaths {
-				if _, stillActive := activePaths[relPath]; stillActive {
+				if _, stillActive := activePaths[relPath]; stillActive || pins[relPath] {
 					allVerified = false
 					continue
 				}
@@ -1454,26 +1449,26 @@ func NewScopedCachedActiveManifestVerifier() ActiveManifestVerifier {
 			}
 			sortSegments(activeHistories)
 
-			var replaced, expired []SegmentRef
+			var replaced []SegmentRef
+			expired := false
 			for _, ref := range retiredStateHistory {
 				if ref.ToTxNum < manifest.VisibleTxStart {
-					expired = append(expired, ref)
-				} else {
-					replaced = append(replaced, ref)
+					expired = true
+					continue
 				}
+				if ref.FromTxNum > manifest.VisibleTxEnd || manifest.VisibleTxEnd == 0 {
+					continue
+				}
+				ref.FromTxNum = max(ref.FromTxNum, manifest.VisibleTxStart)
+				ref.ToTxNum = min(ref.ToTxNum, manifest.VisibleTxEnd)
+				replaced = append(replaced, ref)
 			}
-			var targets []SegmentRef
-			if len(replaced) > 0 {
-				if TxRangesCoverAll(replaced, activeHistories) {
-					targets = FilterOverlappingRefs(activeHistories, replaced)
-				} else {
-					targets = activeHistories
-				}
-			} else if len(expired) > 0 && len(activeHistories) > 0 {
-				// Rolling expiry retired segments strictly below VisibleTxStart:
-				// verify the surviving oldest boundary segment without re-hashing
-				// unrelated active history segments.
-				targets = activeHistories[:1]
+			if !TxRangesCoverAll(replaced, activeHistories) {
+				return errors.New("snapshots: uncovered retired state-history range")
+			}
+			targets := FilterOverlappingRefs(activeHistories, replaced)
+			if expired && len(activeHistories) > 0 && !slices.Contains(targets, activeHistories[0]) {
+				targets = append(targets, activeHistories[0])
 			}
 			for _, href := range targets {
 				if err := ctx.Err(); err != nil {
@@ -1529,9 +1524,9 @@ func NewScopedCachedActiveManifestVerifier() ActiveManifestVerifier {
 			}
 			if len(retiredCTI) > 0 {
 				activeCTI := manifest.CallTraceIndexSegments()
-				targets := activeCTI
-				if TxRangesCoverAll(retiredCTI, activeCTI) {
-					targets = FilterOverlappingRefs(activeCTI, retiredCTI)
+				targets, err := retiredCallTraceTargets(retiredCTI, activeCTI)
+				if err != nil {
+					return err
 				}
 				for _, ref := range targets {
 					if err := ctx.Err(); err != nil {

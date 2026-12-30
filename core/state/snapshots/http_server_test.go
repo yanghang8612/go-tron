@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,23 +43,23 @@ func TestSnapshotHTTPServerServesOnlyPublishedFilesWithRange(t *testing.T) {
 	}
 
 	server := NewHTTPServer(HTTPServerConfig{Addr: "127.0.0.1:0", Dir: dir})
-	if err := server.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer server.Stop()
-	baseURL := "http://" + server.ListenAddr()
+	client := snapshotRecorderClient(server)
+	baseURL := "http://snapshot.test"
 
-	assertSnapshotHTTPResponse(t, http.MethodGet, baseURL+"/"+SnapshotCatalogFile, "", http.StatusOK, "no-cache", nil)
-	assertSnapshotHTTPResponse(t, http.MethodGet, baseURL+"/"+catalog.ManifestPath, "", http.StatusOK, "immutable", nil)
-	assertSnapshotHTTPResponse(t, http.MethodGet, baseURL+"/"+ref.Path, "bytes=1-3", http.StatusPartialContent, "immutable", payload[1:4])
-	assertSnapshotHTTPResponse(t, http.MethodHead, baseURL+"/"+ref.Path, "", http.StatusOK, "immutable", nil)
-	assertSnapshotHTTPResponse(t, http.MethodGet, baseURL+"/operator-secret", "", http.StatusNotFound, "", nil)
-	assertSnapshotHTTPResponse(t, http.MethodGet, baseURL+"/manifest.json", "", http.StatusNotFound, "", nil)
-	assertSnapshotHTTPResponse(t, http.MethodPost, baseURL+"/"+SnapshotCatalogFile, "", http.StatusMethodNotAllowed, "", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/"+SnapshotCatalogFile, "", http.StatusOK, "no-cache", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/"+catalog.ManifestPath, "", http.StatusOK, "immutable", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/"+ref.Path, "bytes=1-3", http.StatusPartialContent, "immutable", payload[1:4])
+	assertSnapshotHTTPResponse(t, client, http.MethodHead, baseURL+"/"+ref.Path, "", http.StatusOK, "immutable", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/operator-secret", "", http.StatusNotFound, "", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/manifest.json", "", http.StatusNotFound, "", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodPost, baseURL+"/"+SnapshotCatalogFile, "", http.StatusMethodNotAllowed, "", nil)
 
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/"+ref.Path, "bytes=0-1,2-3", 416, "", nil)
+	assertSnapshotHTTPResponse(t, client, http.MethodGet, baseURL+"/../"+ref.Path, "", 404, "", nil)
 	downloaded := t.TempDir()
 	result, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
 		BaseURL:     baseURL,
+		HTTPClient:  client,
 		Dir:         downloaded,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
@@ -86,7 +87,7 @@ func TestSnapshotHTTPServerServesOnlyPublishedFilesWithRange(t *testing.T) {
 	}
 }
 
-func assertSnapshotHTTPResponse(t *testing.T, method, url, rangeHeader string, wantStatus int, wantCache string, wantBody []byte) {
+func assertSnapshotHTTPResponse(t *testing.T, client *http.Client, method, url, rangeHeader string, wantStatus int, wantCache string, wantBody []byte) {
 	t.Helper()
 	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
@@ -95,7 +96,7 @@ func assertSnapshotHTTPResponse(t *testing.T, method, url, rangeHeader string, w
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, url, err)
 	}
@@ -157,7 +158,7 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 		t.Fatal("expected invalid profile error")
 	}
 
-	// End-to-end incremental re-sync + selective profile fetch over live HTTPServer.
+	// End-to-end incremental re-sync + selective profile fetch through the publication handler.
 	dir, identity, _ := writeVerifiableHistoryManifest(t)
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -167,16 +168,14 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 		t.Fatal(err)
 	}
 	server := NewHTTPServer(HTTPServerConfig{Addr: "127.0.0.1:0", Dir: dir})
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = server.Stop() }()
-	baseURL := "http://" + server.ListenAddr()
+	client := snapshotRecorderClient(server)
+	baseURL := "http://snapshot.test"
 
 	// 1. Selective profile=latest skips history/accessor/inverted segments.
 	latestDir := t.TempDir()
 	resLatest, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
 		BaseURL:     baseURL,
+		HTTPClient:  client,
 		Dir:         latestDir,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
@@ -193,6 +192,7 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 	fullDir := t.TempDir()
 	res1, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
 		BaseURL:     baseURL,
+		HTTPClient:  client,
 		Dir:         fullDir,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
@@ -203,6 +203,7 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 	}
 	res2, err := FetchRemoteSnapshot(context.Background(), FetchRemoteSnapshotOptions{
 		BaseURL:     baseURL,
+		HTTPClient:  client,
 		Dir:         fullDir,
 		Expected:    identity,
 		TrustedKeys: []ed25519.PublicKey{publicKey},
@@ -226,4 +227,51 @@ func TestSelectManifestSegmentsForFetchProfilesAndIncrementalSync(t *testing.T) 
 
 func TestSnapshotHTTPResponseRecorderImplementsReaderFrom(t *testing.T) {
 	var _ io.ReaderFrom = (*snapshotHTTPResponseRecorder)(nil)
+}
+
+type snapshotTestTransport struct{ http.Handler }
+
+func (tr snapshotTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	tr.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
+func snapshotRecorderClient(handler http.Handler) *http.Client {
+	return &http.Client{Transport: snapshotTestTransport{handler}}
+}
+func TestHTTPServerListener(t *testing.T) {
+	server := NewHTTPServer(HTTPServerConfig{Addr: "127.0.0.1:0", Dir: t.TempDir()})
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	assertSnapshotHTTPResponse(t, http.DefaultClient, http.MethodGet, "http://"+server.ListenAddr()+"/"+SnapshotCatalogFile, "", 404, "", nil)
+}
+
+func TestPublicationHandlerRejectsLeafSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	server := NewHTTPServer(HTTPServerConfig{Dir: dir})
+	if server.httpServer.IdleTimeout <= 0 || server.httpServer.ReadTimeout <= 0 {
+		t.Fatal("missing HTTP timeouts")
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{SnapshotCatalogFile, "test.seg"} {
+		if err := os.Symlink(outside, filepath.Join(dir, rel)); err != nil {
+			t.Skip(err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/"+rel, nil)
+		if rel == SnapshotCatalogFile {
+			server.ServeHTTP(rec, req)
+		} else {
+			server.servePublishedFile(rec, req, rel, "", true)
+		}
+		if rec.Code != 404 || rec.Header().Get("Cache-Control") != "" || strings.Contains(rec.Body.String(), "secret") {
+			t.Fatalf("response: %+v", rec)
+		}
+	}
 }

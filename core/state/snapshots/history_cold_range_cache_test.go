@@ -66,7 +66,7 @@ func TestHistoryColdRangeCacheHitsAbsenceExtensionAndEpochReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep an older pinned view open across cold publication to ensure it does not wipe the cache.
+	// Keep an older pinned view open across cold publication to exercise a shrinking frontier.
 	pOld, relOld, err := mgr.PinHistoryReadView()
 	if err != nil {
 		rel1()
@@ -126,7 +126,17 @@ func TestHistoryColdRangeCacheHitsAbsenceExtensionAndEpochReset(t *testing.T) {
 		t.Fatalf("extended cold lookup mismatch: %+v", got2)
 	}
 
-	// Querying the older pinned view (coldMaxTx=3) after p2 must NOT wipe the cache; p2 must still hit cache without reopening locked segments 2..3.
+	// Restore file modes before testing aliased-owner isolation and epoch invalidation.
+	for _, p := range lockedPaths {
+		if err := os.Chmod(p, 0o600); err != nil {
+			rel2()
+			t.Fatal(err)
+		}
+	}
+	lockedPaths = nil
+
+	// An older pinned view must discard proofs beyond its frontier.
+	before := cache.gen
 	gotOld, err := pOld.FirstStateDomainChangesContext(context.Background(), 2, 10, queries)
 	if err != nil {
 		rel2()
@@ -136,24 +146,18 @@ func TestHistoryColdRangeCacheHitsAbsenceExtensionAndEpochReset(t *testing.T) {
 		rel2()
 		t.Fatalf("older pinned view lookup mismatch: %+v", gotOld)
 	}
+	if cache.gen == before {
+		t.Fatal("decreasing frontier did not invalidate proofs")
+	}
 	got2Again, err := p2.FirstStateDomainChangesContext(context.Background(), 2, 10, queries)
 	if err != nil {
 		rel2()
-		t.Fatalf("post-old-pin lookup failed (cache wiped?): %v", err)
+		t.Fatalf("post-old-pin lookup failed: %v", err)
 	}
 	if got2Again[0] == nil || !bytes.Equal(got2Again[0].Prev, []byte("t3")) || got2Again[1] == nil || !bytes.Equal(got2Again[1].Prev, []byte("absent-hit-t4")) {
 		rel2()
 		t.Fatalf("post-old-pin lookup mismatch: %+v", got2Again)
 	}
-
-	// Restore file modes before testing aliased-owner isolation and epoch invalidation.
-	for _, p := range lockedPaths {
-		if err := os.Chmod(p, 0o600); err != nil {
-			rel2()
-			t.Fatal(err)
-		}
-	}
-	lockedPaths = nil
 
 	// While ownerHit is hot in cache, querying ownerHitAliased (same 20-byte AccountID, distinct 0xa0 prefix)
 	// must NOT hit ownerHit's cached entry and must return nil.

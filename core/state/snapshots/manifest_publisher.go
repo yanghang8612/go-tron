@@ -561,6 +561,7 @@ func (p *ManifestPublisher) dequeueBatch(timer **time.Timer) ([]*manifestPublish
 	}
 	remaining := len(p.queue) - consumed
 	if remaining == 0 {
+		clear(p.queue)
 		p.queue = p.queue[:0]
 	} else {
 		copy(p.queue, p.queue[consumed:])

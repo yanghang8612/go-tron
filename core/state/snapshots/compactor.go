@@ -123,6 +123,9 @@ func CompactHistoryDomain(dir string, dataset SegmentDataset, cfg CompactionConf
 // Once integration starts, finish that atomic publication and its bookkeeping;
 // cancellation must never remove files already referenced by the manifest.
 func CompactHistoryDomainContext(ctx context.Context, dir string, dataset SegmentDataset, cfg CompactionConfig) (HistoryCompactionResult, error) {
+	if cfg.MaxSources == 0 {
+		cfg.MaxSources = irregularCompactionMaxSources
+	}
 	return compactHistoryDomainContextWithOverride(ctx, dir, dataset, cfg, nil)
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/rawdb/etl"
+	"github.com/tronprotocol/go-tron/core/types"
 )
 
 const (
@@ -106,15 +107,9 @@ func buildChainFreezerCompanionSegmentsFromAncientWithScope(reader rawdb.Ancient
 		if err := collector.PutOwned(chainIndexBlockETLKey(block.Hash(), row.blockNum), nil); err != nil {
 			return err
 		}
-		for i, tx := range block.Transactions() {
-			if uint64(i) > uint64(^uint32(0)) {
-				return fmt.Errorf("snapshots: block %d transaction index %d exceeds uint32", row.blockNum, i)
-			}
-			if err := collector.PutOwned(chainIndexTxETLKey(tx.Hash(), row.blockNum, uint32(i)), nil); err != nil {
-				return err
-			}
-		}
-		return nil
+		return visitChainIndexHashes(block, row.blockNum, func(hash common.Hash, idx uint32, alias bool) error {
+			return collector.PutOwned(chainIndexTxETLKey(hash, row.blockNum, idx), nil)
+		})
 	}, activeScope)
 	if err != nil {
 		return nil, err
@@ -205,15 +200,9 @@ func BuildChainIndexSegmentFromChainFreezerSegmentWithOptions(dir string, freeze
 		if err := collector.Put(chainIndexBlockETLKey(block.Hash(), row.blockNum), nil); err != nil {
 			return err
 		}
-		for i, tx := range block.Transactions() {
-			if uint64(i) > uint64(^uint32(0)) {
-				return fmt.Errorf("snapshots: block %d transaction index %d exceeds uint32", row.blockNum, i)
-			}
-			if err := collector.Put(chainIndexTxETLKey(tx.Hash(), row.blockNum, uint32(i)), nil); err != nil {
-				return err
-			}
-		}
-		return nil
+		return visitChainIndexHashes(block, row.blockNum, func(hash common.Hash, idx uint32, alias bool) error {
+			return collector.PutOwned(chainIndexTxETLKey(hash, row.blockNum, idx), nil)
+		})
 	}); err != nil {
 		return SegmentRef{}, err
 	}
@@ -578,7 +567,7 @@ func (m *Manager) verifyChainIndexTxLookup(manifest *Manifest, indexRef SegmentR
 	if tx == nil {
 		return fmt.Errorf("snapshots: chain-index segment %q tx hash %x points to nil tx at block %d index %d", indexRef.Path, hash, lookup.BlockNum, lookup.TxIndex)
 	}
-	if got := tx.Hash(); got != hash {
+	if got := tx.Hash(); got != hash && types.CanonicalJavaTransactionHash(tx) != hash {
 		return fmt.Errorf("snapshots: chain-index segment %q tx hash %x points to block %d index %d with hash %x", indexRef.Path, hash, lookup.BlockNum, lookup.TxIndex, got)
 	}
 	return nil
@@ -639,18 +628,9 @@ func VerifyChainIndexSegmentAgainstChainFreezer(dir string, indexRef, freezerRef
 			return fmt.Errorf("snapshots: chain-index segment %q missing block hash %x at block %d", indexRef.Path, blockHash, row.blockNum)
 		}
 		blocksSeen++
-		for i, tx := range block.Transactions() {
-			txHash := tx.Hash()
-			lookup, ok, err := seg.TransactionIndexByHash(txHash)
-			if err != nil {
-				return err
-			}
-			if !ok || lookup.BlockNum != row.blockNum || lookup.TxIndex != uint32(i) {
-				return fmt.Errorf("snapshots: chain-index segment %q missing tx hash %x at block %d index %d", indexRef.Path, txHash, row.blockNum, i)
-			}
-			txsSeen++
-		}
-		return nil
+		count, err := verifyChainIndexBlockTransactions(seg, indexRef, block, row.blockNum)
+		txsSeen += count
+		return err
 	}); err != nil {
 		return err
 	}
@@ -1269,4 +1249,48 @@ func checkedAdd(a uint64, b uint64) (uint64, bool) {
 type chainBlockSegmentRange struct {
 	from uint64
 	to   uint64
+}
+
+// visitChainIndexHashes uses the first ordinal for repeated keys in a block,
+// matching the deduplicated row count used by the hot index.
+func visitChainIndexHashes(block *types.Block, number uint64, visit func(common.Hash, uint32, bool) error) error {
+	txs := block.Transactions()
+	seen := make(map[common.Hash]struct{}, len(txs))
+	for i, tx := range txs {
+		if uint64(i) > uint64(^uint32(0)) {
+			return fmt.Errorf("snapshots: block %d transaction index exceeds uint32", number)
+		}
+		hashes, n := rawdb.TransactionIndexHashes(tx)
+		for j, h := range hashes[:n] {
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			if err := visit(h, uint32(i), j != 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Legacy single-hash indexes remain readable. Missing aliases are optional
+// only for those files. Every entry actually present must resolve exactly.
+func verifyChainIndexBlockTransactions(seg *ChainIndexSegment, ref SegmentRef, block *types.Block, number uint64) (uint64, error) {
+	var seen uint64
+	err := visitChainIndexHashes(block, number, func(h common.Hash, idx uint32, alias bool) error {
+		lookup, ok, err := seg.TransactionIndexByHash(h)
+		if err != nil {
+			return err
+		}
+		if !ok && alias {
+			return nil
+		}
+		if !ok || lookup.BlockNum != number || lookup.TxIndex != idx {
+			return fmt.Errorf("snapshots: chain-index segment %q missing tx hash %x at block %d index %d", ref.Path, h, number, idx)
+		}
+		seen++
+		return nil
+	})
+	return seen, err
 }

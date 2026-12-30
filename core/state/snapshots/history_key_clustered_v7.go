@@ -2353,6 +2353,9 @@ func validateTrustedBuiltHistoryKeyClusteredSegment(ctx context.Context, r io.Re
 	if txRangeCount != expectedTxRanges {
 		return fmt.Errorf("snapshots: trusted V7 tx-range count %d, want %d", txRangeCount, expectedTxRanges)
 	}
+	if _, err := validateStateDomainChangeBinaryTxRangeTableAt(r, kc.logicalSize, ref, kc.header); err != nil {
+		return err
+	}
 	if len(kc.pages) == 0 {
 		return nil
 	}

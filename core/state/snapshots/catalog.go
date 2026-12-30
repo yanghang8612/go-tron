@@ -88,6 +88,17 @@ func PublishSignedSnapshotCatalog(dir string, privateKey ed25519.PrivateKey) (*S
 	}); err != nil {
 		return nil, err
 	}
+	if len(manifest.Retired) > 0 {
+		manifest = cloneManifest(manifest)
+		manifest.Retired = nil
+		manifestData, err = marshalManifestJSON(manifest)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(manifestData) > snapshotFetchMetadataLimit {
+		return nil, errors.New("snapshots: published manifest exceeds fetch metadata limit")
+	}
 	manifestChecksum := checksumBytes(manifestData)
 	manifestPath, err := publishedSnapshotManifestPath(manifest.Generation, manifestChecksum)
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
+	"github.com/tronprotocol/go-tron/core/types"
 )
 
 // This transport record authenticates execution metadata excluded from MuHash.
@@ -253,4 +254,38 @@ func verifyRestoredExecutionCheckpoint(db ethdb.KeyValueReader, mgr *Manager, he
 		return errors.New("snapshots: restored execution checkpoint differs from pinned cut")
 	}
 	return nil
+}
+
+// A verified execution checkpoint owns the cut block's allocator range.
+// A legacy cut without a range is unambiguous only for an empty block.
+func ensureRestoreCutRange(staged *unpublishedRestore) (uint64, error) {
+	head, ok, err := rawdb.ReadStateCommitmentHead(staged)
+	if err != nil || !ok || head.TxNum == 0 {
+		return 0, err
+	}
+	row, found, err := rawdb.ReadStateTxRange(staged, head.BlockNum)
+	if err != nil {
+		return 0, err
+	}
+	if found {
+		if row.BlockHash != head.BlockHash || row.EndTxNum != head.TxNum || row.BeginTxNum > row.EndTxNum {
+			return 0, errors.New("snapshots: restored allocator range / HEAD mismatch")
+		}
+		return 1, nil
+	}
+	raw, found, err := rawdb.ReadBlockRawStrict(staged, head.BlockNum)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, errors.New("snapshots: missing allocator range and cut block")
+	}
+	block, err := types.UnmarshalBlock(raw)
+	if err != nil {
+		return 0, err
+	}
+	if block.Hash() != head.BlockHash || len(block.Transactions()) != 0 {
+		return 0, errors.New("snapshots: missing verified allocator range for cut block")
+	}
+	return 1, staged.WriteSnapshotTxRange(rawdb.StateTxRange{BlockNum: head.BlockNum, BlockHash: head.BlockHash, BeginTxNum: head.TxNum, EndTxNum: head.TxNum})
 }

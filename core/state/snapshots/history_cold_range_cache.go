@@ -54,6 +54,7 @@ type HistoryColdRangeCache struct {
 	mu             sync.Mutex
 	initialized    bool
 	gen            uint64
+	managerEpoch   uint64
 	resetEpoch     uint64
 	visibleTxStart uint64
 	contiguousEnd  uint64
@@ -95,34 +96,25 @@ func (c *HistoryColdRangeCache) resetLocked() {
 }
 
 func (c *HistoryColdRangeCache) ensureEpoch(resetEpoch, visibleTxStart uint64) uint64 {
-	gen, _ := c.ensureEpochBound(resetEpoch, visibleTxStart, 0)
+	gen, _ := c.ensureEpochBound(resetEpoch, visibleTxStart, 0, 0)
 	return gen
 }
 
-func (c *HistoryColdRangeCache) ensureEpochBound(resetEpoch, visibleTxStart, contiguousEnd uint64) (uint64, bool) {
+func (c *HistoryColdRangeCache) ensureEpochBound(resetEpoch, visibleTxStart, contiguousEnd, managerEpoch uint64) (uint64, bool) {
 	if c == nil {
 		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.initialized {
-		c.initialized = true
-		c.resetEpoch = resetEpoch
-		c.visibleTxStart = visibleTxStart
-		c.contiguousEnd = contiguousEnd
-		return c.gen, true
-	}
-	if resetEpoch != c.resetEpoch || visibleTxStart != c.visibleTxStart {
+	if c.initialized && (managerEpoch != c.managerEpoch || resetEpoch != c.resetEpoch ||
+		visibleTxStart != c.visibleTxStart || contiguousEnd < c.contiguousEnd) {
 		c.resetLocked()
-		c.initialized = true
-		c.resetEpoch = resetEpoch
-		c.visibleTxStart = visibleTxStart
-		c.contiguousEnd = contiguousEnd
-		return c.gen, true
 	}
-	if contiguousEnd > c.contiguousEnd {
-		c.contiguousEnd = contiguousEnd
-	}
+	c.initialized = true
+	c.managerEpoch = managerEpoch
+	c.resetEpoch = resetEpoch
+	c.visibleTxStart = visibleTxStart
+	c.contiguousEnd = contiguousEnd
 	return c.gen, true
 }
 

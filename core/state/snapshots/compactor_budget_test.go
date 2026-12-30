@@ -31,6 +31,7 @@ func TestBudgetedHistoryCompactionSelectsByActualWork(t *testing.T) {
 		wantCount uint64
 	}{
 		{"wait for target", []historyCompactionInputCost{{10, 10, 0}, {10, 10, 0}}, CompactionConfig{MaxSources: 16}, 0, 0, 0, 0},
+		{"below minimum", []historyCompactionInputCost{{10, 10, 0}, {10, 10, 0}}, CompactionConfig{MaxSources: 2, MinSteps: 3}, 0, 0, 0, 0},
 		{"source target", []historyCompactionInputCost{{10, 10, 0}, {10, 10, 0}, {10, 10, 0}}, CompactionConfig{MaxSources: 3}, 1, 3, 30, 30},
 		{"next byte overflow", []historyCompactionInputCost{{20, 1, 0}, {20, 1, 0}, {70, 1, 0}}, CompactionConfig{MaxInputBytes: 100, MaxSources: 16}, 1, 2, 40, 2},
 		{"dense records", []historyCompactionInputCost{{1, 3_000_000, 0}, {1, 3_000_000, 0}, {1, 3_000_000, 0}}, CompactionConfig{MaxInputRecords: 8_000_000, MaxSources: 16}, 1, 2, 2, 6_000_000},

@@ -456,5 +456,5 @@ func buildCallTraceSegmentFromJournalEpochWithLimit(
 			return SegmentRef{}, err
 		}
 	}
-	return builder.finish()
+	return builder.finish(ctx)
 }

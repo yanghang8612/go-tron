@@ -124,14 +124,78 @@ type HistoryColdWorkerStats struct {
 	LastError          string
 }
 
+// coldStepGate serializes passes. Admission and cancellation registration
+// are atomic with respect to pause. A paused worker can still observe Stop.
+type coldStepGate struct {
+	mu            sync.Mutex
+	done, resumed chan struct{}
+	cancel        context.CancelFunc
+	pauses        int
+}
+
+func (g *coldStepGate) begin(ctx context.Context) (context.Context, func(), error) {
+	for {
+		g.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return nil, nil, err
+		}
+		wait := g.resumed
+		if wait == nil {
+			wait = g.done
+		}
+		if wait == nil {
+			step, cancel := context.WithCancel(ctx)
+			g.cancel = cancel
+			g.done = make(chan struct{})
+			g.mu.Unlock()
+			return step, func() {
+				cancel()
+				g.mu.Lock()
+				close(g.done)
+				g.done, g.cancel = nil, nil
+				g.mu.Unlock()
+			}, nil
+		}
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-wait:
+		}
+	}
+}
+
+func (g *coldStepGate) pause() func() {
+	g.mu.Lock()
+	if g.pauses == 0 {
+		g.resumed = make(chan struct{})
+	}
+	g.pauses++
+	done, cancel := g.done, g.cancel
+	g.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+	return sync.OnceFunc(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.pauses--
+		if g.pauses == 0 {
+			close(g.resumed)
+			g.resumed = nil
+		}
+	})
+}
+
 // HistoryColdWorker is an independent Tier-0 node.Lifecycle worker on
 // maintenance.LaneStateHistory running at 100% duty with zero cooldowns.
 type HistoryColdWorker struct {
 	cfg HistoryColdWorkerConfig
 
 	mu              sync.Mutex
-	stepMu          sync.Mutex
-	stepCancel      context.CancelFunc
+	steps           coldStepGate
 	started         bool
 	cancel          context.CancelFunc
 	doneCh          chan struct{}
@@ -217,17 +281,7 @@ func (w *HistoryColdWorker) Pause() func() {
 	if w == nil {
 		return func() {}
 	}
-	w.mu.Lock()
-	cancel := w.stepCancel
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	w.stepMu.Lock()
-	var once sync.Once
-	return func() {
-		once.Do(w.stepMu.Unlock)
-	}
+	return w.steps.pause()
 }
 
 // Stats returns a point-in-time copy of worker statistics.
@@ -349,22 +403,11 @@ func (w *HistoryColdWorker) StepOnce(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	w.stepMu.Lock()
-	defer w.stepMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	ctx, finish, err := w.steps.begin(ctx)
+	if err != nil {
 		return false, err
 	}
-	stepCtx, stepCancel := context.WithCancel(ctx)
-	w.mu.Lock()
-	w.stepCancel = stepCancel
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.stepCancel = nil
-		w.mu.Unlock()
-		stepCancel()
-	}()
-	ctx = stepCtx
+	defer finish()
 
 	if handle, ok := w.cfg.Journal.NextSealedStateExtent(); ok {
 		if err := w.processSealedStateExtent(ctx, handle); err != nil {
@@ -541,7 +584,7 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 
 	priority := w.publishPriority()
 
-	_, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
+	published, pubErr := w.cfg.Publisher.Publish(ctx, ManifestMutation{
 		Lane:         maintenance.LaneStateHistory,
 		Kind:         MutationAddHistory,
 		Priority:     priority,
@@ -559,7 +602,7 @@ func (w *HistoryColdWorker) processSealedStateExtent(ctx context.Context, handle
 		return fmt.Errorf("snapshots: publish V7 state history [%d,%d] (blk %d..%d): %w",
 			meta.FromTxNum, meta.ToTxNum, meta.FromBlock, meta.ToBlock, pubErr)
 	}
-	releasePending()
+	finishHistoryPublication(ctx, w.cfg.Dir, pendingOutputScopeFromContext(buildCtx), published, refs)
 
 	// Strictly AFTER durable manifest publication: update stage progress,
 	// reclaim journal extent in O(1), and notify backpressure & scheduler.
@@ -872,14 +915,13 @@ type CallTraceColdWorkerStats struct {
 type CallTraceColdWorker struct {
 	cfg CallTraceColdWorkerConfig
 
-	mu         sync.Mutex
-	stepMu     sync.Mutex
-	stepCancel context.CancelFunc
-	started    bool
-	cancel     context.CancelFunc
-	doneCh     chan struct{}
-	wakeCh     chan struct{}
-	stats      CallTraceColdWorkerStats
+	mu      sync.Mutex
+	steps   coldStepGate
+	started bool
+	cancel  context.CancelFunc
+	doneCh  chan struct{}
+	wakeCh  chan struct{}
+	stats   CallTraceColdWorkerStats
 }
 
 // NewCallTraceColdWorker validates cfg and returns an unstarted CallTraceColdWorker.
@@ -958,17 +1000,7 @@ func (w *CallTraceColdWorker) Pause() func() {
 	if w == nil {
 		return func() {}
 	}
-	w.mu.Lock()
-	cancel := w.stepCancel
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	w.stepMu.Lock()
-	var once sync.Once
-	return func() {
-		once.Do(w.stepMu.Unlock)
-	}
+	return w.steps.pause()
 }
 
 // Stats returns a point-in-time copy of CallTraceColdWorker statistics.
@@ -1064,22 +1096,11 @@ func (w *CallTraceColdWorker) StepOnce(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	w.stepMu.Lock()
-	defer w.stepMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	ctx, finish, err := w.steps.begin(ctx)
+	if err != nil {
 		return false, err
 	}
-	stepCtx, stepCancel := context.WithCancel(ctx)
-	w.mu.Lock()
-	w.stepCancel = stepCancel
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.stepCancel = nil
-		w.mu.Unlock()
-		stepCancel()
-	}()
-	ctx = stepCtx
+	defer finish()
 	epoch, handles, ok := w.cfg.Journal.NextSealedCallTraceEpoch()
 	if !ok {
 		return false, nil
@@ -1171,11 +1192,7 @@ func (w *CallTraceColdWorker) processSealedEpoch(ctx context.Context, epoch uint
 
 	localPending := newPendingOutputScope(w.cfg.Dir)
 	endBuild := beginPendingSnapshotBuild(w.cfg.Dir)
-	ref, err := BuildCallTraceSegmentFromJournalEpoch(ctx, epoch, handles, w.cfg.Dir, lease.CPUWorkers())
-	if err == nil {
-		localPending.RecordCreatedWithIdentity(ref.Path, ref.Size, ref.Checksum)
-		localPending.PinRefs(ref)
-	}
+	ref, err := BuildCallTraceSegmentFromJournalEpoch(withExistingPendingOutputScope(ctx, localPending), epoch, handles, w.cfg.Dir, lease.CPUWorkers())
 	endBuild()
 	if err != nil {
 		localPending.Release()
@@ -1381,4 +1398,16 @@ func applyCallTraceManifestUpdate(next *Manifest, newIndexRefs, newRoutingRefs [
 		next.Segments = kept
 	}
 	return nil
+}
+
+// A concurrently published compaction may already cover the extent under
+// different paths. Reclaim only files that this builder actually created.
+func finishHistoryPublication(ctx context.Context, dir string, pending *pendingOutputScope, published *Manifest, refs []SegmentRef) {
+	if requireBuiltSegmentsActive(published, refs) != nil {
+		created := pending.ReleaseForCleanup()
+		queueOrReclaimUnreferencedBuiltOutputs(ctx, dir, published, created...)
+	} else {
+		pending.Release()
+	}
+
 }

@@ -36,6 +36,9 @@ func TestPruneHotBalanceTracesKeepsColdReads(t *testing.T) {
 		t.Fatalf("BuildBalanceTraceSegmentFromDB: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{ref})
+	if _, err := PruneHotBalanceTraces(db, snapshotDir, manifest); err == nil {
+		t.Fatal("pruned using unpublished balance trace")
+	}
 	if err := PublishManifest(snapshotDir, manifest); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
@@ -59,6 +62,19 @@ func TestPruneHotBalanceTracesKeepsColdReads(t *testing.T) {
 		t.Fatalf("OpenManager: %v", err)
 	}
 	db.SetBalanceTraceReader(mgr)
+	if err := mgr.PreflightRewindManifestWithDB(db, 11, 11, 0); err == nil {
+		t.Fatal("untracked balance trace deletion admitted rewind")
+	}
+	if err := rawdb.WriteAccountTrace(db, ownerA.Bytes(), 10, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteBlockBalanceTrace(db, 11, balanceTraceTestBlockTrace(11, 1100)); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := PruneHotBalanceTraces(db, snapshotDir, manifest)
+	if err != nil || retry.BlockTracesDeleted != 1 || retry.AccountTracesDeleted != 1 {
+		t.Fatalf("retry counts %+v %v", retry, err)
+	}
 	if got := rawdb.ReadBlockBalanceTrace(db, 12); got == nil || got.GetTimestamp() != 1200 {
 		t.Fatalf("cold ReadBlockBalanceTrace after prune = %+v, want timestamp 1200", got)
 	}

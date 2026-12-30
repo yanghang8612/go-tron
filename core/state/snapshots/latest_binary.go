@@ -395,20 +395,11 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	segRef.Size = size
 	segRef.Rows = count
 	segRef.Checksum = checksum
-	// When invoked without an enclosing pendingOutputScope, own a local scope
-	// so partial companion failures (e.g. .seg created then .kvi/.bt fails)
-	// reclaim only newly created files while preserving pre-existing reused ones.
-	var localPending *pendingOutputScope
-	installCtx := ctx
-	if pendingOutputScopeFromContext(ctx) == nil {
-		localPending = newPendingOutputScope(dir)
-		installCtx = withExistingPendingOutputScope(ctx, localPending)
-	}
+	// Install the segment and companions as a single unit of ownership.
+	localPending := newPendingOutputScope(dir)
+	installCtx := withExistingPendingOutputScope(ctx, localPending)
 	succeeded := false
 	defer func() {
-		if localPending == nil {
-			return
-		}
 		if succeeded {
 			localPending.Release()
 			return
@@ -434,6 +425,7 @@ func writeLatestBinarySegmentWithCompanionsContext(ctx context.Context, dir stri
 	if err != nil {
 		return segRef, accessorRef, btreeRef, err
 	}
+	handoffPendingOutputsToContext(ctx, dir, localPending, segRef, accessorRef, btreeRef)
 	succeeded = true
 	return segRef, accessorRef, btreeRef, nil
 }
@@ -1227,6 +1219,9 @@ func iterateLatestBinaryPrefixByBTreeFile(dir, path string, ref SegmentRef, btre
 	if err := validateLatestBinaryCompanionMatchesSegment(path, ref, segHeader, btreeHeader.latestBinaryAccessorHeader, SegmentBTree); err != nil {
 		return err
 	}
+	if segHeader.count == 0 || btreeHeader.count == 0 {
+		return nil
+	}
 	var entry latestBinaryBTreeEntry
 	if len(prefix) == 0 {
 		var ok bool
@@ -1508,7 +1503,7 @@ func writeLatestBinaryBTreeTempEntry(payload, offsets io.Writer, entry latestBin
 	} else {
 		return errors.New("snapshots: latest btree payload writer is not seekable")
 	}
-	if len(entry.key) > math.MaxUint32 {
+	if uint64(len(entry.key)) > math.MaxUint32 {
 		return fmt.Errorf("snapshots: latest btree key is too large: %d bytes", len(entry.key))
 	}
 	var header [20]byte
@@ -2178,7 +2173,7 @@ func writeLatestBinaryBTreeHeaderTo(w io.Writer, header latestBinaryBTreeHeader)
 }
 
 func writeLatestBinaryEntry(w io.Writer, index int, entry LatestEntry) error {
-	if len(entry.Key) > math.MaxUint32 {
+	if uint64(len(entry.Key)) > math.MaxUint32 {
 		return fmt.Errorf("snapshots: latest binary record %d key is too large: %d bytes", index, len(entry.Key))
 	}
 	if len(entry.Value) > latestBinaryMaxDecodedValueSize {

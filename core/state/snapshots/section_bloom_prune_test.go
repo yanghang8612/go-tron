@@ -25,6 +25,9 @@ func TestPruneHotSectionBloomsKeepsColdReads(t *testing.T) {
 		t.Fatalf("BuildSectionBloomSegmentFromDB: %v", err)
 	}
 	manifest := NewManifest(0, 0, []SegmentRef{ref})
+	if _, err := PruneHotSectionBlooms(db, snapshotDir, manifest); err == nil {
+		t.Fatal("pruned using unpublished bloom")
+	}
 	if err := PublishManifest(snapshotDir, manifest); err != nil {
 		t.Fatalf("PublishManifest: %v", err)
 	}
@@ -43,6 +46,10 @@ func TestPruneHotSectionBloomsKeepsColdReads(t *testing.T) {
 	mgr, err := OpenManager(snapshotDir)
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
+	}
+	n := 0
+	if err := mgr.IterateSectionBloomRows(0, 1, func(section, bit uint64, raw []byte) error { n++; assertHistoryRetirementBlocked(t); return nil }); err != nil || n != 2 {
+		t.Fatalf("bloom rows: %d %v", n, err)
 	}
 	db.SetSectionBloomReader(mgr)
 	bitset, ok, err := rawdb.ReadSectionBloomBitSet(db, 1, 99)

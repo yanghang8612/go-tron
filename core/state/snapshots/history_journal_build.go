@@ -313,7 +313,16 @@ func newV7SlabArena(maxBytes int) v7SlabArena {
 }
 
 func (a *v7SlabArena) canFit(n int) bool {
-	return a.maxBytes > 0 && n <= a.maxBytes-a.totalBytes
+	if n < 0 || a.maxBytes <= 0 {
+		return false
+	}
+	if len(a.slabs) > 0 {
+		cur := a.slabs[len(a.slabs)-1]
+		if n <= cap(cur)-len(cur) {
+			return true
+		}
+	}
+	return n <= a.maxBytes-a.totalBytes
 }
 
 func (a *v7SlabArena) alloc(n int) (packedOff uint64, dst []byte) {
@@ -322,13 +331,14 @@ func (a *v7SlabArena) alloc(n int) (packedOff uint64, dst []byte) {
 		rem := a.maxBytes - a.totalBytes
 		allocCap := min(max(a.slabSize, n), rem)
 		a.slabs = append(a.slabs, make([]byte, 0, allocCap))
+		a.totalBytes += allocCap
 	}
 	curIdx = len(a.slabs) - 1
 	cur := a.slabs[curIdx]
 	start := len(cur)
 	end := start + n
 	a.slabs[curIdx] = cur[:end]
-	a.totalBytes += n
+
 	return (uint64(curIdx) << 32) | uint64(start), a.slabs[curIdx][start:end]
 }
 
@@ -528,6 +538,9 @@ func BuildV7HistoryFromJournalExtent(
 				}
 			}
 			if havePrevBlock {
+				if hdr.BeginTxNum <= txRanges[len(txRanges)-1].EndTxNum {
+					return fmt.Errorf("snapshots: overlapping state journal tx ranges at block %d", hdr.BlockNum)
+				}
 				if hdr.BlockNum != prevBlockNum+1 {
 					return fmt.Errorf("snapshots: non-contiguous state journal block %d after %d", hdr.BlockNum, prevBlockNum)
 				}

@@ -1,8 +1,10 @@
 package snapshots
 
 import (
+	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -22,9 +24,10 @@ type SectionBloomPruneLifecycle struct {
 	db  *rawdb.ChainDB
 	cfg SectionBloomPruneLifecycleConfig
 
-	quit chan struct{}
-	done chan struct{}
-	once sync.Once
+	quit    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	started atomic.Bool
 }
 
 func NewSectionBloomPruneLifecycle(db *rawdb.ChainDB, cfg SectionBloomPruneLifecycleConfig) *SectionBloomPruneLifecycle {
@@ -43,6 +46,9 @@ func (l *SectionBloomPruneLifecycle) Start() error {
 	if l == nil {
 		return nil
 	}
+	if !l.started.CompareAndSwap(false, true) {
+		return errors.New("snapshots: prune lifecycle already started")
+	}
 	if l.db == nil || l.cfg.Dir == "" {
 		close(l.done)
 		return nil
@@ -53,7 +59,7 @@ func (l *SectionBloomPruneLifecycle) Start() error {
 }
 
 func (l *SectionBloomPruneLifecycle) Stop() error {
-	if l == nil {
+	if l == nil || !l.started.Load() {
 		return nil
 	}
 	l.once.Do(func() { close(l.quit) })

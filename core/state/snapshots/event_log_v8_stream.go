@@ -540,7 +540,7 @@ func (w *EventLogV8StreamWriter) AddBlock(blockNum uint64, blockHash common.Hash
 			addr := eventLogAddress(logMsg.GetAddress())
 			provAddrID, ok := w.provAddrByAddr[addr]
 			if !ok {
-				if len(w.provAddrs) >= math.MaxUint32 {
+				if uint64(len(w.provAddrs)) >= uint64(math.MaxUint32) {
 					return failWrite(errors.New("snapshots: V8 stream address dictionary overflow"))
 				}
 				provAddrID = uint32(len(w.provAddrs))
@@ -557,7 +557,7 @@ func (w *EventLogV8StreamWriter) AddBlock(blockNum uint64, blockHash common.Hash
 				tKey := makeEventLogTopicLookupKeyBytes(uint64(pos), topic)
 				provTopicPosID, exists := w.provTopicPosByKey[tKey]
 				if !exists {
-					if len(w.provTopicPosKeys) >= math.MaxUint32 {
+					if uint64(len(w.provTopicPosKeys)) >= uint64(math.MaxUint32) {
 						return failWrite(errors.New("snapshots: V8 stream topic dictionary overflow"))
 					}
 					provTopicPosID = uint32(len(w.provTopicPosKeys))
@@ -603,6 +603,10 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 	if w.stickyErr != nil {
 		w.Abort()
 		return SegmentRef{}, SegmentRef{}, w.stickyErr
+	}
+	if w.cfg.SourceBlockHash != (common.Hash{}) && (!w.hasLastBlock || w.lastBlockNum != w.cfg.ToBlock) {
+		w.Abort()
+		return SegmentRef{}, SegmentRef{}, errors.New("snapshots: missing authenticated terminal event-log block")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -713,7 +717,7 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 			return err
 		}
 		rowRawScratch = raw
-		if len(raw) >= int(eventLogV5FrameStoredRaw) {
+		if uint64(len(raw)) >= uint64(eventLogV5FrameStoredRaw) {
 			return errors.New("snapshots: V8 row frame exceeds uint32 length limit")
 		}
 		enc, _, err := cbBetterCodec()
@@ -724,7 +728,7 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 		storedLen := uint32(len(raw)) | eventLogV5FrameStoredRaw
 		compressed := enc.EncodeAll(raw, rowCompScratch[:0])
 		rowCompScratch = compressed
-		if len(compressed) < len(raw) && len(compressed) < int(eventLogV5FrameStoredRaw) {
+		if len(compressed) < len(raw) && uint64(len(compressed)) < uint64(eventLogV5FrameStoredRaw) {
 			stored = compressed
 			storedLen = uint32(len(compressed))
 		}
@@ -901,24 +905,14 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 	finalTmp = nil
 
 	finalRel := filepath.ToSlash(contentAddressedSnapshotPath(w.ref.Path, checksum))
-	callerScope := pendingOutputScopeFromContext(ctx)
-	activeScope := callerScope
-	ownsScope := false
-	if activeScope == nil {
-		activeScope = newPendingOutputScope(w.cfg.Dir)
-		ownsScope = true
-	}
-	validated := false
+	activeScope := newPendingOutputScope(w.cfg.Dir)
 	defer func() {
-		if validated {
-			if ownsScope {
-				activeScope.Release()
-			}
-			return
-		}
-		if ownsScope {
+		if retErr == nil {
+			handoffPendingOutputsToContext(ctx, w.cfg.Dir, activeScope, eventRef, indexRef)
+			activeScope.Release()
+		} else {
 			created := activeScope.ReleaseForCleanup()
-			reclaimUnreferencedBuiltOutputs(w.cfg.Dir, nil, created...)
+			queueOrReclaimUnreferencedBuiltOutputs(ctx, w.cfg.Dir, nil, created...)
 		}
 	}()
 	outcome, err := installImmutableSnapshotFile(w.cfg.Dir, finalRel, finalName, size, checksum, activeScope)
@@ -947,7 +941,6 @@ func (w *EventLogV8StreamWriter) Finish(ctx context.Context) (eventRef SegmentRe
 	if err != nil {
 		return SegmentRef{}, SegmentRef{}, err
 	}
-	validated = true
 	return evRef, idxRef, nil
 }
 

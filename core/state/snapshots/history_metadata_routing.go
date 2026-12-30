@@ -2003,3 +2003,14 @@ func refreshMetadataHistoryRoutingContext(ctx context.Context, dir string, busy 
 	}
 	return true, nil
 }
+
+// Build all replacement pages before the worker submits a single mutation.
+// Coalescing uses only existing filters and runs once coverage is current.
+func buildMaintenanceMetadataPages(ctx context.Context, dir string, m *Manifest, maxNew int) ([]SegmentRef, error) {
+	refs, built, _, err := buildMetadataHistoryRoutingPagesInternal(ctx, dir, m, maxNew, 0, nil, smallSystemRoutingWorkLimit{}, 0, false, false)
+	if err != nil || built {
+		return refs, err
+	}
+	refs, _, err = coalesceMetadataHistoryRoutingContext(ctx, dir, m, metadataRoutingCoalesceMaxShardsPerPass, metadataRoutingCoalesceMaxInputPagesPerPass, metadataRoutingCoalesceMaxDuration)
+	return refs, err
+}

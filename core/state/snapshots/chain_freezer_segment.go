@@ -1072,12 +1072,14 @@ func restoreChainFreezerIndexesForRow(db ethdb.KeyValueWriter, row chainFreezerR
 		return result, err
 	}
 	result.BlockIndexesRestored++
-	for _, tx := range block.Transactions() {
-		txHash := tx.Hash()
-		if err := rawdb.WriteTransactionIndex(db, txHash[:], row.blockNum); err != nil {
-			return result, err
+	if err := visitChainIndexHashes(block, row.blockNum, func(h common.Hash, _ uint32, _ bool) error {
+		if err := rawdb.WriteTransactionIndex(db, h[:], row.blockNum); err != nil {
+			return err
 		}
 		result.TxIndexesRestored++
+		return nil
+	}); err != nil {
+		return result, err
 	}
 	// TransactionRet is already restored into the ancient tx_infos table. A
 	// tx- lookup plus that per-block payload resolves receipt-by-ID without a

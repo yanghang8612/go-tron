@@ -36,13 +36,32 @@ type balanceTracePruneBounds struct {
 // processed segment range has a cold block trace, and every hot row in the
 // segment range has an exact cold match.
 func PruneHotBalanceTraces(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotBalanceTraceResult, error) {
-	return pruneHotBalanceTraces(db, dir, manifest, balanceTracePruneBounds{})
+	return PruneHotBalanceTracesWithOptions(db, dir, manifest, SnapshotPruneOptions{})
+}
+
+func PruneHotBalanceTracesWithOptions(db ethdb.KeyValueStore, dir string, manifest *Manifest, opts SnapshotPruneOptions) (*PruneHotBalanceTraceResult, error) {
+	release, err := lockPruneManifest(dir, manifest, SegmentBalanceTrace, opts.MigrationLockHeld)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if !opts.WithProgress {
+		return pruneHotBalanceTraces(db, dir, manifest, balanceTracePruneBounds{})
+	}
+	if err := reconcilePruneResume(db, manifest, rawdb.StageSnapshotBalanceTracePrune); err != nil {
+		return nil, err
+	}
+	return pruneHotBalanceTracesWithProgress(db, dir, manifest)
 }
 
 // PruneHotBalanceTracesWithProgress prunes covered hot account/balance trace
 // rows after the persisted StageSnapshotBalanceTracePrune boundary and advances
 // that boundary when a densely covered cold segment is processed.
 func PruneHotBalanceTracesWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotBalanceTraceResult, error) {
+	return PruneHotBalanceTracesWithOptions(db, dir, manifest, SnapshotPruneOptions{WithProgress: true})
+}
+
+func pruneHotBalanceTracesWithProgress(db ethdb.KeyValueStore, dir string, manifest *Manifest) (*PruneHotBalanceTraceResult, error) {
 	if db == nil {
 		return nil, errors.New("snapshots: nil balance trace prune database")
 	}
@@ -232,8 +251,9 @@ func verifyHotBalanceTraceRowsCovered(db ethdb.Iteratee, seg *BalanceTraceSegmen
 	return out, nil
 }
 
-func pruneHotBalanceTraceRowsForSegment(db ethdb.KeyValueWriter, seg *BalanceTraceSegment, ref SegmentRef, result *PruneHotBalanceTraceResult, bounds balanceTracePruneBounds) (bool, error) {
+func pruneHotBalanceTraceRowsForSegment(db ethdb.KeyValueStore, seg *BalanceTraceSegment, ref SegmentRef, result *PruneHotBalanceTraceResult, bounds balanceTracePruneBounds) (bool, error) {
 	var pruned bool
+	hot := &hotPruneWriter{reader: db, writer: db}
 	if err := seg.IterateBlockBalanceTraceRows(func(blockNum uint64, _ []byte) error {
 		if blockNum < ref.FromTxNum || blockNum > ref.ToTxNum {
 			return fmt.Errorf("snapshots: balance trace segment %q block %d outside [%d,%d]", ref.Path, blockNum, ref.FromTxNum, ref.ToTxNum)
@@ -241,8 +261,11 @@ func pruneHotBalanceTraceRowsForSegment(db ethdb.KeyValueWriter, seg *BalanceTra
 		if bounds.skipBlock(blockNum) {
 			return nil
 		}
-		if err := rawdb.DeleteBlockBalanceTrace(db, int64(blockNum)); err != nil {
+		if err := rawdb.DeleteBlockBalanceTrace(hot, int64(blockNum)); err != nil {
 			return err
+		}
+		if !hot.present {
+			return nil
 		}
 		markBalanceTracePrunedRange(result, blockNum)
 		result.BlockTracesDeleted++
@@ -258,8 +281,11 @@ func pruneHotBalanceTraceRowsForSegment(db ethdb.KeyValueWriter, seg *BalanceTra
 		if bounds.skipBlock(blockNum) {
 			return nil
 		}
-		if err := rawdb.DeleteAccountTrace(db, owner.Bytes(), int64(blockNum)); err != nil {
+		if err := rawdb.DeleteAccountTrace(hot, owner.Bytes(), int64(blockNum)); err != nil {
 			return err
+		}
+		if !hot.present {
+			return nil
 		}
 		markBalanceTracePrunedRange(result, blockNum)
 		result.AccountTracesDeleted++
@@ -336,7 +362,7 @@ func verifyBalanceTracePruneResumeStage(dir string, manifest *Manifest, resume h
 	}
 	ref, ok := balanceTraceRefCoveringBlock(manifest, resume.block)
 	if !ok {
-		return nil
+		return errors.New("snapshots: balance trace prune stage outside active coverage")
 	}
 	seg, err := OpenBalanceTraceSegment(dir, ref)
 	if err != nil {

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
+
+	"github.com/cockroachdb/pebble"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -19,6 +22,7 @@ var ErrRestorePublicationUncertain = errors.New("snapshots: final publication ou
 // stay in this constant-size overlay until all verification succeeds.
 type unpublishedRestore struct {
 	ethdb.KeyValueStore
+	syncer     interface{ SyncKeyValue() error }
 	anchors    map[string][]byte
 	anchorKeys map[string]bool
 }
@@ -88,7 +92,7 @@ func newUnpublishedRestore(db ethdb.KeyValueWriter) (*unpublishedRestore, error)
 	if err := rawdb.WriteLatestDomainCommitmentRoot(c, common.Hash{}); err != nil {
 		return nil, err
 	}
-	out := &unpublishedRestore{KeyValueStore: store, anchors: map[string][]byte{}, anchorKeys: map[string]bool{string(rawdb.StateCommitmentHeadKey()): true, string(rawdb.CycleRewardPendingKey()): true, string(c.key): true}}
+	out := &unpublishedRestore{KeyValueStore: store, syncer: syncer, anchors: map[string][]byte{}, anchorKeys: map[string]bool{string(rawdb.StateCommitmentHeadKey()): true, string(rawdb.CycleRewardPendingKey()): true, string(c.key): true}}
 	capture := &executionKeyCapture{keys: out.anchorKeys}
 	if err := rawdb.WriteStateExecutionProperties(capture, rawdb.StateExecutionProperties{}); err != nil {
 		return nil, err
@@ -116,6 +120,9 @@ func (s *unpublishedRestore) Put(k, v []byte) error {
 }
 func (s *unpublishedRestore) Get(k []byte) ([]byte, error) {
 	if v, ok := s.anchors[string(k)]; ok {
+		if v == nil {
+			return nil, pebble.ErrNotFound
+		}
 		return bytes.Clone(v), nil
 	}
 	return s.KeyValueStore.Get(k)
@@ -142,22 +149,41 @@ func (s *unpublishedRestore) NewBatchWithSize(n int) ethdb.Batch {
 
 type unpublishedBatch struct {
 	ethdb.Batch
-	owner *unpublishedRestore
+	owner   *unpublishedRestore
+	pending *unpublishedRestore
+}
+
+func (b *unpublishedBatch) overlay() *unpublishedRestore {
+	if b.pending == nil {
+		b.pending = &unpublishedRestore{anchorKeys: maps.Clone(b.owner.anchorKeys), anchors: make(map[string][]byte)}
+	}
+	return b.pending
 }
 
 func (b *unpublishedBatch) Put(k, v []byte) error {
-	if b.owner.anchorKeys[string(k)] {
-		return b.owner.Put(k, v)
+	if b.owner.anchorKeys[string(k)] || (b.pending != nil && b.pending.anchorKeys[string(k)]) {
+		return b.overlay().Put(k, v)
 	}
 	return b.Batch.Put(k, v)
 }
 func (b *unpublishedBatch) Delete(k []byte) error {
-	if b.owner.anchorKeys[string(k)] {
-		b.owner.anchors[string(k)] = nil
-		return nil
+	if b.owner.anchorKeys[string(k)] || (b.pending != nil && b.pending.anchorKeys[string(k)]) {
+		return b.overlay().Delete(k)
 	}
 	return b.Batch.Delete(k)
 }
+func (b *unpublishedBatch) Reset() { b.Batch.Reset(); b.pending = nil }
+func (b *unpublishedBatch) Write() error {
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	if b.pending != nil {
+		maps.Copy(b.owner.anchorKeys, b.pending.anchorKeys)
+		maps.Copy(b.owner.anchors, b.pending.anchors)
+	}
+	return nil
+}
+
 func (s *unpublishedRestore) publish(manifest *Manifest, finalMetadata func(ethdb.KeyValueWriter, rawdb.StateCommitmentHead) error) (*Progress, error) {
 	head, ok, err := rawdb.ReadStateCommitmentHead(s)
 	if err != nil {
@@ -217,10 +243,8 @@ func (s *unpublishedRestore) publish(manifest *Manifest, finalMetadata func(ethd
 	if err := b.Write(); err != nil {
 		return nil, errors.Join(ErrRestorePublicationUncertain, err)
 	}
-	if syncer, ok := s.KeyValueStore.(interface{ SyncKeyValue() error }); ok {
-		if err := syncer.SyncKeyValue(); err != nil {
-			return nil, errors.Join(ErrRestorePublicationUncertain, err)
-		}
+	if err := s.syncer.SyncKeyValue(); err != nil {
+		return nil, errors.Join(ErrRestorePublicationUncertain, err)
 	}
 	return progress, nil
 }
@@ -254,5 +278,5 @@ func (s *unpublishedRestore) WriteSnapshotTxRange(row rawdb.StateTxRange) error 
 	return rawdb.WriteStateTxRange(s, row.BlockNum, row.BlockHash, row.BeginTxNum, row.EndTxNum)
 }
 func (b *unpublishedBatch) WriteSnapshotTxRange(row rawdb.StateTxRange) error {
-	return b.owner.WriteSnapshotTxRange(row)
+	return b.overlay().WriteSnapshotTxRange(row)
 }

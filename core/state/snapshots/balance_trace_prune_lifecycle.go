@@ -1,8 +1,10 @@
 package snapshots
 
 import (
+	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -21,9 +23,10 @@ type BalanceTracePruneLifecycle struct {
 	db  ethdb.KeyValueStore
 	cfg BalanceTracePruneLifecycleConfig
 
-	quit chan struct{}
-	done chan struct{}
-	once sync.Once
+	quit    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	started atomic.Bool
 }
 
 func NewBalanceTracePruneLifecycle(db ethdb.KeyValueStore, cfg BalanceTracePruneLifecycleConfig) *BalanceTracePruneLifecycle {
@@ -42,6 +45,9 @@ func (l *BalanceTracePruneLifecycle) Start() error {
 	if l == nil {
 		return nil
 	}
+	if !l.started.CompareAndSwap(false, true) {
+		return errors.New("snapshots: prune lifecycle already started")
+	}
 	if l.db == nil || l.cfg.Dir == "" {
 		close(l.done)
 		return nil
@@ -52,7 +58,7 @@ func (l *BalanceTracePruneLifecycle) Start() error {
 }
 
 func (l *BalanceTracePruneLifecycle) Stop() error {
-	if l == nil {
+	if l == nil || !l.started.Load() {
 		return nil
 	}
 	l.once.Do(func() { close(l.quit) })

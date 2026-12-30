@@ -82,6 +82,7 @@ type httpRegistryRefreshFlight struct {
 	done       chan struct{}
 	catalogMod fileModIdentity
 	publishMod fileModIdentity
+	rootMod    fileModIdentity
 	registry   map[string]string
 	err        error
 }
@@ -96,6 +97,7 @@ type HTTPServer struct {
 	lastErr              error
 	catalogMod           fileModIdentity
 	publishMod           fileModIdentity
+	rootMod              fileModIdentity
 	lastRefresh          time.Time
 	refreshFlight        *httpRegistryRefreshFlight
 	forceRefreshCooldown time.Duration
@@ -126,6 +128,8 @@ func NewHTTPServer(cfg HTTPServerConfig) *HTTPServer {
 		Addr:              cfg.Addr,
 		Handler:           s,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ReadTimeout:       30 * time.Second,
 	}
 	return s
 }
@@ -200,8 +204,12 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if ranges := r.Header.Values("Range"); len(ranges) > 1 || (len(ranges) == 1 && (len(ranges[0]) > 128 || strings.Contains(ranges[0], ","))) {
+		http.Error(w, "single byte range required", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
 	rel := strings.TrimPrefix(r.URL.Path, "/")
-	if rel == "" || filepath.IsAbs(rel) || filepath.Clean(rel) != rel || hasParentDir(rel) {
+	if rel == "" || strings.ContainsAny(rel, "\\\x00") || filepath.IsAbs(rel) || filepath.Clean(rel) != rel || hasParentDir(rel) {
 		http.NotFound(w, r)
 		return
 	}
@@ -235,11 +243,27 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) servePublishedFile(w http.ResponseWriter, r *http.Request, rel, checksum string, immutable bool) {
-	abs := filepath.Join(s.cfg.Dir, rel)
-	info, err := os.Stat(abs)
-	if err != nil || !info.Mode().IsRegular() {
+	// Pin through open, then serve only this descriptor. Retirement can
+	// proceed during a slow transfer without a second path lookup.
+	historyReadLeaseGate.RLock()
+	file, _, _, _, info, err := openSnapshotRegularFileStrict(s.cfg.Dir, rel)
+	historyReadLeaseGate.RUnlock()
+	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	defer file.Close()
+	if rel == ManifestFile {
+		immutable = false
+		data, err := io.ReadAll(io.LimitReader(file, snapshotFetchMetadataLimit+1))
+		if err != nil || len(data) > snapshotFetchMetadataLimit || !strings.EqualFold(checksumBytes(data), checksum) {
+			http.Error(w, "manifest changed", http.StatusServiceUnavailable)
+			return
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "manifest unavailable", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if immutable {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -250,7 +274,7 @@ func (s *HTTPServer) servePublishedFile(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeFile(w, r, abs)
+	http.ServeContent(w, r, rel, info.ModTime(), file)
 }
 
 func (s *HTTPServer) now() time.Time {
@@ -293,9 +317,13 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 			return nil, err
 		}
 
+		rootMod, err := snapshotFileModIdentity(filepath.Join(s.cfg.Dir, ManifestFile))
+		if err != nil {
+			return nil, err
+		}
 		s.registryMu.Lock()
 		hasState := s.registry != nil || s.lastErr != nil
-		unchanged := hasState && fileModIdentityEqual(catalogMod, s.catalogMod) && fileModIdentityEqual(publishMod, s.publishMod)
+		unchanged := hasState && fileModIdentityEqual(catalogMod, s.catalogMod) && fileModIdentityEqual(publishMod, s.publishMod) && fileModIdentityEqual(rootMod, s.rootMod)
 		if unchanged && !force {
 			if s.lastErr != nil {
 				if !s.lastRefresh.IsZero() && s.now().Sub(s.lastRefresh) < s.forceRefreshInterval() {
@@ -312,7 +340,7 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 		if flight := s.refreshFlight; flight != nil {
 			s.registryMu.Unlock()
 			<-flight.done
-			if !force && fileModIdentityEqual(catalogMod, flight.catalogMod) && fileModIdentityEqual(publishMod, flight.publishMod) {
+			if !force && fileModIdentityEqual(catalogMod, flight.catalogMod) && fileModIdentityEqual(publishMod, flight.publishMod) && fileModIdentityEqual(rootMod, flight.rootMod) {
 				if flight.err != nil {
 					return nil, flight.err
 				}
@@ -325,6 +353,7 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 			done:       make(chan struct{}),
 			catalogMod: catalogMod,
 			publishMod: publishMod,
+			rootMod:    rootMod,
 		}
 		s.refreshFlight = flight
 		s.registryMu.Unlock()
@@ -349,6 +378,7 @@ func (s *HTTPServer) refreshRegistryMode(force, onMiss bool) (map[string]string,
 					}
 					s.catalogMod = catalogMod
 					s.publishMod = publishMod
+					s.rootMod = rootMod
 					s.lastRefresh = s.now()
 				} else {
 					flight.err = errors.New("snapshots: HTTP registry refresh panicked")
@@ -400,7 +430,15 @@ func loadPublishedHTTPRegistry(dir string, hasCatalog bool) (map[string]string, 
 	if catalog.ManifestPath == ManifestFile {
 		// Legacy catalog compatibility is read-only and limited to the exact
 		// signed root manifest plus its active segment set.
-		data, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+		file, _, _, _, _, err := openSnapshotRegularFileStrict(dir, ManifestFile)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, snapshotFetchMetadataLimit+1))
+		if len(data) > snapshotFetchMetadataLimit {
+			return nil, errors.New("snapshots: legacy manifest exceeds metadata limit")
+		}
 		if err != nil {
 			return nil, err
 		}

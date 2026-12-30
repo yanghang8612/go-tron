@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
@@ -1169,12 +1170,26 @@ func (m *Manager) PreflightRewindManifest(maxBlock, v2Coverage uint64) error {
 // straddles maxTxNum is never retired when its lower blocks were already
 // hot-pruned from history/.
 func (m *Manager) PreflightRewindManifestWithTxNum(maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum bool) error {
+	return m.preflightRewindManifest(nil, maxBlock, v2Coverage, maxTxNum, hasMaxTxNum)
+}
+
+// PreflightRewindManifestWithDB also checks persisted hot prune and journal
+// recovery frontiers before the caller commits the rewind.
+func (m *Manager) PreflightRewindManifestWithDB(db ethdb.KeyValueReader, maxBlock, maxTxNum, v2Coverage uint64) error {
+	return m.preflightRewindManifest(db, maxBlock, v2Coverage, maxTxNum, true)
+}
+
+func (m *Manager) preflightRewindManifest(db ethdb.KeyValueReader, maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum bool) error {
 	if m == nil || m.dir == "" {
 		return nil
 	}
-	manifest := m.Manifest()
-	if manifest == nil {
-		return nil
+	if !m.pinned {
+		historyReadLeaseGate.RLock()
+		defer historyReadLeaseGate.RUnlock()
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return err
 	}
 	if v2Coverage > 0 {
 		for _, seg := range manifest.Segments {
@@ -1206,6 +1221,91 @@ func (m *Manager) PreflightRewindManifestWithTxNum(maxBlock, v2Coverage, maxTxNu
 					}
 				}
 			}
+		}
+	}
+	for _, seg := range manifest.Segments {
+		var stage rawdb.StageID
+		switch seg.Kind {
+		case SegmentHistory:
+			if seg.normalizedDataset() != SegmentDatasetStateDomainChange || !hasMaxTxNum || seg.FromTxNum > maxTxNum || seg.ToTxNum <= maxTxNum {
+				continue
+			}
+			if db == nil {
+				if manifest.Progress != nil && manifest.Progress.HotPruneBlockNum > 0 {
+					return fmt.Errorf("snapshots: state segment %q spans hot-pruned history", seg.Path)
+				}
+				continue
+			}
+			// The journal can be reclaimed even without a Pebble hot-prune stage.
+			if tx, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotHotPrune); err != nil {
+				return err
+			} else if ok && tx >= seg.FromTxNum {
+				return fmt.Errorf("snapshots: state segment %q spans hot-pruned history", seg.Path)
+			}
+			// Require retained hot ranges back to the beginning of the
+			// straddling source, including journal-only coldification.
+			nextEnd := maxTxNum
+			for b := maxBlock; ; b-- {
+				row, found, err := rawdb.ReadStateTxRange(db, b)
+				if err != nil {
+					return err
+				}
+				if !found || row.EndTxNum != nextEnd {
+					return fmt.Errorf("snapshots: state segment %q straddles rewind without hot range at block %d", seg.Path, b)
+				}
+				if row.BeginTxNum <= seg.FromTxNum {
+					break
+				}
+				if b == 0 {
+					return errors.New("snapshots: missing retained state history prefix")
+				}
+				nextEnd = row.BeginTxNum - 1
+			}
+			continue
+		case SegmentBalanceTrace:
+			stage = rawdb.StageSnapshotBalanceTracePrune
+		case SegmentChainIndex, SegmentChainFreezer:
+			stage = rawdb.StageSnapshotChainLookupPrune
+		case SegmentSectionBloom:
+			stage = rawdb.StageSnapshotSectionBloomPrune
+		case SegmentCallTraceIndex:
+			stage = rawdb.StageCallTraceHotPrune
+		default:
+			continue
+		}
+		if seg.FromTxNum > maxBlock || seg.ToTxNum <= maxBlock {
+			continue
+		}
+		// The legacy manifest-only API permits an unbound call-trace
+		// index when progress explicitly records a wholly unpruned view.
+		// Never apply that inference to journal-bound files or a DB-aware
+		// preflight, where independent call-trace frontiers are available.
+		if db == nil && seg.Kind == SegmentCallTraceIndex && seg.SourceBlockHash == "" &&
+			manifest.Progress != nil && manifest.Progress.HotPruneBlockNum == 0 && manifest.Progress.HotPruneTxNum == 0 {
+			continue
+		}
+		unsafe := db == nil || (stage == rawdb.StageSnapshotChainLookupPrune && seg.FromTxNum < v2Coverage)
+		if db != nil {
+			b, ok, err := rawdb.ReadStageProgress(db, stage)
+			if err != nil {
+				return err
+			}
+			unsafe = unsafe || (ok && b >= seg.FromTxNum)
+			if stage == rawdb.StageCallTraceHotPrune {
+				b, ok, err = rawdb.ReadStageProgress(db, rawdb.StageSnapshotCallTraceBuild)
+				if err != nil {
+					return err
+				}
+				unsafe = unsafe || (ok && b >= seg.FromTxNum)
+			}
+			if !unsafe {
+				if err := verifyRetainedHotRows(db, m.dir, manifest, seg, maxBlock); err != nil {
+					return fmt.Errorf("snapshots: rewind through %s [%d,%d]: %w", seg.Kind, seg.FromTxNum, seg.ToTxNum, err)
+				}
+			}
+		}
+		if unsafe {
+			return fmt.Errorf("snapshots: cannot rewind to %d through %s [%d,%d] without retained hot coverage (%s)", maxBlock, seg.Kind, seg.FromTxNum, seg.ToTxNum, stage)
 		}
 	}
 	return nil
@@ -1359,7 +1459,10 @@ func (m *Manager) RewindManifestAbove(maxBlock, maxTxNum uint64, hasMaxTxNum boo
 	if err != nil {
 		return err
 	}
-	if err := publishManifestLockedWithGuard(m.dir, &next, guard); err != nil {
+	err = publishManifestLockedWithGuard(m.dir, &next, guard)
+	// A post-rename sync failure can still make the new view visible.
+	m.historyResetEpoch.Add(1)
+	if err != nil {
 		return err
 	}
 	if cache := m.getColdRangeCache(); cache != nil {
@@ -1450,7 +1553,10 @@ func (m *Manager) RetireAllStateHistorySegments() error {
 	if err != nil {
 		return err
 	}
-	if err := publishManifestLockedWithGuard(m.dir, &next, guard); err != nil {
+	err = publishManifestLockedWithGuard(m.dir, &next, guard)
+	// A post-rename sync failure can still make the new view visible.
+	m.historyResetEpoch.Add(1)
+	if err != nil {
 		return err
 	}
 	if cache := m.getColdRangeCache(); cache != nil {
@@ -1690,7 +1796,7 @@ func ReclaimRetiredCallTraceSegments(ctx context.Context, dir string) (*ReclaimR
 			if os.IsNotExist(statErr) {
 				res.FilesMissing++
 				gonePhysByRel[ref.Path] = physPath
-				return nil
+				return recordMissingTraceParent(deletedDirs, physPath)
 			}
 			if statErr != nil {
 				return statErr
@@ -1708,7 +1814,7 @@ func ReclaimRetiredCallTraceSegments(ctx context.Context, dir string) (*ReclaimR
 				if os.IsNotExist(err) {
 					res.FilesMissing++
 					gonePhysByRel[ref.Path] = physPath
-					return nil
+					return recordMissingTraceParent(deletedDirs, physPath)
 				}
 				return fmt.Errorf("snapshots: remove retired call-trace %q: %w", ref.Path, err)
 			}
@@ -1786,4 +1892,14 @@ func ReclaimRetiredCallTraceSegments(ctx context.Context, dir string) (*ReclaimR
 	}
 	res.RetiredTrimmed = trimmed
 	return res, nil
+}
+
+func recordMissingTraceParent(deletedDirs map[string]struct{}, path string) error {
+	parent := filepath.Clean(filepath.Dir(path))
+	if _, err := os.Stat(parent); err == nil {
+		deletedDirs[parent] = struct{}{}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

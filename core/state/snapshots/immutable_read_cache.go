@@ -454,15 +454,17 @@ type ImmutableReadCache struct {
 	auxDirPages  *accountRoutingPageLRU
 	auxLeafPages *accountRoutingPageLRU
 
-	kvEntries map[immutableAccessorKey]*list.Element
-	kvLRU     *list.List
-	kvBytes   int
-	kvByPath  map[string]map[immutableAccessorKey]struct{}
+	kvEntries                    map[immutableAccessorKey]*list.Element
+	kvLRU                        *list.List
+	kvBytes                      int
+	kvRetiredBytes, kvRetiredFDs int
+	kvByPath                     map[string]map[immutableAccessorKey]struct{}
 
-	segEntries map[immutableAccessorKey]*list.Element
-	segLRU     *list.List
-	segBytes   int
-	segByPath  map[string]map[immutableAccessorKey]struct{}
+	segEntries                     map[immutableAccessorKey]*list.Element
+	segLRU                         *list.List
+	segBytes                       int
+	segRetiredBytes, segRetiredFDs int
+	segByPath                      map[string]map[immutableAccessorKey]struct{}
 
 	evLogEntries      map[immutableAccessorKey]*list.Element
 	evLogLRU          *list.List
@@ -825,12 +827,12 @@ func (c *ImmutableReadCache) Stats() ImmutableReadCacheStats {
 		AuxKVPageMisses:       c.statsAuxPageMisses.Load(),
 		AccessorHits:          c.statsKVHits.Load(),
 		AccessorMisses:        c.statsKVMisses.Load(),
-		AccessorOpenFDs:       len(c.kvEntries),
-		AccessorBytes:         c.kvBytes,
+		AccessorOpenFDs:       len(c.kvEntries) + c.kvRetiredFDs,
+		AccessorBytes:         c.kvBytes + c.kvRetiredBytes,
 		SegmentHits:           c.statsSegHits.Load(),
 		SegmentMisses:         c.statsSegMisses.Load(),
-		SegmentOpenFDs:        len(c.segEntries),
-		SegmentBytes:          c.segBytes,
+		SegmentOpenFDs:        len(c.segEntries) + c.segRetiredFDs,
+		SegmentBytes:          c.segBytes + c.segRetiredBytes,
 		EventLogHits:          c.statsEvLogHits.Load(),
 		EventLogMisses:        c.statsEvLogMisses.Load(),
 		EventLogOpenFDs:       len(c.evLogEntries),
@@ -1438,10 +1440,10 @@ func (c *ImmutableReadCache) updateGaugesLocked() {
 	immutableCacheAccountOpenFDs.Update(int64(len(c.accEntries)))
 	immutableCacheStorageOpenFDs.Update(int64(len(c.storEntries)))
 	immutableCacheAuxKVOpenFDs.Update(int64(len(c.auxEntries)))
-	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
-	immutableCacheAccessorBytes.Update(int64(c.kvBytes))
-	immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries)))
-	immutableCacheSegmentBytes.Update(int64(c.segBytes))
+	immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries) + c.kvRetiredFDs))
+	immutableCacheAccessorBytes.Update(int64(c.kvBytes + c.kvRetiredBytes))
+	immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries) + c.segRetiredFDs))
+	immutableCacheSegmentBytes.Update(int64(c.segBytes + c.segRetiredBytes))
 	immutableCacheEventLogOpenFDs.Update(int64(len(c.evLogEntries)))
 	immutableCacheEventLogBytes.Update(int64(c.evLogBytes))
 	immutableCacheEventLogRetiredBytes.Update(int64(c.evLogRetiredBytes))
@@ -2600,6 +2602,7 @@ func (c *ImmutableReadCache) removeAuxElemLocked(elem *list.Element) func() erro
 // --- Hot .kv binary accessor reader cache (FD-bounded, ref-counted) ---
 
 type cachedAccessorReader struct {
+	segment      bool
 	key          immutableAccessorKey
 	physPath     string
 	reader       historySegmentReader
@@ -2793,7 +2796,7 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 			}
 			c.recordEvictionLocked()
 		}
-		entry := &cachedAccessorReader{
+		entry := &cachedAccessorReader{segment: true,
 			key:         key,
 			physPath:    physPath,
 			reader:      underlying,
@@ -2806,8 +2809,8 @@ func (c *ImmutableReadCache) acquireHistorySegmentReader(ctx context.Context, di
 		c.segEntries[key] = elem
 		c.segBytes += charge
 		addImmutableCacheByPath(c.segByPath, key.path, physPath, key)
-		immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries)))
-		immutableCacheSegmentBytes.Update(int64(c.segBytes))
+		immutableCacheSegmentOpenFDs.Update(int64(len(c.segEntries) + c.segRetiredFDs))
+		immutableCacheSegmentBytes.Update(int64(c.segBytes + c.segRetiredBytes))
 		outReader, outSize, outHeader = wrap(entry), logicalSize, header
 	}()
 	if closeUnderlying {
@@ -2919,8 +2922,8 @@ func (c *ImmutableReadCache) acquireAccessorReader(ctx context.Context, dir stri
 		c.kvEntries[key] = elem
 		c.kvBytes += charge
 		addImmutableCacheByPath(c.kvByPath, key.path, physPath, key)
-		immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries)))
-		immutableCacheAccessorBytes.Update(int64(c.kvBytes))
+		immutableCacheAccessorOpenFDs.Update(int64(len(c.kvEntries) + c.kvRetiredFDs))
+		immutableCacheAccessorBytes.Update(int64(c.kvBytes + c.kvRetiredBytes))
 		outReader, outHeader, outSize = &borrowedHistorySegmentReader{ctx: ctx, cache: c, entry: entry}, header, logicalSize
 	}()
 	if closeReader {
@@ -2935,6 +2938,14 @@ func (c *ImmutableReadCache) releaseAccessorReader(entry *cachedAccessorReader) 
 	entry.refs--
 	if entry.refs <= 0 && entry.retired && !entry.closed {
 		entry.closed = true
+		if entry.segment {
+			c.segRetiredFDs--
+			c.segRetiredBytes -= entry.charge
+		} else {
+			c.kvRetiredFDs--
+			c.kvRetiredBytes -= entry.charge
+		}
+		c.updateGaugesLocked()
 		if entry.reader != nil {
 			closeFn = entry.reader.Close
 		}
@@ -2948,6 +2959,15 @@ func (c *ImmutableReadCache) releaseAccessorReader(entry *cachedAccessorReader) 
 
 func (c *ImmutableReadCache) retireAccessorLocked(entry *cachedAccessorReader) func() error {
 	entry.retired = true
+	if entry.refs > 0 {
+		if entry.segment {
+			c.segRetiredFDs++
+			c.segRetiredBytes += entry.charge
+		} else {
+			c.kvRetiredFDs++
+			c.kvRetiredBytes += entry.charge
+		}
+	}
 	if entry.refs == 0 && !entry.closed {
 		entry.closed = true
 		if entry.reader != nil {

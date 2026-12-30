@@ -732,7 +732,7 @@ func writeEventLogV8Frames(
 			return err
 		}
 		rowRawScratch = raw
-		if len(raw) >= int(eventLogV5FrameStoredRaw) {
+		if uint64(len(raw)) >= uint64(eventLogV5FrameStoredRaw) {
 			return errors.New("snapshots: V8 row frame exceeds uint32 length limit")
 		}
 		enc, _, err := cbBetterCodec()
@@ -743,7 +743,7 @@ func writeEventLogV8Frames(
 		storedLen := uint32(len(raw)) | eventLogV5FrameStoredRaw
 		compressed := enc.EncodeAll(raw, rowCompScratch[:0])
 		rowCompScratch = compressed
-		if len(compressed) < len(raw) && len(compressed) < int(eventLogV5FrameStoredRaw) {
+		if len(compressed) < len(raw) && uint64(len(compressed)) < uint64(eventLogV5FrameStoredRaw) {
 			stored = compressed
 			storedLen = uint32(len(compressed))
 		}
