@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
+import io
 import json
+import shlex
+import sys
+from types import SimpleNamespace
 import os
 import subprocess
 import tempfile
@@ -49,23 +53,27 @@ exit 2
     path.chmod(0o755)
 
 
+NILE_GENESIS = "0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc"
+
+
 class NileSampleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         payloads = {
+            "/wallet/getblockbynum?num=0": {"blockID": getattr(self.server, "genesis", NILE_GENESIS)},
             "/wallet/getnowblock": {
                 "blockID": "0000006400000000000000000000000000000000000000000000000000000000",
                 "block_header": {"raw_data": {"number": 100}},
             },
             "/wallet/getnodeinfo": {"currentBlock": 105},
             "/wallet/listnodes": {"nodes": [{"address": "a"}, {"address": "b"}]},
-            "/debug/metrics?prefix=chain/freezer/": {
-                "prefix": "chain/freezer/",
+            "/debug/metrics?prefix=chain/freezer/epoch/": {
+                "prefix": "chain/freezer/epoch/",
                 "count": 4,
                 "metrics": {
-                    "chain/freezer/blocks": {"value": 16},
-                    "chain/freezer/passes": {"value": 2},
-                    "chain/freezer/lastpass/duration": {"value": 250000000},
-                    "chain/freezer/pebble/size": {"value": 4096},
+                    "chain/freezer/epoch/blocks_frozen": {"value": 16},
+                    "chain/freezer/epoch/epochs_frozen": {"value": 2},
+                    "chain/freezer/epoch/ready_epochs": {"value": 250000000},
+                    "chain/freezer/epoch/unfrozen_bytes": {"value": 4096},
                 },
             },
         }
@@ -251,6 +259,8 @@ class NileSampleHandler(BaseHTTPRequestHandler):
                     }
                 ],
             }
+        elif method == "eth_getBlockByNumber" and request.get("params") == ["0x0", False]:
+            result = {"hash": "0x" + getattr(self.server, "rpc_genesis", NILE_GENESIS)}
         elif method == "eth_getBlockByNumber":
             result = {
                 "number": request.get("params", ["0x0"])[0],
@@ -373,23 +383,79 @@ class NileSampleHandler(BaseHTTPRequestHandler):
         return
 
 
+def fixture_curl(argv):
+    """Feed the same fixture handlers directly when loopback binds are denied."""
+    payload = argv[argv.index("--data-binary") + 1].encode() if "--data-binary" in argv else b""
+    handler = object.__new__(NileSampleHandler)
+    handler.server = SimpleNamespace(**json.loads(os.environ["NILE_FIXTURE"]))
+    base = "http://127.0.0.1:18001"
+    if not argv[-1].startswith(base):
+        return 7
+    handler.path = argv[-1][len(base):]
+    handler.headers = {"Content-Length": str(len(payload))}
+    handler.rfile = io.BytesIO(payload)
+    handler.wfile = sys.stdout.buffer
+    handler.send_response = lambda code: setattr(handler, "status", code)
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    (handler.do_POST if payload else handler.do_GET)()
+    return 0 if handler.status == 200 else 22
+
+
 class NileSyncSampleTest(unittest.TestCase):
+    def start_server(self):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+        except PermissionError:
+            self.fixture = SimpleNamespace(server_address=("127.0.0.1", 18001))
+            return self.fixture
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def run_sample(self, *args, **kwargs):
+        if not hasattr(self, "fixture"):
+            return subprocess.run(*args, **kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = Path(tmp, "ps")
+            ps.write_text("#!/bin/sh\necho '8192 3.5 00:42'\n")
+            ps.chmod(0o755)
+            curl = Path(tmp, "curl")
+            cmd = shlex.join([sys.executable, "-B", str(Path(__file__).resolve()), "--fixture-curl"])
+            curl.write_text(f'#!/bin/sh\nexec {cmd} "$@"\n')
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       NILE_FIXTURE=json.dumps(vars(self.fixture)))
+            return subprocess.run(*args, env=env, **kwargs)
+
+    def test_rejects_mismatched_genesis_on_either_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self.start_server()
+            endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+            for field in ("genesis", "rpc_genesis"):
+                setattr(server, field, "ab" * 32)
+                proc = self.run_sample([str(SCRIPT), "--datadir", tmp, "--http", endpoint,
+                                        "--jsonrpc", endpoint], text=True, capture_output=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("genesis does not match Nile", proc.stderr)
+                delattr(server, field)
+
     def test_sample_includes_archive_api_probe_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
+            journal = datadir / "gtron/journal"
+            journal.mkdir()
+            (journal / "extent").write_bytes(b"abc")
             prometheus = tmpdir / "sync.prom"
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.block_receipts_with_log = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -423,6 +489,10 @@ class NileSyncSampleTest(unittest.TestCase):
             )
 
             row = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(row["genesisVerifiedBy"], ["wallet", "jsonrpc"])
+            self.assertGreaterEqual(row["journalBytes"], 3)
+            self.assertEqual(row["datadirOtherBytes"], row["datadirBytes"] - sum(
+                row[key] for key in ("chaindataBytes", "journalBytes", "snapshotBytes", "ancientBytes", "replayBytes")))
             self.assertEqual(row["archiveApiEndpoint"], endpoint)
             self.assertEqual(row["archiveApiExpectedBalance"], "0x00")
             self.assertEqual(row["archiveApiExpectedCode"], "0x0")
@@ -499,14 +569,10 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -546,14 +612,10 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -600,15 +662,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.invalid_trace_block = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -665,15 +723,11 @@ class NileSyncSampleTest(unittest.TestCase):
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
             prometheus = tmpdir / "sync.prom"
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.invalid_trace_transaction = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -769,15 +823,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.null_tx_results = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -826,15 +876,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.empty_block_receipts = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -874,15 +920,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.mismatched_tx_results = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -913,15 +955,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.wrong_tx_block_metadata = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -960,15 +998,11 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.wrong_log_block_metadata = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1006,16 +1040,12 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.block_receipts_with_log = True
             server.missing_receipt_logs = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1054,16 +1084,12 @@ class NileSyncSampleTest(unittest.TestCase):
             datadir = tmpdir / "datadir"
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.block_receipts_with_log = True
             server.missing_filtered_receipt_logs = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1104,15 +1130,11 @@ class NileSyncSampleTest(unittest.TestCase):
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
             prometheus = tmpdir / "sync.prom"
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.invalid_scalar_results = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
 
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1255,14 +1277,10 @@ class NileSyncSampleTest(unittest.TestCase):
             (snapshot_dir / "log" / "event.idx").write_bytes(b"x" * 200)
             (snapshot_dir / "history" / "state-domain-change-1-2.seg").write_bytes(b"gtcblk01" + b"h" * 72)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
             prometheus = tmpdir / "snapshot-profile.prom"
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1386,14 +1404,10 @@ class NileSyncSampleTest(unittest.TestCase):
             fake_gtron = tmpdir / "gtron"
             write_fake_event_log_index_gtron(fake_gtron)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             prometheus = tmpdir / "sync.prom"
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1453,15 +1467,11 @@ class NileSyncSampleTest(unittest.TestCase):
             stage_status = tmpdir / "stage-status.txt"
             write_full_stage_status(stage_status)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
+            server = self.start_server()
             server.block_receipts_with_log = True
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1614,16 +1624,12 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             output = tmpdir / "samples.jsonl"
             prometheus = tmpdir / "sync.prom"
             start_unix = str(int(time.time()) - 50)
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -1631,7 +1637,7 @@ class NileSyncSampleTest(unittest.TestCase):
                     "--http",
                     f"http://127.0.0.1:{server.server_address[1]}",
                     "--debug-metrics-url",
-                    f"http://127.0.0.1:{server.server_address[1]}/debug/metrics?prefix=chain/freezer/",
+                    f"http://127.0.0.1:{server.server_address[1]}/debug/metrics?prefix=chain/freezer/epoch/",
                     "--mode",
                     "full",
                     "--start-unix",
@@ -1975,24 +1981,28 @@ class NileSyncSampleTest(unittest.TestCase):
             self.assertEqual(row["processPidFile"], str(pid_file))
             self.assertEqual(row["processStatus"], "ok")
             self.assertEqual(row["processPid"], os.getpid())
+            if hasattr(self, "fixture"):
+                self.assertEqual(row["processRssBytes"], 8192 * 1024)
+                self.assertEqual(row["processCpuPercent"], 3.5)
+                self.assertEqual(row["processUptimeSeconds"], 42)
             self.assertGreater(row["processRssBytes"], 0)
             self.assertGreaterEqual(row["processCpuPercent"], 0)
             self.assertGreaterEqual(row["processUptimeSeconds"], 0)
             self.assertGreaterEqual(row["processOpenFiles"], -1)
             self.assertEqual(
                 row["debugMetricsURL"],
-                f"http://127.0.0.1:{server.server_address[1]}/debug/metrics?prefix=chain/freezer/",
+                f"http://127.0.0.1:{server.server_address[1]}/debug/metrics?prefix=chain/freezer/epoch/",
             )
             self.assertEqual(row["debugMetricsStatus"], "ok")
-            self.assertEqual(row["debugMetricsPrefix"], "chain/freezer/")
+            self.assertEqual(row["debugMetricsPrefix"], "chain/freezer/epoch/")
             self.assertEqual(row["debugMetricsCount"], 4)
             self.assertEqual(row["debugMetricsNumericCount"], 4)
-            self.assertIn("chain/freezer/blocks", row["debugMetricsNames"])
-            self.assertEqual(row["debugMetrics"]["chain/freezer/blocks"]["value"], 16)
-            self.assertEqual(row["debugMetricChainFreezerBlocks"], 16)
-            self.assertEqual(row["debugMetricChainFreezerPasses"], 2)
-            self.assertEqual(row["debugMetricChainFreezerLastPassDuration"], 250000000)
-            self.assertEqual(row["debugMetricChainFreezerPebbleSize"], 4096)
+            self.assertIn("chain/freezer/epoch/blocks_frozen", row["debugMetricsNames"])
+            self.assertEqual(row["debugMetrics"]["chain/freezer/epoch/blocks_frozen"]["value"], 16)
+            self.assertEqual(row["debugMetricChainFreezerBlocksFrozen"], 16)
+            self.assertEqual(row["debugMetricChainFreezerEpochsFrozen"], 2)
+            self.assertEqual(row["debugMetricChainFreezerReadyEpochs"], 250000000)
+            self.assertEqual(row["debugMetricChainFreezerUnfrozenBytes"], 4096)
             self.assertEqual(row["syncLogFile"], str(sync_log))
             self.assertEqual(row["syncLogStatus"], "ok")
             self.assertEqual(row["syncLogImportedSegments"], 2)
@@ -2237,13 +2247,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -2328,14 +2334,10 @@ class NileSyncSampleTest(unittest.TestCase):
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
             prometheus = tmpdir / "sync.prom"
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -2385,14 +2387,10 @@ class NileSyncSampleTest(unittest.TestCase):
             (datadir / "gtron" / "chaindata").mkdir(parents=True)
             prometheus = tmpdir / "sync.prom"
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -2480,11 +2478,7 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             now = int(time.time())
             previous = {
@@ -2529,7 +2523,7 @@ class NileSyncSampleTest(unittest.TestCase):
             output = tmpdir / "samples.jsonl"
             output.write_text(json.dumps(previous) + "\n", encoding="utf-8")
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -2865,11 +2859,7 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             now = int(time.time())
             previous = {
@@ -2890,7 +2880,7 @@ class NileSyncSampleTest(unittest.TestCase):
             output = tmpdir / "samples.jsonl"
             output.write_text(json.dumps(previous) + "\n", encoding="utf-8")
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -2950,13 +2940,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3035,13 +3021,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3103,13 +3085,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3163,13 +3141,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3223,13 +3197,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3293,11 +3263,7 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
             now = int(time.time())
             previous = {
@@ -3315,7 +3281,7 @@ class NileSyncSampleTest(unittest.TestCase):
             output = tmpdir / "samples.jsonl"
             output.write_text(json.dumps(previous) + "\n", encoding="utf-8")
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3488,13 +3454,9 @@ class NileSyncSampleTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3611,14 +3573,10 @@ class NileSyncSampleTest(unittest.TestCase):
             )
             os.chmod(fake_gtron, 0o755)
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+            server = self.start_server()
             output = tmpdir / "samples.jsonl"
 
-            proc = subprocess.run(
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3820,12 +3778,8 @@ class NileSyncSampleTest(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            server = ThreadingHTTPServer(("127.0.0.1", 0), NileSampleHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
-            proc = subprocess.run(
+            server = self.start_server()
+            proc = self.run_sample(
                 [
                     str(SCRIPT),
                     "--datadir",
@@ -3858,4 +3812,6 @@ class NileSyncSampleTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fixture-curl"]:
+        sys.exit(fixture_curl(sys.argv[2:]))
     unittest.main()

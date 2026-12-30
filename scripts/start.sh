@@ -8,6 +8,8 @@ BRANCH="${BRANCH:-master}"
 LOCK_FILE="${LOCK_FILE:-$APP_ROOT/start.lock}"
 LOG_FILE="${LOG_FILE:-$APP_ROOT/start.log}"
 SERVICE_STATE_KEY="${SERVICE_NAME%.service}"
+[[ "$SERVICE_STATE_KEY" =~ ^[a-zA-Z0-9_@-]+$ ]] || { echo "invalid service name" >&2; exit 1; }
+SERVICE_NAME="$SERVICE_STATE_KEY.service"
 if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
   DEFAULT_STATE_FILE="$APP_ROOT/deployed-$BRANCH.rev"
   DEFAULT_HEALTH_URL="http://127.0.0.1:8090/wallet/getnowblock"
@@ -22,12 +24,9 @@ STATE_FILE="${STATE_FILE:-$DEFAULT_STATE_FILE}"
 RELEASE_DIR="${RELEASE_DIR:-$APP_ROOT/releases}"
 HEALTH_URL="${HEALTH_URL:-$DEFAULT_HEALTH_URL}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"
-STAGING_HEALTH_TIMEOUT_SEC="${STAGING_HEALTH_TIMEOUT_SEC:-43200}"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 MAINNET_RELEASE_HELPER="/usr/local/libexec/gtron-mainnet-release.py"
-MAINNET_STAGING_GUARD="/usr/local/libexec/gtron-history-staging-guard.py"
-MAINNET_STAGING_REQUIRED="$APP_ROOT/main/HISTORY_STAGING_READER_REQUIRED.json"
-release_health_arg=()
+binary_path="$RELEASE_DIR/$SERVICE_STATE_KEY.current"
 
 log() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -74,7 +73,7 @@ wait_healthy() {
       log "$SERVICE_NAME lost PID $pinned_pid during startup verification"
       return 1
     fi
-    if service_active && wallet_healthy; then
+    if [[ -n "$pinned_pid" ]] && service_active && wallet_healthy; then
       return 0
     fi
     if ((SECONDS >= next_progress)); then
@@ -102,8 +101,8 @@ esac
 ((HEALTH_TIMEOUT > 0)) || die "HEALTH_TIMEOUT must be greater than zero"
 
 mkdir -p "$APP_ROOT" "$RELEASE_DIR"
-exec > >(tee -a "$LOG_FILE") 2>&1
-
+# Stream both channels to the log without depending on writable /dev/fd.
+{
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   log "another deploy is already running; skipping"
@@ -111,23 +110,11 @@ if ! flock -n 9; then
 fi
 
 if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
-  # This check runs before fetch, build, the unhealthy-service restart path,
-  # and publication through the root-owned helper. A prepared but unmigrated
-  # source is pinned to its old reader even if the timer fires unexpectedly.
-  staging_guard_status=0
-  sudo -n /usr/bin/python3 "$MAINNET_STAGING_GUARD" check-deploy || staging_guard_status=$?
-  case "$staging_guard_status" in
-    0) ;;
-    3) log "history-staging stop intent: skipping mainnet deployment"; exit 0 ;;
-    *) die "history-staging deployment fence denied mainnet deployment (status $staging_guard_status)" ;;
-  esac
-  if [[ -f "$MAINNET_STAGING_REQUIRED" ]]; then
-    HEALTH_TIMEOUT="$(sudo -n /usr/bin/python3 "$MAINNET_RELEASE_HELPER" staging-timeout \
-      --staging-health-timeout-sec "$STAGING_HEALTH_TIMEOUT_SEC")" ||
-      die "staging health timeout or effective deploy unit timeout is invalid"
-    log "staging startup health timeout: ${HEALTH_TIMEOUT}s"
-    release_health_arg=(--staging-health-timeout-sec "$HEALTH_TIMEOUT")
-  fi
+  sudo -n /usr/bin/python3 -B "$MAINNET_RELEASE_HELPER" check-deploy ||
+    die "greenfield mainnet preflight failed"
+else
+  python3 -B "$MAINNET_RELEASE_HELPER" check-unit "$SERVICE_NAME" "$binary_path" ||
+    die "greenfield service preflight failed"
 fi
 
 [[ -d "$REPO_DIR/.git" ]] ||
@@ -162,9 +149,9 @@ log "deployed revision: ${deployed_rev:-unknown}"
 if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
   [[ "$BRANCH" == "master" ]] || die "mainnet deployment requires master"
   # The on-disk revision may be stale after an independently verified release.
-  # Match the root-owned guard/marker and the running executable before
+  # Match the root-owned release pin and the running executable before
   # recording it; this path does not restart an already healthy mainnet.
-  if sudo -n /usr/bin/python3 "$MAINNET_RELEASE_HELPER" verify --source "$remote_rev"; then
+  if sudo -n /usr/bin/python3 -B "$MAINNET_RELEASE_HELPER" verify --source "$remote_rev"; then
     state_tmp="$STATE_FILE.tmp.$$"
     printf '%s\n' "$remote_rev" >"$state_tmp"
     mv -f "$state_tmp" "$STATE_FILE"
@@ -177,7 +164,7 @@ if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
       4)
         log "verified source is unhealthy; restarting guarded service"
         sudo systemctl restart "$SERVICE_NAME"
-        if wait_healthy && sudo -n /usr/bin/python3 "$MAINNET_RELEASE_HELPER" verify --source "$remote_rev"; then
+        if wait_healthy && sudo -n /usr/bin/python3 -B "$MAINNET_RELEASE_HELPER" verify --source "$remote_rev"; then
           state_tmp="$STATE_FILE.tmp.$$"
           printf '%s\n' "$remote_rev" >"$state_tmp"
           mv -f "$state_tmp" "$STATE_FILE"
@@ -192,7 +179,9 @@ if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
   fi
 fi
 
-if [[ "$SERVICE_NAME" != "gtron.service" && "$remote_rev" == "$deployed_rev" ]]; then
+if [[ "$SERVICE_NAME" != "gtron.service" && "$remote_rev" == "$deployed_rev" &&
+      -L "$binary_path" && -x "$binary_path" &&
+      "$(readlink "$binary_path")" =~ ^$SERVICE_STATE_KEY\.$remote_rev\.[a-f0-9]{64}$ ]]; then
   if service_active && wallet_healthy; then
     log "$SERVICE_NAME is already up to date and healthy"
     exit 0
@@ -226,17 +215,15 @@ export CARGO_BUILD_JOBS
 log "building librustzcash with CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
 make zksnark-deps
 
-mkdir -p "$REPO_DIR/build/bin"
+mkdir -p "$REPO_DIR/build"
 deploy_build_dir="$(mktemp -d "$REPO_DIR/build/deploy.XXXXXX")"
-binary_path="$REPO_DIR/build/bin/gtron"
-new_release="$RELEASE_DIR/gtron.$built_rev"
-previous_release=""
+stage_dir=""
 
 cleanup() {
   if [[ -n "${deploy_build_dir:-}" && -d "$deploy_build_dir" ]]; then
     rm -rf -- "$deploy_build_dir"
   fi
-  rm -f -- "$binary_path.new" "$binary_path.rollback"
+  if [[ -n "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
 }
 trap cleanup EXIT
 
@@ -246,18 +233,16 @@ make GOBIN="$deploy_build_dir" gtron-sapling
 [[ -x "$deploy_build_dir/gtron" ]] ||
   die "binary missing: $deploy_build_dir/gtron"
 
+need_cmd sha256sum
+candidate_sha="$(sha256sum "$deploy_build_dir/gtron")"
+candidate_sha="${candidate_sha%% *}"
+[[ "$built_rev" == "$remote_rev" ]] || die "checkout and requested revision differ"
 if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
-  need_cmd sha256sum
-  candidate_sha="$(sha256sum "$deploy_build_dir/gtron")"
-  candidate_sha="${candidate_sha%% *}"
   log "publishing root-owned mainnet release for $remote_rev"
-  # Bash before 4.4 treats an empty array as unset under nounset. The guarded
-  # expansion emits zero optional arguments, or the original quoted elements.
-  sudo -n /usr/bin/python3 "$MAINNET_RELEASE_HELPER" deploy \
-    --source "$remote_rev" --candidate "$deploy_build_dir/gtron" --sha256 "$candidate_sha" \
-    ${release_health_arg[@]+"${release_health_arg[@]}"}
+  sudo -n /usr/bin/python3 -B "$MAINNET_RELEASE_HELPER" deploy \
+    --source "$remote_rev" --candidate "$deploy_build_dir/gtron" --sha256 "$candidate_sha"
   # The helper returns only after the effective systemd command, configured
-  # reader guards, process executable SHA, and Wallet API have been verified.
+  # release pin, process executable SHA, and Wallet API have been verified.
   state_tmp="$STATE_FILE.tmp.$$"
   printf '%s\n' "$remote_rev" >"$state_tmp"
   mv -f "$state_tmp" "$STATE_FILE"
@@ -265,25 +250,28 @@ if [[ "$SERVICE_NAME" == "gtron.service" ]]; then
   exit 0
 fi
 
-# Preserve the exact currently installed binary. The source tree may already
-# point at origin/master after an earlier failed deployment, so git HEAD is not
-# a reliable rollback identifier.
-if [[ -x "$binary_path" ]]; then
-  if [[ -n "$deployed_rev" ]]; then
-    previous_release="$RELEASE_DIR/gtron.$deployed_rev"
-  else
-    previous_release="$RELEASE_DIR/gtron.bootstrap.$(date '+%Y%m%d%H%M%S')"
-  fi
-
-  install -m 0755 "$binary_path" "$previous_release"
+# Each unit has a private namespace. Never replace a published executable.
+stage_dir="$(mktemp -d "$RELEASE_DIR/.$SERVICE_STATE_KEY.XXXXXX")"
+new_release="$SERVICE_STATE_KEY.$built_rev.$candidate_sha"
+previous_release=""
+if [[ -L "$binary_path" ]]; then
+  previous_release="$(readlink "$binary_path")"
+  [[ "$previous_release" =~ ^$SERVICE_STATE_KEY\.[a-f0-9]{40}\.[a-f0-9]{64}$ &&
+     -x "$RELEASE_DIR/$previous_release" ]] || die "invalid previous release"
+elif [[ -e "$binary_path" ]]; then
+  die "expected per-service symlink at $binary_path"
 fi
-
-log "saving release: $new_release"
-install -m 0755 "$deploy_build_dir/gtron" "$new_release"
-
-log "installing binary"
-install -m 0755 "$new_release" "$binary_path.new"
-mv -f "$binary_path.new" "$binary_path"
+if [[ ! -e "$RELEASE_DIR/$new_release" ]]; then
+  install -m 0555 "$deploy_build_dir/gtron" "$stage_dir/binary"
+  ln "$stage_dir/binary" "$RELEASE_DIR/$new_release"
+fi
+[[ ! -L "$RELEASE_DIR/$new_release" ]] &&
+  cmp -s "$deploy_build_dir/gtron" "$RELEASE_DIR/$new_release" || die "release content mismatch"
+select_release() {
+  ln -s "$1" "$stage_dir/current"
+  mv -f "$stage_dir/current" "$binary_path"
+}
+select_release "$new_release"
 
 deployment_failed=0
 log "restarting $SERVICE_NAME"
@@ -297,11 +285,9 @@ if ((deployment_failed != 0)); then
   log "deployment health check failed"
   show_failure_context
 
-  if [[ -n "$previous_release" && -x "$previous_release" ]]; then
+  if [[ -n "$previous_release" ]]; then
     log "rolling back binary to: $previous_release"
-    install -m 0755 "$previous_release" "$binary_path.rollback"
-    mv -f "$binary_path.rollback" "$binary_path"
-
+    select_release "$previous_release"
     if sudo systemctl restart "$SERVICE_NAME" && wait_healthy; then
       log "rollback succeeded; previous deployment remains active"
     else
@@ -323,8 +309,15 @@ log "successfully deployed $built_rev"
 log "$SERVICE_NAME is active and Wallet API is healthy"
 sudo systemctl --no-pager --full status "$SERVICE_NAME" | sed -n '1,16p'
 
-# Keep the five newest release binaries. The current and immediately previous
-# releases are among the newest after a successful deployment.
-ls -1t "$RELEASE_DIR"/gtron.* 2>/dev/null |
-  tail -n +6 |
-  xargs -r rm -f --
+# Preserve both pins even when rolling back to an older build.
+kept=0
+ls -1t "$RELEASE_DIR"/"$SERVICE_STATE_KEY".* | while IFS= read -r file; do
+  name="${file##*/}"
+  [[ "$name" =~ ^$SERVICE_STATE_KEY\.[a-f0-9]{40}\.[a-f0-9]{64}$ ]] || continue
+  [[ -f "$file" && ! -L "$file" ]] || continue
+  kept=$((kept + 1))
+  if (( kept > 5 )) && [[ "$name" != "$new_release" && "$name" != "$previous_release" ]]; then
+    rm -f -- "$file"
+  fi
+done
+} 2>&1 | tee -a "$LOG_FILE"

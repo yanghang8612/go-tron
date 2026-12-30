@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only cold-file census. Usage: cold_census.py SNAPSHOT_DIR OUTPUT.json
+"""Read-only cold-file census. Usage: inspect_cold_files.py SNAPSHOT_DIR OUTPUT.json
 
 No database open, decompression, payload checksum, publication, or deletion.
 Reads at most 128 header + 64 footer bytes (192 bytes max) per referenced regular file.
@@ -19,7 +19,8 @@ import sys
 import zlib
 
 MANIFEST_LIMIT = 128 << 20
-BLOCK_KINDS = {"chain-freezer", "chain-index", "chain-freezer-accessor",
+BLOCK_KINDS = {"call-trace-index", "call-trace-routing",
+               "chain-freezer", "chain-index", "chain-freezer-accessor",
                "balance-trace", "section-bloom", "event-log", "event-log-index"}
 
 
@@ -188,9 +189,16 @@ def header_info(fd, size):
         out.update(rows=u64(b, 24), row_unit="logs")
     elif magic in (b"gtevlx2\n", b"gtevlx3\n"):
         out.update(format="event-log-index", inner_version=int(chr(magic[6])))
-    elif magic in (b"GTSTRT02", b"GTAUXR02", b"GTACRT03"):
+    elif magic == b"gtctix1\n":
+        need(72)
+        if size < 192:
+            raise ValueError("truncated CallTrace index")
+        out.update(format="call-trace-index", inner_version=u32(b, 8),
+                   keys=u64(b, 56), rows=u64(b, 64), row_unit="postings")
+    elif magic in (b"GTCTRT01", b"GTSTRT02", b"GTAUXR02", b"GTACRT03"):
         need(64)
-        out.update(format=magic.decode(), inner_version=u32(b, 8),
+        out.update(format="call-trace-routing" if magic == b"GTCTRT01" else magic.decode(),
+                   inner_version=u32(b, 8),
                    sources=u32(b, 12), rows=u64(b, 16), row_unit="keys",
                    pages=u64(b, 24))
     elif magic in (b"GTMETR01", b"GTSMLR01", b"GTSYSR01"):

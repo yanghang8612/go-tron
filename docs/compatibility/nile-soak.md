@@ -53,10 +53,20 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tronprotocol.gtron-s
 launchctl print gui/$(id -u)/com.tronprotocol.gtron-soak | grep -E "state|pid|last exit"
 tail -F /Users/asuka/gtron-soak/logs/gtron.err.log
 tail -F /Users/asuka/gtron-soak/logs/soak-monitor.log
-curl -s http://127.0.0.1:8090/wallet/getnowblock | jq -r '.block_header.raw_data.number'
+curl -s http://127.0.0.1:8091/wallet/getnowblock | jq -r '.block_header.raw_data.number'
 ```
 
 ## Structured Sync Samples
+
+Sample Nile Wallet on 8091 and JSON-RPC on 8546. The sampler rejects a
+different genesis ID when either endpoint serves block zero. Check
+`genesisVerifiedBy` before treating a sample as network-verified. An empty
+list means neither endpoint supplied a block ID.
+
+The sampler measures `gtron/journal/` as `journalBytes` and excludes it
+from `datadirOtherBytes`. Check `chain_freezer_epoch_errors`,
+`chain_freezer_epoch_tx_compact_errors` and `sync_backpressure_holding`
+alongside the journal backlog if progress stalls.
 
 Use `scripts/dev/nile_sync_sample.sh` to append one JSONL row with the current
 HTTP height, peer count, sync elapsed time, and datadir size split:
@@ -64,15 +74,15 @@ HTTP height, peer count, sync elapsed time, and datadir size split:
 ```bash
 scripts/dev/nile_sync_sample.sh \
   --datadir /Users/asuka/gtron-soak/datadir \
-  --http http://127.0.0.1:8090 \
-  --jsonrpc http://127.0.0.1:8545 \
+  --http http://127.0.0.1:8091 \
+  --jsonrpc http://127.0.0.1:8546 \
   --mode full \
   --start-unix "$(cat /Users/asuka/gtron-soak/sync-start.unix)" \
   --stage-status-rpc \
   --freezer-status-rpc \
   --sync-log-file /Users/asuka/gtron-soak/logs/gtron.err.log \
   --pid-file /Users/asuka/gtron-soak/gtron.pid \
-  --debug-metrics-url 'http://127.0.0.1:6060/debug/metrics?prefix=chain/freezer/' \
+  --debug-metrics-url 'http://127.0.0.1:6061/debug/metrics?prefix=chain/freezer/epoch/' \
   --event-log-index-stats \
   --prometheus-output /Users/asuka/gtron-soak/logs/sync-sample.prom \
   --output /Users/asuka/gtron-soak/logs/sync-samples.jsonl
@@ -205,10 +215,10 @@ the shell PID is retained by the gtron process after `exec`.
 When `--debug-metrics-url` points at a gtron `/debug/metrics` endpoint, rows
 also include `debugMetricsStatus`, `debugMetricsPrefix`, `debugMetricsCount`,
 `debugMetricsNumericCount`, `debugMetricsNames`, the raw `debugMetrics` map,
-and convenience freezer gauges such as `debugMetricChainFreezerBlocks`,
-`debugMetricChainFreezerPasses`, `debugMetricChainFreezerLastPassDuration`,
-and `debugMetricChainFreezerPebbleSize`. Use a narrowed URL such as
-`http://127.0.0.1:6060/debug/metrics?prefix=chain/freezer/` during long soaks
+and convenience freezer gauges such as `debugMetricChainFreezerBlocksFrozen`,
+`debugMetricChainFreezerEpochsFrozen`, `debugMetricChainFreezerReadyEpochs`,
+and `debugMetricChainFreezerUnfrozenBytes`. Use a narrowed URL such as
+`http://127.0.0.1:6061/debug/metrics?prefix=chain/freezer/epoch/` during long soaks
 so the JSONL row stays compact while still correlating internal gauges with
 stage progress and disk growth.
 `sampleStatus` is `ok` when HTTP calls work, peers are present, and
@@ -306,8 +316,8 @@ datadir, prefer the online JSON-RPC path on binaries that expose
 ```bash
 scripts/dev/nile_sync_sample.sh \
   --datadir /Users/asuka/gtron-soak/datadir \
-  --http http://127.0.0.1:8090 \
-  --jsonrpc http://127.0.0.1:8545 \
+  --http http://127.0.0.1:8091 \
+  --jsonrpc http://127.0.0.1:8546 \
   --stage-status-rpc \
   --freezer-status-rpc \
   --output /Users/asuka/gtron-soak/logs/sync-samples.jsonl
@@ -329,7 +339,7 @@ gtron db stage-status --json \
 
 scripts/dev/nile_sync_sample.sh \
   --datadir /Users/asuka/gtron-soak/datadir \
-  --http http://127.0.0.1:8090 \
+  --http http://127.0.0.1:8091 \
   --stage-status-file /Users/asuka/gtron-soak/logs/stage-status.json \
   --output /Users/asuka/gtron-soak/logs/sync-samples.jsonl
 ```
@@ -486,7 +496,7 @@ scripts/dev/nile_sync_acceptance.py /Users/asuka/gtron-soak/logs/sync-samples.js
   --max-lag-blocks 5000 \
   --max-cold-stage-lag-blocks 5000 \
   --min-chain-freezer-blocks 1 \
-  --min-chain-freezer-passes 1 \
+  --min-chain-freezer-epochs 1 \
   --min-sync-rate 1.0 \
   --max-datadir-bytes-per-block 500000 \
   --max-hot-bytes-per-block 120000 \
@@ -510,8 +520,8 @@ launchctl bootout gui/$(id -u)/com.tronprotocol.gtron-soak
 
 scripts/dev/nile_sync_sample.sh \
   --datadir /Users/asuka/gtron-soak/datadir \
-  --http http://127.0.0.1:8090 \
-  --jsonrpc http://127.0.0.1:8545 \
+  --http http://127.0.0.1:8091 \
+  --jsonrpc http://127.0.0.1:8546 \
   --mode full \
   --offline-db-check \
   --output /Users/asuka/gtron-soak/logs/sync-offline-check.jsonl
@@ -610,10 +620,10 @@ head for hot pruning and archive reads to remain useful. It requires
 `stageSnapshotEventLogBuildHeadLagBlocks` to be present, non-negative, and no
 greater than the configured lag. This is separate from
 `--max-lag-blocks`, which only checks full staged-sync completion.
-Use `--min-chain-freezer-blocks` and `--min-chain-freezer-passes` with
+Use `--min-chain-freezer-blocks` and `--min-chain-freezer-epochs` with
 `--debug-metrics-url` to prove the chain freezer has actually run, not only
 that stage rows exist. These gates require `debugMetricsStatus=ok` and check
-`debugMetricChainFreezerBlocks` / `debugMetricChainFreezerPasses`; keep the
+`debugMetricChainFreezerBlocksFrozen` / `debugMetricChainFreezerEpochsFrozen`; keep the
 thresholds low for smoke soaks and raise them for long archive/full runs.
 Use `--min-sync-rate` to turn sync-speed evidence into a hard gate; it checks
 the best available blocks-per-second field in this order:
@@ -657,7 +667,7 @@ growth bounded while proving historical data remains available. It checks
 `intervalColdArchiveBytesPerBlock`, then `coldArchiveBytesPerBlock`, so long-run
 archive/full samples prefer interval efficiency while first samples can still
 use cumulative evidence. Tune this threshold per history mode and retained
-archive window; archive mode can be higher than minimal/snap because it keeps
+archive window; archive mode can be higher than minimal because it keeps
 more historical sidecar data.
 Use `--max-derived-index-bytes-per-block` to keep Erigon-style lookup/index
 sidecars from growing faster than the sync/storage budget allows. It checks
@@ -848,14 +858,14 @@ thresholds:
 ```ini
 [Service]
 Environment=GOMEMLIMIT=32GiB
-ExecStart=/bin/bash -lc 'exec /data/gtron/go-tron/build/bin/gtron \
+ExecStart=/data/gtron/releases/gtron-nile.current \
     --datadir       /data/gtron/nile/datadir \
     --testnet \
-    --p2p.port      18888 \
-    --http.port     8090 \
-    --jsonrpc.port  8545 \
-    --grpc.port     50051 \
-    --pprof.port    6060 \
+    --p2p.port      18889 \
+    --http.port     8091 \
+    --jsonrpc.port  8546 \
+    --grpc.port     50052 \
+    --pprof.port    6061 \
     --pprof.addr    127.0.0.1 \
     --maxpeers      30 \
     --db.cache      8192 \
@@ -867,14 +877,14 @@ ExecStart=/bin/bash -lc 'exec /data/gtron/go-tron/build/bin/gtron \
     --seednode      44.236.125.107:18888 \
     --seednode      44.232.119.174:18888 \
     --seednode      52.39.105.180:18888 \
-    --seednode      54.70.52.47:18888'
-MemoryHigh=32G
-MemoryMax=40G
+    --seednode      54.70.52.47:18888
+MemorySoftLimit=32G
+MemoryLimit=40G
 LimitNOFILE=65536
 ```
 
 If the host only has around 27 GiB available to gtron, keep the tighter
-`GOMEMLIMIT=20GiB`, `MemoryHigh=20G`, `MemoryMax=23G` settings instead.
+`GOMEMLIMIT=20GiB`, `MemorySoftLimit=20G`, `MemoryLimit=23G` settings instead.
 
 ## Sync expectations
 

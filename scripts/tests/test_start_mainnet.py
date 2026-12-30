@@ -12,7 +12,7 @@ REMOTE = 'a' * 40
 
 
 class StartMainnetTests(unittest.TestCase):
-    def run_start(self, verify_status, staging_guard_status=0, staged=False, build_success=False):
+    def run_start(self, verify_status, guard_status=0, service="gtron.service", build_success=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / 'go-tron'
@@ -28,13 +28,14 @@ class StartMainnetTests(unittest.TestCase):
             fake('git', 'case "$1" in rev-parse) echo ' + REMOTE +
                  ';; symbolic-ref) echo master;; esac\nexit 0')
             fake('sudo', 'printf \'%s\\n\' "$*" >> "$MOCK_CALLS"\n'
+                 'case "$*" in *"systemctl show"*) echo ActiveState=active; echo MainPID=23;; esac\n'
                  'case "$*" in *" deploy "*) printf "deploy-arg=<%s>\\n" "$@" >> "$MOCK_CALLS";; esac\n'
-                 'case "$*" in *" check-deploy") exit "$MOCK_STAGING_GUARD_STATUS";; esac\n'
-                 'case "$*" in *" staging-timeout "*) echo 43200; exit 0;; esac\n'
+                 'case "$*" in *" check-deploy") exit "$MOCK_GUARD_STATUS";; esac\n'
                  'case "$*" in *" verify --source "*) '
                  'if [ "$MOCK_VERIFY_STATUS" = 4 ]; then '
                  'if [ ! -f "$MOCK_SECOND_VERIFY" ]; then touch "$MOCK_SECOND_VERIFY"; exit 4; fi; '
                  'exit 0; fi; exit "$MOCK_VERIFY_STATUS";; esac\nexit 0')
+            fake('python3', 'echo "$*" >> "$MOCK_CALLS"')
             fake('flock', 'exit 0')
             fake('systemctl', 'exit 0')
             fake('curl', 'exit 0')
@@ -46,10 +47,15 @@ class StartMainnetTests(unittest.TestCase):
                  'chmod +x "$out/gtron";; esac; done\nexit 0')
             fake('sha256sum', 'echo "' + 'b' * 64 + '  $1"')
             env = os.environ.copy()
-            required = root / 'main' / 'HISTORY_STAGING_READER_REQUIRED.json'
-            if staged:
-                required.parent.mkdir()
-                required.write_text('{}')
+            env['SERVICE_NAME'] = service
+            shared = repo / 'build/bin/gtron'
+            shared.parent.mkdir(parents=True)
+            shared.write_text('untouched')
+            releases = root / 'releases'
+            releases.mkdir()
+            others = [releases / ('gtron.' + str(i) * 40 + '.' + 'f' * 64) for i in range(7)]
+            for other in others:
+                other.write_text('untouched')
             env.update({'APP_ROOT': str(root), 'REPO_DIR': str(repo),
                         'STATE_FILE': str(root / 'deployed.rev'),
                         'LOCK_FILE': str(root / 'start.lock'),
@@ -59,13 +65,20 @@ class StartMainnetTests(unittest.TestCase):
                         'MOCK_SECOND_VERIFY': str(root / 'second-verify'),
                         'MOCK_VERIFY_STATUS': str(verify_status),
                         'MOCK_BUILD_SUCCESS': '1' if build_success else '0',
-                        'MOCK_STAGING_GUARD_STATUS': str(staging_guard_status),
+                        'MOCK_GUARD_STATUS': str(guard_status),
                         'PATH': str(fake_bin) + os.pathsep + env['PATH']})
             result = subprocess.run(['/bin/bash', str(SCRIPT)], cwd=str(root), env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=15, check=False)
             state = (root / 'deployed.rev').read_text() if (root / 'deployed.rev').exists() else None
             calls = (root / 'calls').read_text() if (root / 'calls').exists() else ''
+            self.assertEqual(shared.read_text(), 'untouched')
+            for other in others:
+                self.assertEqual(other.read_text(), 'untouched')
+            if service == 'gtron-nile' and result.returncode == 0:
+                current = releases / 'gtron-nile.current'
+                self.assertEqual(os.readlink(current), 'gtron-nile.' + REMOTE + '.' + 'b' * 64)
+                self.assertTrue(os.access(current, os.X_OK))
             return result.returncode, result.stdout.decode('utf-8', 'replace'), state, calls
 
     def test_verified_running_source_repairs_stale_record_without_build(self):
@@ -96,51 +109,34 @@ class StartMainnetTests(unittest.TestCase):
         self.assertIn('systemctl restart gtron.service', calls)
         self.assertNotIn('make ', calls)
 
-    def test_inactive_stop_intent_exits_successfully_before_fetch_or_restart(self):
-        status, output, state, calls = self.run_start(3, staging_guard_status=3)
-        self.assertEqual(status, 0, output)
-        self.assertIsNone(state)
-        self.assertIn('check-deploy', calls)
-        self.assertNotIn('verify --source', calls)
-        self.assertNotIn('systemctl restart', calls)
-        self.assertNotIn('make ', calls)
-
     def test_migration_guard_failure_blocks_all_deployment_paths(self):
-        status, output, state, calls = self.run_start(3, staging_guard_status=1)
+        status, output, state, calls = self.run_start(3, guard_status=1)
         self.assertNotEqual(status, 0, output)
         self.assertIsNone(state)
         self.assertNotIn('verify --source', calls)
         self.assertNotIn('make ', calls)
 
-    def test_staged_reader_uses_validated_extended_health_wait(self):
-        status, output, state, calls = self.run_start(0, staged=True)
-        self.assertEqual(status, 0, output)
-        self.assertIn('staging-timeout --staging-health-timeout-sec 43200', calls)
-        self.assertIn('staging startup health timeout: 43200s', output)
+    def test_service_aliases_use_same_guarded_publication(self):
+        for service in ('gtron', 'gtron.service'):
+            status, output, state, calls = self.run_start(3, service=service, build_success=True)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(state, REMOTE + '\n')
+            self.assertIn('check-deploy', calls)
+            args = [line[len('deploy-arg=<'):-1] for line in calls.splitlines()
+                    if line.startswith('deploy-arg=<')]
+            self.assertEqual(args[:8], ['-n', '/usr/bin/python3', '-B',
+                '/usr/local/libexec/gtron-mainnet-release.py', 'deploy',
+                '--source', REMOTE, '--candidate'])
+            self.assertTrue(args[8].endswith('/gtron'), args)
+            self.assertEqual(args[9:], ['--sha256', 'b' * 64])
 
-    def test_release_publication_optional_health_arguments_under_nounset(self):
-        # /bin/bash is macOS Bash 3.2 here; empty arrays under nounset also
-        # fail on older server Bash. Exercise the complete publication path,
-        # preserving both absence and exact argument boundaries.
-        for staged in (False, True):
-            with self.subTest(staged=staged):
-                status, output, state, calls = self.run_start(
-                    3, staged=staged, build_success=True)
-                self.assertEqual(status, 0, output)
-                self.assertEqual(state, REMOTE + '\n')
-                args = [line[len('deploy-arg=<'):-1] for line in calls.splitlines()
-                        if line.startswith('deploy-arg=<')]
-                self.assertEqual(args[:7], ['-n', '/usr/bin/python3',
-                    '/usr/local/libexec/gtron-mainnet-release.py', 'deploy',
-                    '--source', REMOTE, '--candidate'])
-                self.assertTrue(args[7].endswith('/gtron'), args)
-                self.assertEqual(args[8:10], ['--sha256', 'b' * 64])
-                self.assertEqual(len(args), 12 if staged else 10)
-                self.assertNotIn('', args)
-                if staged:
-                    self.assertEqual(args[-2:], ['--staging-health-timeout-sec', '43200'])
-                else:
-                    self.assertNotIn('--staging-health-timeout-sec', args)
+    def test_nile_release_is_isolated_from_mainnet(self):
+        status, output, state, calls = self.run_start(3, service='gtron-nile', build_success=True)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(state, REMOTE + '\n')
+        self.assertIn('check-unit gtron-nile.service', calls)
+        self.assertIn('systemctl restart gtron-nile.service', calls)
+        self.assertNotIn('verify --source', calls)
 
     def test_deploy_skips_full_test_suite_even_if_run_tests_env_is_set(self):
         with tempfile.TemporaryDirectory() as directory:

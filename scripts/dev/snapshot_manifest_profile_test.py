@@ -109,6 +109,22 @@ class SnapshotManifestProfileTest(unittest.TestCase):
             self.assertEqual(profile["verifiedSegments"], len(segments))
             self.assertEqual(profile["totalBytes"], 4600)
 
+    def test_v7_history_and_routing_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            segments = []
+            for kind, data in (("history", b"gtkcseg1"), ("account-history-routing", b"GTACRT03"),
+                               ("call-trace-index", b"gtctix1\n"), ("call-trace-routing", b"GTCTRT01")):
+                (root / kind).write_bytes(data)
+                segments.append({"kind": kind, "path": kind, "size": len(data)})
+            write_manifest(root, segments)
+            profile = json.loads(subprocess.check_output(
+                [sys.executable, "-B", str(SCRIPT), tmp, "--json", "--verify-files"]))
+            history = profile["byFamily"]["state-history"]
+            self.assertEqual(history["compressedBytes"], 8)
+            self.assertEqual(history["sidecarBytes"], 8)
+            self.assertEqual(profile["byFamily"]["call-trace"]["sidecarBytes"], 16)
+
     def test_verify_files_counts_compressed_state_history_segments(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)

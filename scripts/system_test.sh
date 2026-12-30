@@ -37,9 +37,13 @@ echo "  go-tron System Test"
 echo "================================"
 echo ""
 
-echo "Building gtron and txsign from the current workspace..."
-(cd "$BASEDIR" && go build -o build/bin/gtron ./cmd/gtron/)
-(cd "$BASEDIR" && go build -o build/bin/txsign ./cmd/txsign/)
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    # Use Makefile version metadata without overwriting a production binary.
+    make -C "$BASEDIR" GOBIN="$TMPDIR" gtron-pure txsign
+    GTRON="$TMPDIR/gtron"
+    TXSIGN="$TMPDIR/txsign"
+fi
+[[ -x "$GTRON" && -x "$TXSIGN" ]] || { echo "Missing gtron or txsign" >&2; exit 1; }
 echo "Binaries ready."
 echo ""
 
@@ -64,7 +68,7 @@ check() {
     local desc="$1"
     local result="$2"
     local expected="$3"
-    if echo "$result" | grep -q "$expected"; then
+    if echo "$result" | grep -Eq "$expected"; then
         echo "  PASS: $desc"
         PASS=$((PASS + 1))
     else

@@ -15,9 +15,9 @@ curl http://127.0.0.1:6071/metrics
 
 `/debug/metrics/prometheus` is an Erigon-compatible alias for `/metrics`.
 The metrics listener does not serve pprof. The repository's Prometheus scrape
-configuration uses `6071` for mainnet and `6073` for Nile (`6072` is reserved
-for `--snapshot.serve.port`) so the two instances and the signed snapshot HTTP
-server can run on the same host without port collisions.
+configuration uses `6071` for mainnet and `6073` for Nile. The node's snapshot
+HTTP listener is retired. Monitor status codes, Range responses and transfer
+volume at the [static gateway or CDN](snapshot-bootstrap.md).
 
 The core operator-level gauges and counters are:
 
@@ -36,16 +36,19 @@ The core operator-level gauges and counters are:
 | `txpool_pending` | transactions waiting in the pool |
 | `sync_active` | 1 while a sync session is active |
 | `sync_remaining_blocks` | estimated sync backlog |
-| `chain_freezer_block_expiry_tail` | current block-expiry tail height (`StageChainBlockExpiry`) |
-| `chain_freezer_block_expiry_blocks_expired` | cumulative historical blocks expired (direct hot + ancient tail) |
-| `chain_freezer_block_expiry_segments_removed` | cumulative Ancient V2 segments unlinked by block expiry |
-| `chain_freezer_block_expiry_direct_hot_expired` | cumulative blocks expired directly from hot storage during catch-up |
-| `chain_freezer_block_expiry_errors` | cumulative block-expiry pass errors |
-| `snapshot_http_requests_total` | total requests handled by the signed snapshot HTTP server |
-| `snapshot_http_requests_partial` | HTTP 206 Range responses served by the snapshot HTTP server |
-| `snapshot_http_requests_errors` | HTTP 4xx (excluding 404) and 5xx responses from the snapshot HTTP server |
-| `snapshot_http_bytes_sent` | cumulative bytes transmitted by the signed snapshot HTTP server |
-| `state_lifecycle_failure_active` | 1 while the snapshot/prune lifecycle has an unresolved pass failure |
+| `chain_freezer_epoch_blocks_frozen` / `chain_freezer_epoch_epochs_frozen` | blocks and epochs frozen by the runner |
+| `chain_freezer_epoch_ready_epochs` / `chain_freezer_epoch_unfrozen_bytes` | queued epochs and bytes |
+| `chain_freezer_epoch_block_expiry_tail` / `chain_freezer_epoch_block_expiry_blocks_expired` | expiry boundary and expired blocks |
+| `chain_freezer_epoch_errors` / `chain_freezer_epoch_tx_compact_errors` / `chain_freezer_epoch_block_expiry_errors` | cumulative freeze, compaction and expiry error gauges |
+| `archivejournal_calltrace_tip_write_errors` | failed ArchiveJournal tip-index writes |
+| `sync_backpressure_holding` / `sync_backpressure_reason_bits` | sync hold and its cause mask |
+| `sync_backpressure_state_journal_bytes` / `sync_backpressure_state_journal_steps` | drainable history backlog in `journal/` |
+| `sync_backpressure_calltrace_bytes` / `sync_backpressure_calltrace_epochs` | drainable call-trace backlog |
+| `state_lifecycle_failure_active` | active failure reported by the node lifecycle collector |
+
+The lifecycle gauge requires the `StateLifecycleFailureActive` callback.
+In builds without this wiring it stays at zero even during a failure.
+Use the direct epoch, journal and worker signals below as independent checks.
 
 Live storage health can also be queried over JSON-RPC without stopping the node
 via `gtron_storageAlerts` (alongside `gtron_stageStatus` and `gtron_freezerStatus`).
@@ -65,8 +68,8 @@ Prometheus, alert-rule and Grafana provisioning examples live under
 The optional file sink supports terminal, JSON and logfmt output independently
 of the console format, and creates the active file with `0600` permissions.
 JSON remains the compatibility default. Defaults mirror the production mainnet
-operating profile: rotate at 200 MiB, keep 10 backups for up to 28 days, and
-compress rotated files.
+operating profile of 200 MiB × 10 backups. Rotated files are compressed and
+kept for up to 28 days.
 
 ```bash
 gtron \
@@ -135,23 +138,39 @@ while recovery attempts continue every 30 seconds, emits a Warn summary every
 10 minutes, and emits an Info recovery transition when the head/session
 advances.
 
-Snapshot/prune pass errors follow the same stateful policy: first failure,
-one continuation summary per 10 minutes, then recovery. History coverage
-failures expose `historyProgress`, `visibleCoverage`, and `coverageGap` as
-numeric fields instead of requiring operators to parse the error string.
+The rules in `deploy/observability/gtron-alerts.yml` check cumulative error
+gauges directly, including errors present on the first scrape. A nonzero
+gauge may remain positive for the life of the process. Investigate the first
+failure and compare subsequent samples. A sync hold lasting 10 minutes
+warrants checking disk space, state steps, call-trace epochs and freezer lag.
 
-Suggested alerts (see `deploy/observability/gtron-alerts.yml`):
+### Cold worker and startup diagnostics
 
-- critical when `chain_solidified_block - state_muhash_head_block > 256` for 5m;
-- critical on a repeatedly active `state_lifecycle_failure_active` gauge or
-  any increase in `chain_freezer_v2_errors` / `chain_freezer_block_expiry_errors`.
-
-For a concise live view:
+`HistoryColdWorker` and `CallTraceColdWorker` log failed steps and retry.
+ArchiveJournal recovery can fail before the metrics listener starts. To
+enable the per-component alerts and dashboard panel, scrape node_exporter
+with its textfile collector and run the following every minute as a user
+with journal read access and write access to the collector directory.
+Install the reviewed `scripts/storage_log_metrics.py` under `/usr/local/libexec`.
+Set `unit=gtron-nile.service` and `node=gtron-nile` for Nile.
 
 ```bash
-tail -F /data/gtron/main/gtron.log | \
-  rg 'Sync fetch remains stalled|snapshot/prune pass|Freeze pass failed|muhash|freezer'
+set -eo pipefail
+unit=gtron.service
+node=gtron-mainnet
+dir=/var/lib/node_exporter/textfile_collector
+tmp=$(mktemp "$dir/$node-storage.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+journalctl --no-pager -u "$unit" --since '15 minutes ago' -o cat |
+  PYTHONDONTWRITEBYTECODE=1 python3 -B /usr/local/libexec/storage_log_metrics.py "$node" > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" "$dir/$node-storage.prom"
 ```
+
+`gtron_storage_log_errors` counts matching messages in that window, labeled
+by `node` and `component` (`history`, `calltrace`, `journal_write` or
+`journal_recovery`). A missing series means the collector has no evidence.
+Check the textfile timestamp and journal retention before relying on zeros.
 
 ## Runtime debugging
 
@@ -178,6 +197,14 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 ## Public gateway security check
+
+The gateway overwrites forwarded addresses and limits request bodies to
+4 MiB. A TLS proxy must overwrite client-supplied forwarding headers at
+the edge. Trust only its dedicated IP for real-IP restoration. Keep archive
+Wallet paths internal or authenticated. Apply a JSON-aware allowlist to
+each RPC request, including batch elements and WebSocket messages. Restrict
+`debug_trace*`, `trace_*`, `ots_*` and `gtron_*` to authorized clients.
+Ordinary requests and idle upgraded connections time out after 120 seconds.
 
 The public Nginx server must reject both debug prefixes before a release is
 considered deployed:

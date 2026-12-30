@@ -13,6 +13,30 @@ SCRIPT = REPO_ROOT / "scripts" / "dev" / "storage_benchmark.sh"
 
 
 class StorageBenchmarkTest(unittest.TestCase):
+    def test_post_prune_probe_uses_restarted_node(self):
+        text = SCRIPT.read_text()
+        drill = text[text.index('  if [ "$mode" = "minimal" ] ||'):text.index("emit_result()")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("full", "blocks", "minimal"):
+                body = """
+set -eu
+BASE_PORT=20000
+idx=1
+height=103
+ARCHIVE_API_PROBE=1
+log_path=$WORKDIR/producer.log
+datadir=$WORKDIR
+start_node() { STARTED_PID=99; echo "start $6"; touch "$9"; }
+sleep() { :; }
+run_archive_api_probe() { echo "probe $1 $2"; }
+stop_pid() { echo "stop $1"; }
+drill() {
+""" + drill + '\ndrill a b c d 103\necho "$RUN_ARCHIVE_API_POST_PRUNE"'
+                proc = subprocess.run(["bash", "-c", body], text=True, capture_output=True,
+                                      env=dict(os.environ, WORKDIR=tmp, mode=mode))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.splitlines(), ["start 20033", "probe 20033 103", "stop 99", "true"])
+
     def test_emits_archive_api_probe_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmpdir = Path(tmp)
@@ -113,6 +137,9 @@ class StorageBenchmarkTest(unittest.TestCase):
             os.chmod(fake_gtron, 0o755)
 
             workdir = tmpdir / "work"
+            journal = workdir / "full-producer/gtron/journal"
+            journal.mkdir(parents=True)
+            (journal / "extent").write_bytes(b"journal")
             output = tmpdir / "results.jsonl"
             fixture = tmpdir / "archive-fixture.json"
             fixture.write_text(
@@ -165,6 +192,9 @@ class StorageBenchmarkTest(unittest.TestCase):
             rows = output.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(rows), 1, proc.stdout + proc.stderr)
             row = json.loads(rows[0])
+            self.assertTrue((journal / "extent").is_file())
+            self.assertGreaterEqual(row["journalBytes"], 7)
+            self.assertIs(row["archiveApiPostPrune"], False)
             self.assertEqual(row["archiveApiStatus"], "ok")
             self.assertEqual(row["archiveApiChecks"], 24)
             self.assertEqual(row["archiveApiFailures"], 0)

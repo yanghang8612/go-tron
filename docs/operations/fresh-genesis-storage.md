@@ -42,9 +42,18 @@ snapshot.
 
 ## Retention and publication ordering
 
-Snap/archive mode keeps 65,536 hot state-history blocks by default. Verified
-cold history remains permanent; pruning never advances past published cold
-coverage.
+Start with an empty datadir or a verified greenfield bootstrap. A legacy
+`gtron/history/` store or a direct/staging marker blocks deployment. Preserve
+the original datadir for recovery. Do not remove individual stores to bypass
+the layout check.
+
+`archive` retains verified cold state history. ArchiveJournal buffers state
+and call-trace streams in `gtron/journal/` until cold workers publish and
+persist their coverage. The benchmark's `--history-window` must be at least
+256 blocks for `blocks` and 65,536 for `minimal` or `full` with a shared
+state/block window. A separate block expiry distance must also be at least
+65,536. Check `chain_freezer_epoch_blocks_frozen`, `chain_freezer_epoch_errors`
+and `sync_backpressure_state_journal_bytes` during catch-up.
 
 Receipt logs are externalized only after the event-log manager reports the
 entire target Ancient V2 segment covered. Publication order is therefore:
@@ -57,3 +66,39 @@ entire target Ancient V2 segment covered. Publication order is therefore:
 Crashes before a step leave the older self-contained representation readable.
 Readers fail closed if an external receipt cannot be matched exactly to its
 immutable event-log rows.
+
+## Install the greenfield service
+
+Pause automated deployment and stop the unit before changing the storage
+layout or its arguments. Preserve legacy data and migration markers together.
+Use a clean target for a fresh sync or [snapshot bootstrap](snapshot-bootstrap.md).
+Remove retired staging, shared-reader, reference-reader, timeout and old
+`ExecStart` overrides from the installed unit configuration. Inspect
+`systemctl cat gtron.service` for any remaining overrides.
+
+Install reviewed, root-owned copies of `scripts/mainnet_release.py` and
+`scripts/dev/mainnet_space_guard.py` as `/usr/local/libexec/gtron-mainnet-release.py`
+and `/usr/local/libexec/gtron-mainnet-space-guard.py`. The unit runs both
+preflight checks as `java-tron`. Provide a root-owned, service-readable
+`/etc/gtron/mainnet-space-guard.json` with integer `data_device` (the device
+ID for `/data`), `stop_bytes` (at least 32 GiB), a larger `start_bytes` and
+`min_free_inodes`. Check reserves on every mounted storage volume.
+
+Install `deploy/systemd/gtron.service`, run `systemctl daemon-reload` and
+review the effective `ExecStart` and `ExecStartPre`. On systemd 219 use
+`MemorySoftLimit` and `MemoryLimit` and omit the modern equivalents.
+Allow the deployment account to invoke the installed helper through the
+exact `sudo -n /usr/bin/python3 -B` command used by `scripts/start.sh`.
+Both `SERVICE_NAME=gtron` and `SERVICE_NAME=gtron.service` use the mainnet
+helper. It creates the first pin only for a stopped service. The root-owned
+`/var/lib/gtron-releases/gtron.current` link selects an immutable binary
+named for its commit and SHA-256. Keep the directory readable by the service.
+For a planned flag transition, stop the unit, install the reviewed flags and
+reload systemd before running the deployment. For an incompatible storage
+transition, follow the [fresh-state procedure](muhash-snapshot-restore.md#cache-and-deployment-boundary).
+
+Other units use `$RELEASE_DIR/<service>.current`. For Nile, point the unit
+directly at `/data/gtron/releases/gtron-nile.current` with an absolute
+`--datadir`. A successful deployment prunes only that service's old binaries
+and preserves the current and previous targets. Never point an installed unit
+at the checkout's build directory.

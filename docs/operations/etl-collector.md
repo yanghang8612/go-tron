@@ -17,8 +17,10 @@ rows during execution, so Wallet HTTP/gRPC account and block balance trace read
 paths have a live data source for newly imported history-enabled blocks.
 Snapshot restore and snapshot build commands expose `--snapshot.etl.*` flags so
 operators can place large sorted-run scratch files on fast temporary storage.
-Bulk sync exposes the same controls for its recoverable `TxLookup` stage through
-`--sync.etl.tempdir`, `--sync.etl.buffer`, and `--sync.etl.batch`.
+During sync, ArchiveJournal writes state changes and call traces to
+`gtron/journal/`. Cold workers consume those streams and the epoch runner
+freezes blocks. Size the journal and snapshot volumes separately from sorted
+ETL scratch space.
 
 ## Purpose
 
@@ -70,10 +72,6 @@ writes to collector-backed loads.
 - `gtron db rebuild-tx-indexes` is the operator entry point for that rebuild.
   It opens the datadir hot store plus read-only ancient freezer rows and writes
   the rebuilt hot `tx-`, `tib-`, and `ti-` rows through sorted ETL.
-- `BlockChain.AdvanceTransactionLookupStage` rebuilds only the deferred `tx-`
-  reverse lookup rows after bulk sync. Runtime `--sync.etl.*` controls its
-  collector scratch directory, buffer, and batch size without changing block
-  execution or canonical stage semantics.
 - `rawdb.RebuildSectionBloomsFromTransactionInfos` rebuilds java-tron-compatible
   section-bloom rows from retained canonical blocks plus hot or ancient
   per-block `TransactionRet` log payloads. Partial-range rebuilds read existing
@@ -91,11 +89,9 @@ writes to collector-backed loads.
   postings, plus manager-side range filtering across registered segments.
   `gtron snapshot build-event-logs` exposes the builder, and
   `gtron snapshot build-derived-indexes` includes event-log sidecars alongside
-  balance-trace and section-bloom segments. The production snap-mode history
-  builder can also publish the matching event-log and event-log-index sidecars
-  in the same manifest generation as the state-history segment before hot prune
-  runs, using the same `RestoreETLOptions` scratch controls as manual snapshot
-  builds when the lifecycle config supplies them. Event-log builder paths now
+  balance-trace and section-bloom segments. The epoch runner publishes the
+  event-log and event-log-index pair before receipt log externalization.
+  Offline builders
   advance `SnapshotEventLogBuild` only after writing matching event-log-index
   coverage as a continuous prefix from block 1, and verification rebuilds
   address/topic postings from the active event-log segments before trusting the
@@ -110,20 +106,12 @@ writes to collector-backed loads.
   prefilter for address/topic-constrained log queries. Missing or malformed
   bloom rows are treated as unknown and fall back to the pre-existing
   block-by-block scan, so older datadirs remain correct until the operator runs
-  the rebuild. Snap-mode history passes can now publish full-section cold
-  `section-bloom` sidecars once the state-history cutoff has crossed the full
-  bloom section through the lifecycle ETL settings; the hot prune hook still
-  verifies the cold row byte-for-byte before deleting hot `sb-` rows.
+  the rebuild. Use `snapshot build-section-blooms` for complete sections.
 - `TronBackend.GetAccountBalanceTrace` and `GetBlockBalanceTrace` expose
   retained account/balance trace rows through Wallet HTTP/gRPC APIs.
   History-enabled canonical replay now populates those rows during block
-  execution. Snap-mode history passes now also build matching cold
-  `balance-trace` sidecars when every canonical block in the pass range has a
-  hash-matching hot `BlockBalanceTrace` and every account touched by those
-  operations has an exact-height hot `AccountTrace`; these lifecycle builds use
-  the configured ETL scratch path for the account index. Incomplete legacy
-  ranges are skipped instead of publishing false cold coverage, while
-  mismatched block traces fail the pass.
+  execution. The offline `snapshot build-balance-traces` command checks
+  canonical block hashes and account coverage before publishing a range.
 - `rawdb.RebuildAccountTracesFromBlockBalanceTraces` rebuilds account-trace
   rows from retained `BlockBalanceTrace` operation diffs through
   `DerivedIndexCollector`.
@@ -216,22 +204,6 @@ gtron db rebuild-tx-indexes \
 Omit `--db.to-block` to rebuild through the current head. The command fails on
 missing blocks rather than silently publishing partial transaction indexes.
 
-Bulk sync can move TxLookup's temporary sorted runs to a fast local disk while
-keeping canonical data in the node datadir:
-
-```bash
-gtron --datadir /path/to/datadir \
-  --sync.etl.tempdir /path/to/fast-scratch \
-  --sync.etl.buffer 256 \
-  --sync.etl.batch 16
-```
-
-`0` keeps the collector defaults; `GTRON_SYNC_ETL_TEMPDIR`,
-`GTRON_SYNC_ETL_BUFFER`, and `GTRON_SYNC_ETL_BATCH` provide the same runtime
-settings for managed deployments. `GTRON_SYNC_IMPORT_BATCH` likewise sets the
-local staged-import chunk size (1-1024); it does not change the wire fetch batch
-of 100 blocks.
-
 Section bloom rebuild uses the same flags and rebuilds the java-tron
 `section-bloom` rows from stored `TransactionInfo.log` payloads:
 
@@ -271,13 +243,9 @@ gtron snapshot build-derived-indexes \
 
 The same flags are accepted by `snapshot bootstrap`, `snapshot build-freezer`,
 `snapshot build-balance-traces`, `snapshot build-section-blooms`, and
-`snapshot build-event-logs`. When passed to the root `gtron` process, the same
-flags also configure the snap-mode background lifecycle's state-history,
-event-log, balance-trace, and section-bloom builds; set them before starting a
-long-running node so those periodic passes do not spill sorted runs into the
-default temporary directory. Managed deployments can set the same root-process
-options with `GTRON_SNAPSHOT_ETL_TEMPDIR`, `GTRON_SNAPSHOT_ETL_BUFFER`, and
-`GTRON_SNAPSHOT_ETL_BATCH`.
+`snapshot build-event-logs`. Set the scratch path per offline job. Monitor
+`sync_backpressure_holding` and `chain_freezer_epoch_ready_epochs` during
+live imports to distinguish journal backlog from ETL scratch growth.
 
 ## Migration Targets
 

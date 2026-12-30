@@ -19,17 +19,18 @@ can be graphed over multiple samples and machines.
 > valid retention windows.
 
 Run one dev witness per prune mode and measure time to a target height plus
-datadir size split by hot Pebble, ancient freezer, and state snapshots:
+datadir size split by hot Pebble, ArchiveJournal, ancient freezer and state snapshots.
+Caller-supplied `--workdir` directories are retained. Use `--keep` for an
+automatically allocated directory.
 
 ```bash
 scripts/dev/storage_benchmark.sh \
   --profile producer \
-  --modes full,blocks,minimal,snap,archive \
+  --modes full,blocks,minimal,archive \
   --target-blocks 120 \
+  --timeout 600 \
   --freezer-margin 3 \
   --freezer-interval 1s \
-  --build-cold-freezer \
-  --build-derived-indexes \
   --keep
 ```
 
@@ -39,6 +40,7 @@ The output path is printed at startup. Each JSON row contains:
 - `height`
 - `datadirBytes`
 - `chaindataBytes`
+- `journalBytes` for `gtron/journal/` (`gtron_storage_benchmark_journal_bytes`)
 - `ancientBytes`
 - `snapshotBytes`
 - `ancientFiles`
@@ -195,24 +197,26 @@ for block-expiring `minimal`), run the producer profile with
 ```bash
 scripts/dev/storage_benchmark.sh \
   --profile producer \
-  --modes blocks,minimal \
-  --target-blocks 120 \
+  --modes full,blocks,minimal \
+  --target-blocks 131200 \
+  --timeout 432000 \
   --freezer-margin 3 \
   --freezer-interval 1s \
   --signed-cold-prune \
   --archive-api-probe \
-  --history-window 8 \
+  --archive-api-block 65535 \
+  --history-window 65536 \
   --keep
 ```
 
 This builds the cold chain-freezer segment, signs `snapshot-catalog.json`, runs
 `gtron snapshot prune-chain-lookups` with the catalog signer as a trusted key,
-and then runs `gtron snapshot prune-retired` for each selected mode. `full`,
-`archive`, and `blocks` should report lookup-prune plus
-retired snapshot-file cleanup with no freezer-tail prune. `minimal` then
-restarts once so the tail-prune lifecycle can run. Use a small
-`--history-window` for short dev samples; production and soak runs should use
-the intended retention window.
+and then runs `gtron snapshot prune-retired`. The drill skips `archive`.
+When probing, the producer restarts in `full`, `blocks` and `minimal` and
+records the second read as `archiveApiPostPrune=true`. The post-prune gate
+requires this marker and a probe block covered by the reported prune boundary
+and cold freezer. Pick a retained block with the required state coverage.
+An expired block cannot provide successful archive-read evidence.
 
 With `--archive-api-probe`, the runner also calls the JSON-RPC archive read
 surface (`eth_getBlockByNumber`, `eth_getBlockByHash`,
@@ -266,26 +270,15 @@ After the drill, `gtron db freezer-status --datadir <dir>` prints the pure
 Ancient V2 freezer head, tail (`V2Tail`), coverage (`V2Coverage`), and table
 sizes (`V2Size` / `VisibleSize`). Legacy Freezer V1 `repair.json`, mutable V1
 physical shards, hidden tails, and `ancient/repair/*` metrics were removed in
-v1.0; validate block-expiry reclamation via `chain_freezer_block_expiry_*`
-metrics (`tail`, `blocks_expired`, `segments_removed`) and `gtron_freezerStatus`.
+v1.0. Check `chain_freezer_epoch_block_expiry_tail`,
+`chain_freezer_epoch_block_expiry_blocks_expired` and
+`chain_freezer_epoch_block_expiry_errors` alongside `gtron_freezerStatus`.
 
-For long-running sync/freezer drills, also scrape
-`/debug/metrics?prefix=chain/freezer/`. The runner exports the visible frozen
-range (`frozen/min`, `frozen/max`, `frozen/has`), cumulative progress
-(`blocks`, `passes`), latest pass wall-clock fields (`lastpass/time`,
-`lastpass/duration` in nanoseconds), and sampled logical hot block-row bytes
-(`pebble/size`, b-* keys and values only, excluding receipts and physical SST
-overhead). Size sampling is bounded to 1,024 rows, 8 MiB, or 25 ms per pass;
-one iterator operation is not interruptible, and the last row can exceed the
-byte budget. Always inspect `pebble/size/complete`, `pebble/size/rows`, and
-`pebble/size/sampled_at` (Unix seconds) alongside the size. With `complete=0`,
-the size is only a prefix lower bound, not a full-size estimate or evidence
-that the namespace has stopped growing. A zero timestamp means no successful
-sample yet; errors/cancellation leave the previous sample and timestamp intact.
-For large backlogs, compare frozen progress with the canonical head and
-`v2/backlog/blocks` / `v2/backlog/segments` to confirm draining. No-op passes
-do not refresh the size sample. These runner metrics are separate from
-`gtron_freezerStatus`, which reports immutable-store bounds and physical files.
+For longer drills, query `/debug/metrics?prefix=chain/freezer/epoch/` on the
+local debug listener. Compare `blocks_frozen` and `epochs_frozen` with
+`ready_epochs`, `unfrozen_bytes` and `v2_coverage`. Check `errors` and
+`tx_compact/errors` if progress stalls. Track `sync_backpressure_holding`
+and `sync_backpressure_state_journal_bytes` separately from freezer progress.
 
 `scripts/dev/storage_benchmark.sh` runs
 `gtron db storage-alerts --json --datadir <dir>` before emitting each JSONL row.
@@ -350,8 +343,9 @@ catch-up time and follower datadir size:
 ```bash
 scripts/dev/storage_benchmark.sh \
   --profile sync \
-  --modes full,blocks,minimal,snap \
+  --modes full,blocks,minimal \
   --target-blocks 120 \
+  --timeout 600 \
   --sync-max-diff 2 \
   --keep
 ```
@@ -458,7 +452,7 @@ After collecting a candidate run, gate the JSONL with the acceptance checker:
 ```bash
 scripts/dev/storage_benchmark_acceptance.py results.jsonl \
   --role producer \
-  --require-modes full,blocks,minimal,snap,archive \
+  --require-modes full,blocks,minimal,archive \
   --require-prometheus-artifacts \
   --require-benchmark-prometheus-artifacts \
   --require-prune-mode-semantics \

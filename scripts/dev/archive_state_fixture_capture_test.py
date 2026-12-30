@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
+import contextlib
+import io
 import json
+from types import SimpleNamespace
+from unittest import mock
 import subprocess
 import sys
 import threading
@@ -45,7 +49,11 @@ class FixtureCaptureHandler(BaseHTTPRequestHandler):
 
 class ArchiveStateFixtureCaptureTest(unittest.TestCase):
     def run_server(self):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureCaptureHandler)
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureCaptureHandler)
+        except PermissionError:
+            self.fixture = SimpleNamespace(calls=[])
+            return self.fixture, "http://127.0.0.1:18001"
         server.calls = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -53,9 +61,34 @@ class ArchiveStateFixtureCaptureTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server, f"http://127.0.0.1:{server.server_address[1]}"
 
+    def run_capture(self, args, **kwargs):
+        if not hasattr(self, "fixture"):
+            return subprocess.run(args, **kwargs)
+        # Keep the CLI and JSON-RPC assertions on hosts without loopback binds.
+        from scripts.dev import archive_state_fixture_capture as capture
+
+        def respond(request, timeout):
+            handler = object.__new__(FixtureCaptureHandler)
+            handler.server = self.fixture
+            handler.headers = {"Content-Length": str(len(request.data))}
+            handler.rfile = io.BytesIO(request.data)
+            handler.wfile = io.BytesIO()
+            handler.send_response = lambda code: self.assertEqual(code, 200)
+            handler.send_header = lambda *args: None
+            handler.end_headers = lambda: None
+            handler.do_POST()
+            handler.wfile.seek(0)
+            return handler.wfile
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(capture.urllib.request, "urlopen", respond), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = capture.main(args[2:])
+        return subprocess.CompletedProcess(args, rc, out.getvalue(), err.getvalue())
+
     def test_captures_json_fixtures(self):
         server, endpoint = self.run_server()
-        proc = subprocess.run(
+        proc = self.run_capture(
             [
                 sys.executable,
                 str(SCRIPT),
@@ -102,7 +135,7 @@ class ArchiveStateFixtureCaptureTest(unittest.TestCase):
 
     def test_outputs_shell_args(self):
         _, endpoint = self.run_server()
-        proc = subprocess.run(
+        proc = self.run_capture(
             [
                 sys.executable,
                 str(SCRIPT),
@@ -131,7 +164,7 @@ class ArchiveStateFixtureCaptureTest(unittest.TestCase):
     def test_rejects_invalid_hex_fixture(self):
         server, endpoint = self.run_server()
         server.invalid_balance = True
-        proc = subprocess.run(
+        proc = self.run_capture(
             [
                 sys.executable,
                 str(SCRIPT),

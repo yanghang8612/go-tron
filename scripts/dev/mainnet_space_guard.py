@@ -75,26 +75,31 @@ def inspect_space(starting):
               "threshold_bytes": cfg["start_bytes"] if starting else cfg["stop_bytes"]}
     # lexists also treats a broken symlink as a stop latch; never follow it.
     reasons = []
+    result["volumes"] = {}
+    for directory in ("state-snapshots", "ancient", "journal", "chaindata"):
+        path = os.path.join(child, directory)
+        if not os.path.lexists(path):
+            continue  # fresh datadir, covered by the parent device above
+        resolved = os.path.realpath(path)
+        info = os.stat(resolved)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("not a storage directory: " + path)
+        capacity, available, remaining, floor = filesystem_space(resolved)
+        minimum = max(cfg["min_free_inodes"], floor)
+        result["volumes"][directory] = {
+            "path": resolved, "device": info.st_dev, "free_bytes": available,
+            "free_inodes": remaining, "min_free_inodes": minimum,
+        }
+        if info.st_dev == cfg["data_device"]:
+            continue  # already checked below
+        if cfg["start_bytes"] >= capacity or available <= result["threshold_bytes"]:
+            reasons.append(directory + " free byte reserve reached")
+        if remaining <= minimum:
+            reasons.append(directory + " free inode reserve reached")
     if os.path.lexists(HOLD):
         reasons.append("mainnet stop latch exists")
     if starting and os.path.lexists(MIGRATION):
-        # Migration is a startup fence, not a disk fault. The periodic disk
-        # guard must not turn this temporary fence into a persistent stop hold.
-        # During VERIFIED_PENDING_ACTIVATION the fixed candidate may start
-        # under its separate SHA/capability guard. Unknown or damaged latch
-        # contents must still prevent this guard from approving startup.
-        try:
-            fd = os.open(MIGRATION, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
-                        info.st_mode & 0o022 or info.st_size > 16384):
-                    raise ValueError("unsafe migration latch")
-                latch = json.loads(stream.read(16385))
-            if latch.get("version") != 1 or latch.get("state") != "VERIFIED_PENDING_ACTIVATION":
-                reasons.append("history-staging migration in progress")
-        except Exception as exc:
-            reasons.append("history-staging migration latch unreadable: " + str(exc)[:256])
+        reasons.append("legacy migration latch present. Use fresh genesis or snapshot bootstrap.")
     if result["free_bytes"] <= result["threshold_bytes"]:
         reasons.append("free byte reserve reached")
     if result["free_inodes"] <= result["min_free_inodes"]:

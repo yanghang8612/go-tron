@@ -13,14 +13,13 @@ UMask=0027
 Environment=TZ=Asia/Shanghai
 Environment=ZCASH_PARAMS_DIR=/data/gtron/params
 
-# Optional signed snapshot publisher/HTTP seed settings. Keep this environment
-# file root-owned 0600 and the referenced Ed25519 key root:java-tron 0640; never
-# put key material in ExecStart or this template.
-# See docs/operations/snapshot-bootstrap.md for the exact variables.
+# Optional client trust only (e.g. GTRON_SNAPSHOT_TRUSTED_KEY_FILE).
+# NEVER set GTRON_SNAPSHOT_SERVE or GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE.
+# Runtime publishing aborts startup. Sign catalogs offline.
 EnvironmentFile=-/etc/gtron/snapshot.env
 
 # Go runtime & glibc allocator arena cap (keeps Pebble C.calloc RSS bounded)
-Environment=GOMEMLIMIT=20GiB
+Environment=GOMEMLIMIT=18GiB
 Environment=GOGC=100
 Environment=MALLOC_ARENA_MAX=4
 
@@ -39,7 +38,10 @@ Environment=GTRON_ASYNC_COMMIT_DEPTH=4
 #     indexing from genesis for trace_filter, ots_*, and gtron_getPrecompileCalls.
 #   - Optional: append `--external.ip <YOUR_EXTERNAL_IP>` if auto-detection is
 #     unavailable behind NAT.
-ExecStart=/data/gtron/go-tron/build/bin/gtron \
+# Install the reviewed helpers and disk policy before enabling this unit.
+ExecStartPre=/usr/bin/python3 -B /usr/local/libexec/gtron-mainnet-space-guard.py check
+ExecStartPre=/usr/bin/python3 -B /usr/local/libexec/gtron-mainnet-release.py check-service
+ExecStart=/var/lib/gtron-releases/gtron.current \
     --datadir /data/gtron/main/datadir \
     --prune.mode archive \
     --index.call-traces \
@@ -73,7 +75,7 @@ SyslogIdentifier=gtron
 Restart=on-failure
 RestartSec=15
 # Bound repeated startup failures (placed in [Service] alongside MemoryLimit for CentOS 7 systemd 219 compatibility;
-# on systemd >= 231 / cgroup v2, StartLimitIntervalSec=300 in [Unit] and MemoryMax=40G may be used instead).
+# on systemd >= 231 / cgroup v2, StartLimitIntervalSec=300 in [Unit] and MemoryMax=48G may be used instead).
 StartLimitInterval=300
 StartLimitBurst=5
 
@@ -82,9 +84,13 @@ TimeoutStopSec=600
 KillSignal=SIGTERM
 
 LimitNOFILE=131072
-# Keep both MemoryLimit (cgroup v1 / CentOS 7 systemd 219) and MemoryMax (cgroup v2 / systemd >= 231) active.
-MemoryLimit=40G
-MemoryMax=40G
+# Allow for 8 GiB off-heap cache, compression, Sapling and page cache.
+# systemd 219 / cgroup v1
+MemorySoftLimit=38G
+MemoryLimit=48G
+# Modern systemd / cgroup v2 equivalents (ignored by systemd 219).
+MemoryHigh=38G
+MemoryMax=48G
 NoNewPrivileges=true
 PrivateTmp=true
 

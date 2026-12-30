@@ -37,7 +37,7 @@ JAVA_TRON_ADDR="${JAVA_TRON_ADDR:-127.0.0.1:18888}"
 JAVA_TRON_HTTP="${JAVA_TRON_HTTP:-127.0.0.1:8090}"
 
 # Match the manual procedure documented in the genesis-file-loader plan
-# (docs/superpowers/plans/2026-05-02-genesis-file-loader.md slice 3).
+# (docs/archive/plans/2026-05-02-genesis-file-loader.md slice 3).
 GTRON_P2P=19999
 GTRON_HTTP=8190
 GTRON_JRPC=8546
@@ -137,7 +137,7 @@ except Exception as e:
 "; then
     fail "java-tron P2P at $JAVA_TRON_ADDR is not reachable"
     echo ""
-    echo "  Start a java-tron private chain first; see docs/dev/java-tron-local.md."
+    echo "  Start a java-tron private chain first; see docs/compatibility/java-tron-local.md."
     exit 1
 fi
 pass "java-tron P2P reachable at $JAVA_TRON_ADDR"

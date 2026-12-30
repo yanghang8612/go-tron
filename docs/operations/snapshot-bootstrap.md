@@ -39,80 +39,35 @@ export GTRON_SNAPSHOT_FORK_CONFIG_HASH=sha256:<hex>
 
 ## Publish And Host Immutable Generations
 
-A snap-mode source node can atomically cut signed bootstrap generations and
-serve them from a dedicated loopback HTTP listener:
+Stop writers or work from a consistent offline copy. Verify the chain identity,
+latest state, commitment and contiguous freezer coverage at the intended cut.
+Build missing latest-state and freezer segments with `snapshot build-latest`
+and `snapshot build-freezer` before signing. Keep the signing key on the
+offline publisher, outside the source and web roots, readable only by the signer.
 
 ```bash
-# The service process must be able to read the key without making it public.
-install -o root -g java-tron -m 0640 /secure/catalog-key.hex \
-  /etc/gtron/snapshot-catalog-key.hex
+gtron snapshot publish-catalog \
+  --snapshot.dir /srv/offline/state-snapshots \
+  --snapshot.signing-key-file /secure/path/catalog-signing-key.hex
 
-# /etc/gtron/snapshot.env (root:root, mode 0600)
-GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE=/etc/gtron/snapshot-catalog-key.hex
-GTRON_SNAPSHOT_SERVE=true
-GTRON_SNAPSHOT_SERVE_ADDR=127.0.0.1
-GTRON_SNAPSHOT_SERVE_PORT=6072
-
-# Keep at least three generations and never expire an obsolete download lease
-# during its first 24 hours. Increase the grace for slower distribution links.
-GTRON_SNAPSHOT_CATALOG_RETAIN=3
-GTRON_SNAPSHOT_CATALOG_GRACE=24h
+gtron snapshot verify \
+  --snapshot.dir /srv/offline/state-snapshots \
+  --snapshot.trusted-key-file /secure/path/snapshot-trusted-keys.txt
 ```
 
-`deploy/systemd/gtron.service` reads that optional environment file. Enabling
-`--snapshot.serve` requires `--snapshot.catalog-signing-key-file` on an
-`archive` node with history enabled. When the runtime cold lifecycle changes
-`manifest.json`, publication first copies its exact bytes to a
-generation/checksum-qualified immutable manifest, verifies all active segment
-formats and checksums, and only then atomically switches
-`snapshot-catalog.json`. A downloader that already read the previous catalog
-continues using its immutable manifest and segment lease even while newer cold
-build, merge, and prune passes run.
+The gateway maps `/snapshots/` to `/data/gtron/snapshots/published/`.
+Copy only the referenced public files. Preserve their relative paths,
+including `published/manifests/`. Upload immutable segments first, then the
+checksum-bound manifest, then atomically replace `snapshot-catalog.json`
+last. Serve the same tree from a CDN if needed. Revalidate the catalog on
+each fetch and retain previous generations until clients finish downloading.
+The Nginx worker needs read access only. Test an HTTP Range request for a
+published segment and expect 206. Unpublished objects should return 404.
 
-> **Online bootstrap completeness**: When `--snapshot.catalog-signing-key-file`
-> (including `--snapshot.serve`) is enabled on an `archive` node, the runtime
-> cold lifecycle wires incremental online `ChainFreezerBuild` into each catalog
-> pass. Before signing and publishing a new `snapshot-catalog.json` generation,
-> it exports sealed `ancient/v2` cuts together with solidified canonical block
-> coverage through the active latest-state cut (covering genesis `#0`, the
-> 65,536-block TAPOS window, and the canonical boundary block, while hydrating
-> externalized V2 receipt logs without racing active freezer writes). Runtime-
-> published signed catalogs are therefore self-contained and ready for
-> zero-touch `gtron snapshot bootstrap` / `gtron snapshot restore` across all
-> profiles (`all`, `archive`, `blocks`, `full`, and `minimal`). Offline
-> `gtron snapshot build-freezer` + `gtron snapshot publish-catalog` remains
-> available for manual air-gapped or stopped-node exports. Always validate a
-> new distribution endpoint with an independent `snapshot restore` drill before
-> advertising it broadly.
-
-History entries in the manifest carry `aggregationSteps`. Each newly built
-key-clustered V7 `.seg` (`gtkcseg1`) and self-indexed V13 `.kv` (`gtsdckv1`)
-pair starts at one logical step (no standalone `.idx` file is emitted in v1.0).
-A base step ends at the first complete block reaching 390,625 txNums or at
-5,000 blocks, whichever comes first; a block is never split. Background
-compaction uses Erigon-style power-of-two alignment and copies the summed step
-count to the replacement pair. The default **1,024-step** compaction cap makes
-completed large files immutable while newer tail files continue to merge
-geometrically (with a 256-segment step-1 backlog priority threshold).
-Transaction-number ranges remain the read/coverage coordinates rather than an
-assumption that every block has the same transaction density.
-
-The built-in listener serves only `snapshot-catalog.json`, immutable published
-manifests, and segment paths leased by those manifests. It rejects directory
-listings, mutable `manifest.json`, temporary files, and unrelated files. GET,
-HEAD, ETag, and HTTP Range are supported; Range is what lets checksum-bound
-`.part` downloads resume. `deploy/nginx/tron-gateway.conf` exposes the loopback
-listener at `/snapshots/`, so the matching bootstrap base URL for that Nginx
-template is:
-
-```bash
-export GTRON_SNAPSHOT_URL=https://snapshots.example.org/snapshots
-```
-
-Expired immutable manifests are removed before the retired-segment pass. A
-segment is reclaimable only when it is absent from the live manifest and every
-unexpired published manifest. This bounds old-generation storage without
-allowing an ordinary catalog rotation to invalidate an in-progress download.
+Keep `/etc/gtron/snapshot.env` limited to client URL and trust settings
+from the inputs above. Remove all runtime serving, signing and periodic
+latest-build settings before restarting. The node rejects those options.
+For this gateway the client base URL ends in `/snapshots`.
 
 ## Trusted Key File
 
@@ -153,6 +108,12 @@ does not write chain state or freezer data.
 
 ## Storage Placement
 
+Use a fresh datadir for genesis or bootstrap. A sibling `gtron/history`
+store identifies a legacy layout. Preserve the old datadir intact for recovery.
+The greenfield node writes `gtron/chaindata` and `gtron/journal`, then
+builds cold segments in `gtron/state-snapshots` and `gtron/ancient`.
+A `history/` family under the snapshot root is a valid cold segment directory.
+
 `--snapshot.dir` is a single logical snapshot root. The manifest and catalog
 remain at its root and every segment path is relative to it. Operators can use
 directory mounts or symlinks below that root to place cold immutable data on
@@ -177,7 +138,7 @@ ln -s /cold/gtron/log "$SNAPSHOT_ROOT/log"
   trace segments; `log/` contains event-log and section-bloom segments. These
   immutable families are suitable for capacity storage once their latency meets
   the archive RPC workload.
-- Put `--snapshot.etl.tempdir`, `--sync.etl.tempdir`, and any
+- Put `--snapshot.etl.tempdir` and any
   `--db.etl.tempdir` on fast local storage. ETL collectors create sorted runs
   there and can temporarily require substantially more space than their final
   segment.
@@ -292,15 +253,8 @@ gtron snapshot publish-catalog \
 
 # For automated publish jobs, GTRON_SNAPSHOT_SIGNING_KEY_FILE is equivalent.
 
-# An archive-mode node can sign each changed runtime manifest after its cold
-# build/compaction/prune lifecycle completes. This option is file-only so the
-# private key is not exposed through the command line.
-gtron --datadir /path/to/datadir \
-  --prune.mode archive \
-  --snapshot.catalog-signing-key-file /secure/path/catalog-signing-key.hex
-
-# GTRON_SNAPSHOT_CATALOG_SIGNING_KEY_FILE is the equivalent environment setting.
-
+# Publish the signed files as described above before retiring any segments.
+# Keep a separate copy of every generation still served to clients.
 gtron snapshot prune-retired \
   --datadir /path/to/datadir \
   --snapshot.dir /path/to/datadir/gtron/state-snapshots

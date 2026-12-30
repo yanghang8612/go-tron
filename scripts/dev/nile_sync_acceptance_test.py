@@ -2571,8 +2571,8 @@ class NileSyncAcceptanceTest(unittest.TestCase):
             result = Path(tmp) / "samples.jsonl"
             row = clean_full_staged_sync_row()
             row["debugMetricsStatus"] = "ok"
-            row["debugMetricChainFreezerBlocks"] = 12000
-            row["debugMetricChainFreezerPasses"] = 3
+            row["debugMetricChainFreezerBlocksFrozen"] = 12000
+            row["debugMetricChainFreezerEpochsFrozen"] = 3
             write_result(result, [row])
 
             proc = subprocess.run(
@@ -2586,7 +2586,7 @@ class NileSyncAcceptanceTest(unittest.TestCase):
                     "full",
                     "--min-chain-freezer-blocks",
                     "10000",
-                    "--min-chain-freezer-passes",
+                    "--min-chain-freezer-epochs",
                     "2",
                 ],
                 cwd=REPO_ROOT,
@@ -2703,8 +2703,8 @@ class NileSyncAcceptanceTest(unittest.TestCase):
             result = Path(tmp) / "samples.jsonl"
             row = clean_full_staged_sync_row()
             row["debugMetricsStatus"] = "ok"
-            row["debugMetricChainFreezerBlocks"] = 9000
-            row["debugMetricChainFreezerPasses"] = 1
+            row["debugMetricChainFreezerBlocksFrozen"] = 9000
+            row["debugMetricChainFreezerEpochsFrozen"] = 1
             write_result(result, [row])
 
             proc = subprocess.run(
@@ -2718,7 +2718,7 @@ class NileSyncAcceptanceTest(unittest.TestCase):
                     "full",
                     "--min-chain-freezer-blocks",
                     "10000",
-                    "--min-chain-freezer-passes",
+                    "--min-chain-freezer-epochs",
                     "2",
                 ],
                 cwd=REPO_ROOT,
@@ -2728,11 +2728,11 @@ class NileSyncAcceptanceTest(unittest.TestCase):
 
             self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn(
-                "debugMetricChainFreezerBlocks=9000 failed >= min chain freezer blocks 10000",
+                "debugMetricChainFreezerBlocksFrozen=9000 failed >= min chain freezer blocks 10000",
                 proc.stderr,
             )
             self.assertIn(
-                "debugMetricChainFreezerPasses=1 failed >= min chain freezer passes 2",
+                "debugMetricChainFreezerEpochsFrozen=1 failed >= min chain freezer epochs 2",
                 proc.stderr,
             )
 
@@ -2740,8 +2740,8 @@ class NileSyncAcceptanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = Path(tmp) / "samples.jsonl"
             row = clean_full_staged_sync_row()
-            row["debugMetricChainFreezerBlocks"] = 12000
-            row["debugMetricChainFreezerPasses"] = 3
+            row["debugMetricChainFreezerBlocksFrozen"] = 12000
+            row["debugMetricChainFreezerEpochsFrozen"] = 3
             write_result(result, [row])
 
             proc = subprocess.run(
@@ -2755,7 +2755,7 @@ class NileSyncAcceptanceTest(unittest.TestCase):
                     "full",
                     "--min-chain-freezer-blocks",
                     "10000",
-                    "--min-chain-freezer-passes",
+                    "--min-chain-freezer-epochs",
                     "2",
                 ],
                 cwd=REPO_ROOT,

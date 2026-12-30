@@ -28,9 +28,11 @@ Ports are intentionally off mainnet defaults:
   solidity gRPC `50091`, JSON-RPC `50575`.
 - gtron P2P `29999`, HTTP `28190`, gRPC `50171`, JSON-RPC `28546`.
 
-The watchdog polls `/wallet/getnowblock` on java-tron and gtron every 10s. It
-fails the run if gtron stays more than `DRIFT_LIMIT` blocks behind for
-`DRIFT_STREAK_LIMIT` consecutive polls.
+The watchdog reads `/wallet/getnowblock` from both nodes and waits five
+seconds between polls. The run fails after six consecutive valid samples
+over `DRIFT_LIMIT` in either direction, three consecutive missing samples,
+or loss of the watchdog process. Each stage checks the watchdog before
+reporting success.
 
 ## Prerequisites
 
@@ -46,7 +48,7 @@ before building:
 
 ```bash
 cd /Users/asuka/Projects/tron/java-tron
-git apply /Users/asuka/Projects/asuka/go/go-tron/docs/dev/java-tron-dailybuild-local.patch
+git apply /Users/asuka/Projects/asuka/go/go-tron/docs/archive/dev-logs/java-tron-dailybuild-local.patch
 ./gradlew clean build -x test
 ```
 
@@ -182,7 +184,7 @@ git diff -- \
   framework/src/main/java/org/tron/core/net/peer/PeerConnection.java \
   framework/src/main/resources/config.conf \
   framework/src/test/java/org/tron/core/db/ManagerMockTest.java \
-  > /Users/asuka/Projects/asuka/go/go-tron/docs/dev/java-tron-dailybuild-local.patch
+  > /Users/asuka/Projects/asuka/go/go-tron/docs/archive/dev-logs/java-tron-dailybuild-local.patch
 ```
 
 After building the jar, restore java-tron to a clean checkout:

@@ -505,8 +505,8 @@ COLD_STAGE_LAG_FIELDS = (
 )
 
 CHAIN_FREEZER_MINIMUM_FIELDS = (
-    ("debugMetricChainFreezerBlocks", "min chain freezer blocks"),
-    ("debugMetricChainFreezerPasses", "min chain freezer passes"),
+    ("debugMetricChainFreezerBlocksFrozen", "min chain freezer blocks"),
+    ("debugMetricChainFreezerEpochsFrozen", "min chain freezer epochs"),
 )
 
 STORAGE_ALERT_STATUS_FIELDS = (
@@ -1137,39 +1137,39 @@ def check_freezer_status_rpc_evidence(row):
     return issues
 
 
-def check_min_chain_freezer_metrics(row, min_blocks, min_passes):
-    if min_blocks is None and min_passes is None:
+def check_min_chain_freezer_metrics(row, min_blocks, min_epochs):
+    if min_blocks is None and min_epochs is None:
         return []
     issues = []
     status = row.get("debugMetricsStatus")
     if min_blocks is not None:
         block_evidence = []
-        debug_value = as_number(row, "debugMetricChainFreezerBlocks")
+        debug_value = as_number(row, "debugMetricChainFreezerBlocksFrozen")
         if status == "ok" and debug_value is not None:
-            block_evidence.append(("debugMetricChainFreezerBlocks", debug_value))
+            block_evidence.append(("debugMetricChainFreezerBlocksFrozen", debug_value))
         freezer_value = as_number(row, "freezerRpcBodiesCount")
         if row.get("freezerRpcStatus") == "ok" and freezer_value is not None:
             block_evidence.append(("freezerRpcBodiesCount", freezer_value))
         if not block_evidence:
             issues.append(
                 "chain freezer block evidence missing: need debugMetricsStatus='ok' "
-                "with debugMetricChainFreezerBlocks or freezerRpcStatus='ok' with freezerRpcBodiesCount"
+                "with debugMetricChainFreezerBlocksFrozen or freezerRpcStatus='ok' with freezerRpcBodiesCount"
             )
         elif all(value < min_blocks for _, value in block_evidence):
             evidence = ", ".join(f"{field}={value:g}" for field, value in block_evidence)
             issues.append(
                 f"{evidence} failed >= min chain freezer blocks {min_blocks:g}"
             )
-    if min_passes is not None:
+    if min_epochs is not None:
         if status != "ok":
             issues.append(
                 f"debugMetricsStatus={status!r}, want 'ok' for chain freezer metric evidence"
             )
-        value = as_number(row, "debugMetricChainFreezerPasses")
+        value = as_number(row, "debugMetricChainFreezerEpochsFrozen")
         if value is None:
-            issues.append(f"debugMetricChainFreezerPasses={value}, want >= {min_passes:g} (min chain freezer passes)")
-        elif value < min_passes:
-            issues.append(f"debugMetricChainFreezerPasses={value:g} failed >= min chain freezer passes {min_passes:g}")
+            issues.append(f"debugMetricChainFreezerEpochsFrozen={value}, want >= {min_epochs:g} (min chain freezer epochs)")
+        elif value < min_epochs:
+            issues.append(f"debugMetricChainFreezerEpochsFrozen={value:g} failed >= min chain freezer epochs {min_epochs:g}")
     return issues
 
 
@@ -3865,7 +3865,7 @@ def check_row(row, args):
         check_min_chain_freezer_metrics(
             row,
             args.min_chain_freezer_blocks,
-            args.min_chain_freezer_passes,
+            args.min_chain_freezer_epochs,
         )
     )
     issues.extend(check_min_sync_rate(row, args.min_sync_rate, args.min_sync_rate_blocks))
@@ -4144,10 +4144,10 @@ def build_parser():
         help="require debug metrics to prove at least this many frozen chain blocks",
     )
     parser.add_argument(
-        "--min-chain-freezer-passes",
+        "--min-chain-freezer-epochs", "--min-chain-freezer-passes",
         type=float,
-        metavar="PASSES",
-        help="require debug metrics to prove at least this many chain-freezer passes",
+        metavar="EPOCHS",
+        help="require debug metrics to prove at least this many frozen chain epochs",
     )
     parser.add_argument(
         "--min-sync-rate",

@@ -12,6 +12,8 @@ SIDECAR_KINDS = {
     "chain-index",
     "chain-freezer-accessor",
     "event-log-index",
+    "call-trace-index",
+    "call-trace-routing",
     "inverted",
 }
 
@@ -34,7 +36,7 @@ POINT_INDEX_CANDIDATES = (
     "commitmentSnapshot",
 )
 
-COMPRESSED_BLOCK_MAGIC = b"gtcblk01"
+COMPRESSED_MAGICS = (b"gtcblk01", b"gtkcseg1")
 
 
 def parse_args(argv):
@@ -150,14 +152,18 @@ def verify_segment_file(manifest_dir, ref, source, expected_size):
 
 def compressed_segment_file(path):
     with path.open("rb") as fh:
-        return fh.read(len(COMPRESSED_BLOCK_MAGIC)) == COMPRESSED_BLOCK_MAGIC
+        return fh.read(8) in COMPRESSED_MAGICS
 
 
 def is_sidecar(kind):
-    return kind in SIDECAR_KINDS
+    return kind in SIDECAR_KINDS or kind.endswith("-history-routing")
 
 
 def segment_family(dataset, kind):
+    if kind in {"call-trace-index", "call-trace-routing"}:
+        return "call-trace"
+    if kind.endswith("-history-routing"):
+        return "state-history"
     if kind in {"chain-freezer", "chain-index", "chain-freezer-accessor"} or dataset == "chain-freezer":
         return "chain-freezer"
     if kind in {"event-log", "event-log-index"} or dataset == "event-log":

@@ -1568,6 +1568,8 @@ def check_archive_api_evidence(
                     f"{line_label(row)} archiveApiBlock={block:g} must be <= "
                     f"tailPrunedThroughBlock={tail_pruned:g} to prove post-prune archive reads"
                 )
+        if require_post_prune and row.get("archiveApiPostPrune") is not True:
+            issues.append(f"{line_label(row)} archiveApiPostPrune=true required for post-prune archive API evidence")
         if require_post_prune:
             has_prune_boundary = (
                 (chain_lookup is not None and chain_lookup >= 0)

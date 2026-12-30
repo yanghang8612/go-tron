@@ -27,10 +27,10 @@ fail() {
 
 # ── 1. Protocol Version Alignment (version/version.go) ────────────────────────
 if grep -q 'ProtocolVersion = "4.8.3"' version/version.go &&
-   grep -q 'NileProtocolVersion = "4.8.3.PQ1_build1"' version/version.go; then
-  pass "version/version.go pins Mainnet ProtocolVersion=4.8.3 and Nile=4.8.3.PQ1_build1"
+   grep -q 'NileProtocolVersion = "4.8.3.PQ1_build2"' version/version.go; then
+  pass "version/version.go pins Mainnet ProtocolVersion=4.8.3 and Nile=4.8.3.PQ1_build2"
 else
-  fail "version/version.go protocol version constants drifted from 4.8.3 / 4.8.3.PQ1_build1"
+  fail "version/version.go protocol version constants drifted from 4.8.3 / 4.8.3.PQ1_build2"
 fi
 
 # ── 2. SR Software Fork Version Registry & Mainnet/Nile Asymmetry ─────────────

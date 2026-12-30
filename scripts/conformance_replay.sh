@@ -16,13 +16,13 @@ set -euo pipefail
 BASEDIR="$(cd "$(dirname "$0")/.." && pwd)"
 GTRON_REPLAY="$BASEDIR/build/bin/gtron-replay"
 CORPUS_DIR="$BASEDIR/test/fixtures/mainnet-blocks"
-RANGES="${RANGES:-smoke}"
+RANGES="${RANGES-smoke}"
 EXIT_GATE="${EXIT_GATE:-0}"
 VERBOSE="${VERBOSE:-0}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ] || [ ! -x "$GTRON_REPLAY" ]; then
     echo "Building gtron-replay..."
-    (cd "$BASEDIR" && go build -o build/bin/gtron-replay ./cmd/gtron-replay)
+    make -C "$BASEDIR" gtron-replay
 fi
 
 summary_pass=0
@@ -33,20 +33,19 @@ echo "================================"
 echo "  Conformance replay"
 echo "================================"
 
-for r in $RANGES; do
+read -r -a ranges <<< "${RANGES//$'\n'/ }"
+if [[ -z "${ranges[0]:-}" ]]; then
+    echo "ERROR: no conformance ranges requested" >&2
+    exit 1
+fi
+for r in "${ranges[@]}"; do
     dir="$CORPUS_DIR/$r"
-    if [ ! -d "$dir" ]; then
-        echo "=== $r === SKIP (missing directory: $dir)"
-        if [ "$EXIT_GATE" = "1" ]; then
-            summary_gate=$((summary_gate + 1))
-        fi
-        continue
-    fi
-    if [ ! -f "$dir/blocks.bin" ] || [ ! -s "$dir/blocks.bin" ]; then
-        echo "=== $r === SKIP (missing or empty blocks.bin — did you run 'git lfs pull'?)"
-        if [ "$EXIT_GATE" = "1" ]; then
-            summary_gate=$((summary_gate + 1))
-        fi
+    # The replay harness reads its prestate from seed.json.
+    if [[ ! "$r" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ || ! -d "$dir" ||
+          ! -f "$dir/blocks.bin" || ! -s "$dir/blocks.bin" ||
+          ! -f "$dir/seed.json" || ! -s "$dir/seed.json" ]]; then
+        echo "=== $r === FAIL (invalid range or missing/empty blocks.bin or seed.json)"
+        summary_fail=$((summary_fail + 1))
         continue
     fi
     if head -c 40 "$dir/blocks.bin" 2>/dev/null | grep -q "^version https://git-lfs.github.com/spec/"; then

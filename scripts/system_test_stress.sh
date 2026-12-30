@@ -26,8 +26,8 @@
 # is the only block producer.  gtron joins as a peer and only consumes
 # blocks — its job is to apply every state mutation java-tron produces
 # without dropping out of sync.  A background watchdog tails both nodes'
-# `/wallet/getnowblock` every 10 s and aborts if gtron falls behind by
-# more than DRIFT_LIMIT (default 50) for 2 minutes straight.
+# `/wallet/getnowblock` with a 5 s pause and flags a difference of
+# more than DRIFT_LIMIT (default 50) for six consecutive polls.
 # Stage C also walks every java-tron transaction after dailyBuild and compares
 # its `/wallet/gettransactioninfobyid` result against gtron's synced receipt.
 #
@@ -76,7 +76,8 @@ TRON_SOLC="${TRON_SOLC:-$HOME/.local/opt/tron-solc/tv_0.8.26/solc}"
 
 STAGE="A"
 DRIFT_LIMIT=50
-DRIFT_STREAK_LIMIT=12  # 12 polls × 10 s = 2 minutes
+WATCHDOG_INTERVAL=5
+DRIFT_STREAK_LIMIT=6   # Six polls fit Stage A even with two 2s requests per poll.
 KEEP_ALIVE=0           # 1 = watchdog logs but doesn't abort; nodes outlive the script
 GTRON_ONLY=0           # 1 = skip java-tron + system-test launch; re-init gtron only and sync against existing java at $JAVA_HTTP/$JAVA_P2P
 
@@ -809,42 +810,57 @@ assert_genesis_parity() {
 }
 
 # ── Sync watchdog (background) ───────────────────────────────────
+watchdog_head() {
+    curl -sf --max-time 2 -X POST -H 'Content-Type: application/json' \
+        -d '{}' "http://127.0.0.1:$1/wallet/getnowblock" |
+        python3 -B -c 'import sys, json
+n = json.load(sys.stdin)["block_header"]["raw_data"]["number"]
+if type(n) is not int or n < 0:
+    sys.exit(1)
+print(n)' 2>/dev/null
+}
+
+require_watchdog() {
+    kill -0 "$WATCHDOG_PID" 2>/dev/null || fail "watchdog stopped unexpectedly"
+    [[ ! -f "$WORK_DIR/watchdog.failed" ]] || fail "watchdog reported drift or missing samples"
+    [[ -f "$WORK_DIR/watchdog.sample" ]] || fail "watchdog has no valid samples"
+}
+
 start_watchdog() {
+    rm -f "$WORK_DIR/watchdog.failed" "$WORK_DIR/watchdog.sample"
     (
-        local streak=0
-        while sleep 10; do
-            local j g
-            j=$(curl -sf --max-time 2 -X POST -H 'Content-Type: application/json' \
-                -d '{}' "http://127.0.0.1:$JAVA_HTTP/wallet/getnowblock" |
-                python3 -c 'import sys,json; print(json.load(sys.stdin).get("block_header",{}).get("raw_data",{}).get("number",0))' 2>/dev/null)
-            g=$(curl -sf --max-time 2 -X POST -H 'Content-Type: application/json' \
-                -d '{}' "http://127.0.0.1:$GTRON_HTTP/wallet/getnowblock" |
-                python3 -c 'import sys,json; print(json.load(sys.stdin).get("block_header",{}).get("raw_data",{}).get("number",0))' 2>/dev/null)
-            j=${j:-0}; g=${g:-0}
-            local diff=$(( j - g ))
-            if (( diff < 0 )); then diff=$(( -diff )); fi
-            echo "[$(date '+%H:%M:%S')] watchdog: java=$j gtron=$g diff=$diff streak=$streak" >> "$WORK_DIR/watchdog.log"
-            if (( diff > DRIFT_LIMIT )); then
-                streak=$(( streak + 1 ))
-                if (( streak >= DRIFT_STREAK_LIMIT )); then
-                    if (( KEEP_ALIVE )); then
-                        # Just log, don't kill the parent. We want java alive so
-                        # the next `--gtron-only` invocation can re-attach without
-                        # paying the 20-min java + gradle setup cost again.
-                        echo "[$(date '+%H:%M:%S')] watchdog: DRIFT — gtron stuck at $g for $((streak*10))s (keep-alive: not aborting)" | tee -a "$WORK_DIR/watchdog.log"
-                        streak=0  # reset to avoid spamming the message every poll
-                    else
-                        echo "[$(date '+%H:%M:%S')] watchdog: ABORT — drift>$DRIFT_LIMIT for $((streak*10))s" | tee -a "$WORK_DIR/watchdog.log"
-                        # SIGTERM the launcher; trap will tear down nodes.
-                        kill -TERM $$ 2>/dev/null
-                        exit 1
-                    fi
-                fi
+        local streak=0 missed=0 j g diff reason
+        while :; do
+            reason=""
+            if ! j=$(watchdog_head "$JAVA_HTTP") || ! g=$(watchdog_head "$GTRON_HTTP"); then
+                missed=$((missed + 1))
+                echo "watchdog: invalid HTTP/JSON sample ($missed consecutive)"
+                if (( missed >= 3 )); then reason="three consecutive missing samples"; fi
             else
-                streak=0
+                missed=0
+                : > "$WORK_DIR/watchdog.sample"
+                diff=$((j - g))
+                if (( diff < 0 )); then diff=$((-diff)); fi
+                if (( diff > DRIFT_LIMIT )); then
+                    streak=$((streak + 1))
+                else
+                    streak=0
+                fi
+                echo "[$(date '+%H:%M:%S')] watchdog: java=$j gtron=$g diff=$diff streak=$streak"
+                if (( streak >= DRIFT_STREAK_LIMIT )); then reason="drift > $DRIFT_LIMIT for $streak polls"; fi
             fi
+            if [[ -n "$reason" ]]; then
+                echo "watchdog: $reason" | tee "$WORK_DIR/watchdog.failed"
+                if (( ! KEEP_ALIVE )); then
+                    kill -TERM $$ 2>/dev/null || true
+                    exit 1
+                fi
+                streak=0
+                missed=0
+            fi
+            sleep "$WATCHDOG_INTERVAL"
         done
-    ) &
+    ) >> "$WORK_DIR/watchdog.log" 2>&1 &
     WATCHDOG_PID=$!
     log "watchdog PID=$WATCHDOG_PID (drift_limit=$DRIFT_LIMIT, streak=$DRIFT_STREAK_LIMIT)"
 }
@@ -1128,6 +1144,7 @@ run_stage_B() {
         tail -100 "$WORK_DIR/gradle-B.log" >&2
         fail "stage B failed"
     fi
+    require_watchdog
     log "  ✓ stage B green"
 }
 
@@ -1138,6 +1155,7 @@ run_stage_C() {
         tail -120 "$WORK_DIR/gradle-C.log" >&2
         fail "stage C failed"
     fi
+    require_watchdog
     log "  ✓ stage C green"
 }
 
@@ -1460,6 +1478,7 @@ if (
 ):
     sys.exit(1)
 PY
+    require_watchdog
     log "  ✓ receipt parity green"
 }
 
@@ -1507,8 +1526,8 @@ if (( GTRON_ONLY )); then
     stage_gtron
     launch_gtron
     assert_genesis_parity
-    start_watchdog
     wait_initial_sync
+    start_watchdog
     log "=== gtron-only sync loop running; gradle stage skipped, watch watchdog.log for drift ==="
     # Don't run the gradle stage — those txs are already on java's chain from
     # the original run. Just let gtron pull them. Sit here so the trap doesn't
@@ -1524,13 +1543,14 @@ stage_gtron
 launch_java_tron
 launch_gtron
 assert_genesis_parity
-start_watchdog
 wait_initial_sync
+start_watchdog
 
 case "$STAGE" in
     A)
         log "=== Stage A: 60 s sync stability watch ==="
         sleep 60
+        require_watchdog
         log "  ✓ stage A green (gtron stayed in sync)"
         ;;
     B) run_stage_B ;;

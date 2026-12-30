@@ -63,6 +63,20 @@ class MainnetGuardTest(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(len(result["reasons"]), 2)
 
+    def test_separate_storage_devices_are_checked(self):
+        for name in ("state-snapshots", "ancient", "journal"):
+            path = os.path.join(guard.DATADIR, "gtron", name)
+            with patch.object(guard, "read_config", return_value=self.cfg), \
+                 patch.object(guard.os.path, "lexists", side_effect=lambda p: p == path), \
+                 patch.object(guard.os.path, "realpath", return_value="/volume"), \
+                 patch.object(guard.os, "stat", side_effect=lambda p: types.SimpleNamespace(
+                     st_mode=0o40755, st_dev=8 if p == "/volume" else 7)), \
+                 patch.object(guard, "filesystem_space", side_effect=lambda p: (
+                     1024 * guard.GIB, 1 if p == "/volume" else 600 * guard.GIB, 500000, 100)):
+                result = guard.inspect_space(True)
+                self.assertEqual(result["reasons"], [name + " free byte reserve reached"])
+                self.assertEqual(result["volumes"][name]["device"], 8)
+
     def test_wrong_device_rejected(self):
         with self.assertRaisesRegex(ValueError, "device mismatch"):
             self.inspect(device=8)
@@ -111,11 +125,11 @@ class MainnetGuardTest(unittest.TestCase):
         self.assertEqual(latch.call_args[0][0]['reasons'], ['free byte reserve reached'])
         self.assertEqual(stop.call_args[0][0], ["/bin/systemctl", "stop", "gtron.service"])
 
-    def test_verified_pending_activation_can_start_with_sufficient_space(self):
+    def test_legacy_pending_activation_stays_fenced(self):
         self.vfs.f_bavail = 600 * guard.GIB // 4096
         contents = json.dumps({'version': 1, 'state': 'VERIFIED_PENDING_ACTIVATION'}).encode()
         code, latch, stop = self.migration_run("check", contents)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
         latch.assert_not_called()
         stop.assert_not_called()
 

@@ -89,6 +89,81 @@
       ],
       "title": "JSON-RPC rate",
       "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "id": 9,
+      "targets": [
+        {"expr": "chain_freezer_epoch_blocks_frozen{job=\"$job\"}", "legendFormat": "blocks frozen", "refId": "A"},
+        {"expr": "chain_freezer_epoch_epochs_frozen{job=\"$job\"}", "legendFormat": "epochs frozen", "refId": "B"},
+        {"expr": "chain_freezer_epoch_ready_epochs{job=\"$job\"}", "legendFormat": "ready epochs", "refId": "C"}
+      ],
+      "title": "Epoch freezer progress",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "id": 10,
+      "targets": [
+        {"expr": "chain_freezer_epoch_errors{job=\"$job\"}", "legendFormat": "freeze", "refId": "A"},
+        {"expr": "chain_freezer_epoch_tx_compact_errors{job=\"$job\"}", "legendFormat": "transaction index compaction", "refId": "B"},
+        {"expr": "chain_freezer_epoch_block_expiry_errors{job=\"$job\"}", "legendFormat": "block expiry", "refId": "C"}
+      ],
+      "title": "Epoch freezer errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 32},
+      "id": 11,
+      "targets": [
+        {"expr": "sync_backpressure_state_journal_bytes{job=\"$job\"}", "legendFormat": "state", "refId": "A"},
+        {"expr": "sync_backpressure_calltrace_bytes{job=\"$job\"}", "legendFormat": "call traces", "refId": "B"}
+      ],
+      "title": "ArchiveJournal backlog",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 32},
+      "id": 12,
+      "targets": [
+        {"expr": "sync_backpressure_holding{job=\"$job\"}", "legendFormat": "holding", "refId": "A"},
+        {"expr": "sync_backpressure_reason_bits{job=\"$job\"}", "legendFormat": "reason bitmask", "refId": "B"},
+        {"expr": "sync_backpressure_state_journal_steps{job=\"$job\"}", "legendFormat": "ready state steps", "refId": "C"},
+        {"expr": "sync_backpressure_calltrace_epochs{job=\"$job\"}", "legendFormat": "ready trace epochs", "refId": "D"}
+      ],
+      "title": "Sync backpressure",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 40},
+      "id": 13,
+      "targets": [
+        {"expr": "state_lifecycle_failure_active{job=\"$job\"}", "legendFormat": "active failure", "refId": "A"},
+        {"expr": "archivejournal_calltrace_tip_write_errors{job=\"$job\"}", "legendFormat": "tip write errors", "refId": "B"}
+      ],
+      "title": "Storage lifecycle and ArchiveJournal errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 40},
+      "id": 14,
+      "targets": [
+        {"expr": "gtron_storage_log_errors{node=\"$job\"}", "legendFormat": "{{component}}", "refId": "A"}
+      ],
+      "title": "Cold worker and journal errors in 15m (textfile collector)",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",
@@ -113,5 +188,5 @@
   "timezone": "browser",
   "title": "gtron overview",
   "uid": "gtron-overview",
-  "version": 1
+  "version": 2
 }

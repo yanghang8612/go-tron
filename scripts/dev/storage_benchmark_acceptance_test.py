@@ -2239,6 +2239,7 @@ class StorageBenchmarkAcceptanceTest(unittest.TestCase):
                     "snapshotAlertStatus": "ok",
                     "height": 200,
                     "tailPrunedThroughBlock": 90,
+                    "archiveApiPostPrune": True,
                     "archiveApiStatus": "ok",
                     "archiveApiChecks": 13,
                     "archiveApiFailures": 0,
@@ -2292,6 +2293,17 @@ class StorageBenchmarkAcceptanceTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("storage benchmark acceptance: ok", proc.stdout)
 
+            for mode in ("full", "blocks", "minimal"):
+                stale = dict(rows[0], mode=mode, chainLookupPruneToBlock=90)
+                stale.pop("archiveApiPostPrune")
+                write_result(result, [stale])
+                rejected = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(result), "--role", "producer",
+                     "--require-archive-api-evidence", "--require-post-prune-archive-evidence"],
+                    cwd=REPO_ROOT, text=True, capture_output=True)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("archiveApiPostPrune=true required", rejected.stderr)
+            write_result(result, rows)
             without_prune = json.loads(result.read_text(encoding="utf-8").splitlines()[0])
             without_prune.pop("tailPrunedThroughBlock", None)
             write_result(result, [without_prune])

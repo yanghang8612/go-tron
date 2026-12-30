@@ -1,7 +1,7 @@
 # Shielded Merkle-tree parity audit
 
 Slice 1 deliverable from
-`docs/superpowers/plans/2026-05-18-shielded-merkle-tree-parity.md`. Records the
+`docs/archive/plans/2026-05-18-shielded-merkle-tree-parity.md`. Records the
 authoritative java-tron sources we are matching, the proto types, and what
 gtron currently has (or doesn't have) on the same surface.
 
@@ -42,11 +42,11 @@ These are imported verbatim from java-tron. We must NOT change them — wire-for
 ## Pedersen hash implementation — Path A (CGO + librustzcash)
 
 **Decision (2026-05-19)**: build-tag-gated CGO bindings to a C-ABI build
-of the Rust `librustzcash` crate. Default builds stay pure-Go and fail
-clearly once shielded transactions are observable. Sapling builds use
-`-tags='sapling gofuzz'`: `sapling` enables the Rust C ABI, while `gofuzz`
-forces go-ethereum onto its pure-Go secp256k1/ecrecover implementation even
-though `CGO_ENABLED=1`.
+of the Rust `librustzcash` crate. The production targets `make gtron`,
+`make gtron-sapling` and `make test-sapling` set `CGO_ENABLED=1` and default
+to `SAPLING_TAGS=sapling`. This enables the Rust C ABI and libsecp256k1.
+Only use `SAPLING_TAGS='sapling gofuzz'` to force pure-Go secp256k1 recovery
+while retaining Sapling. `make gtron-pure` omits Sapling.
 
 **Rust source**: git submodule `third_party/librustzcash` →
 [`tronprotocol/librustzcash`](https://github.com/tronprotocol/librustzcash)
@@ -58,8 +58,8 @@ On fresh clone:
 ```
 git submodule update --init --recursive
 make zksnark-deps          # cargo build --release inside the submodule
-make gtron-sapling         # CGO_ENABLED=1 go build -tags='sapling gofuzz'
-make test-sapling          # CGO_ENABLED=1 go test -tags='sapling gofuzz' ./...
+make gtron-sapling         # CGO_ENABLED=1 go build -tags='sapling'
+make test-sapling          # CGO_ENABLED=1 go test -tags='sapling' ./...
 ```
 
 ### File layout
@@ -100,15 +100,15 @@ return `void` — neither flags errors.
 | `core/zksnark/pedersen_cgo.go` declares cgo directives + calls | ✅ landed |
 | `core/zksnark/zksnark_capi.h` declares the two C functions | ✅ landed |
 | `make zksnark-deps` placeholder that prints required steps | ✅ landed |
-| `make gtron-sapling` (`CGO_ENABLED=1 go build -tags='sapling gofuzz'`) | ✅ landed; statically links `librustzcash.a` |
+| `make gtron-sapling` (`CGO_ENABLED=1 go build -tags='sapling'`) | ✅ landed; statically links `librustzcash.a` |
 | **Pick Rust source location** (submodule / vendor / external) | ✅ submodule |
 | **Vendor / pull the Rust crate** + write Cargo C-ABI shim | ✅ uses upstream C ABI from `tronprotocol/librustzcash` |
-| `make test-sapling` (`CGO_ENABLED=1 go test -tags='sapling gofuzz'`) | ✅ landed |
+| `make test-sapling` (`CGO_ENABLED=1 go test -tags='sapling'`) | ✅ landed |
 | **CI: install Rust toolchain + run zksnark-deps + run sapling tests** | open |
 
 Without the Rust static archive, `make gtron-sapling` will fail to link.
-That's the expected error path; default builds are unaffected but cannot
-process shielded-enabled chains.
+`make gtron-pure` builds without that archive and cannot process
+shielded-enabled chains.
 
 ### Toolchain status (2026-05-19 verified)
 
@@ -128,7 +128,7 @@ resulting `gtron` binary does not depend on a workspace-local dylib/so path.
 
 ### Verification (2026-05-19)
 
-All 5 tests pass under `CGO_ENABLED=1 go test -tags='sapling gofuzz'`:
+The five tests below passed with the pure-Go secp256k1 override `-tags='sapling gofuzz'`.
 
 | Test | What it checks |
 |---|---|
@@ -138,7 +138,7 @@ All 5 tests pass under `CGO_ENABLED=1 go test -tags='sapling gofuzz'`:
 | `TestProtoRoundTrip` | `IncrementalMerkleTree` proto wrapper preserves left/right/parents byte-for-byte through marshal+unmarshal |
 | `TestWfCheckCatchesBadShapes` | `WfCheck` rejects the three canonical non-canonical proto shapes |
 
-Default builds (no `-tags=sapling`) still skip the vector tests via
+Pure-Go builds (no `-tags=sapling`) still skip the vector tests via
 `errors.Is(err, ErrPedersenUnimplemented)` and reject shielded-enabled block
 application with the same sentinel error.
 
@@ -146,7 +146,8 @@ application with the same sentinel error.
 
 java-tron calls `JLibrustzcash.librustzcashMerkleHash`/`librustzcashTreeUncommitted` via the [zksnark-java-sdk](https://github.com/tronprotocol/zksnark-java-sdk) JAR, which bundles a JNI binary (`libzksnarkjni.so` / `.jnilib`) wrapping the Rust `librustzcash` crate. The JNI symbols are not C-ABI callable from CGO — they require a JVM `JNIEnv*`. The Rust crate behind the JNI is **the** source of truth; values must match its output byte-for-byte.
 
-gtron's Makefile defaults to `CGO_ENABLED=0` ([Makefile:11](../../Makefile#L11)) so the build runs anywhere without a C toolchain. The Sapling target turns cgo on only for librustzcash and uses go-ethereum's `gofuzz` build tag to keep secp256k1/ecrecover pure Go. Historical options considered:
+The [Makefile](../../Makefile) uses pure Go for utility targets by default.
+The following alternatives describe the original design discussion.
 
 ### Path A — CGO + librustzcash (exact parity)
 

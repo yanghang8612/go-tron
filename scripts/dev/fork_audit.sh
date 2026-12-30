@@ -12,13 +12,15 @@
 #   JAVA_TRON_DIR=/path/to/java-tron scripts/dev/fork_audit.sh
 #
 # JAVA_TRON_REV may be supplied when JAVA_TRON_DIR is an exported tree without
-# .git metadata. Output is a dated snapshot under docs/dev/.
+# .git metadata. Output is a dated snapshot under OUT_DIR (defaults to TMPDIR or /tmp).
 
 set -euo pipefail
 
 JAVA_TRON_DIR="${JAVA_TRON_DIR:-/Users/asuka/Projects/tron/java-tron}"
 GO_TRON_DIR="${GO_TRON_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
-OUT="${GO_TRON_DIR}/docs/dev/fork-audit-$(date -u +%Y-%m-%d).md"
+OUT_DIR="${OUT_DIR:-${TMPDIR:-/tmp}}"
+mkdir -p "$OUT_DIR"
+OUT="${OUT_DIR}/fork-audit-$(date -u +%Y-%m-%d).md"
 
 JAVA_PROPOSAL_UTIL="${JAVA_TRON_DIR}/actuator/src/main/java/org/tron/core/utils/ProposalUtil.java"
 JAVA_PROPOSAL_SERVICE="${JAVA_TRON_DIR}/framework/src/main/java/org/tron/core/consensus/ProposalService.java"

@@ -13,13 +13,13 @@ PROFILE="producer"
 TARGET_BLOCKS=30
 TIMEOUT=180
 WORKDIR=""
+CREATED_WORKDIR=0
 OUTPUT=""
 KEEP=0
 BUILD=1
 BASE_PORT=0
 FREEZER_MARGIN=3
 FREEZER_INTERVAL="1s"
-FREEZER_BATCH=256
 BUILD_COLD_FREEZER=0
 BUILD_DERIVED_INDEXES=0
 SIGNED_COLD_PRUNE=0
@@ -112,6 +112,7 @@ RUN_STORAGE_ALERT_FAILED=0
 RUN_STORAGE_ALERT_PROMETHEUS=""
 RUN_ARCHIVE_API_STATUS="not-run"
 RUN_ARCHIVE_API_CHECKS=0
+RUN_ARCHIVE_API_POST_PRUNE=false
 RUN_ARCHIVE_API_FAILURES=0
 RUN_ARCHIVE_API_BLOCK=-1
 RUN_ARCHIVE_API_DEPTH_BLOCKS=-1
@@ -146,14 +147,13 @@ Options:
   --base-port N                  First port to allocate (default: pid-derived)
   --freezer-margin N             Blocks kept hot behind solid line (default: 3)
   --freezer-interval DURATION    Freezer pass interval (default: 1s)
-  --freezer-batch N              Max blocks frozen per pass (default: 256)
   --build-cold-freezer           After producer run, build chain-freezer snapshot
   --build-derived-indexes        After producer run, build cold trace/bloom/log sidecars
   --signed-cold-prune            Build freezer snapshot, sign catalog, prune hot lookups
   --snapshot-signing-seed HEX    Ed25519 seed/private key for signed-cold-prune;
                                   written to a temp key file before invoking gtron
   --sync-max-diff N              Sync profile success threshold (default: 2)
-  --history-window N             Inject [history] prune_window for short prune drills
+  --history-window N             [history] prune_window (blocks >=256, full/minimal >=65536)
   --archive-api-probe            Probe historical JSON-RPC archive APIs and emit archiveApi*/archiveApiTx* fields
   --archive-api-block N          Historical block for archive API probe (default: height-1)
   --archive-api-address HEX      0x41-prefixed TRON address for account/contract probes
@@ -279,7 +279,6 @@ while [ "$#" -gt 0 ]; do
     --base-port) BASE_PORT="${2:?}"; shift 2 ;;
     --freezer-margin) FREEZER_MARGIN="${2:?}"; shift 2 ;;
     --freezer-interval) FREEZER_INTERVAL="${2:?}"; shift 2 ;;
-    --freezer-batch) FREEZER_BATCH="${2:?}"; shift 2 ;;
     --build-cold-freezer) BUILD_COLD_FREEZER=1; shift ;;
     --build-derived-indexes) BUILD_DERIVED_INDEXES=1; shift ;;
     --signed-cold-prune) SIGNED_COLD_PRUNE=1; BUILD_COLD_FREEZER=1; shift ;;
@@ -315,6 +314,7 @@ fi
 
 if [ -z "$WORKDIR" ]; then
   WORKDIR="$(mktemp -d)"
+  CREATED_WORKDIR=1
 else
   mkdir -p "$WORKDIR"
 fi
@@ -333,7 +333,7 @@ cleanup() {
       wait "$pid" >/dev/null 2>&1 || true
     fi
   done
-  if [ "$KEEP" -eq 0 ]; then
+  if [ "$CREATED_WORKDIR" -eq 1 ] && [ "$KEEP" -eq 0 ]; then
     rm -rf "$WORKDIR"
   else
     echo "kept workdir: $WORKDIR"
@@ -430,6 +430,7 @@ reset_run_metrics() {
   RUN_STORAGE_ALERT_PROMETHEUS=""
   RUN_ARCHIVE_API_STATUS="not-run"
   RUN_ARCHIVE_API_CHECKS=0
+  RUN_ARCHIVE_API_POST_PRUNE=false
   RUN_ARCHIVE_API_FAILURES=0
   RUN_ARCHIVE_API_BLOCK=-1
   RUN_ARCHIVE_API_DEPTH_BLOCKS=-1
@@ -674,6 +675,7 @@ write_storage_benchmark_prometheus() {
   local snapshot_state_history_compressed_segments="${92}"
   local snapshot_state_history_compressed_bytes="${93}"
   local snapshot_state_history_compressed_share_milli="${94}"
+  local journal_bytes="${95}"
   python3 - "$path" "$profile" "$mode" "$role" "$status" "$height" "$elapsed" "$datadir" \
     "$total" "$chain" "$ancient" "$snapshots" "$derived_index_bytes" \
     "$snapshot_sidecar_share_milli" \
@@ -713,7 +715,7 @@ write_storage_benchmark_prometheus() {
     "$event_log_index_topic_multi_posting_keys" "$event_log_index_from_block" \
     "$event_log_index_to_block" \
     "$snapshot_state_history_bytes" "$snapshot_state_history_compressed_segments" \
-    "$snapshot_state_history_compressed_bytes" "$snapshot_state_history_compressed_share_milli" <<'PY'
+    "$snapshot_state_history_compressed_bytes" "$snapshot_state_history_compressed_share_milli" "$journal_bytes" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -928,6 +930,7 @@ metrics = (
     ("gtron_storage_benchmark_elapsed_seconds", "Benchmark run elapsed seconds.", elapsed),
     ("gtron_storage_benchmark_datadir_bytes", "Total benchmark datadir bytes.", total),
     ("gtron_storage_benchmark_chaindata_bytes", "Hot benchmark chaindata bytes.", chain),
+    ("gtron_storage_benchmark_journal_bytes", "ArchiveJournal bytes.", int(sys.argv[95])),
     ("gtron_storage_benchmark_ancient_bytes", "Benchmark ancient freezer bytes.", ancient),
     ("gtron_storage_benchmark_snapshot_bytes", "Benchmark state snapshot bytes.", snapshots),
     ("gtron_storage_benchmark_cold_archive_bytes", "Benchmark ancient plus snapshot bytes.", ancient + snapshots),
@@ -1123,7 +1126,6 @@ start_node() {
     --prune.mode "$mode"
     --freezer.interval "$FREEZER_INTERVAL"
     --freezer.margin "$FREEZER_MARGIN"
-    --freezer.batch "$FREEZER_BATCH"
   )
   local history_cfg
   history_cfg="$(history_config_arg "$datadir")"
@@ -2249,6 +2251,7 @@ run_signed_cold_prune_drill() {
   local idx="$2"
   local datadir="$3"
   local log_path="$4"
+  local height="$5"
   if [ "$SIGNED_COLD_PRUNE" -ne 1 ]; then
     return
   fi
@@ -2354,17 +2357,21 @@ run_signed_cold_prune_drill() {
   RUN_RETIRED_PRUNE_SKIPPED_ACTIVE="${retired_skipped:-0}"
   RUN_RETIRED_PRUNE_BYTES_DELETED="${retired_bytes_deleted:-0}"
 
-  if [ "$mode" = "minimal" ]; then
+  if [ "$mode" = "minimal" ] || [ "$ARCHIVE_API_PROBE" -eq 1 ]; then
     local port_base=$((BASE_PORT + idx * 20))
     local restart_log="$WORKDIR/$mode-producer-post-prune-restart.log"
-    echo "restarting minimal node once so tail-prune lifecycle can run" >>"$log_path"
+    echo "restarting $mode node for post-prune verification" >>"$log_path"
     local restart_pid
     start_node "$mode post-prune restart" "$mode" "$datadir" "$((port_base + 11))" "$((port_base + 12))" "$((port_base + 13))" 1 "" "$restart_log"
     restart_pid="$STARTED_PID"
     sleep 3
-    run_archive_api_probe "$((port_base + 13))" "$TARGET_BLOCKS" "$restart_log"
+    run_archive_api_probe "$((port_base + 13))" "$height" "$restart_log"
+    if [ "$ARCHIVE_API_PROBE" -eq 1 ]; then
+      RUN_ARCHIVE_API_POST_PRUNE=true
+    fi
     stop_pid "$restart_pid"
     cat "$restart_log" >>"$log_path"
+    [ "$mode" = minimal ] || return 0
     local pruned_through pruned_files
     pruned_through="$(sed -n 's/.*prunedThroughBlock[= ]\([0-9][0-9]*\).*/\1/p' "$restart_log" | tail -1)"
     pruned_files="$(sed -n 's/.*prunedTailFiles[= ]\([0-9][0-9]*\).*/\1/p' "$restart_log" | tail -1)"
@@ -2383,10 +2390,11 @@ emit_result() {
   local elapsed="$7"
   local datadir="$8"
   local log_path="$9"
-  local total chain ancient snapshots ancient_files snapshot_files
+  local total chain ancient journal_bytes snapshots ancient_files snapshot_files
   local derived_index_values derived_index_bytes derived_index_files
   total="$(size_bytes "$datadir")"
   chain="$(size_bytes "$datadir/gtron/chaindata")"
+  journal_bytes="$(size_bytes "$datadir/gtron/journal")"
   ancient="$(size_bytes "$datadir/gtron/ancient")"
   snapshots="$(size_bytes "$datadir/gtron/state-snapshots")"
   ancient_files="$(file_count "$datadir/gtron/ancient")"
@@ -2521,7 +2529,7 @@ emit_result() {
     "$RUN_EVENT_LOG_INDEX_TOPIC_MULTI_POSTING_KEYS" "$RUN_EVENT_LOG_INDEX_FROM_BLOCK" \
     "$RUN_EVENT_LOG_INDEX_TO_BLOCK" \
     "$snapshot_state_history_bytes" "$snapshot_state_history_compressed_segments" \
-    "$snapshot_state_history_compressed_bytes" "$snapshot_state_history_compressed_share_milli"
+    "$snapshot_state_history_compressed_bytes" "$snapshot_state_history_compressed_share_milli" "$journal_bytes"
   python3 - "$OUTPUT" "$profile" "$mode" "$role" "$status" "$target" "$height" "$elapsed" \
     "$total" "$chain" "$ancient" "$snapshots" "$ancient_files" "$snapshot_files" \
     "$derived_index_bytes" "$derived_index_files" \
@@ -2596,7 +2604,7 @@ emit_result() {
     "$ARCHIVE_API_FIXTURE_FILE" \
     "$snapshot_state_history_bytes" "$snapshot_state_history_compressed_segments" \
     "$snapshot_state_history_compressed_bytes" "$snapshot_state_history_compressed_share_milli" \
-    "$benchmark_prometheus" "$RUN_STORAGE_ALERT_PROMETHEUS" "$datadir" "$log_path" <<'PY'
+    "$benchmark_prometheus" "$RUN_STORAGE_ALERT_PROMETHEUS" "$datadir" "$log_path" "$journal_bytes" "$RUN_ARCHIVE_API_POST_PRUNE" <<'PY'
 import json, sys, time
 out = sys.argv[1]
 keys = [
@@ -2670,13 +2678,13 @@ keys = [
     "snapshotStateHistoryBytes", "snapshotStateHistoryCompressedSegments",
     "snapshotStateHistoryCompressedBytes", "snapshotStateHistoryCompressedShareMilli",
     "storageBenchmarkPrometheus", "storageAlertPrometheus",
-    "datadir", "log",
+    "datadir", "log", "journalBytes", "archiveApiPostPrune",
 ]
 values = sys.argv[2:]
 if len(values) != len(keys):
     raise SystemExit(f"storage benchmark field mismatch: {len(values)} values for {len(keys)} keys")
 ints = {
-    "targetBlock", "height", "elapsedSeconds",
+    "journalBytes", "targetBlock", "height", "elapsedSeconds",
     "datadirBytes", "chaindataBytes", "ancientBytes", "snapshotBytes",
     "ancientFiles", "snapshotFiles", "derivedIndexBytes", "derivedIndexFiles",
     "coldFreezerToBlock", "derivedIndexToBlock",
@@ -2737,7 +2745,7 @@ ints = {
     "snapshotStateHistoryCompressedBytes", "snapshotStateHistoryCompressedShareMilli",
 }
 bools = {
-    "snapshotProfileVerifyFiles",
+    "archiveApiPostPrune", "snapshotProfileVerifyFiles",
     "pruneModePersisted",
     "retiredPruneRan",
     "stageAlertPipelineComplete",
@@ -2812,7 +2820,7 @@ run_producer_mode() {
   maybe_build_cold_freezer "$datadir" "$height" "$log_path"
   maybe_build_derived_indexes "$datadir" "$height" "$log_path"
   collect_event_log_index_stats "$datadir" "$log_path"
-  run_signed_cold_prune_drill "$mode" "$idx" "$datadir" "$log_path"
+  run_signed_cold_prune_drill "$mode" "$idx" "$datadir" "$log_path" "$height"
   run_storage_alert_gate "$mode" "producer" "$datadir" "$log_path"
   local result_status
   result_status="$(storage_alert_result_status)"

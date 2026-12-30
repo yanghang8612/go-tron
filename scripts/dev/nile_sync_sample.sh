@@ -12,8 +12,8 @@ BASEDIR="$(cd "$(dirname "$0")/../.." && pwd)"
 GTRON="${GTRON:-$BASEDIR/build/bin/gtron}"
 SNAPSHOT_PROFILE_SCRIPT="$BASEDIR/scripts/dev/snapshot_manifest_profile.py"
 DATADIR="${DATADIR:-}"
-HTTP="http://127.0.0.1:8090"
-JSONRPC="http://127.0.0.1:8545"
+HTTP="http://127.0.0.1:8091"
+JSONRPC="http://127.0.0.1:8546"
 OUTPUT=""
 NETWORK="nile"
 MODE="unknown"
@@ -49,9 +49,9 @@ Usage: scripts/dev/nile_sync_sample.sh --datadir DIR [options]
 
 Options:
   --datadir DIR              gtron datadir to size and optionally inspect
-  --http URL                 gtron HTTP base URL (default: http://127.0.0.1:8090)
+  --http URL                 gtron HTTP base URL (default: http://127.0.0.1:8091)
   --jsonrpc URL              gtron JSON-RPC URL for optional archive API probes
-                              (default: http://127.0.0.1:8545)
+                              (default: http://127.0.0.1:8546)
   --output FILE              Append JSONL row to FILE; stdout is always printed
   --gtron PATH               gtron binary for optional offline db checks
   --network NAME             Network label (default: nile)
@@ -96,7 +96,7 @@ Options:
 Examples:
   scripts/dev/nile_sync_sample.sh \
     --datadir /data/gtron/nile/datadir \
-    --http http://127.0.0.1:8090 \
+    --http http://127.0.0.1:8091 \
     --output /data/gtron/nile/sync-samples.jsonl
 
   # When the node is stopped:
@@ -289,6 +289,9 @@ nowblock_status="ok"
 nodeinfo_status="ok"
 nodes_status="ok"
 debug_metrics_status="skipped"
+if [ "$NETWORK" = nile ]; then
+  http_get '/wallet/getblockbynum?num=0' "$tmpdir/genesis.json" || : >"$tmpdir/genesis.json"
+fi
 if ! http_get /wallet/getnowblock "$nowblock_json"; then
   nowblock_status="error"
   : >"$nowblock_json"
@@ -381,6 +384,7 @@ total_bytes="$(size_bytes "$DATADIR")"
 chaindata_bytes="$(size_bytes "$DATADIR/gtron/chaindata")"
 ancient_bytes="$(size_bytes "$DATADIR/gtron/ancient")"
 snapshot_bytes="$(size_bytes "$DATADIR/gtron/state-snapshots")"
+journal_bytes="$(size_bytes "$DATADIR/gtron/journal")"
 replay_bytes="$(size_bytes "$DATADIR/gtron/balance-trace-replay")"
 ancient_files="$(file_count "$DATADIR/gtron/ancient")"
 snapshot_files="$(file_count "$DATADIR/gtron/state-snapshots")"
@@ -400,7 +404,7 @@ python3 - "$OUTPUT" "$NETWORK" "$MODE" "$LABEL" "$HTTP" "$JSONRPC" "$DATADIR" \
   "$ARCHIVE_API_TRACE_BLOCK" "$ARCHIVE_API_EXPECTED_BALANCE" "$ARCHIVE_API_EXPECTED_CODE" \
   "$ARCHIVE_API_EXPECTED_STORAGE" "$ARCHIVE_API_FIXTURE_FILE" "$ARCHIVE_API_TIMEOUT" \
   "$START_UNIX" "$total_bytes" "$chaindata_bytes" "$ancient_bytes" "$snapshot_bytes" \
-  "$replay_bytes" "$ancient_files" "$snapshot_files" "$git_commit" "$git_dirty" <<'PY'
+  "$journal_bytes" "$replay_bytes" "$ancient_files" "$snapshot_files" "$git_commit" "$git_dirty" <<'PY'
 import json
 import os
 import re
@@ -459,6 +463,7 @@ from pathlib import Path
     chaindata_bytes,
     ancient_bytes,
     snapshot_bytes,
+    journal_bytes,
     replay_bytes,
     ancient_files,
     snapshot_files,
@@ -2346,10 +2351,10 @@ def parse_debug_metrics(url, path, status):
         "debugMetricsNumericCount": 0,
         "debugMetricsNames": [],
         "debugMetrics": {},
-        "debugMetricChainFreezerBlocks": -1,
-        "debugMetricChainFreezerPasses": -1,
-        "debugMetricChainFreezerLastPassDuration": -1,
-        "debugMetricChainFreezerPebbleSize": -1,
+        "debugMetricChainFreezerBlocksFrozen": -1,
+        "debugMetricChainFreezerEpochsFrozen": -1,
+        "debugMetricChainFreezerReadyEpochs": -1,
+        "debugMetricChainFreezerUnfrozenBytes": -1,
     }
     if status != "ok":
         return row
@@ -2403,10 +2408,10 @@ def parse_debug_metrics(url, path, status):
         except Exception:
             return -1
 
-    row["debugMetricChainFreezerBlocks"] = metric_value("chain/freezer/blocks")
-    row["debugMetricChainFreezerPasses"] = metric_value("chain/freezer/passes")
-    row["debugMetricChainFreezerLastPassDuration"] = metric_value("chain/freezer/lastpass/duration")
-    row["debugMetricChainFreezerPebbleSize"] = metric_value("chain/freezer/pebble/size")
+    row["debugMetricChainFreezerBlocksFrozen"] = metric_value("chain/freezer/epoch/blocks_frozen")
+    row["debugMetricChainFreezerEpochsFrozen"] = metric_value("chain/freezer/epoch/epochs_frozen")
+    row["debugMetricChainFreezerReadyEpochs"] = metric_value("chain/freezer/epoch/ready_epochs")
+    row["debugMetricChainFreezerUnfrozenBytes"] = metric_value("chain/freezer/epoch/unfrozen_bytes")
     return row
 
 def load_previous_sample(output_path):
@@ -3206,6 +3211,7 @@ STAGE_STATUS_COLLECTION_STATUS_VALUES = {
 }
 
 SAMPLE_PROMETHEUS_NUMERIC_FIELDS = (
+    ("gtron_nile_sync_journal_bytes", "journalBytes", "ArchiveJournal bytes."),
     ("gtron_nile_sync_height", "height", "Current sampled block height."),
     ("gtron_nile_sync_node_info_current_block", "nodeInfoCurrentBlock", "Current block reported by node info."),
     ("gtron_nile_sync_target_lag_blocks", "syncTargetLagBlocks", "Lag from the sampled block to the best known sync target."),
@@ -3629,6 +3635,18 @@ def write_sample_prometheus(path, row):
         return "error"
     return "ok"
 
+# params/nile.go NileGenesisHash. Pruned nodes may not serve block zero.
+genesis_sources = []
+if network == "nile":
+    expected = "0000000000000000d698d4192c56cb6be724a558448e2684802de4d6cd8690dc"
+    wallet = load_json(Path(nowblock_path).with_name("genesis.json"))
+    rpc, _, _, _ = jsonrpc_call_detailed(jsonrpc, "eth_getBlockByNumber", ["0x0", False])
+    for source, block, field in (("wallet", wallet, "blockID"), ("jsonrpc", rpc, "hash")):
+        value = block.get(field) if isinstance(block, dict) else None
+        if value:
+            if str(value).lower().removeprefix("0x") != expected:
+                raise SystemExit(f"{source} genesis does not match Nile")
+            genesis_sources.append(source)
 nowblock = load_json(nowblock_path)
 nodeinfo = load_json(nodeinfo_path)
 nodes = load_json(nodes_path)
@@ -3672,6 +3690,7 @@ total = int(total_bytes)
 chaindata = int(chaindata_bytes)
 ancient = int(ancient_bytes)
 snapshot = int(snapshot_bytes)
+journal = int(journal_bytes)
 replay = int(replay_bytes)
 chaindata_files = chaindata_file_stats(datadir)
 ancient_tables = ancient_table_stats(datadir)
@@ -3679,7 +3698,7 @@ snapshot_buckets = snapshot_bucket_stats(datadir)
 derived_index, derived_index_files = snapshot_derived_index_stats(datadir)
 snapshot_profile = snapshot_manifest_profile_stats(datadir, snapshot_profile_script)
 cold_archive = ancient + snapshot
-datadir_other = total - chaindata - ancient - snapshot - replay
+datadir_other = total - chaindata - ancient - snapshot - journal - replay
 bytes_per_block = float(total) / height if height > 0 else 0.0
 chaindata_bytes_per_block = float(chaindata) / height if height > 0 else 0.0
 cold_archive_bytes_per_block = float(cold_archive) / height if height > 0 else 0.0
@@ -3704,6 +3723,7 @@ datadir_bytes_delta = total - number(previous, "datadirBytes", total) if interva
 chaindata_bytes_delta = chaindata - number(previous, "chaindataBytes", chaindata) if interval_seconds > 0 else 0
 ancient_bytes_delta = ancient - number(previous, "ancientBytes", ancient) if interval_seconds > 0 else 0
 snapshot_bytes_delta = snapshot - number(previous, "snapshotBytes", snapshot) if interval_seconds > 0 else 0
+journal_bytes_delta = journal - number(previous, "journalBytes", journal) if interval_seconds > 0 else 0
 replay_bytes_delta = replay - number(previous, "replayBytes", replay) if interval_seconds > 0 else 0
 cold_archive_bytes_delta = cold_archive - number(previous, "coldArchiveBytes", cold_archive) if interval_seconds > 0 else 0
 derived_index_bytes_delta = derived_index - number(previous, "derivedIndexBytes", derived_index) if interval_seconds > 0 else 0
@@ -3735,11 +3755,12 @@ chaindata_log_bytes_delta = chaindata_files["log"]["bytes"] - number(previous, "
 chaindata_manifest_bytes_delta = chaindata_files["manifest"]["bytes"] - number(previous, "chaindataManifestBytes", chaindata_files["manifest"]["bytes"]) if interval_seconds > 0 else 0
 chaindata_options_bytes_delta = chaindata_files["options"]["bytes"] - number(previous, "chaindataOptionsBytes", chaindata_files["options"]["bytes"]) if interval_seconds > 0 else 0
 chaindata_other_bytes_delta = chaindata_files["other"]["bytes"] - number(previous, "chaindataOtherBytes", chaindata_files["other"]["bytes"]) if interval_seconds > 0 else 0
-datadir_other_bytes_delta = datadir_bytes_delta - chaindata_bytes_delta - ancient_bytes_delta - snapshot_bytes_delta - replay_bytes_delta if interval_seconds > 0 else 0
+datadir_other_bytes_delta = datadir_bytes_delta - chaindata_bytes_delta - ancient_bytes_delta - snapshot_bytes_delta - journal_bytes_delta - replay_bytes_delta if interval_seconds > 0 else 0
 top_level_growth_candidates = [
     ("chaindata", chaindata_bytes_delta),
     ("ancient", ancient_bytes_delta),
     ("snapshot", snapshot_bytes_delta),
+    ("journal", journal_bytes_delta),
     ("replay", replay_bytes_delta),
     ("other", datadir_other_bytes_delta),
 ]
@@ -3768,6 +3789,7 @@ detailed_growth_candidates = [
     ("snapshot.commitment", snapshot_commitment_bytes_delta),
     ("snapshot.retired", snapshot_retired_bytes_delta),
     ("snapshot.other", snapshot_other_bytes_delta),
+    ("journal", journal_bytes_delta),
     ("replay", replay_bytes_delta),
     ("datadir.other", datadir_other_bytes_delta),
 ]
@@ -3796,6 +3818,7 @@ current_detailed_disk_candidates = [
     ("snapshot.commitment", snapshot_buckets["commitment"]["bytes"]),
     ("snapshot.retired", snapshot_buckets["retired"]["bytes"]),
     ("snapshot.other", snapshot_buckets["other"]["bytes"]),
+    ("journal", journal),
     ("replay", replay),
     ("datadir.other", datadir_other),
 ]
@@ -3810,6 +3833,7 @@ chaindata_sst_bytes_per_second = float(chaindata_sst_bytes_delta) / interval_sec
 chaindata_wal_bytes_per_second = float(chaindata_wal_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
 cold_archive_bytes_per_second = float(cold_archive_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
 derived_index_bytes_per_second = float(derived_index_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
+journal_bytes_per_second = float(journal_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
 replay_bytes_per_second = float(replay_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
 datadir_other_bytes_per_second = float(datadir_other_bytes_delta) / interval_seconds if interval_seconds > 0 else 0.0
 datadir_bytes_per_interval_block = float(datadir_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
@@ -3820,6 +3844,7 @@ ancient_bytes_per_interval_block = float(ancient_bytes_delta) / interval_blocks 
 snapshot_bytes_per_interval_block = float(snapshot_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
 cold_archive_bytes_per_interval_block = float(cold_archive_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
 derived_index_bytes_per_interval_block = float(derived_index_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
+journal_bytes_per_interval_block = float(journal_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
 replay_bytes_per_interval_block = float(replay_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
 datadir_other_bytes_per_interval_block = float(datadir_other_bytes_delta) / interval_blocks if interval_blocks > 0 else 0.0
 stage_sync_finish_head_lag = lag(height, stages.get("stageSyncFinish", -1))
@@ -4025,6 +4050,7 @@ row = {
     "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
     "profile": "nile-sync-sample",
     "network": network,
+    "genesisVerifiedBy": genesis_sources,
     "mode": mode,
     "label": label,
     "http": http,
@@ -4090,6 +4116,8 @@ row = {
     "snapshotRetiredDirectoryFiles": snapshot_buckets["retired"]["files"],
     "snapshotOtherBytes": snapshot_buckets["other"]["bytes"],
     "snapshotOtherFiles": snapshot_buckets["other"]["files"],
+    "journalBytes": journal,
+    "datadirOtherBytes": datadir_other,
     "replayBytes": replay,
     "coldArchiveBytes": cold_archive,
     "derivedIndexBytes": derived_index,
@@ -4110,6 +4138,7 @@ row = {
     "chaindataBytesDelta": chaindata_bytes_delta,
     "ancientBytesDelta": ancient_bytes_delta,
     "snapshotBytesDelta": snapshot_bytes_delta,
+    "journalBytesDelta": journal_bytes_delta,
     "replayBytesDelta": replay_bytes_delta,
     "coldArchiveBytesDelta": cold_archive_bytes_delta,
     "derivedIndexBytesDelta": derived_index_bytes_delta,
@@ -4144,6 +4173,7 @@ row = {
     "intervalChaindataGrowthShare": growth_share(chaindata_bytes_delta, interval_positive_disk_growth_bytes),
     "intervalAncientGrowthShare": growth_share(ancient_bytes_delta, interval_positive_disk_growth_bytes),
     "intervalSnapshotGrowthShare": growth_share(snapshot_bytes_delta, interval_positive_disk_growth_bytes),
+    "intervalJournalGrowthShare": growth_share(journal_bytes_delta, interval_positive_disk_growth_bytes),
     "intervalReplayGrowthShare": growth_share(replay_bytes_delta, interval_positive_disk_growth_bytes),
     "intervalDatadirOtherGrowthShare": growth_share(datadir_other_bytes_delta, interval_positive_disk_growth_bytes),
     "intervalColdArchiveGrowthShare": growth_share(cold_archive_bytes_delta, interval_positive_disk_growth_bytes),
@@ -4171,6 +4201,7 @@ row = {
     "intervalSnapshotCommitmentGrowthShare": growth_share(snapshot_commitment_bytes_delta, interval_detailed_positive_disk_growth_bytes),
     "intervalSnapshotRetiredDirectoryGrowthShare": growth_share(snapshot_retired_bytes_delta, interval_detailed_positive_disk_growth_bytes),
     "intervalSnapshotOtherGrowthShare": growth_share(snapshot_other_bytes_delta, interval_detailed_positive_disk_growth_bytes),
+    "intervalJournalDetailedGrowthShare": growth_share(journal_bytes_delta, interval_detailed_positive_disk_growth_bytes),
     "intervalReplayDetailedGrowthShare": growth_share(replay_bytes_delta, interval_detailed_positive_disk_growth_bytes),
     "intervalDatadirOtherDetailedGrowthShare": growth_share(datadir_other_bytes_delta, interval_detailed_positive_disk_growth_bytes),
     "datadirBytesPerSecond": datadir_bytes_per_second,
@@ -4179,6 +4210,7 @@ row = {
     "chaindataWALBytesPerSecond": chaindata_wal_bytes_per_second,
     "coldArchiveBytesPerSecond": cold_archive_bytes_per_second,
     "derivedIndexBytesPerSecond": derived_index_bytes_per_second,
+    "journalBytesPerSecond": journal_bytes_per_second,
     "replayBytesPerSecond": replay_bytes_per_second,
     "datadirOtherBytesPerSecond": datadir_other_bytes_per_second,
     "intervalDatadirBytesPerBlock": datadir_bytes_per_interval_block,
@@ -4189,6 +4221,7 @@ row = {
     "intervalSnapshotBytesPerBlock": snapshot_bytes_per_interval_block,
     "intervalColdArchiveBytesPerBlock": cold_archive_bytes_per_interval_block,
     "intervalDerivedIndexBytesPerBlock": derived_index_bytes_per_interval_block,
+    "intervalJournalBytesPerBlock": journal_bytes_per_interval_block,
     "intervalReplayBytesPerBlock": replay_bytes_per_interval_block,
     "intervalDatadirOtherBytesPerBlock": datadir_other_bytes_per_interval_block,
     "stageSyncBodiesHeadLagBlocks": stage_sync_bodies_head_lag,

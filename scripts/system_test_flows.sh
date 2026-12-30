@@ -17,7 +17,7 @@
 #   return PASS while writing the literal hex string as bytes (16 chars stored
 #   when 8 were intended). After M9.2 lands, these will still PASS but write
 #   the correct decoded bytes. Don't read PASS as "fully correct" until M9 is
-#   complete. See docs/superpowers/specs/2026-04-27-system-test-findings.md.
+#   complete. See docs/archive/specs/2026-04-27-system-test-findings.md.
 #
 set -uo pipefail
 
@@ -127,28 +127,31 @@ balance_of() {
     | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('balance',0))" 2>/dev/null
 }
 
-# Build+broadcast a tx and verify it is REJECTED (BCAST_REJECT or BUILDER_ERR).
-# Counts as PASS if rejected, FAIL if unexpectedly accepted.
+# A rejection needs a signed transaction and an explicit Wallet API verdict.
 run_tx_expect_reject() {
-  local desc="$1" path="$2" body="$3"
-  local raw=$(http_post_raw "$path" "$body")
-  local has_raw=$(echo "$raw" | python3 -c "import sys,json
-try: print(bool(json.load(sys.stdin).get('raw_data_hex')))
-except: print(False)" 2>/dev/null)
-  if [ "$has_raw" != "True" ]; then
-    ok "$desc (rejected at builder — expected)"
-    return 0
+  local desc="$1" path="$2" body="$3" raw signed bcast
+  if ! raw=$(http_post "$path" "$body") || ! python3 -B -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(not (isinstance(d, dict) and d.get("raw_data_hex")))' <<<"$raw" 2>/dev/null; then
+    fail "$desc" "builder did not return a transaction"
+    return
   fi
-  local signed=$(echo "$raw" | "$TXSIGN" "$WITNESS_KEY" 2>/dev/null)
-  if [ -z "$signed" ]; then ok "$desc (rejected — txsign error)"; return 0; fi
-  local bcast=$(http_post_raw /wallet/broadcasttransaction "$signed")
-  local rok=$(echo "$bcast" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('result',False))" 2>/dev/null)
-  local code=$(echo "$bcast" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('code',''))" 2>/dev/null)
-  local msg=$(echo "$bcast" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('message',''))" 2>/dev/null)
-  if [ "$rok" != "True" ]; then
-    ok "$desc (rejected as expected: $code)"
+  if ! signed=$(printf '%s\n' "$raw" | "$TXSIGN" "$WITNESS_KEY" 2>/dev/null) || [ -z "$signed" ]; then
+    fail "$desc" "txsign failed"
+    return
+  fi
+  if ! bcast=$(http_post /wallet/broadcasttransaction "$signed"); then
+    fail "$desc" "broadcast HTTP request failed"
+    return
+  fi
+  if python3 -B -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(not (isinstance(d, dict) and d.get("result") is False))' <<<"$bcast" 2>/dev/null; then
+    ok "$desc (broadcast rejected as expected)"
   else
-    fail "$desc" "expected rejection but tx was accepted"
+    fail "$desc" "missing explicit JSON rejection or transaction accepted"
   fi
 }
 
@@ -574,7 +577,8 @@ EB=$(echo "$RPC" | python3 -c "import sys,json; d=json.load(sys.stdin); print(in
 [ "$EB" -ge "$NOW_BLK" ] 2>/dev/null && ok "F9/q4 eth_blockNumber=$EB" || warn "F9/q4 eth_blockNumber" "got $EB vs $NOW_BLK"
 
 # WS eth_subscribe newHeads
-python3 - "$JSONRPC" 2>&1 << 'PY' | tee /tmp/gtron-ws-test.log
+mkdir -p "$WORKDIR" || exit 1
+python3 -B - "$JSONRPC" 2>&1 << 'PY' | tee "$WORKDIR/gtron-ws-test.log"
 import json, sys, socket, struct, base64, os
 host="localhost"; port=int(sys.argv[1])
 key = base64.b64encode(os.urandom(16)).decode()
@@ -611,7 +615,7 @@ except Exception as e:
     print(f"NO_PUSH: {e}")
 PY
 
-if grep -q "PUSH_OK" /tmp/gtron-ws-test.log 2>/dev/null; then
+if grep -q "PUSH_OK" "$WORKDIR/gtron-ws-test.log" 2>/dev/null; then
   ok "F9/q5 eth_subscribe newHeads pushes events"
 else
   warn "F9/q5 eth_subscribe newHeads" "no push in 12s"

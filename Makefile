@@ -89,10 +89,10 @@ fixtures:
 # the real mainnet ranges require `git lfs pull` before use.
 # See docs/compatibility/conformance-harness.md.
 conformance-replay: gtron-replay
-	@RANGES="$${RANGES:-smoke}" scripts/conformance_replay.sh
+	@SKIP_BUILD=1 RANGES="$${RANGES-smoke}" scripts/conformance_replay.sh
 
 conformance-replay-exit-gate: gtron-replay
-	@EXIT_GATE=1 RANGES="$${RANGES:-smoke range-freeze-v2 range-maintenance range-contract}" \
+	@SKIP_BUILD=1 EXIT_GATE=1 RANGES="$${RANGES-smoke range-freeze-v2 range-maintenance range-contract}" \
 		scripts/conformance_replay.sh
 
 # Build txsign utility.
@@ -100,7 +100,7 @@ txsign:
 	CGO_ENABLED=$(CGO_ENABLED) $(GO) build -ldflags='$(LDFLAGS)' $(GOFLAGS) -o $(GOBIN)/txsign ./cmd/txsign
 
 # System test flows — builds binaries, starts dev node, runs HTTP flow tests.
-# EXIT: non-zero if PASS < 30 or WARN > 4.
+# EXIT: non-zero on child failure, missing summary, FAIL > 0, PASS < 30 or WARN > 4.
 system-test-flows: gtron txsign
 	@scripts/ci_system_test.sh
 

@@ -87,15 +87,19 @@ skip_step() { echo "    SKIP: $1 ($2)"; SKIP=$((SKIP + 1)); }
 http_post() {
     # http_post <host:port> <path> <body-json>
     curl -sf --max-time 10 -X POST -H "Content-Type: application/json" \
-        -d "$3" "http://$1$2" 2>/dev/null || echo ""
+        -d "$3" "http://$1$2" 2>/dev/null
 }
 
 json_field() {
     # json_field "expression d.get(...)" <json-text>
-    python3 -c "import sys,json;
+    python3 -B -c "import sys,json;
 try:
     d=json.load(sys.stdin)
-    print($1)
+    if (not isinstance(d, dict) or not d or 'Error' in d or 'error' in d
+            or ('code' in d and 'message' in d) or d.get('result') is False):
+        raise ValueError()
+    value = $1
+    print('' if value is None else value)
 except Exception:
     print('')" 2>/dev/null <<< "$2"
 }
@@ -177,12 +181,17 @@ broadcast_and_confirm() {
 assert_state_eq() {
     # assert_state_eq <description> <path> <body> <field-expr>
     local desc="$1" path="$2" body="$3" expr="$4"
-    local g j
-    g=$(http_post "127.0.0.1:$GTRON_HTTP" "$path" "$body")
-    j=$(http_post "$JAVA_HTTP" "$path" "$body")
-    local gv jv
-    gv=$(json_field "$expr" "$g")
-    jv=$(json_field "$expr" "$j")
+    local g j gv jv
+    if ! g=$(http_post "127.0.0.1:$GTRON_HTTP" "$path" "$body") ||
+       ! j=$(http_post "$JAVA_HTTP" "$path" "$body"); then
+        fail "$desc — HTTP request failed"
+        return
+    fi
+    if ! gv=$(json_field "$expr" "$g") || ! jv=$(json_field "$expr" "$j") ||
+       [[ -z "${gv//[[:space:]]/}" || -z "${jv//[[:space:]]/}" ]]; then
+        fail "$desc — missing state or JSON error"
+        return
+    fi
     if [ "$gv" = "$jv" ]; then
         pass "$desc (gtron=$gv java=$jv)"
     else

@@ -1,7 +1,7 @@
 # Fixture extraction tooling
 
 Pulls golden state snapshots from a local java-tron for use as test
-oracles by M1 unit tests. Design: `docs/superpowers/specs/2026-04-15-fixture-extraction-design.md`.
+oracles by M1 unit tests. Design: `docs/archive/specs/2026-04-15-fixture-extraction-design.md`.
 
 ## Prerequisites
 
