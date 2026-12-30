@@ -100,3 +100,56 @@ func BenchmarkVMKVStoreReadTaposRefNoCopy(b *testing.B) {
 		}
 	}
 }
+
+type taposFaultStore struct {
+	ethdb.KeyValueStore
+	key     []byte
+	fault   error
+	missing bool
+}
+
+func (db *taposFaultStore) Get(key []byte) ([]byte, error) {
+	if db.fault != nil && bytes.Equal(key, db.key) {
+		return nil, db.fault
+	}
+	return db.KeyValueStore.Get(key)
+}
+
+func (db *taposFaultStore) IsKeyNotFound(err error) bool {
+	return db.missing && errors.Is(err, db.fault)
+}
+
+type strictTaposFault struct{ *taposFaultStore }
+
+func (db strictTaposFault) ReadTaposRefStrict([]byte) ([]byte, bool, error) {
+	return nil, false, db.fault
+}
+
+func TestTaposStrictErrorsAndMisses(t *testing.T) {
+	hash := tcommon.Hash{8: 1}
+	tx := makeTaposTx(42, hash)
+	db := &taposFaultStore{KeyValueStore: rawdb.NewMemoryDatabase(), key: rawdb.TaposRefStorageKey(42), fault: errors.New("disk error")}
+	if err := ValidateTAPOSStrict(tx, db); !errors.Is(err, db.fault) {
+		t.Fatalf("Get error: %v", err)
+	}
+	db.missing = true
+	if err := ValidateTAPOSStrict(tx, db); !errors.Is(err, ErrTaposUnknownRef) {
+		t.Fatalf("classified miss: %v", err)
+	}
+	if err := ValidateTAPOSStrict(tx, strictTaposFault{db}); !errors.Is(err, db.fault) {
+		t.Fatalf("strict read error: %v", err)
+	}
+	db.fault = nil
+	if err := db.Put(db.key, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateTAPOSStrict(tx, db); err == nil || errors.Is(err, ErrTaposUnknownRef) {
+		t.Fatalf("corrupt slot: %v", err)
+	}
+	if err := rawdb.WriteTaposRef(db, 42, hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateTAPOSStrict(tx, db); err != nil {
+		t.Fatal(err)
+	}
+}

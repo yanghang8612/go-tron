@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"testing"
 
 	"github.com/tronprotocol/go-tron/core/state"
@@ -92,8 +93,14 @@ func TestAvailableAccountEnergy_ZeroWeight(t *testing.T) {
 	acct.AddFrozenEnergy(1_000_000_000, 0)
 
 	dp := newEnergyDP(90_000_000_000, 0)
+	// Pre-AllowNewReward java-tron EnergyProcessor.java:162 divides by double 0.0
+	// and narrows +Infinity to Long.MAX_VALUE; AllowNewReward guards zero weight.
+	if got := availableAccountEnergy(acct, dp); got != math.MaxInt64 {
+		t.Errorf("legacy zero totalEnergyWeight: got %d, want %d", got, int64(math.MaxInt64))
+	}
+	dp.SetAllowNewReward(true)
 	if got := availableAccountEnergy(acct, dp); got != 0 {
-		t.Errorf("zero totalEnergyWeight: got %d, want 0", got)
+		t.Errorf("AllowNewReward zero totalEnergyWeight: got %d, want 0", got)
 	}
 }
 

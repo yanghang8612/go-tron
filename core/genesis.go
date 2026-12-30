@@ -269,6 +269,13 @@ func genesisBlockAndStateRoot(g *params.Genesis, db *state.Database) (*types.Blo
 		return nil, tcommon.Hash{}, nil, err
 	}
 
+	if err := validateGenesisAccounts(g); err != nil {
+		return nil, tcommon.Hash{}, nil, err
+	}
+	if setter, ok := any(statedb).(interface{ SetBlackholeAddress(tcommon.Address) }); ok {
+		setter.SetBlackholeAddress(g.BlackholeAddress())
+	}
+
 	// Populate accounts (so block #1 onwards finds them) and build genesis txs.
 	// Named genesis accounts (Zion/Sun/Blackhole) are collected here and seeded
 	// into the rooted name index below, once the system account exists.
@@ -339,59 +346,56 @@ func genesisBlockAndStateRoot(g *params.Genesis, db *state.Database) (*types.Blo
 	// genesis state root. The 4 derived head-pointer keys stay outside the
 	// state root and are flushed to flat dp- by the caller after the genesis
 	// block hash is known. Mirrors java-tron Manager.initGenesis ordering.
-	var dp *state.DynamicProperties
-	if g.DynamicProperties != nil {
-		dp = state.NewDynamicProperties()
-		for k, v := range g.DynamicProperties {
-			dp.Set(k, v)
+	dp := state.NewDynamicProperties()
+	for k, v := range g.DynamicProperties {
+		dp.Set(k, v)
+	}
+	if energyFee, ok := g.DynamicProperties["energy_fee"]; ok {
+		dp.SetEnergyPriceHistory(fmt.Sprintf("0:%d", energyFee))
+	}
+	// Mirror java-tron DynamicPropertiesStore constructor derivations for
+	// committee-configured genesis parameters when not explicitly overridden.
+	// Mainnet/Nile default genesis maps omit these keys so their genesis
+	// state roots remain unchanged.
+	if _, ok := g.DynamicProperties["total_energy_limit"]; ok {
+		if _, set := g.DynamicProperties["total_energy_current_limit"]; !set {
+			dp.SetTotalEnergyCurrentLimit(dp.TotalEnergyLimit())
 		}
-		if energyFee, ok := g.DynamicProperties["energy_fee"]; ok {
-			dp.SetEnergyPriceHistory(fmt.Sprintf("0:%d", energyFee))
+		if _, set := g.DynamicProperties["total_energy_target_limit"]; !set {
+			dp.SetTotalEnergyTargetLimit(dp.TotalEnergyLimit() / 14400)
 		}
-		// Mirror java-tron DynamicPropertiesStore constructor derivations for
-		// committee-configured genesis parameters when not explicitly overridden.
-		// Mainnet/Nile default genesis maps omit these keys so their genesis
-		// state roots remain unchanged.
-		if _, ok := g.DynamicProperties["total_energy_limit"]; ok {
-			if _, set := g.DynamicProperties["total_energy_current_limit"]; !set {
-				dp.SetTotalEnergyCurrentLimit(dp.TotalEnergyLimit())
-			}
-			if _, set := g.DynamicProperties["total_energy_target_limit"]; !set {
-				dp.SetTotalEnergyTargetLimit(dp.TotalEnergyLimit() / 14400)
-			}
+	}
+	if _, set := g.DynamicProperties["new_reward_algorithm_effective_cycle"]; !set {
+		if dp.AllowTvmVote() || dp.AllowNewReward() || g.DynamicProperties["allow_new_reward_algorithm"] == 1 {
+			dp.SetNewRewardAlgorithmEffectiveCycle(dp.CurrentCycleNumber())
 		}
-		if _, set := g.DynamicProperties["new_reward_algorithm_effective_cycle"]; !set {
-			if dp.AllowTvmVote() || dp.AllowNewReward() || g.DynamicProperties["allow_new_reward_algorithm"] == 1 {
-				dp.SetNewRewardAlgorithmEffectiveCycle(dp.CurrentCycleNumber())
-			}
+	}
+	if memoFee, ok := g.DynamicProperties["memo_fee"]; ok {
+		dp.SetMemoFeeHistory(fmt.Sprintf("0:%d", memoFee))
+	}
+	// Config-level Constantinople activation immediately makes ClearABI
+	// available in account permission operations.
+	if dp.AllowTvmConstantinople() {
+		dp.AddSystemContractAndSetPermission(int(corepb.Transaction_Contract_ClearABIContract))
+	}
+	// When next_maintenance_time isn't explicitly seeded:
+	// - For custom/private chains with T0 > 0, mirror java-tron's
+	//   DynamicPropertiesStore constructor (`saveNextMaintenanceTime(T0)`)
+	//   so Block #1 triggers maintenance and sets state_flag=1 identically
+	//   to java-tron (preventing a deterministic Block #2 slot fork).
+	// - For Mainnet/Nile (T0 == 0), Block #1 timestamp (~1.5e12) is far past
+	//   the first interval so seeding `interval` yields identical Block #1
+	//   maintenance transitions while preserving the Mainnet/Nile genesis
+	//   state root and T0==0 maintenance tests.
+	if _, explicit := g.DynamicProperties["next_maintenance_time"]; !explicit {
+		if g.Timestamp > 0 {
+			dp.SetNextMaintenanceTime(g.Timestamp)
+		} else {
+			dp.SetNextMaintenanceTime(dp.MaintenanceTimeInterval())
 		}
-		if memoFee, ok := g.DynamicProperties["memo_fee"]; ok {
-			dp.SetMemoFeeHistory(fmt.Sprintf("0:%d", memoFee))
-		}
-		// Config-level Constantinople activation immediately makes ClearABI
-		// available in account permission operations.
-		if dp.AllowTvmConstantinople() {
-			dp.AddSystemContractAndSetPermission(int(corepb.Transaction_Contract_ClearABIContract))
-		}
-		// When next_maintenance_time isn't explicitly seeded:
-		// - For custom/private chains with T0 > 0, mirror java-tron's
-		//   DynamicPropertiesStore constructor (`saveNextMaintenanceTime(T0)`)
-		//   so Block #1 triggers maintenance and sets state_flag=1 identically
-		//   to java-tron (preventing a deterministic Block #2 slot fork).
-		// - For Mainnet/Nile (T0 == 0), Block #1 timestamp (~1.5e12) is far past
-		//   the first interval so seeding `interval` yields identical Block #1
-		//   maintenance transitions while preserving the Mainnet/Nile genesis
-		//   state root and T0==0 maintenance tests.
-		if _, explicit := g.DynamicProperties["next_maintenance_time"]; !explicit {
-			if g.Timestamp > 0 {
-				dp.SetNextMaintenanceTime(g.Timestamp)
-			} else {
-				dp.SetNextMaintenanceTime(dp.MaintenanceTimeInterval())
-			}
-		}
-		if err := dp.FlushRooted(statedb); err != nil {
-			return nil, tcommon.Hash{}, nil, fmt.Errorf("flush rooted genesis dynamic properties: %w", err)
-		}
+	}
+	if err := dp.FlushRooted(statedb); err != nil {
+		return nil, tcommon.Hash{}, nil, fmt.Errorf("flush rooted genesis dynamic properties: %w", err)
 	}
 
 	// Seed the global witness schedule into the system account's KV so the
@@ -405,11 +409,7 @@ func genesisBlockAndStateRoot(g *params.Genesis, db *state.Database) (*types.Blo
 		if err := statedb.WriteWitnessIndex(witnessIndex); err != nil {
 			return nil, tcommon.Hash{}, nil, fmt.Errorf("seed genesis witness index: %w", err)
 		}
-		sortOpt := false
-		if dp != nil {
-			sortOpt = dp.ConsensusLogicOptimization()
-		}
-		active := dpos.SelectActiveWitnessesWithOptimization(witnessVotes, sortOpt)
+		active := dpos.SelectActiveWitnessesWithOptimization(witnessVotes, dp.ConsensusLogicOptimization())
 		if err := statedb.WriteActiveWitnesses(active); err != nil {
 			return nil, tcommon.Hash{}, nil, fmt.Errorf("seed genesis active witnesses: %w", err)
 		}
@@ -440,11 +440,25 @@ func genesisBlockAndStateRoot(g *params.Genesis, db *state.Database) (*types.Blo
 	return block, stateRoot, dp, err
 }
 
-// genesisWireBlock constructs only java-tron protobuf bytes, without state I/O.
+// Each genesis transfer must correspond to exactly one initial balance.
+func validateGenesisAccounts(g *params.Genesis) error {
+	seen := make(map[tcommon.Address]struct{}, len(g.Accounts))
+	for _, account := range g.Accounts {
+		if _, ok := seen[account.Address]; ok {
+			return fmt.Errorf("duplicate genesis account address %s", account.Address.Hex())
+		}
+		seen[account.Address] = struct{}{}
+	}
+	return nil
+}
+
 // GenesisWireBlock creates only consensus wire bytes; it performs no state I/O.
 func GenesisWireBlock(g *params.Genesis) (*types.Block, error) { return genesisWireBlock(g) }
 
 func genesisWireBlock(g *params.Genesis) (*types.Block, error) {
+	if err := validateGenesisAccounts(g); err != nil {
+		return nil, err
+	}
 	txs := make([]*corepb.Transaction, 0, len(g.Accounts))
 	for _, ga := range g.Accounts {
 		tx, err := buildGenesisTransferTx(ga.Address, ga.Balance)
@@ -510,13 +524,8 @@ func buildGenesisTransferTx(toAddr tcommon.Address, amount int64) (*corepb.Trans
 	}, nil
 }
 
-// txTrieRootBytes returns the byte slice to write into BlockHeaderRaw.TxTrieRoot.
-// java-tron writes empty bytes (not 32 zeros) when the genesis has no
-// transactions; we mirror that so the proto encoding matches.
-func txTrieRootBytes(root tcommon.Hash, txCount int) []byte {
-	if txCount == 0 {
-		return nil
-	}
+// BlockCapsule.setMerkleRoot writes Sha256Hash.ZERO_HASH for an empty block.
+func txTrieRootBytes(root tcommon.Hash, _ int) []byte {
 	return root.Bytes()
 }
 

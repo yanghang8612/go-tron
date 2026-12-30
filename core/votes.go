@@ -80,9 +80,9 @@ func applyPendingVotes(statedb *state.StateDB) (bool, error) {
 	}
 
 	for addr, delta := range deltas {
-		if delta != 0 && statedb.GetWitness(addr) != nil {
+		if delta != 0 && statedb.AccountExists(addr) && statedb.GetWitness(addr) != nil {
 			statedb.AddWitnessVoteCount(addr, delta)
 		}
 	}
-	return applied, nil
+	return applied, statedb.Error()
 }

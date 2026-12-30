@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -11,9 +12,11 @@ import (
 	"github.com/tronprotocol/go-tron/consensus/dpos"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -126,10 +129,10 @@ func TestBuildBlock_AccountStateRootEnabledEmptyPool(t *testing.T) {
 }
 
 func TestBuildThenInsert_JavaAccountStateRootIsSeparateFromInternalRoot(t *testing.T) {
-	bc, witnessAddr := newLatestModeAccountRootChain(t)
+	bc, witnessAddr, transfer := newLatestModeAccountRootChain(t)
 
 	pool := txpool.New()
-	if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+	if err := pool.Add(transfer); err != nil {
 		t.Fatalf("pool.Add: %v", err)
 	}
 
@@ -173,10 +176,10 @@ func TestBuildThenInsert_JavaAccountStateRootIsSeparateFromInternalRoot(t *testi
 }
 
 func TestInsertBlock_RejectsMismatchedJavaAccountStateRoot(t *testing.T) {
-	bc, witnessAddr := newLatestModeAccountRootChain(t)
+	bc, witnessAddr, transfer := newLatestModeAccountRootChain(t)
 
 	pool := txpool.New()
-	if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+	if err := pool.Add(transfer); err != nil {
 		t.Fatalf("pool.Add: %v", err)
 	}
 	result, err := BuildBlock(bc, pool, witnessAddr, 3000)
@@ -212,9 +215,9 @@ func TestInsertBlock_RejectsExplicitZeroAndNon32ByteJavaAccountStateRoot(t *test
 	// account_state_root.isEmpty() (len == 0). Explicit 32 zero bytes or 33-byte
 	// 0x00||validRoot must fail consensus validation.
 	t.Run("explicit_32_zero_bytes", func(t *testing.T) {
-		bc, witnessAddr := newLatestModeAccountRootChain(t)
+		bc, witnessAddr, transfer := newLatestModeAccountRootChain(t)
 		pool := txpool.New()
-		if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+		if err := pool.Add(transfer); err != nil {
 			t.Fatalf("pool.Add: %v", err)
 		}
 		result, err := BuildBlock(bc, pool, witnessAddr, 3000)
@@ -230,9 +233,9 @@ func TestInsertBlock_RejectsExplicitZeroAndNon32ByteJavaAccountStateRoot(t *test
 	})
 
 	t.Run("oversized_33_byte_prefixed_valid_root", func(t *testing.T) {
-		bc, witnessAddr := newLatestModeAccountRootChain(t)
+		bc, witnessAddr, transfer := newLatestModeAccountRootChain(t)
 		pool := txpool.New()
-		if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+		if err := pool.Add(transfer); err != nil {
 			t.Fatalf("pool.Add: %v", err)
 		}
 		result, err := BuildBlock(bc, pool, witnessAddr, 3000)
@@ -250,10 +253,10 @@ func TestInsertBlock_RejectsExplicitZeroAndNon32ByteJavaAccountStateRoot(t *test
 }
 
 func TestInsertBlock_IgnoresHeaderAccountStateRootBeforeProposal25(t *testing.T) {
-	bc, witnessAddr := newLatestModeAccountRootChainWithProposal25(t, false)
+	bc, witnessAddr, transfer := newLatestModeAccountRootChainWithProposal25(t, false)
 
 	pool := txpool.New()
-	if err := pool.Add(makeTestTransferTx(1, 2, 1_000_000)); err != nil {
+	if err := pool.Add(transfer); err != nil {
 		t.Fatalf("pool.Add: %v", err)
 	}
 	result, err := BuildBlock(bc, pool, witnessAddr, 3000)
@@ -280,17 +283,18 @@ func TestInsertBlock_IgnoresHeaderAccountStateRootBeforeProposal25(t *testing.T)
 	}
 }
 
-func newLatestModeAccountRootChain(t *testing.T) (*BlockChain, tcommon.Address) {
+func newLatestModeAccountRootChain(t *testing.T) (*BlockChain, tcommon.Address, *types.Transaction) {
 	return newLatestModeAccountRootChainWithProposal25(t, true)
 }
 
-func newLatestModeAccountRootChainWithProposal25(t *testing.T, enabled bool) (*BlockChain, tcommon.Address) {
+func newLatestModeAccountRootChainWithProposal25(t *testing.T, enabled bool) (*BlockChain, tcommon.Address, *types.Transaction) {
 	t.Helper()
 
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
 	cfg := *params.MainnetChainConfig
 
+	key, sender := keyAndAddr(t)
 	witnessAddr := testProcessorAddr(0xFF)
 	allowAccountStateRoot := int64(0)
 	if enabled {
@@ -300,7 +304,7 @@ func newLatestModeAccountRootChainWithProposal25(t *testing.T, enabled bool) (*B
 		Config:    &cfg,
 		Timestamp: 0,
 		Accounts: []params.GenesisAccount{
-			{Address: testProcessorAddr(1), Balance: 100_000_000},
+			{Address: sender, Balance: 100_000_000},
 			{Address: witnessAddr, Balance: 1_000_000},
 		},
 		DynamicProperties: map[string]int64{
@@ -315,14 +319,14 @@ func newLatestModeAccountRootChainWithProposal25(t *testing.T, enabled bool) (*B
 	if err != nil {
 		t.Fatal(err)
 	}
-	return bc, witnessAddr
+	return bc, witnessAddr, buildTransferTx(t, sender, testProcessorAddr(2), 1_000_000, 0, key)
 }
 
 func TestBuildBlock_WithTransactions(t *testing.T) {
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
 
-	sender := testProcessorAddr(1)
+	key, sender := keyAndAddr(t)
 	genesis := &params.Genesis{
 		Config:    params.MainnetChainConfig,
 		Timestamp: 0,
@@ -337,7 +341,7 @@ func TestBuildBlock_WithTransactions(t *testing.T) {
 	}
 
 	pool := txpool.New()
-	tx := makeTestTransferTx(1, 2, 1_000_000)
+	tx := buildTransferTx(t, sender, testProcessorAddr(2), 1_000_000, 0, key)
 	pool.Add(tx)
 
 	witnessAddr := testProcessorAddr(0xFF)
@@ -355,7 +359,7 @@ func TestBuildBlock_IgnoresPendingTransactionRet(t *testing.T) {
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
 
-	owner := testProcessorAddr(1)
+	key, owner := keyAndAddr(t)
 	genesis := &params.Genesis{
 		Config:    params.MainnetChainConfig,
 		Timestamp: 0,
@@ -395,11 +399,12 @@ func TestBuildBlock_IgnoresPendingTransactionRet(t *testing.T) {
 		},
 	})
 
+	tx = signTestTx(t, tx, key)
 	pool := txpool.New()
 	if err := pool.Add(tx); err != nil {
 		t.Fatalf("pool.Add: %v", err)
 	}
-	tx.Proto().Ret = []*corepb.Transaction_Result{{
+	pool.Get(tx.Hash()).Proto().Ret = []*corepb.Transaction_Result{{
 		ContractRet: corepb.Transaction_Result_OUT_OF_TIME,
 	}}
 
@@ -427,7 +432,7 @@ func TestBuildBlock_FinalizesSelfDestructBetweenTransactions(t *testing.T) {
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
 
-	owner := testProcessorAddr(1)
+	key, owner := keyAndAddr(t)
 	contractAddr := testProcessorAddr(0x80)
 	genesis := &params.Genesis{
 		Config:    params.MainnetChainConfig,
@@ -481,12 +486,17 @@ func TestBuildBlock_FinalizesSelfDestructBetweenTransactions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tx1 := makeTestTriggerTx(1, contractAddr, nil)
-	tx1.Proto().RawData.Timestamp = 1
-	tx1.Proto().RawData.FeeLimit = 10_000_000
-	tx2 := makeTestTriggerTx(1, contractAddr, nil)
-	tx2.Proto().RawData.Timestamp = 2
-	tx2.Proto().RawData.FeeLimit = 10_000_000
+	trigger := func(ts int64) *types.Transaction {
+		param, err := anypb.New(&contractpb.TriggerSmartContract{OwnerAddress: owner.Bytes(), ContractAddress: contractAddr.Bytes()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signTestTx(t, types.NewTransactionFromPB(&corepb.Transaction{RawData: &corepb.TransactionRaw{
+			Timestamp: ts, Expiration: 60_000, FeeLimit: 10_000_000,
+			Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TriggerSmartContract, Parameter: param}},
+		}}), key)
+	}
+	tx1, tx2 := trigger(1), trigger(2)
 
 	pool := txpool.New()
 	if err := pool.Add(tx1); err != nil {
@@ -512,11 +522,12 @@ func TestBuildBlock_SkipsFailingTx(t *testing.T) {
 	diskdb := ethrawdb.NewMemoryDatabase()
 	sdb := state.NewDatabase(diskdb)
 
+	key, sender := keyAndAddr(t)
 	genesis := &params.Genesis{
 		Config:    params.MainnetChainConfig,
 		Timestamp: 0,
 		Accounts: []params.GenesisAccount{
-			{Address: testProcessorAddr(1), Balance: 100_000_000},
+			{Address: sender, Balance: 100_000_000},
 		},
 	}
 	SetupGenesisBlock(diskdb, genesis)
@@ -526,9 +537,9 @@ func TestBuildBlock_SkipsFailingTx(t *testing.T) {
 	}
 
 	pool := txpool.New()
-	tx1 := makeTestTransferTx(1, 2, 1_000_000)
+	tx1 := buildTransferTx(t, sender, testProcessorAddr(2), 1_000_000, 0, key)
 	pool.Add(tx1)
-	tx2 := makeTestTransferTx(3, 4, 1_000_000) // sender 3 doesn't exist
+	tx2 := buildTransferTx(t, sender, testProcessorAddr(4), 1_000_000_000, 0, key) // insufficient funds
 	pool.Add(tx2)
 
 	witnessAddr := testProcessorAddr(0xFF)
@@ -986,4 +997,234 @@ func BenchmarkBuildBlock_NormalAndMaintenance(b *testing.B) {
 	}
 	b.Run("Normal", func(b *testing.B) { run(b, 5_000) })
 	b.Run("MaintenanceBoundary", func(b *testing.B) { run(b, 6_000) })
+}
+
+func newPackingChain(t *testing.T, sender tcommon.Address, props map[string]int64) *BlockChain {
+	t.Helper()
+	db := ethrawdb.NewMemoryDatabase()
+	g := &params.Genesis{Config: params.MainnetChainConfig, Accounts: []params.GenesisAccount{{Address: sender, Balance: 100_000_000_000}}, DynamicProperties: props}
+	if _, _, err := SetupGenesisBlock(db, g); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(db, state.NewDatabase(db), g.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bc.Close() })
+	return bc
+}
+
+func TestBuildBlockPermissionOrderingAndSigner(t *testing.T) {
+	key, sender := keyAndAddr(t)
+	_, next := keyAndAddr(t)
+	bc := newPackingChain(t, sender, map[string]int64{"allow_multi_sign": 1})
+	pool := txpool.New()
+	first := buildTransferTx(t, sender, next, 1000, 0, key)
+	rotate := signedPermissionRotation(t, sender, next, key, nil, nil)
+	after := buildTransferTx(t, sender, next, 2000, 0, key)
+	for _, tx := range []*types.Transaction{first, rotate, after} {
+		if err := pool.Add(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := BuildBlock(bc, pool, testCoreAddr(8), 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txs := res.Block.Transactions()
+	if len(txs) != 2 || txs[0].Hash() != first.Hash() || txs[1].Hash() != rotate.Hash() || len(res.FailedTxIDs) != 0 {
+		t.Fatalf("expected prior normal and rotation, later tx deferred: packed %d failed %v", len(txs), res.FailedTxIDs)
+	}
+	legacy := newPackingChain(t, sender, nil)
+	if _, err := BuildBlockWithOptions(legacy, txpool.New(), sender, 3000, BuildBlockOptions{SignerAddr: next}); err == nil {
+		t.Fatal("delegation accepted before multi-sign")
+	}
+}
+
+func TestProduceBlockEvictsInvalidBeforeSigning(t *testing.T) {
+	key, sender := keyAndAddr(t)
+	other, to := keyAndAddr(t)
+	bc := newPackingChain(t, sender, nil)
+	pool := txpool.New()
+	valid := buildTransferTx(t, sender, to, 123, 0, key)
+	invalid := buildTransferTx(t, sender, to, 124, 0, other)
+	unsigned := buildTransferTx(t, sender, to, 125, 0)
+	for _, tx := range []*types.Transaction{valid, invalid, unsigned} {
+		if err := pool.Add(tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := errors.New("signer unavailable")
+	_, err := bc.ProduceBlock(pool, testCoreAddr(8), 3000, BuildBlockOptions{}, func(b *types.Block) error {
+		if len(b.Transactions()) != 1 || b.Transactions()[0].Hash() != valid.Hash() || pool.Get(invalid.Hash()) != nil || pool.Get(unsigned.Hash()) != nil {
+			t.Fatal("invalid transactions survived until signing")
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) || pool.Get(valid.Hash()) == nil || bc.CurrentBlock().Number() != 0 {
+		t.Fatalf("valid transaction lost on signing failure: %v", err)
+	}
+}
+
+func TestBuildBlockStrictTaposFailureRetainsPending(t *testing.T) {
+	key, sender := keyAndAddr(t)
+	db := &taposFaultStore{KeyValueStore: rawdb.NewMemoryDatabase(), key: rawdb.TaposRefStorageKey(42)}
+	g := &params.Genesis{Config: params.MainnetChainConfig, Accounts: []params.GenesisAccount{{Address: sender, Balance: 100_000_000}}}
+	if _, _, err := SetupGenesisBlock(db, g); err != nil {
+		t.Fatal(err)
+	}
+	bc, err := NewBlockChain(db, state.NewDatabase(rawdb.WrapKeyValueStore(db)), g.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	bc.SetEngine(dpos.New(bc))
+	pool := txpool.New()
+	hash := tcommon.Hash{8: 9}
+	tx := buildTransferTxWithRef(t, sender, testCoreAddr(2), 123, 0, []byte{0, 42}, hash[8:16], key)
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteTaposRef(db, 42, hash); err != nil {
+		t.Fatal(err)
+	}
+	db.fault = errors.New("TAPOS disk fault")
+	res, err := bc.ProduceBlock(pool, testCoreAddr(8), 3000, BuildBlockOptions{}, func(*types.Block) error { t.Fatal("signed after read failure"); return nil })
+	if !errors.Is(err, db.fault) || res != nil || pool.Get(tx.Hash()) == nil {
+		t.Fatalf("failed lookup: result %v err %v", res, err)
+	}
+}
+
+func TestBuildBlockInBlockSizeRules(t *testing.T) {
+	key, sender := keyAndAddr(t)
+	for _, enabled := range []int64{0, 1} {
+		bc := newPackingChain(t, sender, map[string]int64{"max_create_account_tx_size": 1, "consensus_logic_optimization": enabled})
+		pool := txpool.New()
+		small := buildTransferTx(t, sender, testCoreAddr(2), 10, 0, key)
+		large := buildTransferTx(t, sender, testCoreAddr(3), 20, 0, key)
+		padTxDataToLargestValidSize(t, large)
+		large.ResetCaches()
+		large = signTestTx(t, large, key)
+		if !errors.Is(ValidateTxCommon(large, 0), ErrTransactionTooLarge) {
+			t.Fatal("expected pending size check")
+		}
+		for _, tx := range []*types.Transaction{small, large} {
+			if err := pool.Add(tx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := BuildBlock(bc, pool, testCoreAddr(8), 3000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Block.Transactions()) != 2-2*int(enabled) || len(res.FailedTxIDs) != 2*int(enabled) {
+			t.Fatalf("optimization %d: packed %d failed %v", enabled, len(res.Block.Transactions()), res.FailedTxIDs)
+		}
+	}
+}
+
+func TestBuildBlockPQReservationAndSigning(t *testing.T) {
+	for _, scheme := range []corepb.PQScheme{corepb.PQScheme_FN_DSA_512, corepb.PQScheme_ML_DSA_44} {
+		header := &corepb.BlockHeader{}
+		reserveWitnessSignature(header, scheme)
+		maxSize, _ := pq.AuthSigWireSizeUpperBound(scheme)
+		if got := proto.Size(header); got != maxSize || len(header.WitnessSignature) != 0 {
+			t.Fatalf("scheme %s reserved %d want %d", scheme, got, maxSize)
+		}
+	}
+	pub, _, addr := mlDsaSigner(t, nil)
+	bc := newPackingChain(t, addr, map[string]int64{"allow_ml_dsa_44": 1})
+	res, err := BuildBlockWithOptions(bc, txpool.New(), addr, 3000, BuildBlockOptions{SignerAddr: addr, PQScheme: corepb.PQScheme_ML_DSA_44})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := PQSigner{Scheme: corepb.PQScheme_ML_DSA_44, PublicKey: pub, Sign: func(digest []byte) ([]byte, error) {
+		_, sig, _ := mlDsaSigner(t, digest)
+		return sig, nil
+	}}
+	if err := SignBlockWithPQ(res.Block, signer); err != nil {
+		t.Fatal(err)
+	}
+	if err := dpos.VerifyBlockSignatureOnNetwork(res.Block, addr, true, bc.DynProps()); err != nil {
+		t.Fatal(err)
+	}
+	signer.Sign = func([]byte) ([]byte, error) { return []byte{1}, nil }
+	if err := SignBlockWithPQ(res.Block, signer); err == nil {
+		t.Fatal("invalid callback signature accepted")
+	}
+	if err := dpos.VerifyBlockSignatureOnNetwork(res.Block, addr, true, bc.DynProps()); err != nil {
+		t.Fatal("failed callback mutated signed block")
+	}
+}
+
+type failingPackingIndex struct{ err error }
+
+func (idx failingPackingIndex) BlockNumberByHash(tcommon.Hash) (uint64, bool, error) {
+	return 0, false, nil
+}
+func (idx failingPackingIndex) TransactionBlockNumberByHash(tcommon.Hash) (uint64, bool, error) {
+	return 0, false, idx.err
+}
+func (idx failingPackingIndex) TransactionBlockNumberByHashSince(tcommon.Hash, uint64) (uint64, bool, error) {
+	return 0, false, idx.err
+}
+
+func TestBuildBlockDuplicateReadFailure(t *testing.T) {
+	key, sender := keyAndAddr(t)
+	bc := newPackingChain(t, sender, nil)
+	pool := txpool.New()
+	tx := buildTransferTx(t, sender, testCoreAddr(2), 100, 0, key)
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("unavailable transaction index")
+	bc.chaindb.SetChainIndexReader(failingPackingIndex{want})
+	bc.recentTxBloom.ResetAfter(0)
+	res, err := BuildBlock(bc, pool, testCoreAddr(8), 3000)
+	if !errors.Is(err, want) || res != nil || pool.Get(tx.Hash()) == nil {
+		t.Fatalf("duplicate lookup: result %v, err %v", res, err)
+	}
+}
+
+func TestBuildBlockEmptyPoolRejectsCorruptProperties(t *testing.T) {
+	bc := newPackingChain(t, testCoreAddr(1), nil)
+	s, err := state.New(rawdb.ReadGenesisStateRoot(bc.db), bc.stateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SystemKVPut(kvdomains.SystemDynamicProperty, []byte("allow_multi_sign"), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commitGenesisFixture(t, bc.db, s); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := BuildBlock(bc, txpool.New(), testCoreAddr(8), 3000); res != nil || err == nil || !strings.Contains(err.Error(), "allow_multi_sign") {
+		t.Fatalf("corrupt properties: %v, %v", res, err)
+	}
+}
+
+func TestBuildBlockRevalidatesDisabledPQScheme(t *testing.T) {
+	pub, _, owner := mlDsaSigner(t, nil)
+	tx := buildTransferTx(t, owner, testCoreAddr(2), 100, 0)
+	_, sig, _ := mlDsaSigner(t, tx.Hash().Bytes())
+	tx.Proto().PqAuthSig = []*corepb.PQAuthSig{{Scheme: corepb.PQScheme_ML_DSA_44, PublicKey: pub, Signature: sig}}
+	pool := txpool.New()
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+	// The same pending object (including its signature cache) must be
+	// authorized under the properties of the new parent every time.
+	for _, enabled := range []int64{1, 0} {
+		bc := newPackingChain(t, owner, map[string]int64{"allow_ml_dsa_44": enabled})
+		res, err := BuildBlock(bc, pool, testCoreAddr(8), 3000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Block.Transactions()) != int(enabled) || len(res.FailedTxIDs) != 1-int(enabled) {
+			t.Fatalf("allow_ml_dsa_44 %d: packed %d failed %v", enabled, len(res.Block.Transactions()), res.FailedTxIDs)
+		}
+		if enabled == 0 && res.FailedTxIDs[0] != tx.Hash() {
+			t.Fatal("wrong failed transaction ID")
+		}
+	}
 }

@@ -68,9 +68,11 @@ type decodedExchangeTransactionContract struct {
 }
 
 type Transaction struct {
-	pb       *corepb.Transaction
-	hash     common.Hash
-	hashOnce sync.Once
+	pb            *corepb.Transaction
+	hash          common.Hash
+	hashOnce      sync.Once
+	canonHash     common.Hash
+	canonHashOnce sync.Once
 	// immutableBlockMember is set only by Block.Transactions. Network/stored
 	// blocks own an immutable protobuf graph, so pure serialized-size facts may
 	// be retained beside the already memoized contract decode. Standalone
@@ -151,6 +153,7 @@ const (
 	txMemoFlagHashReady uint32 = 1 << iota
 	txMemoFlagSignersReady
 	txMemoFlagStrictSignersReady
+	txMemoFlagCanonHashReady
 )
 
 // TransactionSerializedSizes contains the protobuf size facts shared by
@@ -202,15 +205,10 @@ func (tx *Transaction) Hash() common.Hash {
 		return common.Hash{}
 	}
 	tx.hashOnce.Do(func() {
-		if tx.pb == nil {
+		if tx.pb == nil || tx.pb.RawData == nil {
 			return
 		}
-		if tx.pb.RawData == nil {
-			tx.hash = emptySHA256Hash
-			tx.memoFlags.Or(txMemoFlagHashReady)
-			return
-		}
-		hash, err := hashProtoMessage(canonicalTransactionRaw(tx.pb.RawData))
+		hash, err := hashProtoMessage(tx.pb.RawData)
 		if err != nil {
 			panic(fmt.Sprintf("transaction raw marshal failed: %v", err))
 		}
@@ -218,6 +216,18 @@ func (tx *Transaction) Hash() common.Hash {
 		tx.memoFlags.Or(txMemoFlagHashReady)
 	})
 	return tx.hash
+}
+
+func (tx *Transaction) canonicalSigningDigest() []byte {
+	if tx == nil || tx.pb == nil || tx.pb.RawData == nil {
+		return emptySHA256Hash[:]
+	}
+	if !transactionRawHasUnknownFields(tx.pb.RawData) {
+		tx.Hash()
+		return tx.hash[:]
+	}
+	CanonicalJavaTransactionHash(tx)
+	return tx.canonHash[:]
 }
 
 func (tx *Transaction) ContractType() corepb.Transaction_Contract_ContractType {
@@ -835,20 +845,39 @@ func (dst *Transaction) CopySignerCacheFrom(src *Transaction) bool {
 	if !hasLegacy && !hasStrict {
 		return false
 	}
-	if srcFlags&txMemoFlagHashReady == 0 {
+	var srcCanonHash common.Hash
+	if src.pb.RawData == nil {
+		srcCanonHash = emptySHA256Hash
+	} else if srcFlags&txMemoFlagCanonHashReady != 0 {
+		srcCanonHash = src.canonHash
+	} else if srcFlags&txMemoFlagHashReady != 0 && !transactionRawHasUnknownFields(src.pb.RawData) {
+		srcCanonHash = src.hash
+	} else {
 		return false
 	}
-	rawHash, rawMatch := equalCanonicalRawDataAndHash(dst.pb.RawData, src.pb.RawData, src.hash)
+	rawHash, rawMatch := equalCanonicalRawDataAndHash(dst.pb.RawData, src.pb.RawData, srcCanonHash)
 	if !rawMatch {
 		return false
 	}
 
-	dst.hashOnce.Do(func() {
-		dst.hash = rawHash
-		dst.memoFlags.Or(txMemoFlagHashReady)
-	})
-	if dst.Hash() != rawHash {
-		return false
+	if dst.pb.RawData != nil {
+		if !transactionRawHasUnknownFields(dst.pb.RawData) {
+			dst.hashOnce.Do(func() {
+				dst.hash = rawHash
+				dst.memoFlags.Or(txMemoFlagHashReady)
+			})
+			if dst.Hash() != rawHash {
+				return false
+			}
+		} else {
+			dst.canonHashOnce.Do(func() {
+				dst.canonHash = rawHash
+				dst.memoFlags.Or(txMemoFlagCanonHashReady)
+			})
+			if CanonicalJavaTransactionHash(dst) != rawHash {
+				return false
+			}
+		}
 	}
 
 	applied := false
@@ -1016,10 +1045,9 @@ func (tx *Transaction) recoverSigners() ([]common.Address, error) {
 // a pure function of the transaction's immutable raw data and signatures, so its
 // result is safe to memoize and to compute concurrently during pre-verification.
 func (tx *Transaction) recoverSignersWithMode(strict bool) ([]common.Address, error) {
-	// Warm the hash once, then lend the recovery routine the Transaction-owned
-	// bytes directly. Keeping Hash's value return in a local [32]byte makes that
-	// copy escape when passed as a slice across the crypto package boundary.
-	tx.Hash()
+	// Warm the canonical Java raw_data digest once, then lend the recovery routine
+	// the Transaction-owned bytes directly without per-call slice escape.
+	digest := tx.canonicalSigningDigest()
 	sigs := tx.Signatures()
 	var addrs []common.Address
 	switch len(sigs) {
@@ -1044,13 +1072,13 @@ func (tx *Transaction) recoverSignersWithMode(strict bool) ([]common.Address, er
 		}
 		var addr common.Address
 		if strict {
-			addr, err = crypto.SigToAddressStrictJava(tx.hash[:], recoverySig)
+			addr, err = crypto.SigToAddressStrictJava(digest, recoverySig)
 		} else {
 			// SigToAddressJavaCompat mirrors java-tron's ECKey.signatureToAddress,
 			// including the point-at-infinity quirk where a recovery that lands on
 			// the infinity point resolves to keccak256("")[12:] rather than
 			// failing (Nile block 18,278,266). Genuine bad signatures still error.
-			addr, err = crypto.SigToAddressJavaCompat(tx.hash[:], recoverySig)
+			addr, err = crypto.SigToAddressJavaCompat(digest, recoverySig)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("transaction: recover signer: %w", err)

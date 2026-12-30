@@ -676,3 +676,52 @@ func TestGenesisToBlock_MatchesJavaTronPrivateChain(t *testing.T) {
 		t.Fatalf("expected 2 genesis txs, got %d", len(block.Transactions()))
 	}
 }
+
+func TestGenesisNetworkCommitments(t *testing.T) {
+	for name, g := range map[string]*params.Genesis{"mainnet": params.DefaultMainnetGenesis(), "nile": params.DefaultNileGenesis()} {
+		block, root, _, err := genesisBlockAndStateRoot(g, state.NewDatabase(ethrawdb.NewMemoryDatabase()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{
+			"mainnet": "733165221e936dbbf03332e93de8bfd9f13e826dc11bc2dfaa861d758cdf8f77",
+			"nile":    "0d395547167d721538de7348a1267789bb39b8fcb707653d202ebb5508f61c39",
+		}
+		if root.Hex() != want[name] || len(block.Transactions()) != 3 {
+			t.Fatalf("%s genesis root %s, txs %d", name, root.Hex(), len(block.Transactions()))
+		}
+	}
+}
+
+func TestGenesisEmptyDefaultsAndDuplicates(t *testing.T) {
+	g := &params.Genesis{Config: params.MainnetChainConfig, Timestamp: 12345}
+	var root common.Hash
+	for _, props := range []map[string]int64{nil, {}} {
+		g.DynamicProperties = props
+		disk := ethrawdb.NewMemoryDatabase()
+		_, hash, err := SetupGenesisBlock(disk, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := GenesisWireBlock(g)
+		if err != nil || block.Hash() != hash || !bytes.Equal(block.Proto().GetBlockHeader().GetRawData().GetTxTrieRoot(), make([]byte, 32)) {
+			t.Fatalf("empty genesis %v: %v", block, err)
+		}
+		got := rawdb.ReadGenesisStateRoot(disk)
+		if root != (common.Hash{}) && root != got {
+			t.Fatalf("nil and empty properties roots differ: %x vs %x", root, got)
+		}
+		root = got
+		dp := loadGenesisDP(t, disk)
+		if dp.NextMaintenanceTime() != g.Timestamp || dp.TotalSignNum() != 5 {
+			t.Fatal("default rooted properties missing")
+		}
+	}
+	g.Accounts = []params.GenesisAccount{{Address: testCoreAddr(1), Balance: 1}, {Address: testCoreAddr(1), Balance: 2}}
+	if _, _, err := SetupGenesisBlock(ethrawdb.NewMemoryDatabase(), g); err == nil || !strings.Contains(err.Error(), "duplicate genesis account") {
+		t.Fatalf("duplicate error: %v", err)
+	}
+	if _, err := GenesisWireBlock(g); err == nil {
+		t.Fatal("emitted duplicate genesis accounts")
+	}
+}

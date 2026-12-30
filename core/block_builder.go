@@ -3,6 +3,7 @@ package core
 import (
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,8 +15,10 @@ import (
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"github.com/tronprotocol/go-tron/vm"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -34,10 +37,11 @@ type BuildBlockOptions struct {
 	// NowFunc() > DeadlineMs (mirrors java-tron Manager.generateBlock's
 	// BLOCK_PRODUCED_TIME_OUT cutoff).
 	DeadlineMs int64
-	// SignerAddr, when non-zero and AllowMultiSign is active, must match
-	// statedb.WitnessPermissionAddress(witnessAddr) (mirrors java-tron
-	// Manager.java:1650-1657).
+	// SignerAddr, when non-zero, must match the witness or its delegated
+	// permission when multi-sign is enabled.
 	SignerAddr tcommon.Address
+	// PQScheme selects PQ-only signing. Zero reserves an ECDSA signature.
+	PQScheme corepb.PQScheme
 	// NowFunc optionally overrides wall-clock time (in Unix milliseconds) for
 	// deterministic deadline testing.
 	NowFunc func() int64
@@ -52,7 +56,8 @@ type BuildBlockOptions struct {
 	// Mirrors java-tron BlockHandleImpl.java:51-53 (`broadcast` before
 	// `pushBlock`) so a maintenance block hits the wire before any PBFT PREPARE
 	// signed by newly rotated SRs can reach java-tron peers.
-	OnSigned func(*types.Block)
+	OnSigned        func(*types.Block)
+	requireEnvelope bool
 }
 
 // BuildBlock assembles a new block from pending transactions.
@@ -100,8 +105,8 @@ func BuildBlockWithOptions(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcom
 // synchronized on Manager), preventing peer blocks, sync sessions, or reorgs
 // from interleaving between block construction and canonical insertion.
 //
-// If signFn or insertBlockLocked fails, FailedTxIDs are NOT returned so the
-// caller does not prematurely evict valid transactions from TxPool.
+// Invalid pending transactions are evicted after a successful trial build.
+// Included ones stay pending until canonical insertion succeeds.
 func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Address, timestamp int64, opts BuildBlockOptions, signFn func(*types.Block) error) (*BuildResult, error) {
 	bc.insertSessionGate.Lock()
 	defer bc.insertSessionGate.Unlock()
@@ -127,9 +132,13 @@ func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Addr
 			return nil, err
 		}
 	}
+	opts.requireEnvelope = true
 	res, err := buildBlockLocked(bc, pool, witnessAddr, timestamp, opts)
 	if err != nil {
 		return nil, err
+	}
+	if pool != nil && len(res.FailedTxIDs) != 0 {
+		pool.RemoveBatch(res.FailedTxIDs)
 	}
 	if signFn != nil {
 		if err := signFn(res.Block); err != nil {
@@ -142,13 +151,10 @@ func (bc *BlockChain) ProduceBlock(pool *txpool.TxPool, witnessAddr tcommon.Addr
 	if err := bc.insertBlockLocked(res.Block); err != nil {
 		return nil, err
 	}
-	// Evict included and failed transactions while still holding chainmu so a
+	// Evict included transactions while still holding chainmu so a
 	// concurrent reorg cannot restore included transactions and then have our
 	// post-lock cleanup delete the newly re-pushed copies.
 	if pool != nil {
-		if len(res.FailedTxIDs) > 0 {
-			pool.RemoveBatch(res.FailedTxIDs)
-		}
 		if txs := res.Block.Transactions(); len(txs) > 0 {
 			included := make([]tcommon.Hash, 0, len(txs))
 			for _, tx := range txs {
@@ -224,14 +230,22 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 
 	// statedb is already opened at parentRoot; reuse it as the system-KV reader
 	// so rooted dynprops load from the parent state the built block extends.
-	dynProps := state.LoadDynamicProperties(bc.buffer, statedb)
+	dynProps, err := state.LoadDynamicPropertiesStrict(bc.buffer, statedb)
+	if err != nil {
+		return nil, fmt.Errorf("load dynamic properties: %w", err)
+	}
 
-	// Match java-tron Manager.generateBlock (lines 1650-1657): when
-	// AllowMultiSign is active and a signing key address is supplied, refuse to
-	// build a block if the signer does not match the witness account's
-	// authorized witness permission address.
-	if dynProps.AllowMultiSign() && opts.SignerAddr != (tcommon.Address{}) {
-		expectedSigner := statedb.WitnessPermissionAddress(witnessAddr)
+	if err := dynProps.LazyError(); err != nil {
+		return nil, fmt.Errorf("load dynamic properties: %w", err)
+	}
+	if opts.PQScheme != corepb.PQScheme_UNKNOWN_PQ_SCHEME && !pqTxSchemeAllowed(opts.PQScheme, dynProps) {
+		return nil, fmt.Errorf("witness scheme %s: %w", opts.PQScheme, ErrPQSignatureNotAllowed)
+	}
+	if opts.SignerAddr != (tcommon.Address{}) {
+		expectedSigner := witnessAddr
+		if dynProps.AllowMultiSign() {
+			expectedSigner = statedb.WitnessPermissionAddress(witnessAddr)
+		}
 		if opts.SignerAddr != expectedSigner {
 			return nil, fmt.Errorf("witness permission mismatch: signer %s != authorized %s", opts.SignerAddr, expectedSigner)
 		}
@@ -245,8 +259,16 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		_ = statedb.GetWitness(addr)
 	}
 
-	// Pull all pending transactions
-	pendingTxs := pool.Pending()
+	// TxPool admission checks transactions independently. It has no Java
+	// PendingManager revoking session carrying earlier pending writes.
+	// Revalidate each envelope and execute in arrival order against this
+	// disposable block view. Only ProduceBlock evicts failures.
+	var pendingTxs []*types.Transaction
+	if pool != nil {
+		pendingTxs = pool.Pending()
+	}
+	forkPassCache := forks.NewVersionPassCache().BlockScope()
+	scratch := applyTransactionScratch{buildingBlock: true, enableBlockTemplates: true}
 
 	// Reset per-block energy accumulator.
 	dynProps.SetBlockEnergyUsage(0)
@@ -258,15 +280,14 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 	shieldedTxCount := 0
 	seenTxIDs := make(map[tcommon.Hash]struct{}, len(pendingTxs))
 	multiSignOwners := make(map[tcommon.Address]struct{})
-	packedOwners := make(map[tcommon.Address]struct{})
 	blockNum := parent.Number() + 1
 
 	nowMs := opts.NowFunc
 	if nowMs == nil {
 		nowMs = func() int64 { return time.Now().UnixMilli() }
 	}
-	// Estimate the serialized Block header size (including 32B TxTrieRoot, 65B
-	// WitnessSignature, and optional 32B AccountStateRoot) so cumulative packed
+	// Estimate the serialized Block header size (including 32B TxTrieRoot, ECDSA
+	// or maximum PQ signature, and optional 32B AccountStateRoot) so cumulative packed
 	// transactions never exceed params.BlockSize (2,000,000 bytes).
 	headerTemplate := &corepb.BlockHeader{
 		RawData: &corepb.BlockHeaderRaw{
@@ -277,8 +298,8 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 			Version:        bc.config.EffectiveBlockVersion(),
 			TxTrieRoot:     make([]byte, tcommon.HashLength),
 		},
-		WitnessSignature: make([]byte, 65),
 	}
+	reserveWitnessSignature(headerTemplate, opts.PQScheme)
 	if dynProps.AllowAccountStateRoot() {
 		headerTemplate.RawData.AccountStateRoot = make([]byte, tcommon.HashLength)
 	}
@@ -304,7 +325,14 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		if hasCanon {
 			_, dupCanon = seenTxIDs[canonHash]
 		}
-		if dupRaw || dupCanon || bc.HasTransactionTx(tx) {
+		duplicate := dupRaw || dupCanon
+		if !duplicate {
+			duplicate, err = bc.hasTransactionBeforeHashes(txHash, canonHash, hasCanon, blockNum)
+			if err != nil {
+				return nil, fmt.Errorf("duplicate lookup: %w", err)
+			}
+		}
+		if duplicate {
 			failedTxIDs = append(failedTxIDs, txHash)
 			continue
 		}
@@ -324,23 +352,17 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		if isShielded && shieldedTxCount >= params.ShieldedTransInBlockCounts {
 			continue
 		}
-		// Match java-tron Manager.generateBlock (lines 1722-1731): isolate
-		// AccountPermissionUpdateContract from any other transaction by the
-		// same owner in the same block (both directions, since TxPool.Pending
-		// returns map iteration order).
+		// Pending is ordered by arrival sequence. Manager.generateBlock
+		// allows earlier normal transactions but defers all later ones
+		// from an owner whose permissions changed in this block.
 		ownerBytes, _, ownerErr := tx.ContractOwnerAddress()
-		hasOwner := ownerErr == nil && len(ownerBytes) > 0
+		hasOwner := ownerErr == nil && len(ownerBytes) == tcommon.AddressLength
 		isPermUpdate := isPermissionMutatingContract(tx.ContractType())
 		var ownerAddr tcommon.Address
 		if hasOwner {
 			ownerAddr = tcommon.BytesToAddress(ownerBytes)
 			if _, blocked := multiSignOwners[ownerAddr]; blocked {
 				continue
-			}
-			if isPermUpdate {
-				if _, alreadyPacked := packedOwners[ownerAddr]; alreadyPacked {
-					continue
-				}
 			}
 		}
 		if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract &&
@@ -351,56 +373,49 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		if hasPQSignature && pqTxCount >= 1000 {
 			continue
 		}
-		if hasOwner && bc.HasPermissionUpdatedOwnerForTx(ownerAddr, tx) {
-			// Match java-tron Manager.generateBlock (lines 1736-1738): an owner
-			// whose permissions changed in a prior block or reorg (including while
-			// this transaction was in flight between ValidateTransaction and
-			// TxPool.Add across a PruneToPool sweep) must have its remaining TxPool
-			// transactions re-verified against current permissions so stale
-			// signatures are evicted instead of producing an invalid block.
-			isNile := bc.effectiveGenesisHash() == params.NileGenesisHash
-			nilePQ1Active := isNile && forks.PassVersionFromStore(statedb, 37, prevBlockTime, dynProps.MaintenanceTimeInterval(), true)
-			multiSigByAddress := forks.PassVersionFromStore(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
-			if err := ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, nilePQ1Active, dynProps); err != nil {
-				log.Debug("Evicting tx invalidated by prior permission update", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
-				failedTxIDs = append(failedTxIDs, txHash)
-				continue
-			}
-			tx.SetValidatedPermToken(bc.permUpdatedOwners.CurrentToken())
-		} else if dynProps.AllowStrictEcdsaValidation() && len(tx.Proto().GetSignature()) > 0 {
-			// Match java-tron Manager.invalidateTransactionVerificationCache (#7001):
-			// transactions admitted to TxPool before Proposal 100 activated must
-			// satisfy strict ECDSA recovery before being packed into a post-100 block.
-			if _, err := tx.RecoverSignersStrict(); err != nil {
-				log.Debug("Evicting tx invalidated by strict ECDSA validation", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
-				failedTxIDs = append(failedTxIDs, txHash)
-				continue
-			}
-		}
 		if bc.engine != nil {
 			// Match java-tron Manager.generateBlock -> processTransaction ->
 			// validateTapos: re-verify TAPOS against the current canonical head
 			// so transactions referencing dropped-fork blocks are evicted
 			// instead of producing a block that InsertBlock/peers reject.
-			if err := ValidateTAPOS(tx, buildBuf); err != nil {
+			if err := ValidateTAPOSStrict(tx, buildBuf); err != nil {
+				if err != ErrTaposBadLength && err != ErrTaposUnknownRef && err != ErrTaposHashMismatch {
+					return nil, fmt.Errorf("build TAPOS check: %w", err)
+				}
 				log.Debug("Evicting tx with stale TAPOS in build", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
 				failedTxIDs = append(failedTxIDs, txHash)
 				continue
 			}
 		}
-		// Producer pulls from txpool whose Add gate already validates the
-		// envelope; re-validating here would re-recover signatures for every
-		// pending tx on every slot. Trust the pool, run only actuator.Validate.
-		result, err := applyTransaction(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, timestamp, blockNum,
+		// Reuse recovered signers, never an admission-time authorization
+		// decision: scheme gates, deduplication and permissions can change.
+		// Standalone BuildBlock unit-test harnesses allow completely unsigned
+		// synthetic fixtures; ProduceBlock, signed transactions, and
+		// permission-updated owners always enforce full envelope validation.
+		validateEnvelope := opts.requireEnvelope ||
+			(hasOwner && bc.HasPermissionUpdatedOwnerForTx(ownerAddr, tx)) ||
+			len(tx.Proto().GetSignature()) > 0 || len(tx.Proto().GetPqAuthSig()) > 0
+		result, err := applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, timestamp, blockNum,
 			bc.vmKV(buildBuf), bc.ActiveWitnesses(), bc.config.EnergyLimitForkBlockNum(), bc.effectiveGenesisHash(),
-			witnessAddr, true, false, false, nil, nil)
+			witnessAddr, true, validateEnvelope, false, forkPassCache, nil, &scratch, nil, nil)
+		if dbErr := dynProps.LazyError(); dbErr != nil {
+			return nil, fmt.Errorf("build dynamic properties: %w", dbErr)
+		}
 		if dbErr := statedb.Error(); dbErr != nil {
 			return nil, fmt.Errorf("statedb error during block build: %w", dbErr)
+		}
+		if errors.Is(err, errTransactionStorage) {
+			return nil, err
 		}
 		if err != nil {
 			log.Debug("Skipping tx in build", "tx", fmt.Sprintf("%x", txHash[:8]), "err", err)
 			failedTxIDs = append(failedTxIDs, txHash)
 			continue // skip failing transactions
+		}
+		vm.ReleaseExecutionLogs(result.Logs)
+		result.Logs = nil
+		if hasOwner && bc.HasPermissionUpdatedOwnerForTx(ownerAddr, tx) {
+			tx.SetValidatedPermToken(bc.permUpdatedOwners.CurrentToken())
 		}
 		txPB := proto.Clone(tx.Proto()).(*corepb.Transaction)
 		// Match java-tron Manager.processTransaction (line 1579) ->
@@ -428,16 +443,11 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		if isShielded {
 			shieldedTxCount++
 		}
-		if hasOwner {
-			packedOwners[ownerAddr] = struct{}{}
-			if isPermUpdate {
-				multiSignOwners[ownerAddr] = struct{}{}
-			}
+		if hasOwner && isPermUpdate {
+			multiSignOwners[ownerAddr] = struct{}{}
 		}
 		statedb.FinalizeTransaction()
-		// Producer builds a single block: nothing to amortize, so no fork-pass
-		// cache (the block-apply path threads bc.versionPassCache instead).
-		accumulateBlockEnergyUsage(dynProps, statedb, prevBlockTime, result, nil)
+		accumulateBlockEnergyUsage(dynProps, statedb, prevBlockTime, result, forkPassCache)
 	}
 
 	var accountStateRoot tcommon.Hash
@@ -486,7 +496,63 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		Transactions: appliedTxProtos,
 	})
 
+	if err := statedb.Error(); err != nil {
+		return nil, fmt.Errorf("finalize build state: %w", err)
+	}
+	if err := dynProps.LazyError(); err != nil {
+		return nil, fmt.Errorf("finalize build properties: %w", err)
+	}
 	return &BuildResult{Block: block, FailedTxIDs: failedTxIDs}, nil
+}
+
+// Include the enclosing BlockHeader length prefix in the size estimate.
+func reserveWitnessSignature(header *corepb.BlockHeader, scheme corepb.PQScheme) {
+	if scheme == corepb.PQScheme_UNKNOWN_PQ_SCHEME {
+		header.WitnessSignature = make([]byte, 65)
+		return
+	}
+	keySize, _ := pq.PublicKeySize(scheme)
+	sigSize := pq.FnDsa512SignatureMaxSize
+	if scheme == corepb.PQScheme_ML_DSA_44 {
+		sigSize = pq.MlDsa44SignatureSize
+	}
+	header.PqAuthSig = &corepb.PQAuthSig{Scheme: scheme, PublicKey: make([]byte, keySize), Signature: make([]byte, sigSize)}
+}
+
+// PQSigner keeps private key custody with the caller. Sign receives the
+// SHA-256 digest of BlockHeader.raw_data, without the block number prefix.
+type PQSigner struct {
+	Scheme    corepb.PQScheme
+	PublicKey []byte
+	Sign      func(digest []byte) ([]byte, error)
+}
+
+// SignBlockWithPQ installs a PQ-only signature after verifying the callback
+// output with the configured public key. Failure leaves the header unchanged.
+func SignBlockWithPQ(block *types.Block, signer PQSigner) error {
+	if block == nil || block.Proto().GetBlockHeader().GetRawData() == nil || signer.Sign == nil {
+		return fmt.Errorf("missing PQ signer or block header")
+	}
+	addr, err := pq.Address(signer.Scheme, signer.PublicKey)
+	if err != nil {
+		return err
+	}
+	data, err := proto.Marshal(block.Proto().BlockHeader.RawData)
+	if err != nil {
+		return fmt.Errorf("marshal header: %w", err)
+	}
+	digest := sha256.Sum256(data)
+	sig, err := signer.Sign(append([]byte(nil), digest[:]...))
+	if err != nil {
+		return fmt.Errorf("sign PQ header: %w", err)
+	}
+	auth := &corepb.PQAuthSig{Scheme: signer.Scheme, PublicKey: append([]byte(nil), signer.PublicKey...), Signature: append([]byte(nil), sig...)}
+	if err := pq.Validate(auth, addr, digest[:]); err != nil {
+		return err
+	}
+	block.SetWitnessSignature(nil)
+	block.Proto().BlockHeader.PqAuthSig = auth
+	return nil
 }
 
 // SignBlock signs the block with the witness private key.
@@ -504,6 +570,7 @@ func SignBlock(block *types.Block, privKey *ecdsa.PrivateKey) error {
 		return fmt.Errorf("sign: %w", err)
 	}
 
+	block.Proto().BlockHeader.PqAuthSig = nil
 	block.SetWitnessSignature(sig)
 	return nil
 }

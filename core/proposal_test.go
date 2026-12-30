@@ -7,6 +7,7 @@ import (
 	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
 func TestProcessProposals_Approved(t *testing.T) {
@@ -233,4 +234,43 @@ func TestApplyProposalSideEffects_AddSystemContract(t *testing.T) {
 	check(t, runProposal(70, 86400, 1000), []int{54, 55, 56, 57, 58})
 	// Proposal 77 (ALLOW_CANCEL_ALL_UNFREEZE_V2) → bit 59
 	check(t, runProposal(77, 1, 1000), []int{59})
+}
+
+func TestProposalEmptyScheduleAndCachePublication(t *testing.T) {
+	for _, corrupt := range []bool{true, false} {
+		s := newTestState(t)
+		cache := newProposalScanCache()
+		dp := state.NewDynamicProperties()
+		for _, p := range []*rawdb.Proposal{
+			{ID: 1, State: rawdb.ProposalStateApproved},
+			{ID: 2, State: rawdb.ProposalStateCanceled},
+			{ID: 3, State: rawdb.ProposalStatePending, ExpirationTime: 10, Parameters: map[int64]int64{5: 123}},
+		} {
+			if err := s.WriteProposal(p.ID, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.WriteProposalIndex([]int64{1, 2, 3}); err != nil {
+			t.Fatal(err)
+		}
+		if corrupt {
+			// Malformed proposal 1 is encountered last, after a processed and a canceled row.
+			if err := s.SystemKVPut(kvdomains.SystemProposal, []byte{'p', 0, 0, 0, 0, 0, 0, 0, 1}, []byte("{")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := ProcessProposals(nil, s, dp, nil, 10, nil, cache)
+		if corrupt {
+			if err == nil || cache.isTerminal(2) || cache.isTerminal(3) {
+				t.Fatalf("aborted scan: cache %v err %v", cache.terminal, err)
+			}
+			continue
+		}
+		if err != nil || dp.WitnessPayPerBlock() != 123 || s.ReadProposal(3).State != rawdb.ProposalStateApproved {
+			t.Fatalf("zero threshold approval: %v", err)
+		}
+		if cache.terminalKind(2) != proposalTerminalCanceled || !cache.isTerminal(1) || !cache.isTerminal(3) {
+			t.Fatal("successful scan did not publish all terminal states")
+		}
+	}
 }

@@ -1132,8 +1132,8 @@ func TestCanonicalTransactionHashSizesAndSigners(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tx := range []*Transaction{NewTransactionFromPB(&pb), b.Transactions()[0]} {
-		if tx.Hash() != want || !tx.HasUnknownWireFields() {
-			t.Fatalf("unexpected hash %x", tx.Hash())
+		if CanonicalJavaTransactionHash(tx) != want || tx.Hash() == want || !tx.HasUnknownWireFields() {
+			t.Fatalf("unexpected hashes wire=%x canon=%x want=%x", tx.Hash(), CanonicalJavaTransactionHash(tx), want)
 		}
 		if sizes := tx.SerializedSizes(); sizes.Full != len(canonical) || sizes.WithoutRet != len(canonical) {
 			t.Fatalf("sizes %+v", sizes)
@@ -1146,7 +1146,8 @@ func TestCanonicalTransactionHashSizesAndSigners(t *testing.T) {
 		}
 	}
 	assertBlockTransactionHashOracles(t, wire)
-	if NewTransactionFromPB(&corepb.Transaction{}).Hash() != sha256.Sum256(nil) {
+	emptyTx := NewTransactionFromPB(&corepb.Transaction{})
+	if CanonicalJavaTransactionHash(emptyTx) != sha256.Sum256(nil) || emptyTx.Hash() != (common.Hash{}) {
 		t.Fatal("missing raw_data digest")
 	}
 }

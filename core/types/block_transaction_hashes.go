@@ -175,6 +175,16 @@ func (message *transactionHashWireMessage) canonical(ctx context.Context, data [
 // block is validated before the first callback; callback errors and context
 // cancellation stop iteration immediately, without replaying previous results.
 func IterateBlockTransactionHashes(ctx context.Context, data []byte, yield func(int, common.Hash) error) error {
+	return iterateBlockTransactionHashesMode(ctx, data, false, yield)
+}
+
+// IterateCanonicalJavaBlockTransactionHashes visits the Java-canonical
+// transaction IDs produced by CanonicalJavaTransactionHash(tx), in ordinal order.
+func IterateCanonicalJavaBlockTransactionHashes(ctx context.Context, data []byte, yield func(int, common.Hash) error) error {
+	return iterateBlockTransactionHashesMode(ctx, data, true, yield)
+}
+
+func iterateBlockTransactionHashesMode(ctx context.Context, data []byte, canonicalJava bool, yield func(int, common.Hash) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -201,7 +211,11 @@ func IterateBlockTransactionHashes(ctx context.Context, data []byte, yield func(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := yield(ordinal, tx.Hash()); err != nil {
+			hash := tx.Hash()
+			if canonicalJava {
+				hash = CanonicalJavaTransactionHash(tx)
+			}
+			if err := yield(ordinal, hash); err != nil {
 				return err
 			}
 		}
@@ -218,8 +232,14 @@ func IterateBlockTransactionHashes(ctx context.Context, data []byte, yield func(
 		if number != 1 {
 			continue
 		}
-		// Java hashes the default instance for absent raw_data as well.
-		hash := emptySHA256Hash
+		// The complete canonical check above guarantees raw_data, if present,
+		// is the first field and occurs once. Absent raw_data has a zero Go ID
+		// (or SHA-256("") in Java mode); an explicitly present empty raw_data
+		// hashes the empty byte string.
+		var hash common.Hash
+		if canonicalJava {
+			hash = emptySHA256Hash
+		}
 		if len(transaction) != 0 && transaction[0] == byte(protowire.EncodeTag(1, protowire.BytesType)) {
 			raw, _ := protowire.ConsumeBytes(transaction[1:])
 			hash = sha256.Sum256(raw)

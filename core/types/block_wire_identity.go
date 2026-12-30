@@ -647,17 +647,49 @@ func NormalizeJavaBlockProto(blk *corepb.Block) *corepb.Block {
 	return cloned
 }
 
-// CanonicalJavaTransactionHash returns the memoized Java raw_data digest.
+// CanonicalJavaTransactionHash returns the Java-compatible SHA-256 hash of tx's
+// raw_data, matching protobuf-java UnknownFieldSet canonical ordering on non-canonical
+// transactions and SHA-256("") when raw_data is absent, while reusing tx.Hash() with
+// zero overhead on standard transactions.
 func CanonicalJavaTransactionHash(tx *Transaction) common.Hash {
-	return tx.Hash()
+	if tx == nil {
+		return common.Hash{}
+	}
+	if tx.pb == nil || tx.pb.RawData == nil {
+		return emptySHA256Hash
+	}
+	if !transactionRawHasUnknownFields(tx.pb.RawData) {
+		return tx.Hash()
+	}
+	tx.canonHashOnce.Do(func() {
+		hash, err := hashProtoMessage(canonicalTransactionRaw(tx.pb.RawData))
+		if err != nil {
+			panic(fmt.Sprintf("transaction canonical raw marshal failed: %v", err))
+		}
+		tx.canonHash = hash
+		tx.memoFlags.Or(txMemoFlagCanonHashReady)
+	})
+	return tx.canonHash
 }
 
-// CanonicalJavaBlockHash returns the memoized Java BlockID.
+// CanonicalJavaBlockHash returns the Java-compatible TRON BlockID hash of block,
+// canonicalizing unknown protobuf fields in BlockHeader.raw_data if present while
+// preserving block.Hash() as the raw Go protobuf wire hash on non-canonical blocks.
 func CanonicalJavaBlockHash(block *Block) common.Hash {
 	if block == nil {
 		return common.Hash{}
 	}
-	return block.Hash()
+	hdrRaw := block.Proto().GetBlockHeader().GetRawData()
+	if hdrRaw == nil || !blockHeaderRawHasUnknownFields(hdrRaw) {
+		return block.Hash()
+	}
+	rawBytes, err := CanonicalJavaBlockHeaderRawBytes(hdrRaw)
+	if err != nil {
+		return block.Hash()
+	}
+	sum := sha256.Sum256(rawBytes)
+	binary.BigEndian.PutUint64(sum[:8], uint64(hdrRaw.GetNumber()))
+	return common.BytesToHash(sum[:])
 }
 
 func canonicalBlockWire(ctx context.Context, data []byte) (context.Context, bool, error) {

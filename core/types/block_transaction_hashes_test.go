@@ -72,15 +72,38 @@ func assertBlockTransactionHashOracles(t *testing.T, wire []byte) {
 		}
 	}
 	var generatedHashes []common.Hash
+	var wantJavaHashes []common.Hash
 	for _, tx := range generated.Transactions {
-		encoded, err := CanonicalJavaTransactionRawBytes(tx.RawData)
+		var hash common.Hash
+		if tx.RawData != nil {
+			encoded, err := (proto.MarshalOptions{Deterministic: true}).Marshal(tx.RawData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash = sha256.Sum256(encoded)
+		}
+		generatedHashes = append(generatedHashes, hash)
+		canonEncoded, err := CanonicalJavaTransactionRawBytes(tx.RawData)
 		if err != nil {
 			t.Fatal(err)
 		}
-		generatedHashes = append(generatedHashes, sha256.Sum256(encoded))
+		wantJavaHashes = append(wantJavaHashes, sha256.Sum256(canonEncoded))
 	}
 	if !reflect.DeepEqual(got, generatedHashes) {
 		t.Fatalf("generated hashes differ: got=%x want=%x wire=%x", got, generatedHashes, wire)
+	}
+	var gotJava []common.Hash
+	if err := IterateCanonicalJavaBlockTransactionHashes(context.Background(), wire, func(ordinal int, h common.Hash) error {
+		if ordinal != len(gotJava) {
+			t.Fatalf("java ordinal=%d want=%d", ordinal, len(gotJava))
+		}
+		gotJava = append(gotJava, h)
+		return nil
+	}); err != nil {
+		t.Fatalf("IterateCanonicalJavaBlockTransactionHashes: %v", err)
+	}
+	if !reflect.DeepEqual(gotJava, wantJavaHashes) {
+		t.Fatalf("canonical java hashes differ: got=%x want=%x wire=%x", gotJava, wantJavaHashes, wire)
 	}
 }
 

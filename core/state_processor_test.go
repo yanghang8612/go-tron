@@ -475,7 +475,7 @@ func TestApplyTransactionRejectsTruncatedLegacyAssetForNewRecipient(t *testing.T
 	}
 
 	_, err = ApplyTransaction(statedb, state.NewDynamicProperties(), makeTestTransferAssetTx(1, 2, assetName, 100), 3000, 3000, 1, nil, nil, true, false)
-	if err == nil || !strings.Contains(err.Error(), "rooted state access failed") || !strings.Contains(err.Error(), "decode legacy asset issue") {
+	if err == nil || !strings.Contains(err.Error(), "rooted state access failed") || !strings.Contains(err.Error(), "decode asset metadata") || !strings.Contains(err.Error(), "truncated") {
 		t.Fatalf("apply error = %v, want truncated asset corruption", err)
 	}
 	if statedb.AccountExists(recipient) {
@@ -1521,5 +1521,155 @@ func TestApplyTransaction_RollsBackPreExecutionFeesOnMemoFailure(t *testing.T) {
 	}
 	if got := dp.BurnTrxAmount(); got != 0 {
 		t.Fatalf("burn_trx_amount should be rolled back, got %d", got)
+	}
+}
+
+func TestStateProcessorNilBlockAndTransactions(t *testing.T) {
+	b := receivedBlock(makeTestTransferTx(1, 2, 1))
+	b.Transactions()[0] = nil
+	for _, block := range []*types.Block{nil, types.NewBlockFromPB(nil), b, receivedBlock(nil)} {
+		if _, err := ProcessBlock(nil, nil, block, nil, nil, 0, true); err == nil {
+			t.Fatal("nil block or transaction accepted")
+		}
+	}
+	if _, err := ProcessBlockWithCallTraces(nil, nil, nil, nil, nil, nil, 0, 0, nil, nil); err == nil {
+		t.Fatal("nil trace block accepted")
+	}
+	if countShieldedTransfers(nil) != 0 || countShieldedTransfers(b) != 0 {
+		t.Fatal("nil transaction counted as shielded")
+	}
+}
+
+// withDistinctTransactionIDs puts field 99 before 50, then hashes both the
+// original protobuf and Java's sorted representation. Transaction.Hash now
+// returns the canonical ID, so it cannot stand in for the wire digest.
+func withDistinctTransactionIDs(t *testing.T, tx *types.Transaction) (tcommon.Hash, tcommon.Hash) {
+	t.Helper()
+	tx.Proto().RawData.ProtoReflect().SetUnknown([]byte{0x98, 0x06, 7, 0x90, 0x03, 3})
+	tx.ResetCaches()
+	wire, err := proto.Marshal(tx.Proto().RawData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, canon := sha256Sum(wire), types.CanonicalJavaTransactionHash(tx)
+	if raw == canon {
+		t.Fatal("need distinct wire and Java identifiers")
+	}
+	return raw, canon
+}
+
+func TestStateProcessorCanonicalTraceAndInfoIDs(t *testing.T) {
+	s := newTestState(t)
+	from, to := testCoreAddr(1), testCoreAddr(2)
+	s.CreateAccount(from, corepb.AccountType_Normal)
+	s.AddBalance(from, 10_000_000)
+	alias := buildTransferTx(t, from, to, 100, 0)
+	_, want := withDistinctTransactionIDs(t, alias)
+	b := receivedBlock(alias)
+	s.BeginBalanceTrace(1, b.Hash().Bytes(), 3000)
+	infos, err := ProcessBlock(s, state.NewDynamicProperties(), b, nil, nil, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace, _ := s.FinishBalanceTrace()
+	if len(infos) != 1 || !bytes.Equal(infos[0].Id, want[:]) || len(trace.TransactionBalanceTrace) != 1 || !bytes.Equal(trace.TransactionBalanceTrace[0].TransactionIdentifier, want[:]) {
+		t.Fatalf("identifiers differ from %x: info %v, trace %v", want, infos, trace)
+	}
+}
+
+type processorKVFault struct {
+	ethdb.Database
+	hash                       tcommon.Hash
+	readErr, putErr, deleteErr error
+}
+
+func (db processorKVFault) Put([]byte, []byte) error { return db.putErr }
+func (db processorKVFault) Delete([]byte) error      { return db.deleteErr }
+func (db processorKVFault) BlockHashByNumberStrict(n uint64) (tcommon.Hash, bool, error) {
+	return db.hash, n == 0 && db.readErr == nil, db.readErr
+}
+
+func TestStateProcessorStickyWritesAndColdGenesis(t *testing.T) {
+	db := processorKVFault{Database: ethrawdb.NewMemoryDatabase(), putErr: errors.New("put"), deleteErr: errors.New("delete"), readErr: errors.New("block hash")}
+	sticky := &stickyErrBufferedKV{BufferedKVStore: db}
+	if err := sticky.Put(nil, nil); err != db.putErr || sticky.firstErr != err {
+		t.Fatal("lost Put error")
+	}
+	if err := sticky.Delete(nil); err != db.deleteErr || sticky.firstErr != db.putErr {
+		t.Fatal("lost first error")
+	}
+	sticky.firstErr = nil
+	_ = sticky.Delete(nil)
+	if sticky.firstErr != db.deleteErr {
+		t.Fatal("lost Delete error")
+	}
+	sticky.firstErr = nil
+	if _, ok := sticky.BlockHashByNumber(0); ok || sticky.firstErr != db.readErr {
+		t.Fatal("lost strict block hash error")
+	}
+	s := newTestState(t)
+	dp := state.NewDynamicProperties()
+	s.WriteForkStats(34, bytes.Repeat([]byte{forks.VoteUpgrade}, 27))
+	run := func() error {
+		_, err := ApplyTransaction(s, dp, makeExchangeTransactionTx(1), 1700000000000, 1700000000000, 1, db, nil, false, false)
+		return err
+	}
+	if err := run(); !errors.Is(err, db.readErr) {
+		t.Fatalf("genesis lookup: %v", err)
+	}
+	db.readErr = nil
+	db.hash = params.NileGenesisHash
+	if err := run(); !errors.Is(err, ErrExchangeRejected) {
+		t.Fatalf("cold Nile genesis did not select fork 34: %v", err)
+	}
+}
+
+type timeoutAttempt struct {
+	calls  int
+	always bool
+}
+
+func (a *timeoutAttempt) Validate(*actuator.Context) error { return nil }
+func (a *timeoutAttempt) Execute(ctx *actuator.Context) (*actuator.Result, error) {
+	a.calls++
+	ctx.State.AddBalance(testProcessorAddr(2), 123)
+	ctx.DynProps.SetBlockEnergyUsage(ctx.DynProps.BlockEnergyUsage() + 1)
+	ret := corepb.Transaction_Result_SUCCESS
+	if a.always || a.calls == 1 {
+		ret = corepb.Transaction_Result_OUT_OF_TIME
+	}
+	return &actuator.Result{ContractRet: int32(ret)}, nil
+}
+
+func TestApplyTransactionProducerTimeoutRetriesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		building, always bool
+		calls            int
+		want             corepb.Transaction_ResultContractResult
+	}{
+		{"recovers", true, false, 2, corepb.Transaction_Result_SUCCESS},
+		{"persistent", true, true, 2, corepb.Transaction_Result_OUT_OF_TIME},
+		{"replay", false, false, 1, corepb.Transaction_Result_OUT_OF_TIME},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dp := newValidatorState(t)
+			owner, to := testProcessorAddr(1), testProcessorAddr(2)
+			s.CreateAccount(owner, corepb.AccountType_Normal)
+			s.CreateAccount(to, corepb.AccountType_Normal)
+			s.AddBalance(owner, 10_000_000)
+			dp.SetMemoFee(50)
+			tx := makeTestTriggerTx(1, to, nil)
+			tx.Proto().RawData.Data = []byte("memo")
+			ctx := &actuator.Context{State: s, DynProps: dp, Tx: tx, TrustTransactionRet: !tc.building}
+			act := &timeoutAttempt{always: tc.always}
+			result, err := executeTransaction(ctx, act, true, measureTransactionWireSizes(tx), bandwidthConsumeOptions{}, func(string) error { return s.Error() })
+			if err != nil || act.calls != tc.calls || result.ContractRet != int32(tc.want) {
+				t.Fatalf("attempts %d result %v err %v", act.calls, result, err)
+			}
+			if s.GetBalance(owner) != 10_000_000-50 || s.GetBalance(to) != 123 || dp.BlockEnergyUsage() != 1 || result.Fee != 50 {
+				t.Fatalf("leaked first attempt: balances %d/%d energy %d fee %d", s.GetBalance(owner), s.GetBalance(to), dp.BlockEnergyUsage(), result.Fee)
+			}
+		})
 	}
 }

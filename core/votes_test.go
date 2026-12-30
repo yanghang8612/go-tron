@@ -61,6 +61,7 @@ func TestApplyPendingVotes_SameBlockVisibility(t *testing.T) {
 
 	voter := testCoreAddr(1)
 	witness := testCoreAddr(2)
+	statedb.CreateAccount(witness, corepb.AccountType_Normal)
 	statedb.PutWitness(witness, "http://w") // VoteCount starts at 0.
 
 	// Stage the voter's index into the witness enumeration the drain folds into
@@ -165,5 +166,20 @@ func TestPendingVoteDeltasStrictSurfacesCorruptRows(t *testing.T) {
 	}
 	if got, applied := pendingVoteDeltas(statedb); got != nil || applied {
 		t.Fatalf("compat pendingVoteDeltas corrupt row = %v applied %v, want nil false", got, applied)
+	}
+}
+
+func TestVotesIgnoreWitnessWithoutAccount(t *testing.T) {
+	s := newTestState(t)
+	voter, orphan := testCoreAddr(1), testCoreAddr(2)
+	s.PutWitness(orphan, "http://orphan")
+	if err := s.WriteVotes(voter, &corepb.Votes{Address: voter.Bytes(), NewVotes: []*corepb.Vote{{VoteAddress: orphan.Bytes(), VoteCount: 10}}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := applyPendingVotes(s); !ok || err != nil {
+		t.Fatalf("drain: %v %v", ok, err)
+	}
+	if s.AccountExists(orphan) || s.GetWitness(orphan).VoteCount() != 0 || s.ReadVotes(voter) != nil {
+		t.Fatal("orphan received votes or drain incomplete")
 	}
 }

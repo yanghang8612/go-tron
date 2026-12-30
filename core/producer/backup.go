@@ -102,6 +102,9 @@ type backupMember struct {
 // EncodeKeepAlive encodes a java-tron wire-compatible BACKUP_KEEP_ALIVE UDP
 // packet: [0x05] || proto.Marshal(Discover.BackupMessage{Flag, Priority}).
 func EncodeKeepAlive(flag bool, priority int32) ([]byte, error) {
+	if priority <= 0 {
+		priority = 1
+	}
 	payload, err := proto.Marshal(&corepb.BackupMessage{
 		Flag:     flag,
 		Priority: priority,
@@ -138,6 +141,9 @@ func EncodeAuthenticatedKeepAlive(flag bool, priority int32, timestampMs int64, 
 	if len(authKey) == 0 {
 		return nil, errors.New("empty backup auth key")
 	}
+	if priority <= 0 {
+		priority = 1
+	}
 	payload, err := proto.Marshal(&corepb.BackupMessage{
 		Flag:     flag,
 		Priority: priority,
@@ -166,18 +172,19 @@ func DecodeAuthenticatedKeepAlive(packet []byte, authKey []byte, nowMs int64) (f
 	if packet[0] != BackupAuthKeepAliveMsgType {
 		return false, 0, fmt.Errorf("unauthenticated or unexpected backup message type 0x%02x", packet[0])
 	}
-	tsMs := int64(binary.BigEndian.Uint64(packet[1:9]))
-	delta := nowMs - tsMs
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta > backupAuthTimestampWindowMs {
-		return false, 0, fmt.Errorf("backup keep-alive timestamp outside freshness window (%dms)", delta)
-	}
 	payload := packet[backupAuthHeaderSize:]
 	expectedMAC := computeBackupMAC(authKey, packet[0:9], payload)
 	if !hmac.Equal(packet[9:9+sha256.Size], expectedMAC) {
 		return false, 0, errors.New("backup keep-alive HMAC verification failed")
+	}
+	tsMs := int64(binary.BigEndian.Uint64(packet[1:9]))
+	// Order the signed endpoints before subtracting in the unsigned domain.
+	delta := uint64(nowMs) - uint64(tsMs)
+	if tsMs > nowMs {
+		delta = uint64(tsMs) - uint64(nowMs)
+	}
+	if delta > uint64(backupAuthTimestampWindowMs) {
+		return false, 0, fmt.Errorf("backup keep-alive timestamp outside freshness window (%dms)", delta)
 	}
 	var msg corepb.BackupMessage
 	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &msg); err != nil {
@@ -207,6 +214,7 @@ type BackupManager struct {
 	dnsRefreshPeriod  time.Duration
 	listenAddr        string
 	localIP           string
+	localIPs          map[string]bool
 	authKey           []byte
 	enableIPv6        bool
 	requireLiveBlock  bool
@@ -254,6 +262,9 @@ type statusChangeEvent struct {
 
 // NewBackupManager validates cfg and constructs a BackupManager.
 func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
+	if cfg.Priority <= 0 {
+		cfg.Priority = 1
+	}
 	port := cfg.Port
 	if port == 0 && cfg.ListenAddr == "" {
 		port = DefaultBackupPort
@@ -275,6 +286,15 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		localIP = detectLocalIP()
 	}
 
+	localIPs := map[string]bool{localIP: true}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, addr := range addrs {
+			if n, ok := addr.(*net.IPNet); ok && !n.IP.IsLoopback() && !n.IP.IsUnspecified() {
+				localIPs[n.IP.String()] = true
+			}
+		}
+	}
+
 	var authKeyCopy []byte
 	if len(cfg.AuthKey) > 0 {
 		authKeyCopy = append([]byte(nil), cfg.AuthKey...)
@@ -288,6 +308,7 @@ func NewBackupManager(cfg BackupConfig) (*BackupManager, error) {
 		dnsRefreshPeriod:  dnsRefresh,
 		listenAddr:        strings.TrimSpace(cfg.ListenAddr),
 		localIP:           localIP,
+		localIPs:          localIPs,
 		authKey:           authKeyCopy,
 		enableIPv6:        cfg.EnableIPv6,
 		requireLiveBlock:  cfg.RequireLiveBlock,
@@ -375,7 +396,7 @@ func (bm *BackupManager) effectiveSelfPortLocked() int {
 }
 
 func (bm *BackupManager) isSelfMemberLocked(member backupMember) bool {
-	if member.ip == "" || member.ip != bm.localIP {
+	if member.ip == "" || !bm.localIPs[member.ip] {
 		return false
 	}
 	if !member.explicitPort {
@@ -775,18 +796,17 @@ func (bm *BackupManager) HandleKeepAlive(peerIP string, peerPort int, flag bool,
 
 	bm.lastKeepAliveMs = bm.nowMs()
 
-	if bm.status == BackupStatusInit && (flag || peerPriority > bm.priority) {
+	// Use the MASTER tie-break in INIT too, so equal peers cannot
+	// indefinitely refresh each other's election timer.
+	peerWins := peerPriority > bm.priority || (peerPriority == bm.priority && bm.localIP < peerIP)
+	if bm.status == BackupStatusInit && (flag || peerWins) {
 		bm.setStatusLocked(BackupStatusSlave)
 		bm.mu.Unlock()
 		return true
 	}
 
-	if bm.status == BackupStatusMaster && flag {
-		if peerPriority > bm.priority {
-			bm.setStatusLocked(BackupStatusSlave)
-		} else if peerPriority == bm.priority && bm.localIP < peerIP {
-			bm.setStatusLocked(BackupStatusSlave)
-		}
+	if bm.status == BackupStatusMaster && flag && peerWins {
+		bm.setStatusLocked(BackupStatusSlave)
 	}
 	bm.mu.Unlock()
 	return true
@@ -866,7 +886,16 @@ func (bm *BackupManager) Tick() {
 			bm.setStatusLocked(BackupStatusInit)
 			bm.lastKeepAliveMs = now
 		} else {
-			bm.setStatusLocked(BackupStatusMaster)
+			resolved := true
+			for _, m := range bm.members {
+				if m.ip == "" {
+					resolved = false
+					break
+				}
+			}
+			if resolved {
+				bm.setStatusLocked(BackupStatusMaster)
+			}
 		}
 	}
 	status := bm.status
@@ -1032,6 +1061,8 @@ func (bm *BackupManager) refreshMemberIPs(ctx context.Context) {
 		timeout = defaultBackupDNSLookupTimeout
 	}
 
+	// Apply DNS changes and remove self addresses in one critical section.
+	// Resolve off-lock so a slow peer cannot hold up the election.
 	for i, m := range snapshot {
 		if ctx.Err() != nil {
 			return
@@ -1049,16 +1080,22 @@ func (bm *BackupManager) refreshMemberIPs(ctx context.Context) {
 			log.Warn("Backup DNS refresh failed; keeping previous IP", "domain", m.host, "ip", m.ip, "err", err)
 			continue
 		}
-		bm.mu.Lock()
-		if i < len(bm.members) && bm.members[i].raw == m.raw {
-			if newIP != m.ip {
-				log.Info("Backup member IP refreshed", "domain", m.host, "oldIP", m.ip, "newIP", newIP)
-			}
-			bm.members[i].ip = newIP
-			bm.members[i].allIPs = allIPs
-		}
-		bm.mu.Unlock()
+		snapshot[i].ip = newIP
+		snapshot[i].allIPs = allIPs
 	}
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	for i, m := range snapshot {
+		if !m.isDomain || i >= len(bm.members) || bm.members[i].raw != m.raw {
+			continue
+		}
+		if old := bm.members[i].ip; old != m.ip {
+			log.Info("Backup member IP refreshed", "domain", m.host, "oldIP", old, "newIP", m.ip)
+		}
+		bm.members[i].ip = m.ip
+		bm.members[i].allIPs = m.allIPs
+	}
+	bm.pruneSelfMembersLocked()
 }
 
 func parseBackupMember(raw string, defaultPort int) (backupMember, error) {

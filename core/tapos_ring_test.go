@@ -87,8 +87,8 @@ func TestVMTaposRingFastPathContiguityAndInvalidation(t *testing.T) {
 	// Transient non-NotFound I/O error must NOT poison the ring cache.
 	counting.injectErr = errors.New("transient disk error")
 	txTransient := makeTaposTx(500, h10)
-	if err := ValidateTAPOS(txTransient, store); !errors.Is(err, ErrTaposUnknownRef) {
-		t.Fatalf("expected ErrTaposUnknownRef under transient error, got %v", err)
+	if err := ValidateTAPOS(txTransient, store); !errors.Is(err, counting.injectErr) {
+		t.Fatalf("lost transient TAPOS error: %v", err)
 	}
 	counting.injectErr = nil
 	if err := rawdb.WriteTaposRef(base, 500, h12); err != nil {

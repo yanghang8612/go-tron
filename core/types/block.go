@@ -321,7 +321,7 @@ func (b *Block) Hash() common.Hash {
 	defer b.hashMu.Unlock()
 	if !b.hashDone {
 		if b.pb != nil && b.pb.BlockHeader != nil && b.pb.BlockHeader.RawData != nil {
-			data, err := CanonicalJavaBlockHeaderRawBytes(b.pb.BlockHeader.RawData)
+			data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(b.pb.BlockHeader.RawData)
 			if err != nil {
 				panic(fmt.Sprintf("block header marshal failed: %v", err))
 			}
@@ -1011,11 +1011,10 @@ func varintFieldValue(fieldData []byte) (uint64, bool) {
 	return value, valueLen >= 0 && tagLen+valueLen == len(fieldData)
 }
 
-func appendCanonicalUnknown(dst, fieldData []byte, _ protowire.Number, _ protowire.Type) []byte {
-	// Normalize the entire value, including length prefixes and nested groups.
-	// Ordering across segments is handled once on the complete message.
-	canonical, _ := canonicalizeUnknownBytes(fieldData)
-	return append(dst, canonical...)
+func appendCanonicalUnknown(dst, fieldData []byte, field protowire.Number, wireType protowire.Type) []byte {
+	_, _, tagLen := protowire.ConsumeTag(fieldData)
+	dst = protowire.AppendTag(dst, field, wireType)
+	return append(dst, fieldData[tagLen:]...)
 }
 
 // firstPQBlockVersion is VERSION_4_8_2_PQ1. Blocks below this version were
@@ -1217,8 +1216,26 @@ func UnmarshalBlockHeader(data []byte) (*Block, error) {
 }
 
 // BlockHeaderSummaryFromRaw decodes only the block header fields needed for
-// BlockID and ParentHash validation without unmarshaling transaction bodies.
+// BlockID and ParentHash validation without unmarshaling transaction bodies,
+// matching Block.Hash() deterministic Go protobuf encoding.
 func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
+	return blockHeaderSummaryFromRawMode(data, false)
+}
+
+// CanonicalJavaBlockIDFromRaw decodes the Java-canonical BlockID directly from
+// raw block wire bytes without unmarshaling transaction bodies.
+func CanonicalJavaBlockIDFromRaw(data []byte) (BlockID, error) {
+	id, _, err := blockHeaderSummaryFromRawMode(data, true)
+	return id, err
+}
+
+// CanonicalJavaBlockHeaderSummaryFromRaw decodes the Java-canonical BlockID and
+// ParentHash directly from raw block wire bytes without unmarshaling transactions.
+func CanonicalJavaBlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
+	return blockHeaderSummaryFromRawMode(data, true)
+}
+
+func blockHeaderSummaryFromRawMode(data []byte, canonicalJava bool) (BlockID, common.Hash, error) {
 	var number uint64
 	var parent, encoded []byte
 	if raw, ok := canonicalHeaderRaw(data); ok {
@@ -1233,7 +1250,11 @@ func BlockHeaderSummaryFromRaw(data []byte) (BlockID, common.Hash, error) {
 			return BlockID{}, common.Hash{}, err
 		}
 		number, parent = uint64(header.RawData.Number), header.RawData.ParentHash
-		encoded, err = CanonicalJavaBlockHeaderRawBytes(header.RawData)
+		if canonicalJava {
+			encoded, err = CanonicalJavaBlockHeaderRawBytes(header.RawData)
+		} else {
+			encoded, err = (proto.MarshalOptions{Deterministic: true}).Marshal(header.RawData)
+		}
 		if err != nil {
 			return BlockID{}, common.Hash{}, fmt.Errorf("block raw header marshal: %w", err)
 		}

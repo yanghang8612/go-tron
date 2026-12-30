@@ -1,8 +1,11 @@
 package core
 
 import (
+	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/forks"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/params"
 )
 
@@ -11,43 +14,59 @@ type cachedForkStatsStore struct {
 	cache   map[int32][]byte
 }
 
-func (s *cachedForkStatsStore) ReadForkStats(version int32) []byte {
-	if cached, ok := s.cache[version]; ok {
-		return cloneForkStats(cached)
+func (s *cachedForkStatsStore) Error() error { return s.statedb.Error() }
+
+func (s *cachedForkStatsStore) ReadForkStatsStrict(version int32) ([]byte, error) {
+	if err := s.Error(); err != nil {
+		return nil, err
 	}
-	stats := s.statedb.ReadForkStats(version)
+	if cached, ok := s.cache[version]; ok {
+		return cloneForkStats(cached), nil
+	}
+	var stats []byte
+	var err error
+	if strict, ok := any(s.statedb).(forks.ForkStatsStrictReader); ok {
+		stats, err = strict.ReadForkStatsStrict(version)
+	} else {
+		stats, _, err = s.statedb.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Error(); err != nil {
+		return nil, err
+	}
 	s.cache[version] = cloneForkStats(stats)
-	return cloneForkStats(stats)
+	return stats, nil
+}
+
+func (s *cachedForkStatsStore) ReadForkStats(version int32) []byte {
+	stats, _ := s.ReadForkStatsStrict(version)
+	return stats
 }
 
 func (s *cachedForkStatsStore) ReadForkStatsBatch(versions []int32) map[int32][]byte {
 	out := make(map[int32][]byte, len(versions))
-	missing := make([]int32, 0, len(versions))
 	for _, version := range versions {
-		if cached, ok := s.cache[version]; ok {
-			if cached != nil {
-				out[version] = cloneForkStats(cached)
-			}
-			continue
+		stats, err := s.ReadForkStatsStrict(version)
+		if err != nil {
+			return nil
 		}
-		missing = append(missing, version)
-	}
-	if len(missing) > 0 {
-		loaded := s.statedb.ReadForkStatsBatch(missing)
-		for _, version := range missing {
-			stats := loaded[version]
-			s.cache[version] = cloneForkStats(stats)
-			if stats != nil {
-				out[version] = cloneForkStats(stats)
-			}
+		if stats != nil {
+			out[version] = stats
 		}
 	}
 	return out
 }
 
 func (s *cachedForkStatsStore) WriteForkStats(version int32, stats []byte) {
-	s.cache[version] = cloneForkStats(stats)
+	if s.Error() != nil {
+		return
+	}
 	s.statedb.WriteForkStatsFinal(version, stats)
+	if s.Error() == nil {
+		s.cache[version] = cloneForkStats(stats)
+	}
 }
 
 func cloneForkStats(stats []byte) []byte {

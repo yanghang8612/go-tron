@@ -335,14 +335,6 @@ func isReplayOutOfTime(ctx *Context) bool {
 	return ok && ret == corepb.Transaction_Result_OUT_OF_TIME
 }
 
-func setReplayOutOfTimeResult(result *Result, energyLimit uint64) {
-	result.EnergyUsageTotal = int64(energyLimit)
-	result.ContractRet = int32(corepb.Transaction_Result_OUT_OF_TIME)
-	result.ContractResult = []byte{}
-	result.ContractResultPresent = true
-	result.ResMessage = runtimeMessageFromError(vm.ErrAlreadyTimeOut)
-}
-
 func configureTVMExecutionContext(evm *vm.TVM, ctx *Context) {
 	evm.HeadSlot = ctx.HeadSlot
 	evm.HasHeadSlot = ctx.HasHeadSlot
@@ -354,7 +346,7 @@ func configureTVMExecutionContext(evm *vm.TVM, ctx *Context) {
 	if ctx.DB != nil {
 		evm.SetDB(&vmChainReader{ctx.DB})
 	}
-	evm.SetRootTransactionID(ctx.Tx.Hash())
+	evm.SetRootTransactionID(types.CanonicalJavaTransactionHash(ctx.Tx))
 	if !ctx.SkipInternalTransactions || ctx.Tracer != nil {
 		evm.SetInternalTransactionArena(ctx.InternalTransactionArena)
 	}
@@ -856,7 +848,7 @@ func energyLimitHardForkActive(ctx *Context) bool {
 }
 
 func generateContractAddress(tx *types.Transaction, owner common.Address) common.Address {
-	txHash := tx.Hash()
+	txHash := types.CanonicalJavaTransactionHash(tx)
 	input := make([]byte, 0, len(txHash)+len(owner))
 	input = append(input, txHash[:]...)
 	input = append(input, owner[:]...)

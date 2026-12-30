@@ -366,20 +366,32 @@ func TestCrossEpochFreezeWireAliasDuplicateDetection(t *testing.T) {
 		t.Fatalf("InsertBlock(same-block canon+alias) = %v, want ErrDuplicateTransaction", err)
 	}
 
-	// 6. BuildBlock evicts ALL 3 post-freeze duplicates without packing any!
-	pool := txpool.New()
+	// 6. TxPool deduplicates wire aliases by canonical Java hash (PROT-03), and
+	// BuildBlock evicts EVERY post-freeze duplicate encoding without packing any!
+	dedupPool := txpool.New()
+	if err := dedupPool.Add(aliasTx1); err != nil {
+		t.Fatalf("dedupPool.Add(aliasTx1): %v", err)
+	}
+	for _, dupAlias := range []*types.Transaction{aliasTx2, canonTx} {
+		if err := dedupPool.Add(dupAlias); !errors.Is(err, txpool.ErrAlreadyKnown) {
+			t.Fatalf("dedupPool.Add(wire alias) = %v, want ErrAlreadyKnown", err)
+		}
+	}
 	for _, tx := range []*types.Transaction{aliasTx1, aliasTx2, canonTx} {
-		_ = pool.Add(tx)
-	}
-	buildRes, err := BuildBlock(bc, pool, witness, 7*3_000)
-	if err != nil {
-		t.Fatalf("BuildBlock: %v", err)
-	}
-	if len(buildRes.Block.Transactions()) != 0 {
-		t.Fatalf("BuildBlock packed %d duplicate txs, want 0", len(buildRes.Block.Transactions()))
-	}
-	if len(buildRes.FailedTxIDs) != 3 {
-		t.Fatalf("BuildBlock FailedTxIDs = %d, want 3", len(buildRes.FailedTxIDs))
+		pool := txpool.New()
+		if err := pool.Add(tx); err != nil {
+			t.Fatalf("pool.Add(%x): %v", tx.Hash(), err)
+		}
+		buildRes, err := BuildBlock(bc, pool, witness, 7*3_000)
+		if err != nil {
+			t.Fatalf("BuildBlock: %v", err)
+		}
+		if len(buildRes.Block.Transactions()) != 0 {
+			t.Fatalf("BuildBlock packed %d duplicate txs, want 0", len(buildRes.Block.Transactions()))
+		}
+		if len(buildRes.FailedTxIDs) != 1 || buildRes.FailedTxIDs[0] != tx.Hash() {
+			t.Fatalf("BuildBlock FailedTxIDs = %v, want [%x]", buildRes.FailedTxIDs, tx.Hash())
+		}
 	}
 }
 

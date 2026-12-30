@@ -57,13 +57,17 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 	//   - CANCELED (hasCanceled) => continue scanning older proposals;
 	//   - PENDING & expired => process, mark processed in cache, and continue
 	//     scanning older proposals expiring in this same maintenance cycle.
+	// Terminal marks outlive the revoking state view. Publish only after
+	// every proposal read and write in this scan succeeds.
+	var processed, canceled []int64
+scan:
 	for i := len(ids) - 1; i >= 0; i-- {
 		id := ids[i]
 		// Already-resolved proposals are immutable on a linear chain (see
 		// proposalScanCache): skip the SystemKVGet + JSON decode entirely.
 		switch cache.terminalKind(id) {
 		case proposalTerminalProcessed:
-			return nil
+			break scan
 		case proposalTerminalCanceled:
 			continue
 		}
@@ -73,10 +77,10 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		}
 		switch p.State {
 		case rawdb.ProposalStateApproved, rawdb.ProposalStateDisapproved:
-			cache.markProcessed(id)
-			return nil
+			processed = append(processed, id)
+			break scan
 		case rawdb.ProposalStateCanceled:
-			cache.markCanceled(id)
+			canceled = append(canceled, id)
 			continue
 		}
 		if p.State != rawdb.ProposalStatePending {
@@ -85,10 +89,6 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		if p.ExpirationTime > maintenanceTime {
 			continue // not yet expired
 		}
-		if activeCount == 0 {
-			continue // cannot compute threshold with zero active witnesses
-		}
-
 		// Count only approvals from currently-active witnesses.
 		activeApprovals := 0
 		for _, approval := range p.Approvals {
@@ -109,8 +109,19 @@ func ProcessProposals(db kvReadWriter, statedb *state.StateDB, dynProps *state.D
 		if err := statedb.WriteProposal(id, p); err != nil {
 			return err
 		}
-		// p is now terminal (processed); cache so subsequent boundaries break here.
+		processed = append(processed, id)
+	}
+	if err := statedb.Error(); err != nil {
+		return err
+	}
+	if err := dynProps.LazyError(); err != nil {
+		return err
+	}
+	for _, id := range processed {
 		cache.markProcessed(id)
+	}
+	for _, id := range canceled {
+		cache.markCanceled(id)
 	}
 	return nil
 }

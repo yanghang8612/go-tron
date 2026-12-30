@@ -8,6 +8,7 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
@@ -657,58 +658,117 @@ func TestValidateTxEnvelope_PermissionNotFound(t *testing.T) {
 	}
 }
 
-// TestValidateTxEnvelope_PerTxInterleaving: java-tron Manager.processBlock
-// runs signature/permission validation *inside* the per-tx loop, AFTER
-// prior txs in the same block have mutated state. The concrete case: a
-// block containing [AccountPermissionUpdate replacing owner keys, Transfer
-// signed with the post-rotation key]. ValidateTxEnvelope on the second tx
-// MUST see the just-mutated permission set.
-//
-// Regression of P0-2b's first iteration which validated all txs against
-// pre-block state in a single sweep — that shape rejected post-rotation
-// signers and would chain-split if mainnet history contained such a block.
-func TestValidateTxEnvelope_PerTxInterleaving(t *testing.T) {
-	statedb, dp := newValidatorState(t)
+func signedPermissionRotation(t *testing.T, owner, next tcommon.Address, k *ecdsa.PrivateKey, ref, hash []byte) *types.Transaction {
+	t.Helper()
+	ops := make([]byte, 32)
+	ops[0] = 1 << corepb.Transaction_Contract_TransferContract
+	param, err := anypb.New(&contractpb.AccountPermissionUpdateContract{
+		OwnerAddress: owner.Bytes(), Owner: types.MakeDefaultOwnerPermission(next),
+		Actives: []*corepb.Permission{types.MakeDefaultActivePermission(next, ops)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signTestTx(t, types.NewTransactionFromPB(&corepb.Transaction{RawData: &corepb.TransactionRaw{
+		Expiration: 60000, RefBlockBytes: ref, RefBlockHash: hash,
+		Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_AccountPermissionUpdateContract, Parameter: param}},
+	}}), k)
+}
+
+func TestValidateTxEnvelope_ReceivedBlockParentPermissions(t *testing.T) {
 	oldKey, owner := keyAndAddr(t)
-	newKey, newAddr := keyAndAddr(t)
+	newKey, next := keyAndAddr(t)
 	_, recipient := keyAndAddr(t)
-
-	// Owner starts with the default Owner permission (single key = owner).
-	statedb.CreateAccount(owner, corepb.AccountType_Normal)
-	statedb.ApplyDefaultAccountPermissions(owner, dp)
-
-	// Pre-rotation: a transfer signed with the new key must be rejected —
-	// recovered address isn't in the current Owner permission.
-	txPre := buildTransferTx(t, owner, recipient, 100, 0, newKey)
-	if err := ValidateTxEnvelope(txPre, statedb, true); !errors.Is(err, ErrUnauthorizedSigner) {
-		t.Fatalf("pre-rotation: expected ErrUnauthorizedSigner, got %v", err)
+	ref := []byte{0, 0}
+	hash := tcommon.Hash{8: 1}
+	rotation := signedPermissionRotation(t, owner, next, oldKey, ref, hash[8:16])
+	transfer := func(k *ecdsa.PrivateKey) *types.Transaction {
+		return buildTransferTxWithRef(t, owner, recipient, 100, 0, ref, hash[8:16], k)
 	}
-
-	// Simulate AccountPermissionUpdate.Execute by directly rotating the
-	// Owner permission to newAddr (single key, threshold 1).
-	statedb.SetPermissions(owner,
-		&corepb.Permission{
-			Type:      corepb.Permission_Owner,
-			Id:        0,
-			Threshold: 1,
-			Keys:      []*corepb.Key{{Address: newAddr.Bytes(), Weight: 1}},
-		},
-		nil,
-		[]*corepb.Permission{types.MakeDefaultActivePermission(owner, dp.ActiveDefaultOperations())},
-	)
-
-	// Post-rotation: the same transfer (rebuilt to pick up no state
-	// dependency — only the recovered signer matters) signed with newKey
-	// must now pass.
-	txPost := buildTransferTx(t, owner, recipient, 100, 0, newKey)
-	if err := ValidateTxEnvelope(txPost, statedb, true); err != nil {
-		t.Fatalf("post-rotation: expected accept, got %v", err)
+	// The second signature must be rejected even before checking tx 0's
+	// missing TAPOS reference or its unfunded permission-update fee.
+	t.Run("signature_before_tx_zero", func(t *testing.T) {
+		s, db := newTestStateWithDB(t)
+		dp := state.NewDynamicProperties()
+		dp.Set("allow_multi_sign", 1)
+		s.CreateAccount(owner, corepb.AccountType_Normal)
+		s.ApplyDefaultAccountPermissions(owner, dp)
+		if _, err := ProcessBlock(s, dp, receivedBlock(rotation, transfer(newKey)), db, nil, 0, true); !errors.Is(err, ErrUnauthorizedSigner) {
+			t.Fatalf("first error: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		signer  *ecdsa.PrivateKey
+		wantErr error
+	}{
+		{"old_key", oldKey, nil}, {"new_key", newKey, ErrUnauthorizedSigner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db := newTestStateWithDB(t)
+			dp := state.NewDynamicProperties()
+			dp.Set("allow_multi_sign", 1)
+			s.CreateAccount(owner, corepb.AccountType_Normal)
+			s.AddBalance(owner, 10_000_000_000)
+			s.ApplyDefaultAccountPermissions(owner, dp)
+			if err := rawdb.WriteTaposRef(db, 0, hash); err != nil {
+				t.Fatal(err)
+			}
+			b := receivedBlock(rotation, transfer(tc.signer))
+			_, err := ProcessBlock(s, dp, b, db, nil, 0, true)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("received block: %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if s.GetBalance(owner) != 10_000_000_000 || s.AccountExists(recipient) {
+					t.Fatal("rejected block mutated state")
+				}
+				return
+			}
+			if s.GetBalance(recipient) != 100 {
+				t.Fatal("transfer not executed")
+			}
+			if err := ValidateTxEnvelope(transfer(newKey), s, true, dp); err != nil {
+				t.Fatalf("new key not active for next block: %v", err)
+			}
+			if err := ValidateTxEnvelope(transfer(oldKey), s, true, dp); !errors.Is(err, ErrUnauthorizedSigner) {
+				t.Fatalf("old key after rotation: %v", err)
+			}
+		})
 	}
+}
 
-	// And the old key, which was just rotated out, must now be rejected.
-	txOld := buildTransferTx(t, owner, recipient, 100, 0, oldKey)
-	if err := ValidateTxEnvelope(txOld, statedb, true); !errors.Is(err, ErrUnauthorizedSigner) {
-		t.Fatalf("old key after rotation: expected ErrUnauthorizedSigner, got %v", err)
+func receivedBlock(txs ...*types.Transaction) *types.Block {
+	b := &corepb.Block{BlockHeader: &corepb.BlockHeader{RawData: &corepb.BlockHeaderRaw{Number: 1, Timestamp: 3000, WitnessAddress: testCoreAddr(99).Bytes()}}}
+	for _, tx := range txs {
+		b.Transactions = append(b.Transactions, tx.Proto())
+	}
+	return types.NewBlockFromPB(b)
+}
+
+func TestValidateTxEnvelope_AbsentParentActivePermission(t *testing.T) {
+	s, db := newTestStateWithDB(t)
+	dp := state.NewDynamicProperties()
+	dp.Set("allow_multi_sign", 0)
+	key, from := keyAndAddr(t)
+	newKey, created := keyAndAddr(t)
+	_, to := keyAndAddr(t)
+	s.CreateAccount(from, corepb.AccountType_Normal)
+	s.AddBalance(from, 100_000_000)
+	ref, hash := []byte{0, 0}, tcommon.Hash{8: 42}
+	if err := rawdb.WriteTaposRef(db, 0, hash); err != nil {
+		t.Fatal(err)
+	}
+	create := buildTransferTxWithRef(t, from, created, 10_000_000, 0, ref, hash[8:16], key)
+	spend := buildTransferTxWithRef(t, created, to, 100, 2, ref, hash[8:16], newKey)
+	if _, err := ProcessBlock(s, dp, receivedBlock(create, spend), db, nil, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if s.GetBalance(to) != 100 {
+		t.Fatal("active permission spend failed")
+	}
+	if err := ValidateTxEnvelope(spend, s, true, dp); !errors.Is(err, ErrPermissionNotFound) {
+		t.Fatalf("materialized permission: %v", err)
 	}
 }
 
@@ -797,5 +857,70 @@ func BenchmarkValidateTxEnvelope(b *testing.B) {
 		if err := ValidateTxEnvelope(tx, statedb, true, dp); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestValidateTxOwnerLengthAndPermissionLimits(t *testing.T) {
+	s, dp := newValidatorState(t)
+	k, owner := keyAndAddr(t)
+	k2, second := keyAndAddr(t)
+	for _, n := range []int{20, 22} {
+		for _, shielded := range []bool{false, true} {
+			tx := buildTransferTx(t, owner, second, 1, 0, k)
+			c := tx.Contract()
+			var payload proto.Message = &contractpb.TransferContract{OwnerAddress: make([]byte, n)}
+			if shielded {
+				c.Type = corepb.Transaction_Contract_ShieldedTransferContract
+				payload = &contractpb.ShieldedTransferContract{TransparentFromAddress: make([]byte, n)}
+			}
+			c.Parameter, _ = anypb.New(payload)
+			tx.ResetCaches()
+			if err := ValidateTxEnvelope(tx, s, true, dp); !errors.Is(err, ErrInvalidOwnerLength) {
+				t.Fatalf("length %d, shielded %v: %v", n, shielded, err)
+			}
+		}
+	}
+	s.CreateAccount(owner, corepb.AccountType_Normal)
+	perm := types.MakeDefaultOwnerPermission(owner)
+	perm.Keys = append(perm.Keys, &corepb.Key{Address: second.Bytes(), Weight: 1})
+	s.SetPermissions(owner, perm, nil, nil)
+	dp.Set("total_sign_num", 1)
+	tx := buildTransferTx(t, owner, second, 1, 0, k, k2)
+	if err := ValidateTxEnvelope(tx, s, true, dp); !errors.Is(err, ErrTooManySignatures) {
+		t.Fatalf("total_sign_num: %v", err)
+	}
+	dp.SetAllowMlDsa44(true)
+	tx.Proto().Signature = tx.Proto().Signature[:1]
+	tx.Proto().PqAuthSig = []*corepb.PQAuthSig{{Scheme: corepb.PQScheme_ML_DSA_44}}
+	tx.ResetCaches()
+	if err := ValidateTxEnvelope(tx, s, true, dp); !errors.Is(err, ErrTooManySignatures) {
+		t.Fatalf("combined signature count: %v", err)
+	}
+	active := types.MakeDefaultActivePermission(owner, dp.ActiveDefaultOperations())
+	s.SetPermissions(owner, active, nil, nil)
+	if err := ValidateTxEnvelope(buildTransferTx(t, owner, second, 1, 0, k), s, true, dp); !errors.Is(err, ErrPermissionForbidsType) {
+		t.Fatalf("active permission in slot 0: %v", err)
+	}
+}
+
+func TestValidateTxProtoFilterAndAccountCreateType(t *testing.T) {
+	_, dp := newValidatorState(t)
+	tx := makeTestTransferTx(1, 2, 10)
+	tx.Proto().ProtoReflect().SetUnknown([]byte{0x78, 1})
+	if err := ValidateTxProtoFilter(tx, dp); err != nil {
+		t.Fatal(err)
+	}
+	dp.SetAllowProtoFilterNum(1)
+	if err := ValidateTxProtoFilter(tx, dp); !errors.Is(err, ErrUnknownWireFields) {
+		t.Fatalf("filter: %v", err)
+	}
+	tx = makeTestTransferTx(1, 2, 10)
+	if err := ValidateTxProtoFilter(tx, dp); err != nil {
+		t.Fatal(err)
+	}
+	tx.Contract().Type = corepb.Transaction_Contract_AccountCreateContract
+	tx.ResetCaches()
+	if ValidateTxProtoFilter(tx, nil) == nil || ValidateTxAccountCreateType(tx) == nil {
+		t.Fatal("mismatched Any accepted")
 	}
 }

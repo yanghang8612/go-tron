@@ -163,3 +163,61 @@ func testCoreAddr(b byte) tcommon.Address {
 	addr[20] = b
 	return addr
 }
+
+func TestResourceAccountRecoveryWindows(t *testing.T) {
+	r, s := newTestResourceProcessor(t)
+	dp := state.NewDynamicProperties()
+	s.SetDynamicProperties(dp)
+	addr := testCoreAddr(1)
+	s.GetOrCreateAccount(addr)
+	s.SetNetWindow(addr, 100*params.WindowSizePrecision, true)
+	s.SetEnergyWindow(addr, 200, false)
+	s.SetNetUsage(addr, 1000)
+	s.SetFreeNetUsage(addr, 2000)
+	s.SetEnergyUsage(addr, 1000)
+	r.RecoverBandwidth(addr, 50)
+	r.RecoverFreeBandwidth(addr, 50)
+	r.RecoverEnergy(addr, 50)
+	if s.GetNetUsage(addr) != 500 || s.GetFreeNetUsage(addr) != 1000 || s.GetEnergyUsage(addr) != 750 {
+		t.Fatalf("usage: net %d, free %d, energy %d", s.GetNetUsage(addr), s.GetFreeNetUsage(addr), s.GetEnergyUsage(addr))
+	}
+	dp.SetAllowHardenResourceCalculation(true)
+	const large = int64(20_000_000_000_000)
+	s.SetNetUsage(addr, large)
+	s.SetFreeNetUsage(addr, large)
+	s.SetEnergyUsage(addr, large)
+	r.RecoverBandwidth(addr, 0)
+	r.RecoverFreeBandwidth(addr, 0)
+	r.RecoverEnergy(addr, 0)
+	if s.GetNetUsage(addr) != large || s.GetFreeNetUsage(addr) != large || s.GetEnergyUsage(addr) != large {
+		t.Fatal("hardened recovery lost precision")
+	}
+}
+
+func TestResourceLegacyZeroEnergyWeight(t *testing.T) {
+	_, s := newTestResourceProcessor(t)
+	addr := testCoreAddr(1)
+	s.GetOrCreateAccount(addr)
+	acct := s.GetAccount(addr)
+	dp := state.NewDynamicProperties()
+	dp.SetTotalEnergyWeight(0)
+	dp.SetTotalEnergyCurrentLimit(100)
+	dp.SetAllowNewReward(false)
+	acct.SetFrozenEnergy(trxPrecision-1, 0)
+	if availableAccountEnergy(acct, dp) != 0 {
+		t.Fatal("fractional TRX contributed weight")
+	}
+	acct.SetFrozenEnergy(trxPrecision, 0)
+	if got := availableAccountEnergy(acct, dp); got != math.MaxInt64 {
+		t.Fatalf("legacy positive infinity narrowed to %d", got)
+	}
+	dp.SetTotalEnergyCurrentLimit(0)
+	if availableAccountEnergy(acct, dp) != 0 {
+		t.Fatal("legacy NaN must narrow to 0")
+	}
+	dp.SetTotalEnergyCurrentLimit(100)
+	dp.SetAllowNewReward(true)
+	if availableAccountEnergy(acct, dp) != 0 {
+		t.Fatal("new reward must guard zero weight")
+	}
+}

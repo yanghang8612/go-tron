@@ -1152,8 +1152,13 @@ func TestBlockHeaderUnknownJavaIdentity(t *testing.T) {
 	id, e1 := BlockIDFromRaw(wire)
 	summary, _, e2 := BlockHeaderSummaryFromRaw(wire)
 	h, e3 := BlockHashFromRaw(wire)
-	if e1 != nil || e2 != nil || e3 != nil || b.Hash() != want || h != want || id.Hash != want || summary != id {
-		t.Fatalf("block %x raw %x id %+v summary %+v errors %v %v %v", b.Hash(), h, id, summary, e1, e2, e3)
+	canonID, e4 := CanonicalJavaBlockIDFromRaw(wire)
+	canonSummary, _, e5 := CanonicalJavaBlockHeaderSummaryFromRaw(wire)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil ||
+		CanonicalJavaBlockHash(b) != want || canonID.Hash != want || canonSummary != canonID ||
+		b.Hash() == want || h != b.Hash() || id.Hash != b.Hash() || summary != id {
+		t.Fatalf("block %x canon %x raw %x id %+v canonID %+v errors %v %v %v %v %v",
+			b.Hash(), CanonicalJavaBlockHash(b), h, id, canonID, e1, e2, e3, e4, e5)
 	}
 }
 

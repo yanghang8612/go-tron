@@ -241,7 +241,7 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 	txSize := txBandwidthSizeFromWireSizes(tx, dynProps.AllowCreationOfContracts(), sizes)
 
 	if contractCreatesNewAccount(statedb, tx) {
-		if opt.unmined || dynProps.ConsensusLogicOptimization() {
+		if opt.pending || dynProps.ConsensusLogicOptimization() {
 			// java subtracts signature payload reservations before applying
 			// max_create_account_tx_size: 65 bytes per ECDSA signature and the
 			// scheme-specific maximum embedded PQAuthSig wire size.
@@ -316,7 +316,7 @@ func consumeBandwidthWithResourceTimeAndSizes(statedb *state.StateDB, dynProps *
 }
 
 type bandwidthConsumeOptions struct {
-	unmined       bool
+	pending       bool // outside a block, including before Proposal 88
 	nilePQ1Active bool
 }
 

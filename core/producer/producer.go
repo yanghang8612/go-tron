@@ -16,6 +16,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/params"
 )
 
@@ -27,6 +28,7 @@ type Miner struct {
 	WitnessAddr tcommon.Address
 	SignerAddr  tcommon.Address
 	Key         *ecdsa.PrivateKey
+	PQ          *core.PQSigner // exclusive with Key
 }
 
 // Producer drives block production on a DPoS schedule for one or more SR miners.
@@ -86,19 +88,40 @@ const producerWarningSummaryInterval = 10 * time.Minute
 
 func New(chain *core.BlockChain, pool *txpool.TxPool, engine *dpos.DPoS, witnessKey *ecdsa.PrivateKey) *Producer {
 	signerAddr := crypto.PubkeyToAddress(&witnessKey.PublicKey)
-	miners := map[tcommon.Address]Miner{
-		signerAddr: {
-			WitnessAddr: signerAddr,
-			SignerAddr:  signerAddr,
-			Key:         witnessKey,
-		},
+	return newProducer(chain, pool, engine, Miner{WitnessAddr: signerAddr, SignerAddr: signerAddr, Key: witnessKey})
+}
+
+// NewWithPQ creates a PQ-only producer. A zero witness uses the signer's address.
+func NewWithPQ(chain *core.BlockChain, pool *txpool.TxPool, engine *dpos.DPoS, witness tcommon.Address, signer core.PQSigner) (*Producer, error) {
+	miner, err := pqMiner(witness, signer)
+	if err != nil {
+		return nil, err
 	}
+	return newProducer(chain, pool, engine, miner), nil
+}
+
+func pqMiner(witness tcommon.Address, signer core.PQSigner) (Miner, error) {
+	if signer.Sign == nil {
+		return Miner{}, fmt.Errorf("missing PQ signing callback")
+	}
+	addr, err := pq.Address(signer.Scheme, signer.PublicKey)
+	if err != nil {
+		return Miner{}, err
+	}
+	if witness == (tcommon.Address{}) {
+		witness = addr
+	}
+	signer.PublicKey = append([]byte(nil), signer.PublicKey...)
+	return Miner{WitnessAddr: witness, SignerAddr: addr, PQ: &signer}, nil
+}
+
+func newProducer(chain *core.BlockChain, pool *txpool.TxPool, engine *dpos.DPoS, miner Miner) *Producer {
 	return &Producer{
 		chain:                   chain,
 		pool:                    pool,
 		engine:                  engine,
-		miners:                  miners,
-		primaryWitnessAddr:      signerAddr,
+		miners:                  map[tcommon.Address]Miner{miner.WitnessAddr: miner},
+		primaryWitnessAddr:      miner.WitnessAddr,
 		minParticipationRate:    params.MinParticipationRate,
 		minParticipationRateSet: true,
 		produceTimeoutPercent:   params.BlockProduceTimeoutPercent,
@@ -136,16 +159,26 @@ func (p *Producer) AddMiner(witnessAddr tcommon.Address, key *ecdsa.PrivateKey) 
 	if witnessAddr == (tcommon.Address{}) {
 		witnessAddr = signerAddr
 	}
+	p.registerMiner(Miner{WitnessAddr: witnessAddr, SignerAddr: signerAddr, Key: key})
+}
+
+// AddPQMiner registers a PQ-only witness. A disabled scheme skips the slot.
+func (p *Producer) AddPQMiner(witness tcommon.Address, signer core.PQSigner) error {
+	miner, err := pqMiner(witness, signer)
+	if err != nil {
+		return err
+	}
+	p.registerMiner(miner)
+	return nil
+}
+
+func (p *Producer) registerMiner(miner Miner) {
 	p.minersMu.Lock()
 	defer p.minersMu.Unlock()
 	if p.miners == nil {
 		p.miners = make(map[tcommon.Address]Miner)
 	}
-	p.miners[witnessAddr] = Miner{
-		WitnessAddr: witnessAddr,
-		SignerAddr:  signerAddr,
-		Key:         key,
-	}
+	p.miners[miner.WitnessAddr] = miner
 }
 
 // Miners returns a snapshot of all SR miners configured on this Producer.
@@ -157,6 +190,11 @@ func (p *Producer) Miners() []Miner {
 	defer p.minersMu.RUnlock()
 	out := make([]Miner, 0, len(p.miners))
 	for _, m := range p.miners {
+		if m.PQ != nil {
+			signer := *m.PQ
+			signer.PublicKey = append([]byte(nil), signer.PublicKey...)
+			m.PQ = &signer
+		}
 		out = append(out, m)
 	}
 	return out
@@ -386,6 +424,10 @@ func (p *Producer) loop() {
 }
 
 func (p *Producer) tryProduceBlock() {
+	p.tryProduceBlockWithSeq(p.chain.HeadStateSeq)
+}
+
+func (p *Producer) tryProduceBlockWithSeq(headStateSeq func() uint64) {
 	now := p.nowMs()
 	genesisTime := p.chain.GenesisTimestamp()
 	interval := int64(params.BlockProducedInterval)
@@ -420,8 +462,9 @@ func (p *Producer) tryProduceBlock() {
 	// Read (head, dynProps, activeWitnesses/schedule) as a seqlock-consistent
 	// snapshot so a concurrent block publication (especially at a maintenance
 	// boundary) cannot tear head vs StateFlag vs activeWitnesses.
+	consistent := false
 	for attempt := 0; attempt < 8; attempt++ {
-		seq1 := p.chain.HeadStateSeq()
+		seq1 := headStateSeq()
 		if seq1&1 != 0 {
 			runtime.Gosched()
 			continue
@@ -435,13 +478,14 @@ func (p *Producer) tryProduceBlock() {
 		if headSlot > 0 {
 			scheduled, schedErr = p.engine.GetScheduledWitness(headSlot)
 		}
-		seq2 := p.chain.HeadStateSeq()
+		seq2 := headStateSeq()
 		if seq1 == seq2 {
+			consistent = true
 			break
 		}
 		runtime.Gosched()
 	}
-	if head == nil {
+	if !consistent || head == nil {
 		return
 	}
 	if p.needSyncCheck.Load() {
@@ -510,8 +554,6 @@ func (p *Producer) tryProduceBlock() {
 		return
 	}
 	p.reportProduceRecovery(currentSlot, time.Now())
-
-	p.lastProducedSlot = currentSlot
 }
 
 func (p *Producer) reportLowParticipation(slot, rate int64, now time.Time) {
@@ -659,8 +701,7 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 	var prevSelfID types.BlockID
 	var recordedSelf bool
 	var broadcasted bool
-
-	result, err := p.chain.ProduceBlock(p.pool, miner.WitnessAddr, timestamp, core.BuildBlockOptions{
+	opts := core.BuildBlockOptions{
 		DeadlineMs: deadlineMs,
 		SignerAddr: miner.SignerAddr,
 		NowFunc:    p.nowMsFn,
@@ -683,8 +724,8 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 				return fmt.Errorf("backup demoted from MASTER")
 			}
 			now := p.nowMs()
-			if deadlineMs > 0 && now > deadlineMs {
-				return fmt.Errorf("production slot deadline %d expired (now %d)", deadlineMs, now)
+			if p.isSyncingFn != nil && p.isSyncingFn() {
+				return fmt.Errorf("node is syncing")
 			}
 			if p.isDupWitness(now) {
 				return fmt.Errorf("paused by duplicate witness detection")
@@ -710,13 +751,24 @@ func (p *Producer) produceBlockForMiner(miner Miner, timestamp int64, deadlineMs
 			}
 			return nil
 		},
-	}, func(block *types.Block) error {
+	}
+	if miner.PQ != nil {
+		opts.PQScheme = miner.PQ.Scheme
+	}
+	result, err := p.chain.ProduceBlock(p.pool, miner.WitnessAddr, timestamp, opts, func(block *types.Block) error {
 		if p.backup != nil && !p.backup.IsMaster() {
 			return fmt.Errorf("backup demoted from MASTER before sign")
 		}
-		if err := core.SignBlock(block, miner.Key); err != nil {
+		if miner.PQ != nil {
+			if err := core.SignBlockWithPQ(block, *miner.PQ); err != nil {
+				return err
+			}
+		} else if err := core.SignBlock(block, miner.Key); err != nil {
 			return err
 		}
+		// Signing consumes this slot even if OnSigned broadcasts a block
+		// that local insertion later rejects. Latch before either callback.
+		p.lastProducedSlot = dpos.AbsoluteSlot(timestamp, p.chain.GenesisTimestamp())
 		// Record self-produced block ID before InsertBlock so ObserveBlock
 		// wired via AddBlockReceivedHook recognizes this block as self-generated.
 		p.stateMu.Lock()

@@ -34,8 +34,10 @@ var (
 	ErrTransactionTooLarge        = errors.New("transaction size exceeds maximum")
 	ErrTransactionExpiration      = errors.New("transaction expiration out of range")
 	ErrMissingOwnerAddress        = errors.New("contract has no owner address")
+	ErrInvalidOwnerLength         = errors.New("owner address must be 21 bytes")
+	ErrUnknownWireFields          = errors.New("unknown or noncanonical transaction wire fields")
 	ErrNoSignature                = errors.New("transaction has no signature")
-	ErrTooManySignatures          = errors.New("transaction has more signatures than permission keys")
+	ErrTooManySignatures          = errors.New("transaction exceeds signature limit")
 	ErrPermissionNotFound         = errors.New("permission_id not configured on account")
 	ErrPermissionForbidsType      = errors.New("permission operations bitmask forbids this contract type")
 	ErrInsufficientWeight         = errors.New("signature weight below permission threshold")
@@ -65,10 +67,9 @@ var (
 // multi-key, weight-based rules. Mirrors
 // `TransactionUtil.validateSignature` + `AccountCapsule.getPermissionById`.
 //
-// The single source of truth for envelope-level rejection: a tx that fails
-// here must never be Validate/Execute'd. Both block replay (state_processor
-// .ApplyTransaction) and txpool admission (TxPool.Add) call this — keeping
-// the rules in one place is the whole point of P0-2.
+// BlockChain.ValidateTransaction checks admission against the current head.
+// Block assembly checks again at packing time. Received blocks use the
+// parent account permissions for every transaction.
 //
 // Shielded transfer (ShieldedTransferContract) with no transparent input
 // has no ECDSA signature path; the zk-proof check lives in the shielded
@@ -138,6 +139,9 @@ func ValidateTxEnvelopeOnNetwork(tx *types.Transaction, statedb *state.StateDB, 
 	if len(ownerBytes) == 0 {
 		return ErrMissingOwnerAddress
 	}
+	if len(ownerBytes) != tcommon.AddressLength {
+		return ErrInvalidOwnerLength
+	}
 	ownerAddr := tcommon.BytesToAddress(ownerBytes)
 
 	sigs := tx.Signatures()
@@ -145,18 +149,17 @@ func ValidateTxEnvelopeOnNetwork(tx *types.Transaction, statedb *state.StateDB, 
 		return ErrNoSignature
 	}
 
+	if dp != nil && int64(len(sigs)+len(pqSigs)) > dp.TotalSignNum() {
+		return ErrTooManySignatures
+	}
 	permID := contract.PermissionId
 	perm, accountExists, err := statedb.AccountPermissionOrMissing(ownerAddr, permID)
 	if err != nil {
 		return err
 	}
 	if !accountExists {
-		// Account not yet materialized. java-tron's
-		// AccountCapsule.getDefaultPermission returns a single-key Owner
-		// permission keyed on ownerAddr — works for first-tx onboarding
-		// (account creation pays bandwidth out of pocket). Any non-Owner
-		// permission_id fails: there's no record of an active permission
-		// for a never-seen account.
+		// For an absent parent account Java synthesizes owner and active
+		// permissions, even before AllowMultiSign enables storing them.
 		switch permID {
 		case 0:
 			return validateDefaultOwnerPermission(tx, ownerAddr, dp, sigs, pqSigs)
@@ -182,7 +185,7 @@ func ValidateTxEnvelopeOnNetwork(tx *types.Transaction, statedb *state.StateDB, 
 		return validateDefaultOwnerPermission(tx, ownerAddr, dp, sigs, pqSigs)
 	}
 
-	if !types.OperationAllowed(perm, contract.Type) {
+	if !types.OperationAllowedForID(perm, permID, contract.Type) {
 		return ErrPermissionForbidsType
 	}
 
@@ -264,7 +267,7 @@ func ValidateTxEnvelopeOnNetwork(tx *types.Transaction, statedb *state.StateDB, 
 	// both schemes, so a hybrid transaction cannot count the same permission
 	// key twice. java-tron enables each scheme independently by proposal.
 	if len(pqSigs) > 0 {
-		digest := tx.Hash()
+		digest := types.CanonicalJavaTransactionHash(tx)
 		for _, auth := range pqSigs {
 			if dp == nil || !pqTxSchemeAllowed(auth.GetScheme(), dp) {
 				return ErrInvalidTxSignature
@@ -325,7 +328,7 @@ func validateDefaultOwnerPermission(tx *types.Transaction, ownerAddr tcommon.Add
 	if addr != ownerAddr {
 		return ErrUnauthorizedSigner
 	}
-	digest := tx.Hash()
+	digest := types.CanonicalJavaTransactionHash(tx)
 	if err := pq.Validate(auth, addr, digest[:]); err != nil {
 		return ErrInvalidTxSignature
 	}
@@ -398,6 +401,21 @@ func ValidateTxAuths(tx *types.Transaction) error {
 	return nil
 }
 
+// ValidateTxProtoFilter binds the Any payload to its declared contract type
+// on admission. Only the optional wire filter rejects unknown fields.
+func ValidateTxProtoFilter(tx *types.Transaction, dp *state.DynamicProperties) error {
+	if err := ValidateContractCount(tx); err != nil {
+		return err
+	}
+	if _, err := tx.DecodedContract(); err != nil {
+		return fmt.Errorf("decode contract: %w", err)
+	}
+	if dp != nil && dp.AllowProtoFilterNum() == 1 && tx.HasUnknownWireFields() {
+		return ErrUnknownWireFields
+	}
+	return nil
+}
+
 // ValidateTxAccountCreateType rejects AccountCreateContract transactions whose
 // requested account type is not Normal on admission (java-tron #7087).
 func ValidateTxAccountCreateType(tx *types.Transaction) error {
@@ -406,11 +424,11 @@ func ValidateTxAccountCreateType(tx *types.Transaction) error {
 	}
 	msg, err := tx.DecodedContract()
 	if err != nil {
-		return nil
+		return fmt.Errorf("decode account create: %w", err)
 	}
 	ac, ok := msg.(*contractpb.AccountCreateContract)
 	if !ok {
-		return nil
+		return fmt.Errorf("expected AccountCreateContract, got %T", msg)
 	}
 	if ac.Type != corepb.AccountType_Normal {
 		return ErrAccountCreateNonNormalType
@@ -430,6 +448,9 @@ func ValidateContractCount(tx *types.Transaction) error {
 	case 0:
 		return ErrNoContract
 	case 1:
+		if pb.RawData.Contract[0] == nil {
+			return ErrNoContract
+		}
 		return nil
 	default:
 		return ErrContractSizeNotEqualToOne

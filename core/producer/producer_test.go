@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	ethrawdb "github.com/ethereum/go-ethereum/core/rawdb"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	gtronlog "github.com/tronprotocol/go-tron/common/log"
@@ -17,6 +18,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/txpool"
 	"github.com/tronprotocol/go-tron/core/types"
 	"github.com/tronprotocol/go-tron/crypto"
+	"github.com/tronprotocol/go-tron/crypto/pq"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
@@ -608,12 +610,12 @@ func TestProducer_BackupManagerWireFormatAndStateMachine(t *testing.T) {
 	if bm.Status() != BackupStatusInit {
 		t.Fatalf("status after non-member = %s, want INIT", bm.Status())
 	}
-	// Lower/equal priority INIT peer does NOT demote us.
-	if !bm.HandleKeepAlive("10.0.0.2", 10001, false, 8) {
+	// A lower priority INIT peer does not demote us.
+	if !bm.HandleKeepAlive("10.0.0.2", 10001, false, 7) {
 		t.Fatal("known member keep-alive should be accepted")
 	}
 	if bm.Status() != BackupStatusInit {
-		t.Fatalf("status after equal-priority INIT = %s, want INIT", bm.Status())
+		t.Fatalf("status after lower-priority INIT = %s, want INIT", bm.Status())
 	}
 	// Timeout in INIT promotes to MASTER.
 	nowMs += 6_001
@@ -753,5 +755,122 @@ func TestProducer_BackupManagerUDPAndProductionGate(t *testing.T) {
 	pB.tryProduceBlock()
 	if bc.CurrentBlock().Number() != 1 {
 		t.Fatalf("expected promoted MASTER node B to produce block 1; head=%d", bc.CurrentBlock().Number())
+	}
+}
+
+func TestProducerUnstableHeadAndSyncRecheck(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	bc, pool, engine := setupTestChain(t, crypto.PubkeyToAddress(&key.PublicKey))
+	defer bc.Close()
+	p := New(bc, pool, engine, key)
+	p.nowMsFn = func() int64 { return 3000 }
+	p.SetNeedSyncCheck(true)
+	var reads uint64
+	p.tryProduceBlockWithSeq(func() uint64 { reads++; return 2 * reads })
+	if reads != 8*2 || !p.needSyncCheck.Load() || bc.CurrentBlock().Number() != 0 {
+		t.Fatal("torn snapshot cleared the sync check or produced a block")
+	}
+	calls := 0
+	p.SetSyncingFunc(func() bool { calls++; return calls > 1 })
+	p.tryProduceBlock()
+	if calls < 2 || bc.CurrentBlock().Number() != 0 || p.lastProducedSlot != 0 {
+		t.Fatal("sync started while waiting for the chain lock")
+	}
+	p.SetSyncingFunc(nil)
+	p.tryProduceBlock()
+	if bc.CurrentBlock().Number() != 1 {
+		t.Fatal("failed pre-check consumed the slot")
+	}
+}
+
+func TestProducerSigningConsumesSlotOnInsertFailure(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	bc, pool, engine := setupTestChain(t, crypto.PubkeyToAddress(&key.PublicKey))
+	defer bc.Close()
+	bc.SetEngine(engine)
+	p := New(bc, pool, engine, key)
+	now := int64(2950)
+	p.nowMsFn = func() int64 { return now }
+	broadcasts := 0
+	p.BlockCallback = func(b *types.Block) {
+		broadcasts++
+		// Force a post-signature local insertion failure.
+		b.SetWitnessSignature(nil)
+	}
+	p.tryProduceBlock()
+	now = 3000
+	p.tryProduceBlock()
+	if broadcasts != 1 || p.lastProducedSlot != 1 || bc.CurrentBlock().Number() != 0 {
+		t.Fatalf("broadcasts=%d slot=%d head=%d", broadcasts, p.lastProducedSlot, bc.CurrentBlock().Number())
+	}
+}
+
+func TestProducerPackingDeadlineEmitsEmptyBlock(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(&key.PublicKey)
+	bc, pool, engine := setupTestChain(t, addr)
+	defer bc.Close()
+	bc.SetEngine(engine)
+	p := New(bc, pool, engine, key)
+	p.nowMsFn = func() int64 { return 3751 }
+	// An invalid pending transaction would be evicted if the loop ran.
+	tx := types.NewTransactionFromPB(&corepb.Transaction{RawData: &corepb.TransactionRaw{
+		Contract: []*corepb.Transaction_Contract{{Type: corepb.Transaction_Contract_TransferContract}}, Expiration: 60000,
+	}})
+	if err := pool.Add(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.produceBlockWithDeadline(addr, 3000, 3750); err != nil {
+		t.Fatal(err)
+	}
+	head := bc.CurrentBlock()
+	if head.Number() != 1 || len(head.Transactions()) != 0 || len(head.WitnessSignature()) != 65 || pool.Get(tx.Hash()) == nil {
+		t.Fatal("packing cutoff must leave the pool untouched and sign an empty block")
+	}
+}
+
+func TestProducerPQOnlyWitness(t *testing.T) {
+	pk, sk := mldsa44.NewKeyFromSeed(new([mldsa44.SeedSize]byte))
+	pub, err := pk.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := pq.Address(corepb.PQScheme_ML_DSA_44, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	signer := core.PQSigner{Scheme: corepb.PQScheme_ML_DSA_44, PublicKey: pub, Sign: func(digest []byte) ([]byte, error) {
+		calls++
+		sig := make([]byte, mldsa44.SignatureSize)
+		return sig, mldsa44.SignTo(sk, digest, nil, false, sig)
+	}}
+	for _, enabled := range []int64{0, 1} {
+		bc, pool, engine := setupTestChainWithDynamicProperties(t, addr, map[string]int64{"allow_ml_dsa_44": enabled, "next_maintenance_time": 21600000})
+		defer bc.Close()
+		bc.SetEngine(engine)
+		p, err := NewWithPQ(bc, pool, engine, tcommon.Address{}, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.nowMsFn = func() int64 { return 3000 }
+		p.Miners()[0].PQ.PublicKey[0] ^= 1
+		err = p.produceBlock(addr, 3000)
+		if enabled == 0 {
+			if !errors.Is(err, core.ErrPQSignatureNotAllowed) || calls != 0 {
+				t.Fatalf("disabled scheme: %v calls=%d", err, calls)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		head := bc.CurrentBlock()
+		if head.Number() != 1 || calls != 1 || len(head.WitnessSignature()) != 0 || head.Proto().BlockHeader.PqAuthSig == nil {
+			t.Fatal("missing PQ-only block")
+		}
+		if err := dpos.VerifyBlockSignatureOnNetwork(head, addr, true, bc.DynProps()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

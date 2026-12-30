@@ -3,7 +3,9 @@ package producer
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -707,4 +709,82 @@ func TestBackupManager_DeepCallbackStopAndCrossManagerIdentity(t *testing.T) {
 			t.Fatalf("status after election timeout = %v, want MASTER", bm.Status())
 		}
 	})
+}
+
+func TestBackupManagerPriorityAndInitTie(t *testing.T) {
+	now := int64(0)
+	build := func(local, peer string) *BackupManager {
+		bm, err := NewBackupManager(BackupConfig{Priority: -1, LocalIP: local, Members: []string{peer}, NowFunc: func() int64 { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bm.priority <= 0 {
+			t.Fatal("nonpositive priority")
+		}
+		return bm
+	}
+	low, high := "192.0.2.1", "192.0.2.2"
+	a, b := build(low, high), build(high, low)
+	a.HandleKeepAlive(high, 10001, false, b.priority)
+	b.HandleKeepAlive(low, 10001, false, a.priority)
+	if a.Status() != BackupStatusSlave || b.Status() != BackupStatusInit {
+		t.Fatal("INIT tie did not elect one candidate")
+	}
+	now += b.keepAliveTimeout + 1
+	b.Tick()
+	if !b.IsMaster() {
+		t.Fatal("winner did not become MASTER")
+	}
+	pkt, err := EncodeKeepAlive(false, 0)
+	if err != nil || len(pkt) <= 1 {
+		t.Fatalf("packet: %x err %v", pkt, err)
+	}
+	if _, p, err := DecodeKeepAlive(pkt); err != nil || p <= 0 {
+		t.Fatalf("priority %d err %v", p, err)
+	}
+}
+
+func TestBackupManagerUnresolvedPeerAndSelfRefresh(t *testing.T) {
+	now := int64(0)
+	bm, err := NewBackupManager(BackupConfig{LocalIP: "192.0.2.1", NowFunc: func() int64 { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm.members = []backupMember{{host: "peer.invalid", raw: "peer.invalid", isDomain: true, port: bm.port}}
+	bm.status = BackupStatusInit
+	now = 18001
+	bm.Tick()
+	if bm.IsMaster() {
+		t.Fatal("promoted before resolving peer")
+	}
+	// Simulate secondary addresses independently of the test machine's NICs.
+	bm.localIPs["2001:db8::8"] = true
+	bm.localIPs["192.0.2.8"] = true
+	if !bm.isSelfMemberLocked(backupMember{ip: "192.0.2.8"}) {
+		t.Fatal("secondary IPv4 peer retained")
+	}
+	bm.lookupIPAddrFn = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("2001:db8::8")}}, nil
+	}
+	bm.refreshMemberIPs(context.Background())
+	if len(bm.members) != 0 {
+		t.Fatal("secondary IPv6 peer retained after refresh")
+	}
+}
+
+func TestBackupAuthenticatedTimestampBoundsAndMACOrder(t *testing.T) {
+	key := []byte("test key")
+	for _, times := range [][2]int64{{math.MinInt64, 0}, {0, math.MinInt64}, {math.MaxInt64, math.MinInt64}, {math.MinInt64, math.MaxInt64}} {
+		pkt, err := EncodeAuthenticatedKeepAlive(false, 1, times[0], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := DecodeAuthenticatedKeepAlive(pkt, key, times[1]); err == nil || !strings.Contains(err.Error(), "freshness") {
+			t.Fatalf("timestamp pair %v: %v", times, err)
+		}
+		pkt[9] ^= 1
+		if _, _, err := DecodeAuthenticatedKeepAlive(pkt, key, times[1]); err == nil || !strings.Contains(err.Error(), "HMAC") {
+			t.Fatalf("timestamp tested before MAC: %v", err)
+		}
+	}
 }

@@ -43,6 +43,7 @@ var (
 
 type poolEntry struct {
 	tx               *types.Transaction
+	wireHash         tcommon.Hash
 	seq              uint64
 	addedAt          time.Time
 	sizeBytes        int
@@ -98,6 +99,7 @@ func WithCanonicalHeadTimeFunc(fn func() int64) Option {
 type TxPool struct {
 	mu                  sync.RWMutex
 	pending             map[tcommon.Hash]poolEntry
+	wireAliases         map[tcommon.Hash]tcommon.Hash
 	nextSeq             uint64
 	recentMinedA        map[tcommon.Hash]uint64
 	recentMinedB        map[tcommon.Hash]uint64
@@ -195,10 +197,16 @@ func (pool *TxPool) admit(tx *types.Transaction, reorgSeq *uint64, validationErr
 	if validationErr != nil && (reorgSeq == nil || isDuplicateValidationErr(validationErr)) {
 		return validationErr
 	}
-	hash := tx.Hash()
+	hash := types.CanonicalJavaTransactionHash(tx)
+	wireHash := tx.Hash()
+	var aliasHash tcommon.Hash
+	if wireHash != hash {
+		aliasHash = wireHash
+	}
 	now := pool.now()
 	entry := poolEntry{
 		tx:        tx,
+		wireHash:  aliasHash,
 		addedAt:   now,
 		sizeBytes: tx.Size(),
 		shielded:  tx.ContractType() == corepb.Transaction_Contract_ShieldedTransferContract,
@@ -212,6 +220,10 @@ func (pool *TxPool) admit(tx *types.Transaction, reorgSeq *uint64, validationErr
 		}
 		delete(pool.recentMinedA, hash)
 		delete(pool.recentMinedB, hash)
+		if aliasHash != (tcommon.Hash{}) {
+			delete(pool.recentMinedA, aliasHash)
+			delete(pool.recentMinedB, aliasHash)
+		}
 		if validationErr != nil {
 			pool.mu.Unlock()
 			return validationErr
@@ -222,7 +234,7 @@ func (pool *TxPool) admit(tx *types.Transaction, reorgSeq *uint64, validationErr
 		existing.tx.CopySignerCacheFrom(tx)
 		return ErrAlreadyKnown
 	}
-	if pool.isRecentlyMinedLocked(hash) {
+	if pool.isRecentlyMinedLocked(hash) || (aliasHash != (tcommon.Hash{}) && pool.isRecentlyMinedLocked(aliasHash)) {
 		pool.mu.Unlock()
 		return ErrAlreadyKnown
 	}
@@ -279,6 +291,12 @@ func (pool *TxPool) addLocked(hash tcommon.Hash, entry poolEntry) (gtronlog.Degr
 	pool.nextSeq++
 	entry.seq, entry.admittedHeadGen, entry.admittedHeadTime = pool.nextSeq, pool.headGen, pool.lastHeadTimeMs
 	pool.pending[hash] = entry
+	if entry.wireHash != (tcommon.Hash{}) {
+		if pool.wireAliases == nil {
+			pool.wireAliases = make(map[tcommon.Hash]tcommon.Hash)
+		}
+		pool.wireAliases[entry.wireHash] = hash
+	}
 	if entry.shielded {
 		pool.pendingShielded++
 	}
@@ -314,11 +332,17 @@ func (pool *TxPool) isHealthyLocked() bool {
 }
 
 func (pool *TxPool) deletePendingLocked(hash tcommon.Hash) bool {
+	if canon, ok := pool.wireAliases[hash]; ok {
+		hash = canon
+	}
 	entry, ok := pool.pending[hash]
 	if !ok {
 		return false
 	}
 	delete(pool.pending, hash)
+	if entry.wireHash != (tcommon.Hash{}) {
+		delete(pool.wireAliases, entry.wireHash)
+	}
 	if entry.shielded {
 		pool.pendingShielded--
 	}
@@ -362,7 +386,13 @@ func (pool *TxPool) ResetHeadTime(headBlockTimeMs int64) {
 func (pool *TxPool) Get(hash tcommon.Hash) *types.Transaction {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
-	return pool.pending[hash].tx
+	if entry, ok := pool.pending[hash]; ok {
+		return entry.tx
+	}
+	if canon, ok := pool.wireAliases[hash]; ok {
+		return pool.pending[canon].tx
+	}
+	return nil
 }
 
 // PropagateSignerCache copies any already-verified ECDSA signer memo from a
@@ -376,7 +406,7 @@ func (pool *TxPool) PropagateSignerCache(tx *types.Transaction) bool {
 	if tx.HasVerifiedSigners(false) && tx.HasVerifiedSigners(true) {
 		return true
 	}
-	hash := tx.Hash()
+	hash := types.CanonicalJavaTransactionHash(tx)
 	pool.mu.RLock()
 	entry, ok := pool.pending[hash]
 	pool.mu.RUnlock()
@@ -403,7 +433,7 @@ func (pool *TxPool) PropagateBlockSignerCaches(block *types.Block) int {
 	hashes := make([]tcommon.Hash, len(txs))
 	for i, tx := range txs {
 		if tx != nil {
-			hashes[i] = tx.Hash()
+			hashes[i] = types.CanonicalJavaTransactionHash(tx)
 		}
 	}
 	var matches []*types.Transaction
@@ -456,6 +486,9 @@ func (pool *TxPool) IsKnown(hash tcommon.Hash) bool {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 	if _, ok := pool.pending[hash]; ok {
+		return true
+	}
+	if _, ok := pool.wireAliases[hash]; ok {
 		return true
 	}
 	return pool.isRecentlyMinedLocked(hash)
@@ -511,11 +544,16 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 
 	txs := block.Transactions()
 	var hashes []tcommon.Hash
+	var wireAliases []tcommon.Hash
 	if len(txs) > 0 {
 		hashes = make([]tcommon.Hash, 0, len(txs))
 		for _, tx := range txs {
 			if tx != nil {
-				hashes = append(hashes, tx.Hash())
+				canon := types.CanonicalJavaTransactionHash(tx)
+				hashes = append(hashes, canon)
+				if wire := tx.Hash(); wire != canon {
+					wireAliases = append(wireAliases, wire)
+				}
 			}
 		}
 	}
@@ -526,6 +564,11 @@ func (pool *TxPool) OnBlock(block *types.Block) {
 		pool.deletePendingLocked(h)
 		if !historicalBlock || pool.activeReorgs != 0 {
 			pool.recordRecentMinedLocked(h)
+		}
+	}
+	if !historicalBlock || pool.activeReorgs != 0 {
+		for _, alias := range wireAliases {
+			pool.recordRecentMinedLocked(alias)
 		}
 	}
 	pool.evictExpiredLocked(pool.lastHeadTimeMs, false, now)
@@ -633,7 +676,7 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 		}
 		for _, tx := range b.Transactions() {
 			if tx != nil {
-				kept[tx.Hash()] = struct{}{}
+				kept[types.CanonicalJavaTransactionHash(tx)] = struct{}{}
 			}
 		}
 	}
@@ -650,7 +693,7 @@ func (pool *TxPool) ReorgRePush(dropped, applied []*types.Block, validateFn func
 			if tx == nil {
 				continue
 			}
-			h := tx.Hash()
+			h := types.CanonicalJavaTransactionHash(tx)
 			if _, inNew := kept[h]; inNew {
 				continue
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
@@ -39,6 +40,12 @@ var ErrTaposHashMismatch = errors.New("tx ref_block_hash diverges from recent bl
 // even if the chain still has the original block — matching java-tron's
 // implicit expiry behavior.
 func ValidateTAPOS(tx *types.Transaction, db ethdb.KeyValueReader) error {
+	return ValidateTAPOSStrict(tx, db)
+}
+
+// ValidateTAPOSStrict distinguishes an invalid reference from a failed read.
+// Only a bad length, unknown slot or hash mismatch can justify eviction.
+func ValidateTAPOSStrict(tx *types.Transaction, db ethdb.KeyValueReader) error {
 	pb := tx.Proto()
 	if pb == nil || pb.RawData == nil {
 		return ErrTaposBadLength
@@ -48,20 +55,72 @@ func ValidateTAPOS(tx *types.Transaction, db ethdb.KeyValueReader) error {
 	if len(refBytes) != 2 || len(refHash) != 8 {
 		return ErrTaposBadLength
 	}
+	if db == nil {
+		return errors.New("missing TAPOS store")
+	}
+	slot := binary.BigEndian.Uint16(refBytes)
+	if strict, ok := db.(interface {
+		ReadTaposRefStrict([]byte) ([]byte, bool, error)
+	}); ok {
+		recent, found, err := strict.ReadTaposRefStrict(refBytes)
+		if err != nil {
+			return fmt.Errorf("read TAPOS slot %d: %w", slot, err)
+		}
+		if !found {
+			return ErrTaposUnknownRef
+		}
+		return checkTaposHash(recent, refHash)
+	}
+	if strict, ok := db.(interface {
+		ReadTaposRefStrict(uint16) ([8]byte, bool, error)
+	}); ok {
+		recent, found, err := strict.ReadTaposRefStrict(slot)
+		if err != nil {
+			return fmt.Errorf("read TAPOS slot %d: %w", slot, err)
+		}
+		if !found {
+			return ErrTaposUnknownRef
+		}
+		return checkTaposHash(recent[:], refHash)
+	}
 	if fast, ok := db.(rawdb.TaposRefFastReader); ok {
-		if recent, found, handled := fast.ReadTaposRefFast(binary.BigEndian.Uint16(refBytes)); handled {
+		if recent, found, handled := fast.ReadTaposRefFast(slot); handled {
 			if !found {
 				return ErrTaposUnknownRef
 			}
-			if !bytes.Equal(recent[:], refHash) {
-				return ErrTaposHashMismatch
-			}
-			return nil
+			return checkTaposHash(recent[:], refHash)
 		}
 	}
-	recent := rawdb.ReadTaposRefNoCopy(db, refBytes)
-	if recent == nil {
-		return ErrTaposUnknownRef
+	var recent []byte
+	var err error
+	if reader, ok := db.(cachedNoCopyKeyPartsReader); ok {
+		prefix := rawdb.TaposPrefixBytes()
+		recent, err = reader.GetNoCopyCachedKeyParts(prefix[:], refBytes)
+	} else {
+		recent, err = db.Get(rawdb.TaposRefStorageKeyFromReference(refBytes))
+	}
+	if err != nil {
+		if c, ok := db.(keyNotFoundClassifier); ok && c.IsKeyNotFound(err) {
+			return ErrTaposUnknownRef
+		}
+		// go-ethereum memorydb has no exported missing-key sentinel.
+		if err.Error() == "not found" {
+			present, hasErr := db.Has(rawdb.TaposRefStorageKeyFromReference(refBytes))
+			if hasErr != nil {
+				return fmt.Errorf("check TAPOS slot %d: %w", slot, hasErr)
+			}
+			if !present {
+				return ErrTaposUnknownRef
+			}
+		}
+		return fmt.Errorf("read TAPOS slot %d: %w", slot, err)
+	}
+	return checkTaposHash(recent, refHash)
+}
+
+func checkTaposHash(recent, refHash []byte) error {
+	if len(recent) != 8 {
+		return fmt.Errorf("corrupt TAPOS slot: stored hash length %d, want 8", len(recent))
 	}
 	if !bytes.Equal(recent, refHash) {
 		return ErrTaposHashMismatch

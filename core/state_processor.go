@@ -29,20 +29,16 @@ import (
 // consumers see one wire-format value across both paths.
 var ErrExchangeRejected = errors.New("ExchangeTransactionContract is rejected")
 
+var errTransactionStorage = errors.New("chain storage access failed")
+
 // ApplyTransaction executes a single transaction against the given state.
 // Returns the full actuator Result including fee, energy, net, and contract details.
 //
 // Validation flags:
 //   - validate         → run actuator.Validate before Execute (state preconditions)
-//   - validateEnvelope → run ValidateTxEnvelope (signature + permission) before
-//     anything mutates state. Runs inside the per-tx position rather than as a
-//     pre-block sweep so that the statedb reflects prior intra-block effects,
-//     matching java-tron Manager.processBlock's interleaved validation. The
-//     concrete case it covers: a single block holding an
-//     AccountPermissionUpdateContract followed by a TransferContract signed
-//     with the post-rotation keys — the transfer's signer is only present in
-//     the post-update permission set, so envelope check must see the
-//     just-mutated state.
+//   - validateEnvelope → verify standalone signatures, permissions and TAPOS.
+//     Received blocks verify every envelope against the untouched parent
+//     before tx 0. TAPOS and duplicate checks remain per transaction.
 //
 // Both flags are independent so tests can keep validate=true / envelope=false
 // for unsigned-tx fixtures without sacrificing actuator coverage.
@@ -67,19 +63,18 @@ func ApplyTransactionWithResourceSlotAndEnergyFork(statedb *state.StateDB, dynPr
 // applyTransactionScratch owns the per-block actuator objects whose contents
 // are consumed synchronously before processBlock advances to the next tx.
 type applyTransactionScratch struct {
-	context                actuator.Context
-	result                 actuator.Result
-	stickyDB               stickyErrBufferedKV
-	precompileHook         func(vm.PrecompileCallEvent)
-	callTraceHook          func(vm.CallTraceEvent)
-	marketMakerHook        func(tcommon.Address)
-	traceDeadline          time.Time
-	enableBlockTemplates   bool
-	skipInternalTx         bool
-	tvmConfig              vm.TVMConfig
-	tvmConfigReady         bool
-	multiSigByAddress      bool
-	multiSigByAddressReady bool
+	context              actuator.Context
+	result               actuator.Result
+	stickyDB             stickyErrBufferedKV
+	precompileHook       func(vm.PrecompileCallEvent)
+	callTraceHook        func(vm.CallTraceEvent)
+	marketMakerHook      func(tcommon.Address)
+	traceDeadline        time.Time
+	enableBlockTemplates bool
+	skipInternalTx       bool
+	tvmConfig            vm.TVMConfig
+	tvmConfigReady       bool
+	buildingBlock        bool // in-block size rules, without trusting a pending Ret
 }
 
 type stickyErrBufferedKV struct {
@@ -121,6 +116,18 @@ func (s *stickyErrBufferedKV) recordReadErr(key []byte, err error) {
 	// Any non-not-found error (including Pebble I/O errors or injected storage
 	// errors even if Has wasn't intercepted) is latched immediately.
 	s.record(err)
+}
+
+func (s *stickyErrBufferedKV) Put(key, value []byte) error {
+	err := s.BufferedKVStore.Put(key, value)
+	s.record(err)
+	return err
+}
+
+func (s *stickyErrBufferedKV) Delete(key []byte) error {
+	err := s.BufferedKVStore.Delete(key)
+	s.record(err)
+	return err
 }
 
 func (s *stickyErrBufferedKV) Has(key []byte) (bool, error) {
@@ -236,10 +243,8 @@ func (s *stickyErrBufferedKV) ReadTaposRefFast(slot uint16) ([8]byte, bool, bool
 }
 
 func (s *stickyErrBufferedKV) BlockHashByNumber(number uint64) (tcommon.Hash, bool) {
-	if reader, ok := s.BufferedKVStore.(rawdb.BlockHashReader); ok {
-		return reader.BlockHashByNumber(number)
-	}
-	return rawdb.ReadBlockHashKV(s.BufferedKVStore, number)
+	hash, found, _ := s.BlockHashByNumberStrict(number)
+	return hash, found
 }
 
 func (s *stickyErrBufferedKV) BlockHashByNumberStrict(number uint64) (tcommon.Hash, bool, error) {
@@ -255,16 +260,12 @@ func applyTransaction(statedb *state.StateDB, dynProps *state.DynamicProperties,
 }
 
 func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.DynamicProperties, tx *types.Transaction, prevBlockTime int64, hasHeadSlot bool, headSlot, blockTime int64, blockNum uint64, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, energyLimitForkBlockNum int64, genesisHash tcommon.Hash, coinbase tcommon.Address, validate, validateEnvelope bool, trustTransactionRet bool, forkPassCache *forks.VersionPassCache, tracer vm.Tracer, scratch *applyTransactionScratch, internalTxArena *vm.InternalTransactionArena, executionLogArena *vm.ExecutionLogArena) (result *actuator.Result, err error) {
-	var revertOnOverflow func()
 	defer func() {
 		if scratch != nil {
 			scratch.stickyDB = stickyErrBufferedKV{}
 		}
 		if recovered := recover(); recovered != nil {
 			if overflow, ok := tcommon.ArithmeticOverflowFromPanic(recovered); ok {
-				if revertOnOverflow != nil {
-					revertOnOverflow()
-				}
 				result = nil
 				err = overflow
 				return
@@ -272,7 +273,6 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 			panic(recovered)
 		}
 	}()
-	rawDB := db
 	var stickyDB *stickyErrBufferedKV
 	if db != nil {
 		if scratch != nil {
@@ -288,7 +288,7 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 			return fmt.Errorf("%s: rooted state access failed: %w", stage, stateErr)
 		}
 		if stickyDB != nil && stickyDB.firstErr != nil {
-			return fmt.Errorf("%s: chain storage access failed: %w", stage, stickyDB.firstErr)
+			return fmt.Errorf("%s: %w: %w", stage, errTransactionStorage, stickyDB.firstErr)
 		}
 		return nil
 	}
@@ -302,11 +302,17 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		forkPassCache = forks.NewVersionPassCache()
 	}
 	if genesisHash == (tcommon.Hash{}) && db != nil {
-		if chainDB, ok := rawDB.(*rawdb.ChainDB); ok {
-			if h, found := rawdb.ReadBlockHash(chainDB, 0); found {
-				genesisHash = h
+		h, found, err := rawdb.ReadHotGenesisBlockHash(db)
+		if err != nil {
+			return nil, fmt.Errorf("read genesis: %w", err)
+		}
+		if !found {
+			h, found = stickyDB.BlockHashByNumber(0)
+			if stickyDB.firstErr != nil {
+				return nil, fmt.Errorf("read genesis: %w", stickyDB.firstErr)
 			}
-		} else if h, found, _ := rawdb.ReadHotGenesisBlockHash(db); found {
+		}
+		if found {
 			genesisHash = h
 		}
 	}
@@ -338,7 +344,9 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	// but only applies it to in-block transactions after
 	// consensus_logic_optimization. Older mainnet blocks can otherwise fail
 	// replay even though their actual protobuf bytes are below 500 KiB.
-	validateResultSize := !trustTransactionRet || dynProps.ConsensusLogicOptimization()
+	buildingBlock := scratch != nil && scratch.buildingBlock
+	isInBlock := buildingBlock || trustTransactionRet
+	validateResultSize := !isInBlock || dynProps.ConsensusLogicOptimization()
 	wireSizes, err := validateTxCommonWithSizes(tx, prevBlockTime, validateResultSize)
 	if err != nil {
 		return nil, err
@@ -429,66 +437,70 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 		// VERSION_4_7_1 (value 27): java-tron swapped the multi-sig dedup
 		// key from raw signature bytes to recovered address. We mirror by
 		// passing the fork-pass result through.
-		var multiSigByAddress bool
-		if scratch != nil && scratch.enableBlockTemplates {
-			if !scratch.multiSigByAddressReady {
-				scratch.multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
-				scratch.multiSigByAddressReady = true
-			}
-			multiSigByAddress = scratch.multiSigByAddress
-		} else {
-			multiSigByAddress = forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
-		}
+		multiSigByAddress := forkPassCache.Pass(statedb, 27, prevBlockTime, dynProps.MaintenanceTimeInterval(), isNile)
 		if err := ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, nilePQ1Active, dynProps); err != nil {
 			return nil, fmt.Errorf("validate envelope: %w", err)
 		}
-		// TAPOS read goes through the same buffered db that landed
-		// previous-block writes. When applyBlock is mid-replay for block
-		// N, this sees the ring as of block N-1 — which is exactly what
-		// java-tron uses for the tapos check (ref blocks must precede the
-		// referencing block).
-		if err := ValidateTAPOS(tx, db); err != nil {
-			return nil, fmt.Errorf("validate tapos: %w", err)
+		// The builder checks TAPOS separately to distinguish I/O failure
+		// from stale references, and supports engine-less local chains.
+		if !buildingBlock {
+			if err := ValidateTAPOSStrict(tx, db); err != nil {
+				return nil, fmt.Errorf("validate tapos: %w", err)
+			}
 		}
 	}
 
+	return executeTransaction(ctx, act, validate, wireSizes, bandwidthConsumeOptions{
+		pending:       !isInBlock,
+		nilePQ1Active: nilePQ1Active,
+	}, stateFailure)
+}
+
+// executeTransaction retries a producer VM timeout once. Each attempt owns
+// its pre-fee snapshots, so the accepted receipt pays bandwidth and fees once.
+func executeTransaction(ctx *actuator.Context, act actuator.Actuator, validate bool, sizes transactionWireSizes, opt bandwidthConsumeOptions, stateFailure func(string) error) (*actuator.Result, error) {
+	retry := !opt.pending && !ctx.TrustTransactionRet && isVMContractType(ctx.Tx.ContractType())
+	for {
+		result, err := executeTransactionAttempt(ctx, act, validate, sizes, opt, retry, stateFailure)
+		if err != nil || !retry || result.ContractRet != int32(corepb.Transaction_Result_OUT_OF_TIME) {
+			return result, err
+		}
+		retry = false
+	}
+}
+
+func executeTransactionAttempt(ctx *actuator.Context, act actuator.Actuator, validate bool, sizes transactionWireSizes, opt bandwidthConsumeOptions, retryTimeout bool, stateFailure func(string) error) (*actuator.Result, error) {
+	statedb, dynProps := ctx.State, ctx.DynProps
 	txSnap := statedb.Snapshot()
 	dpSnap := dynProps.Snapshot()
-	revertTx := func() {
-		statedb.RevertToSnapshot(txSnap)
-		dynProps.RevertToSnapshot(dpSnap)
-	}
-	revertOnOverflow = revertTx
+	committed := false
+	defer func() {
+		if !committed {
+			statedb.RevertToSnapshot(txSnap)
+			dynProps.RevertToSnapshot(dpSnap)
+		}
+	}()
 
-	bwResult, err := consumeBandwidthWithResourceTimeAndSizes(statedb, dynProps, tx, prevBlockTime, ctx.ResourceTime(), wireSizes, bandwidthConsumeOptions{
-		unmined:       !trustTransactionRet,
-		nilePQ1Active: nilePQ1Active,
-	})
+	bwResult, err := consumeBandwidthWithResourceTimeAndSizes(statedb, dynProps, ctx.Tx, ctx.PrevBlockTime, ctx.ResourceTime(), sizes, opt)
 	if stateErr := stateFailure("bandwidth"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 	if err != nil {
-		revertTx()
 		return nil, fmt.Errorf("bandwidth: %w", err)
 	}
 
 	multiSignFee, err := actuator.ConsumeMultiSignFee(ctx)
 	if stateErr := stateFailure("multi-sign fee"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 	if err != nil {
-		revertTx()
 		return nil, fmt.Errorf("multi-sign fee: %w", err)
 	}
 	memoFee, err := actuator.ConsumeMemoFee(ctx)
 	if stateErr := stateFailure("memo fee"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 	if err != nil {
-		revertTx()
 		return nil, fmt.Errorf("memo fee: %w", err)
 	}
 
@@ -501,23 +513,25 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	if validate {
 		validateErr := act.Validate(ctx)
 		if err := stateFailure("validate"); err != nil {
-			revertTx()
 			return nil, err
 		}
 		if validateErr != nil {
-			revertTx()
 			return nil, fmt.Errorf("validate: %w", validateErr)
 		}
 	}
 
-	result, err = act.Execute(ctx)
+	result, err := act.Execute(ctx)
 	if stateErr := stateFailure("execute"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 	if err != nil {
-		revertTx()
 		return nil, fmt.Errorf("execute: %w", err)
+	}
+
+	if retryTimeout && result.ContractRet == int32(corepb.Transaction_Result_OUT_OF_TIME) {
+		vm.ReleaseExecutionLogs(result.Logs)
+		result.Logs = nil
+		return result, nil
 	}
 
 	// Settle the energy bill after Execute returns, mirroring java-tron's
@@ -531,11 +545,9 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	// java's BalanceInsufficientException re-throw at line 299 of
 	// ReceiptCapsule.java.
 	if err := actuator.PayEnergyBill(ctx, result); err != nil {
-		revertTx()
 		return nil, fmt.Errorf("pay energy bill: %w", err)
 	}
 	if stateErr := stateFailure("pay energy bill"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 
@@ -545,10 +557,10 @@ func applyTransactionWithScratch(statedb *state.StateDB, dynProps *state.Dynamic
 	result.Fee += multiSignFee + memoFee
 
 	if stateErr := stateFailure("transaction finalize"); stateErr != nil {
-		revertTx()
 		return nil, stateErr
 	}
 	dynProps.CommitSnapshot(dpSnap)
+	committed = true
 	return result, nil
 }
 
@@ -659,7 +671,7 @@ func (slot *transactionInfoSlot) build(tx *types.Transaction, result *actuator.R
 	// does not publish ContractResult. The full info assignment below clears all
 	// other pointer-bearing protobuf fields before they are rebuilt.
 	slot.contractResult[0] = nil
-	slot.id = tx.Hash()
+	slot.id = types.CanonicalJavaTransactionHash(tx)
 	isVMContract := isVMContractType(tx.ContractType())
 
 	// Receipt fields mirror java-tron `Protocol.ResourceReceipt`: EnergyUsage
@@ -893,9 +905,9 @@ func (slot *transactionInfoSlot) prepareLogs(n int) {
 // for committing after any post-processing (e.g., maintenance).
 // Returns the TransactionInfos for all executed transactions.
 //
-// validateEnvelope toggles per-tx signature/permission verification inside
-// the tx loop. Production callers (BlockChain.applyBlock when the engine
-// is wired) pass true; test fixtures that bypass envelope checks pass false.
+// With validateEnvelope enabled all signatures and permissions are checked
+// against the parent state before tx 0. TAPOS, duplicates and actuator
+// preconditions are checked in execution order.
 //
 // The db parameter carries non-rooted chain/runtime data visible during
 // execution, such as TAPOS references and genesis witness metadata. Mutable
@@ -984,6 +996,9 @@ func ProcessBlockWithPrecompileHook(statedb *state.StateDB, dynProps *state.Dyna
 // CallTraces (all 38 native contracts, TVM internal calls/creates/selfdestructs,
 // and all 40 precompiles). Used by parallel offline backfill workers.
 func ProcessBlockWithCallTraces(ctx context.Context, statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, forkPassCache *forks.VersionPassCache, collector *calltrace.BlockCollector, genesisHashOpt ...tcommon.Hash) (*rawdb.CallTraceBlockRecord, error) {
+	if block == nil || block.Proto() == nil {
+		return nil, errors.New("nil block")
+	}
 	if collector == nil {
 		collector = new(calltrace.BlockCollector)
 	}
@@ -1077,6 +1092,15 @@ func processBlock(statedb *state.StateDB, dynProps *state.DynamicProperties, blo
 }
 
 func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProperties, block *types.Block, db actuator.BufferedKVStore, activeWitnesses []tcommon.Address, genesisTimestamp int64, energyLimitForkBlockNum int64, validateEnvelope bool, genesisHash tcommon.Hash, parentAccountStateRoot *tcommon.Hash, standbyPaySet *standbyWitnessPaySet, domainChanges *state.DomainChangeStage, forkPassCache *forks.VersionPassCache, txInfoBatch *transactionInfoBatch, collectTxInfos bool, traceTxIndex int, traceTracer vm.Tracer, options processBlockOptions, traceForTxOpt ...func(index int, tx *types.Transaction) vm.Tracer) (txInfos []*corepb.TransactionInfo, javaAccountStateRoot tcommon.Hash, err error) {
+	if block == nil || block.Proto() == nil {
+		return nil, tcommon.Hash{}, errors.New("nil block")
+	}
+	transactions := block.Transactions()
+	for i, tx := range transactions {
+		if tx == nil || tx.Proto() == nil {
+			return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrNoContract)
+		}
+	}
 	// Fork stats and prevBlockTime are immutable throughout this block. Share
 	// permanently-passed versions with the chain cache, but keep pending/false
 	// results in a disposable block view so per-tx gates read each version only
@@ -1118,13 +1142,78 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 	prevBlockTime := dynProps.LatestBlockHeaderTimestamp()
 	prevBlockHeadSlot := HeadSlot(prevBlockTime, genesisTimestamp)
 
+	// Manager.processBlock checks duplicate transactions before
+	// preValidateTransactionSign, which marks every received transaction
+	// verified against the parent AccountStore before tx 0 or history writes.
+	if validateEnvelope && len(transactions) > 0 {
+		var seenTxIDs map[tcommon.Hash]struct{}
+		if len(transactions) > 1 {
+			seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
+		}
+		for i, tx := range transactions {
+			if options.ctx != nil && options.ctx.Err() != nil {
+				return nil, tcommon.Hash{}, options.ctx.Err()
+			}
+			dupHash, canonHash, hasCanon := txLookupHashes(tx)
+			if seenTxIDs != nil {
+				if _, dup := seenTxIDs[dupHash]; dup {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+				}
+				if hasCanon {
+					if _, dup := seenTxIDs[canonHash]; dup {
+						return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+					}
+				}
+			}
+			if options.txExists != nil {
+				exists, dupErr := options.txExists(tx)
+				if dupErr != nil {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: check duplicate transaction: %w", i, dupErr)
+				}
+				if exists {
+					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
+				}
+			}
+			if seenTxIDs != nil {
+				seenTxIDs[dupHash] = struct{}{}
+				if hasCanon {
+					seenTxIDs[canonHash] = struct{}{}
+				}
+			}
+		}
+		if genesisHash == (tcommon.Hash{}) && db != nil {
+			h, _, readErr := vm.BlockHashByNumberStrict(db, 0)
+			if readErr != nil {
+				return nil, tcommon.Hash{}, fmt.Errorf("read genesis: %w", readErr)
+			}
+			genesisHash = h
+		}
+		isNile := genesisHash == params.NileGenesisHash
+		interval := dynProps.MaintenanceTimeInterval()
+		multiSigByAddress := forkPassCache.Pass(statedb, 27, prevBlockTime, interval, isNile)
+		nilePQ1Active := isNile && forkPassCache.Pass(statedb, 37, prevBlockTime, interval, true)
+		for i, tx := range transactions {
+			if options.ctx != nil && options.ctx.Err() != nil {
+				return nil, tcommon.Hash{}, options.ctx.Err()
+			}
+			envelopeErr := ValidateTxEnvelopeOnNetwork(tx, statedb, multiSigByAddress, nilePQ1Active, dynProps)
+			if stateErr := statedb.Error(); stateErr != nil {
+				return nil, tcommon.Hash{}, stateErr
+			}
+			if dpErr := dynProps.LazyError(); dpErr != nil {
+				return nil, tcommon.Hash{}, dpErr
+			}
+			if envelopeErr != nil {
+				return nil, tcommon.Hash{}, fmt.Errorf("tx %d: validate envelope: %w", i, envelopeErr)
+			}
+		}
+	}
 	if options.startTxIndex == 0 {
 		writeHistoryBlockHash(statedb, dynProps, block.Number(), block.ParentHash())
 	}
 	accountStateMark := statedb.JournalMark()
 	var txScratch applyTransactionScratch
 	transactionStarted := time.Now()
-	transactions := block.Transactions()
 	if options.canonicalStorageReadScope && len(transactions) > 0 {
 		closeScope, openErr := statedb.BeginCanonicalStorageReadScope(block.Number())
 		if openErr != nil {
@@ -1187,10 +1276,6 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		return nil
 	}
 
-	var seenTxIDs map[tcommon.Hash]struct{}
-	if validateEnvelope && len(transactions) > 1 {
-		seenTxIDs = make(map[tcommon.Hash]struct{}, len(transactions))
-	}
 	var txCallTrace *calltrace.TxCollector
 	type precompileHookCursor struct {
 		idx int
@@ -1234,31 +1319,8 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		}
 		options.timing.observeTransactionType(tx.ContractType())
 		if validateEnvelope {
-			dupHash, canonHash, hasCanon := txLookupHashes(tx)
-			if seenTxIDs != nil {
-				if _, dup := seenTxIDs[dupHash]; dup {
-					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
-				}
-				if hasCanon {
-					if _, dup := seenTxIDs[canonHash]; dup {
-						return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
-					}
-				}
-			}
-			if options.txExists != nil {
-				exists, err := options.txExists(tx)
-				if err != nil {
-					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: check duplicate transaction: %w", i, err)
-				}
-				if exists {
-					return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, ErrDuplicateTransaction)
-				}
-			}
-			if seenTxIDs != nil {
-				seenTxIDs[dupHash] = struct{}{}
-				if hasCanon {
-					seenTxIDs[canonHash] = struct{}{}
-				}
+			if err := ValidateTAPOSStrict(tx, db); err != nil {
+				return nil, tcommon.Hash{}, fmt.Errorf("tx %d: validate tapos: %w", i, err)
 			}
 		}
 		domainChangeMark := statedb.DomainChangeJournalMark()
@@ -1270,15 +1332,10 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 				return nil, tcommon.Hash{}, fmt.Errorf("tx %d: %w", i, err)
 			}
 		}
-		// validate=true: replay calls actuator.Validate (P0-2a). Every
-		// actuator's Validate is read-only (audited 2026-05-15) so re-running
-		// on replay matches java-tron Manager.processBlock parity.
-		//
-		// validateEnvelope is per-tx so a same-block tx2 sees tx1's effects
-		// (e.g. an AccountPermissionUpdate followed by a Transfer signed with
-		// the post-rotation key).
-		txHash := tx.Hash()
+		// Permissions are already verified. Actuator validation still observes
+		// the effects of all earlier transactions in this block.
 		if statedb.BalanceTraceActive() {
+			txHash := types.CanonicalJavaTransactionHash(tx)
 			statedb.BeginBalanceTraceTransaction(txHash.Bytes(), tx.ContractType().String())
 		}
 		//
@@ -1334,7 +1391,7 @@ func processBlockWithOptions(statedb *state.StateDB, dynProps *state.DynamicProp
 		} else {
 			txScratch.traceDeadline = time.Time{}
 		}
-		result, err := applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, block.Timestamp(), block.Number(), db, activeWitnesses, energyLimitForkBlockNum, genesisHash, block.WitnessAddress(), true, validateEnvelope, true, forkPassCache, txTracer, &txScratch, internalTxArena, executionLogArena)
+		result, err := applyTransactionWithScratch(statedb, dynProps, tx, prevBlockTime, true, prevBlockHeadSlot, block.Timestamp(), block.Number(), db, activeWitnesses, energyLimitForkBlockNum, genesisHash, block.WitnessAddress(), true, false, true, forkPassCache, txTracer, &txScratch, internalTxArena, executionLogArena)
 		if observeStorage {
 			observedSlots := statedb.FinishStorageReadObservation()
 			if err == nil && result != nil && result.ContractRet == int32(corepb.Transaction_Result_SUCCESS) && len(observedSlots) > 0 {

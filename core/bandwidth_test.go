@@ -708,3 +708,20 @@ func TestConsumeBandwidth_CreateNewAccount_ZeroFeeRefreshesOperationTime(t *test
 		t.Fatalf("JavaAccountStateRoot polluted on zero create_account_fee: got %x, want %x", root, baseRoot)
 	}
 }
+
+func TestBandwidthSerializedSizesWithPQAndRet(t *testing.T) {
+	tx := makeTestTransferTx(1, 2, 1)
+	tx.Proto().PqAuthSig = []*corepb.PQAuthSig{{Scheme: corepb.PQScheme_FN_DSA_512, Signature: make([]byte, 667), PublicKey: make([]byte, 896)}}
+	tx.Proto().Ret = []*corepb.Transaction_Result{{ContractRet: corepb.Transaction_Result_SUCCESS}}
+	tx.ResetCaches()
+	for _, member := range []*types.Transaction{tx, receivedBlock(tx).Transactions()[0]} {
+		got := measureTransactionWireSizes(member)
+		want := member.SerializedSizes()
+		if got.full != want.Full || got.withoutRet != want.WithoutRet || got.results != want.Results || got.results == 0 || got.withoutRet <= 1500 {
+			t.Fatalf("sizes: %+v want %+v", got, want)
+		}
+		if size := txBandwidthSizeFromWireSizes(member, true, got); size != int64(want.WithoutRet)+maxResultSizeInTx {
+			t.Fatalf("bandwidth %d", size)
+		}
+	}
+}

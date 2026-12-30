@@ -1066,8 +1066,7 @@ func TestRecentTxBloomCountsOneHitAcrossUnfrozenAndDurableLookups(t *testing.T) 
 	for h := uint64(1); h < blockNum; h++ {
 		bc.recentTxBloom.AddBlock(h, nil)
 	}
-	tx := makeDistinctRawCanonTx(t, 999)
-	raw, canon := tx.Hash(), types.CanonicalJavaTransactionHash(tx)
+	raw, canon := withDistinctTransactionIDs(t, makeBloomTestTx(999))
 	for _, lookup := range []func() (bool, error){
 		func() (bool, error) { return bc.hasTransactionBeforeHashes(raw, canon, true, blockNum) },
 		func() (bool, error) {
@@ -1586,17 +1585,15 @@ func TestPrewarm_StrictEcdsaProposal100_ZeroLegacyWasteAndModeMismatchReplace(t 
 }
 
 // TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate exercises an
-// end-to-end 5-block DPoS batch where:
+// end-to-end 6-block DPoS batch where:
 //   - Block #1 records SR wire version 39 (forks.Version483).
 //   - Block #2 creates Proposal #1 ({100: 1} -> allow_strict_ecdsa_validation=1)
-//     expiring at t=12_000.
+//     expiring at the second maintenance boundary.
 //   - Block #3 approves Proposal #1 AND executes a transfer with a 69-byte
 //     trailing-garbage signature (legal pre-Proposal-100).
-//   - Block #4 (t=12_000) runs maintenance, activating Proposal 100 MID-BATCH.
-//   - Block #5 (t=21_000, post-maintenance) executes an intra-block
-//     AccountPermissionUpdateContract rotating sender's permission to a new
-//     2-of-3 multi-sig {keyB, keyC, keyD}, immediately followed IN THE SAME
-//     BLOCK by a TransferContract signed by {keyB, keyC}.
+//   - Block #4 (baseTime+27_000) runs maintenance, activating Proposal 100 MID-BATCH.
+//   - Block #5 rotates the owner to a 2-of-3 permission and still accepts
+//     a transfer signed by the old key. Only block #6 accepts {keyB, keyC}.
 //   - A companion bad batch [#1..#4, #5_bad69B] places a 69-byte trailing-garbage
 //     signature in Block #5: even though pre-batch legacy prewarm succeeds on it,
 //     serial post-maintenance validation MUST reject Block #5 with
@@ -1623,7 +1620,7 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 		DynamicProperties: map[string]int64{
 			"maintenance_time_interval": 18_000,
 			"next_maintenance_time":     baseTime + 9_000,
-			"proposal_expire_time":      0,
+			"proposal_expire_time":      1, // zero selects the three-day network default
 			"allow_multi_sign":          1,
 		},
 	}
@@ -1710,7 +1707,7 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 	// Block #1 (t=baseTime+3000): normal transfer + records SR block version 40 (Version483).
 	buildAndApply(baseTime+3_000, makeTransfer(baseTime+3_000, 100, 0, senderKey))
 
-	// Block #2 (t=baseTime+6000): create Proposal #1 activating parameter 100 (Proposal 100) at baseTime+12_000.
+	// Block #2 (t=baseTime+6000): create Proposal #1 activating parameter 100 (Proposal 100) at baseTime+27_000.
 	propCreateAny, err := anypb.New(&contractpb.ProposalCreateContract{
 		OwnerAddress: witnessAddr.Bytes(),
 		Parameters:   map[int64]int64{100: 1},
@@ -1791,9 +1788,7 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 	}
 	badWireBatch := append(append([][]byte(nil), wireBlocks...), badBlk5Bytes)
 
-	// Build valid Block #5 with intra-block AccountPermissionUpdateContract (tx0)
-	// rotating sender's owner + active(2) permission to 2-of-3 {addrB, addrC, addrD},
-	// followed in the SAME block by a TransferContract (tx1, permission_id=2) signed by {keyB, keyC}.
+	// Received block #5 verifies both transactions with the old permissions.
 	ops := make([]byte, 32)
 	transferOp := int(corepb.Transaction_Contract_TransferContract)
 	ops[transferOp/8] |= 1 << uint(transferOp%8)
@@ -1845,7 +1840,28 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 			WitnessAddress: witnessAddr.Bytes(),
 			Version:        cfg.EffectiveBlockVersion(),
 		}},
-		Transactions: []*corepb.Transaction{permUpdateTx.Proto(), postRotTransferTx.Proto()},
+		Transactions: []*corepb.Transaction{permUpdateTx.Proto(), makeTransfer(ts5, 444, 0, senderKey).Proto()},
+	}
+	early := proto.Clone(goodBlk5PB).(*corepb.Block)
+	early.Transactions[1] = postRotTransferTx.Proto()
+	setTestBlockTransactionMerkleRoot(t, early)
+	earlyBlock := types.NewBlockFromPB(early)
+	if err := SignBlock(earlyBlock, witnessKey); err != nil {
+		t.Fatal(err)
+	}
+	earlyBytes, err := earlyBlock.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, minTxs := range []int{1, 0} {
+		withMinTxs(minTxs, func() {
+			vc := newChain()
+			defer vc.Close()
+			err := vc.InsertBlocks(unmarshalBatch(t, append(append([][]byte(nil), wireBlocks...), earlyBytes)))
+			if !errors.Is(err, ErrPermissionNotFound) || vc.CurrentBlock().Number() != 4 {
+				t.Fatalf("premature keys (minTxs=%d): head %d err %v", minTxs, vc.CurrentBlock().Number(), err)
+			}
+		})
 	}
 	setTestBlockTransactionMerkleRoot(t, goodBlk5PB)
 	goodBlk5 := types.NewBlockFromPB(goodBlk5PB)
@@ -1859,9 +1875,13 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	goodWireBatch := append(append([][]byte(nil), wireBlocks...), goodBlk5Bytes)
+	wireBlocks = append(wireBlocks, goodBlk5Bytes)
+	dpAfter5 := producer.DynProps()
+	ts6 := dpos.SlotTime(1, ts5, producer.GenesisTimestamp(), dpAfter5.StateFlag() == 1, dpAfter5.MaintenanceSkipSlots())
+	buildAndApply(ts6, postRotTransferTx)
+	goodWireBatch := wireBlocks
 
-	// 1. Valid 5-block batch [#1..#5] must commit identically with prewarm ON and OFF.
+	// 1. Valid 6-block batch [#1..#6] must commit identically with prewarm ON and OFF.
 	runGood := func(minTxs int) (uint64, tcommon.Hash, int64) {
 		var head uint64
 		var root tcommon.Hash
@@ -1897,7 +1917,7 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 	}
 	headOn, rootOn, balOn := runGood(1)
 	headOff, rootOff, balOff := runGood(0)
-	if headOn != 5 || headOff != 5 || rootOn != rootOff || balOn != balOff || balOn != 100+200+300+555 {
+	if headOn != 6 || headOff != 6 || rootOn != rootOff || balOn != balOff || balOn != 100+200+300+444+555 {
 		t.Fatalf("mid-batch Proposal 100 + mid-block permission update divergence: on=(head=%d root=%x bal=%d) off=(head=%d root=%x bal=%d)",
 			headOn, rootOn, balOn, headOff, rootOff, balOff)
 	}
@@ -1929,8 +1949,7 @@ func TestPrewarm_MidBatchProposal100FlipAndMidBlockPermissionUpdate(t *testing.T
 // than maxPrewarmSignatures (5) signatures skip background ECDSA recovery
 // entirely so hostile 50-signature spam is rejected with ErrTooManySignatures
 // in O(1) with zero ECDSA recoveries on both worker and serial paths, while an
-// account explicitly configured in state with >5 keys still validates inline
-// with zero consensus divergence.
+// six-key permission can validate inline only if total_sign_num allows it.
 func TestPrewarm_OversizedMultiSigDoSCap(t *testing.T) {
 	witnessKey, witnessAddr := keyAndAddr(t)
 	senderKey, sender := keyAndAddr(t)
@@ -1991,9 +2010,8 @@ func TestPrewarm_OversizedMultiSigDoSCap(t *testing.T) {
 		})
 	}
 
-	// Consensus fallback check: if an account in StateDB explicitly holds a 6-key
-	// permission (> maxPrewarmSignatures=5), prewarm skips background recovery and
-	// ValidateTxEnvelopeOnNetwork recovers all 6 signers inline identically.
+	// A six-key permission skips prewarm. The serial path must still respect
+	// total_sign_num before recovering those signers.
 	const customKeys = maxPrewarmSignatures + 1
 	keys := make([]*ecdsa.PrivateKey, customKeys)
 	permKeys := make([]*corepb.Key, customKeys)
@@ -2029,6 +2047,10 @@ func TestPrewarm_OversizedMultiSigDoSCap(t *testing.T) {
 	}, nil, nil)
 	dpStrict := state.NewDynamicProperties()
 	dpStrict.Set("allow_strict_ecdsa_validation", 1)
+	if err := ValidateTxEnvelopeOnNetwork(wrappedTx6, statedb, true, false, dpStrict); !errors.Is(err, ErrTooManySignatures) {
+		t.Fatalf("default total_sign_num: %v", err)
+	}
+	dpStrict.Set("total_sign_num", customKeys)
 	if err := ValidateTxEnvelopeOnNetwork(wrappedTx6, statedb, true, false, dpStrict); err != nil {
 		t.Fatalf("inline serial fallback for 6-key permission failed: %v", err)
 	}

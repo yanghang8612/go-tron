@@ -97,10 +97,14 @@ func copyResultOrders(dst, src *corepb.Transaction) {
 }
 
 // transactionForWire builds a private marshal-only view on the rare ordered
-// path. Field 28 is the last known Result field, so its encoded entries can
-// precede the unknown suffix without changing the live map or any size prefix.
+// path without altering raw unknown-field bytes. Field 28 is the last known
+// Result field, so its encoded entries can precede the unknown suffix without
+// changing the live map or any size prefix.
 func transactionForWire(tx *corepb.Transaction) *corepb.Transaction {
-	out := NormalizeJavaTransactionProtoCopy(tx)
+	if tx == nil {
+		return nil
+	}
+	out := tx
 	for i, r := range tx.GetRet() {
 		keys := resultOrder(r)
 		if keys == nil || len(keys) != len(r.CancelUnfreezeV2Amount) {
@@ -131,17 +135,18 @@ func transactionForWire(tx *corepb.Transaction) *corepb.Transaction {
 	return out
 }
 
+// transactionForMerkle matches java-tron BlockCapsule.calcMerkleRoot ->
+// TransactionCapsule.getInstance().toByteArray(): canonical UnknownFieldSet
+// ordering combined with preserved Result.cancel_unfreezeV2_amount wire order.
+func transactionForMerkle(tx *corepb.Transaction) *corepb.Transaction {
+	return transactionForWire(NormalizeJavaTransactionProtoCopy(tx))
+}
+
 func blockForWire(pb *corepb.Block) *corepb.Block {
 	if pb == nil {
 		return nil
 	}
 	out := pb
-	header := NormalizeJavaBlockHeaderProto(pb.BlockHeader)
-	unknown, changed := canonicalizeUnknownBytes(pb.ProtoReflect().GetUnknown())
-	if changed || header != pb.BlockHeader {
-		out = &corepb.Block{Transactions: slices.Clone(pb.Transactions), BlockHeader: header}
-		out.ProtoReflect().SetUnknown(unknown)
-	}
 	for i, tx := range pb.GetTransactions() {
 		if view := transactionForWire(tx); view != tx {
 			if out == pb {

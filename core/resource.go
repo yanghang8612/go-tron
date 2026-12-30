@@ -31,10 +31,12 @@ func availableAccountEnergy(acct *types.Account, dp *state.DynamicProperties) in
 	if frozen < trxPrecision {
 		return 0
 	}
-	if (dp.AllowNewReward() && totalWeight <= 0) || totalWeight == 0 {
+	if dp.AllowNewReward() && totalWeight <= 0 {
 		return 0
 	}
-	return calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight, harden)
+	// Legacy energy weights may be zero. Java narrows the resulting
+	// floating point infinity or NaN to long.
+	return calculateGlobalResourceLimitV1(frozen, totalLimit, totalWeight, harden && totalWeight != 0)
 }
 
 // frozenForNet sums the frozen balances that contribute to an account's net
@@ -76,7 +78,7 @@ func NewResourceProcessor(statedb *state.StateDB) *ResourceProcessor {
 func (r *ResourceProcessor) RecoverBandwidth(addr tcommon.Address, now int64) {
 	oldUsage := r.statedb.GetNetUsage(addr)
 	lastTime := r.statedb.GetLatestConsumeTime(addr)
-	newUsage := recoverUsage(oldUsage, lastTime, now)
+	newUsage := r.recoverAccountUsage(addr, oldUsage, lastTime, now, corepb.ResourceCode_BANDWIDTH)
 	if newUsage != oldUsage {
 		r.statedb.SetNetUsage(addr, newUsage)
 	}
@@ -86,7 +88,7 @@ func (r *ResourceProcessor) RecoverBandwidth(addr tcommon.Address, now int64) {
 func (r *ResourceProcessor) RecoverFreeBandwidth(addr tcommon.Address, now int64) {
 	oldUsage := r.statedb.GetFreeNetUsage(addr)
 	lastTime := r.statedb.GetLatestConsumeFreeTime(addr)
-	newUsage := recoverUsage(oldUsage, lastTime, now)
+	newUsage := r.recoverAccountUsage(addr, oldUsage, lastTime, now, corepb.ResourceCode_BANDWIDTH)
 	if newUsage != oldUsage {
 		r.statedb.SetFreeNetUsage(addr, newUsage)
 	}
@@ -96,10 +98,27 @@ func (r *ResourceProcessor) RecoverFreeBandwidth(addr tcommon.Address, now int64
 func (r *ResourceProcessor) RecoverEnergy(addr tcommon.Address, now int64) {
 	oldUsage := r.statedb.GetEnergyUsage(addr)
 	lastTime := r.statedb.GetLatestConsumeTimeForEnergy(addr)
-	newUsage := recoverUsage(oldUsage, lastTime, now)
+	newUsage := r.recoverAccountUsage(addr, oldUsage, lastTime, now, corepb.ResourceCode_ENERGY)
 	if newUsage != oldUsage {
 		r.statedb.SetEnergyUsage(addr, newUsage)
 	}
+}
+
+// Recovery reads the current account window without advancing it. Both
+// bandwidth counters use the BANDWIDTH window, expressed in slots.
+func (r *ResourceProcessor) recoverAccountUsage(addr tcommon.Address, usage, last, now int64, resource corepb.ResourceCode) int64 {
+	acct := r.statedb.GetAccount(addr)
+	if acct == nil || usage == 0 {
+		return 0
+	}
+	window := acct.NetWindowSize()
+	if resource == corepb.ResourceCode_ENERGY {
+		window = acct.EnergyWindowSize()
+	}
+	if dp := r.statedb.DynamicProperties(); dp != nil && dp.AllowHardenResourceCalculation() {
+		return increaseHardened(usage, 0, last, now, window)
+	}
+	return increase(usage, 0, last, now, window)
 }
 
 // recoverUsage computes new usage after sliding window recovery.
