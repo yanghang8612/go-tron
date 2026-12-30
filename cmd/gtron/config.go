@@ -224,13 +224,16 @@ func validateMetricsConfig(cfg *node.Config) error {
 	if cfg == nil {
 		return fmt.Errorf("metrics: nil node config")
 	}
+	if cfg.MetricsPort < 0 || cfg.MetricsPort > 65535 {
+		return fmt.Errorf("metrics port must be between 0 and 65535")
+	}
 	if !cfg.MetricsEnabled {
 		return nil
 	}
 	if cfg.MetricsAddr == "" {
 		return fmt.Errorf("metrics address must not be empty")
 	}
-	if cfg.MetricsPort < 1 || cfg.MetricsPort > 65535 {
+	if cfg.MetricsPort == 0 {
 		return fmt.Errorf("metrics port must be between 1 and 65535")
 	}
 	return nil
@@ -253,6 +256,7 @@ type apiServerConfig struct {
 	RPCWSPingInterval   time.Duration
 	GRPCAddr            string
 	GRPCPort            int
+	GRPCSolidityAddr    string
 }
 
 func parseCORSDomains(raw string) []string {
@@ -328,12 +332,26 @@ func resolveAPIServerConfig(ctx *cli.Context) (apiServerConfig, error) {
 		{httpPortFlag.Name, httpPort},
 		{jsonrpcPortFlag.Name, jsonrpcPort},
 		{grpcPortFlag.Name, grpcPort},
+		{grpcSolidityPortFlag.Name, ctx.Int(grpcSolidityPortFlag.Name)},
+		{pprofPortFlag.Name, ctx.Int(pprofPortFlag.Name)},
+		{metricsPortFlag.Name, ctx.Int(metricsPortFlag.Name)},
 	} {
-		if p.val > 65535 {
-			return apiServerConfig{}, fmt.Errorf("--%s must be <= 65535, got %d", p.name, p.val)
+		if p.val < 0 || p.val > 65535 {
+			return apiServerConfig{}, fmt.Errorf("--%s must be between 0 and 65535, got %d", p.name, p.val)
 		}
 	}
 
+	var solidityAddr string
+	if port := ctx.Int(grpcSolidityPortFlag.Name); port > 0 {
+		if grpcPort == 0 {
+			return apiServerConfig{}, fmt.Errorf("--grpc.solidity.port requires --grpc.port > 0")
+		}
+		host := strings.TrimSpace(ctx.String(grpcSolidityAddrFlag.Name))
+		if host == "" {
+			host = ctx.String(grpcAddrFlag.Name)
+		}
+		solidityAddr = formatServerListenAddr(host, port)
+	}
 	httpWriteTimeout, err := positiveDurationFlag(ctx, httpWriteTimeoutFlag.Name, tronapi.DefaultHTTPWriteTimeout)
 	if err != nil {
 		return apiServerConfig{}, err
@@ -384,10 +402,14 @@ func resolveAPIServerConfig(ctx *cli.Context) (apiServerConfig, error) {
 		RPCWSPingInterval:   wsPingInterval,
 		GRPCAddr:            strings.TrimSpace(ctx.String(grpcAddrFlag.Name)),
 		GRPCPort:            grpcPort,
+		GRPCSolidityAddr:    solidityAddr,
 	}, nil
 }
 
 func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {
+	return buildRateLimitManagerWithContext(nil, cfg)
+}
+func buildRateLimitManagerWithContext(ctx *cli.Context, cfg *node.Config) (*ratelimit.Manager, error) {
 	if cfg == nil || cfg.RateLimitDisabled {
 		return nil, nil
 	}
@@ -403,6 +425,7 @@ func buildRateLimitManager(cfg *node.Config) (*ratelimit.Manager, error) {
 	}
 	rlCfg.APINonBlocking = cfg.RateLimitAPINonBlocking
 	rlCfg.TrustProxyHeaders = cfg.RateLimitTrustProxyHeaders
+	rlCfg.GRPCTrustProxyHeaders = ctx != nil && cliBool(ctx, rateLimitGRPCTrustProxyHeadersFlag.Name)
 	rlCfg.TrustedProxies = cfg.RateLimitTrustedProxies
 	for _, spec := range cfg.RateLimitHTTPRules {
 		rule, err := ratelimit.ParseRuleSpec(spec)
@@ -443,10 +466,16 @@ func makeGenesis(ctx *cli.Context) (*params.Genesis, error) {
 		}
 		return g, nil
 	}
+	var g *params.Genesis
 	if cliBool(ctx, "testnet") {
-		return params.DefaultNileGenesis(), nil
+		g = params.DefaultNileGenesis()
+	} else {
+		g = params.DefaultMainnetGenesis()
 	}
-	return params.DefaultMainnetGenesis(), nil
+	// Operator retention overrides must never mutate shared network defaults.
+	cfg := *g.Config
+	g.Config = &cfg
+	return g, nil
 }
 
 func chainDataDir(dataDir string) string {

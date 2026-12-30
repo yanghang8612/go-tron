@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethdb"
 	gethmetrics "github.com/ethereum/go-ethereum/metrics"
 	"github.com/gofrs/flock"
 	tcommon "github.com/tronprotocol/go-tron/common"
@@ -336,6 +338,16 @@ var (
 		Usage: "gRPC Wallet service port (0 = disabled)",
 		Value: 50051,
 	}
+	grpcSolidityPortFlag = &cli.IntFlag{
+		Name:    "grpc.solidity.port",
+		Usage:   "Port for the solidified gRPC WalletSolidity and Database services (0 disables)",
+		EnvVars: []string{"GTRON_GRPC_SOLIDITY_PORT"},
+	}
+	grpcSolidityAddrFlag = &cli.StringFlag{
+		Name:    "grpc.solidity.addr",
+		Usage:   "Solidified gRPC bind address (defaults to --grpc.addr)",
+		EnvVars: []string{"GTRON_GRPC_SOLIDITY_ADDR"},
+	}
 	grpcMaxConcurrentStreamsFlag = &cli.Int64Flag{
 		Name:  "grpc.max-concurrent-streams",
 		Usage: "Maximum concurrent gRPC calls per connection (0 uses the default of 100)",
@@ -403,7 +415,7 @@ var (
 	}
 	rpcMaxRequestSizeFlag = &cli.IntFlag{
 		Name:    "rpc.max-request-size",
-		Usage:   "Maximum JSON-RPC HTTP request body bytes (java-tron default 4194304)",
+		Usage:   "Maximum request payload bytes for TRON HTTP, JSON-RPC HTTP/WS and gRPC (java-tron default 4194304)",
 		Value:   jsonrpc.DefaultMaxRequestSize,
 		EnvVars: []string{"GTRON_RPC_MAX_REQUEST_SIZE"},
 	}
@@ -437,12 +449,15 @@ var (
 	}
 	rateLimitTrustProxyHeadersFlag = &cli.BoolFlag{
 		Name:    "ratelimit.trust-proxy-headers",
-		Usage:   "Extract client IP from X-Forwarded-For / X-Real-IP headers for rate limiting (only enable behind a trusted proxy)",
+		Usage:   "Extract HTTP client IP from X-Forwarded-For / X-Real-IP headers for rate limiting (only enable behind a trusted proxy)",
 		EnvVars: []string{"GTRON_RATELIMIT_TRUST_PROXY_HEADERS"},
+	}
+	rateLimitGRPCTrustProxyHeadersFlag = &cli.BoolFlag{
+		Name: "ratelimit.grpc-trust-proxy-headers", Usage: "Trust gRPC client IP metadata from --ratelimit.trusted-proxies", EnvVars: []string{"GTRON_RATELIMIT_GRPC_TRUST_PROXY_HEADERS"},
 	}
 	rateLimitTrustedProxiesFlag = &cli.StringSliceFlag{
 		Name:    "ratelimit.trusted-proxies",
-		Usage:   "Trusted reverse-proxy IP or CIDR list for --ratelimit.trust-proxy-headers (repeatable or comma-separated, e.g. 127.0.0.1/32,10.0.0.0/8)",
+		Usage:   "Trusted reverse-proxy IP or CIDR list for HTTP and gRPC proxy header trust (repeatable or comma-separated, e.g. 127.0.0.1/32,10.0.0.0/8)",
 		EnvVars: []string{"GTRON_RATELIMIT_TRUSTED_PROXIES"},
 	}
 	rateLimitHTTPFlag = &cli.StringSliceFlag{
@@ -707,6 +722,7 @@ var app = &cli.App{
 		rpcTimeoutFlag,
 		grpcAddrFlag,
 		grpcPortFlag,
+		grpcSolidityAddrFlag, grpcSolidityPortFlag,
 		grpcMaxConcurrentStreamsFlag,
 		rpcLogsMaxBlockRangeFlag,
 		rpcLogsMaxSubTopicsFlag,
@@ -725,6 +741,7 @@ var app = &cli.App{
 		rateLimitGlobalAPIQPSFlag,
 		rateLimitAPINonBlockingFlag,
 		rateLimitTrustProxyHeadersFlag,
+		rateLimitGRPCTrustProxyHeadersFlag,
 		rateLimitTrustedProxiesFlag,
 		rateLimitHTTPFlag,
 		rateLimitRPCFlag,
@@ -871,7 +888,6 @@ var app = &cli.App{
 		}); err != nil {
 			return err
 		}
-		nodeLog.Info("Starting gtron", "version", version.ClientCodeVersion(), "protocol", version.ProtocolVersion)
 		nodeLog.Debug("Startup arguments",
 			"command", redactStartupArgs(os.Args))
 		if ctx.Bool(metricsEnabledFlag.Name) {
@@ -897,6 +913,11 @@ var app = &cli.App{
 				snapshotDirFlag,
 				testnetFlag,
 				genesisFileFlag,
+				devFlag,
+				devFullFeaturesFlag,
+				devMaintenanceIntervalFlag,
+				witnessKeyFlag,
+				witnessKeysFileFlag,
 				dbCacheFlag,
 				dbHandlesFlag,
 				dbMemtableFlag,
@@ -992,7 +1013,7 @@ func propagateInheritedFlags(c *cli.Context) error {
 
 func initCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
-	genesis, err := makeGenesis(ctx)
+	genesis, err := dbReplayGenesis(ctx)
 	if err != nil {
 		return err
 	}
@@ -1031,7 +1052,63 @@ func initCmd(ctx *cli.Context) error {
 	return nil
 }
 
+// A delegated witness address is meaningful only for a single signer.
+// Older PBFT producers do not expose SetWitnessAddress.
+func assignWitnessAddress(producer any, keyCount int, witness tcommon.Address) bool {
+	if keyCount != 1 || witness == (tcommon.Address{}) {
+		return false
+	}
+	setter, ok := producer.(interface{ SetWitnessAddress(tcommon.Address) })
+	if ok {
+		setter.SetWitnessAddress(witness)
+	}
+	return ok
+}
+
+func validateSyncStopHeight(ctx *cli.Context, head uint64) error {
+	if !ctx.IsSet(syncStopAtFlag.Name) {
+		return nil
+	}
+	stop := ctx.Uint64(syncStopAtFlag.Name)
+	if stop == 0 {
+		return errors.New("--sync.stop-at must be > 0")
+	}
+	if ctx.IsSet(syncRestartFromFlag.Name) {
+		if target := ctx.Uint64(syncRestartFromFlag.Name); stop < target {
+			return fmt.Errorf("--sync.stop-at %d is below --sync.restart-from %d", stop, target)
+		}
+	} else if stop < head {
+		return fmt.Errorf("--sync.stop-at %d is below current head %d", stop, head)
+	}
+	return nil
+}
+
+func validateStoredStopHeight(ctx *cli.Context, db ethdb.KeyValueReader) error {
+	head, ok, err := rawdb.ReadStateCommitmentHead(db)
+	if err != nil {
+		return err
+	}
+	if ok {
+		return validateSyncStopHeight(ctx, head.BlockNum)
+	}
+	hash, ok, err := rawdb.ReadHeadBlockHashStrict(db)
+	if err != nil || !ok {
+		return err
+	}
+	return validateSyncStopHeight(ctx, binary.BigEndian.Uint64(hash[:8]))
+}
+
 func gtron(ctx *cli.Context) error {
+	// Offline replay and rewind finish their current durable operation before
+	// shutdown. Keep signals intercepted until stores and workers are drained.
+	runCtx, stopSignals := signal.NotifyContext(contextOrBackground(ctx), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	localCtx := *ctx
+	localCtx.Context = runCtx
+	ctx = &localCtx
+	if err := validateSyncStopHeight(ctx, 0); err != nil {
+		return err
+	}
 	for _, name := range []string{syncRestartRequireIncrementalFlag.Name, syncRestartOnlyFlag.Name} {
 		if ctx.Bool(name) && !ctx.IsSet(syncRestartFromFlag.Name) {
 			return fmt.Errorf("--%s requires --%s", name, syncRestartFromFlag.Name)
@@ -1074,7 +1151,7 @@ func gtron(ctx *cli.Context) error {
 			}
 		}
 	}
-	rateLimitMgr, err := buildRateLimitManager(cfg)
+	rateLimitMgr, err := buildRateLimitManagerWithContext(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -1111,6 +1188,21 @@ func gtron(ctx *cli.Context) error {
 		return err
 	}
 	dbPath := chainDataDir(cfg.DataDir)
+	// Check an existing datadir before bootstrap or any writable open.
+	// Recheck under the exclusive DB lock below to cover concurrent startup.
+	if ctx.IsSet(syncStopAtFlag.Name) && !ctx.IsSet(syncRestartFromFlag.Name) {
+		if _, err := os.Stat(filepath.Join(dbPath, "CURRENT")); err == nil {
+			ro, err := openDiagnosticDB(ctx, cfg.DataDir)
+			if err != nil {
+				return fmt.Errorf("preflight --sync.stop-at: %w", err)
+			}
+			if err := errors.Join(validateStoredStopHeight(ctx, ro), ro.Close()); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
 
 	// In dev mode, parse witness key early so we can build the genesis with it
 	var devWitnessKey *ecdsa.PrivateKey
@@ -1138,7 +1230,22 @@ func gtron(ctx *cli.Context) error {
 			"witnesses", len(genesis.Witnesses),
 			"accounts", len(genesis.Accounts))
 	}
+	isNile := ctx.Bool("testnet") || genesis.Config.GenesisHash == params.NileGenesisHash
+	if ctx.String("genesis") != "" {
+		wire, err := core.GenesisWireBlock(genesis)
+		if err != nil {
+			return err
+		}
+		isNile = wire.Hash() == params.NileGenesisHash
+	}
+	nodeLog.Info("Starting gtron", "version", version.ClientCodeVersion(), "protocol", version.NetworkProtocolVersion(isNile))
 	stateSnapshotDir := snapshotDir(ctx, cfg.DataDir)
+	if ctx.Bool(snapshotBootstrapFlag.Name) {
+		if err := validateBootstrapHistory(ctx, genesis.Config); err != nil {
+			return err
+		}
+		stateSnapshotDir = stateSnapshotsDir(cfg.DataDir)
+	}
 	var snapshotWriterLock *flock.Flock
 	releaseSnapshotWriterLock := func() {
 		if snapshotWriterLock != nil {
@@ -1153,7 +1260,7 @@ func gtron(ctx *cli.Context) error {
 		}
 		snapshotWriterLock = snapLock
 	}
-	if err := bootstrapRuntimeSnapshot(ctx); err != nil {
+	if err := bootstrapRuntimeSnapshotWithLock(ctx, snapshotWriterLock); err != nil {
 		releaseSnapshotWriterLock()
 		return err
 	}
@@ -1293,10 +1400,33 @@ func gtron(ctx *cli.Context) error {
 	// SetupGenesisBlockWithAncient / ArchiveJournal.Recover. Ordinary startup
 	// fails closed without running Journal.Recover; explicit --sync.restart-from
 	// resumes reset+replay cleanly in bulk-sync mode.
+	if ctx.IsSet(syncStopAtFlag.Name) {
+		if err := validateStoredStopHeight(ctx, db); err != nil {
+			closeStores()
+			return err
+		}
+	}
 	restorePending, restoreErr := rawdb.StateCommitmentRestoreInProgress(db)
 	if restoreErr != nil {
 		closeStores()
 		return fmt.Errorf("check reset/replay intent marker: %w", restoreErr)
+	}
+	unwindPending, err := rawdb.StateCommitmentUnwindCleanupPending(db)
+	if err != nil {
+		closeStores()
+		return fmt.Errorf("check unwind cleanup marker: %w", err)
+	}
+	if unwindPending {
+		if restorePending {
+			closeStores()
+			return errors.New("conflicting state restore and unwind cleanup markers")
+		}
+		chain := rawdb.NewChainDB(db, ancientReader)
+		chain.SetChainIndexReader(stateSnapshotManager)
+		if err := resumeGreenfieldUnwindCleanup(db, chain, ancientStore, stateSnapshotManager, cfg.DataDir, syncDB); err != nil {
+			closeStores()
+			return fmt.Errorf("resume unwind cleanup: %w", err)
+		}
 	}
 	if restorePending && !ctx.IsSet("sync.restart-from") {
 		closeStores()
@@ -1396,7 +1526,7 @@ func gtron(ctx *cli.Context) error {
 			closeStores()
 			return err
 		}
-		if err := reconcileStageSnapshotBuildAfterRewind(db, bc.ChainDB(), syncDB, journal, stateSnapshotDir, target); err != nil {
+		if err := finishOfflineRewind(cfg.DataDir, chainConfig, db, bc.ChainDB(), syncDB, journal, stateSnapshotManager, target); err != nil {
 			closeErr := bc.Close()
 			closeStores()
 			return errors.Join(err, closeErr, storesCloseErr)
@@ -1466,6 +1596,13 @@ func gtron(ctx *cli.Context) error {
 			return fmt.Errorf("create blockchain: %w", err)
 		}
 		wireChainReadersAndConfig(bc)
+		if chainConfig.CallTracesEnabled && journal != nil {
+			if err := verifyCallTraceJournalTip(bc.ChainDB(), journal, bc.CurrentBlock().Number()); err != nil {
+				closeErr := bc.Close()
+				closeStores()
+				return errors.Join(err, closeErr, storesCloseErr)
+			}
+		}
 	}
 	if cfg.SaveFeaturedInternalTx && !cfg.SaveInternalTx {
 		nodeLog.Warn("Featured internal txs need --vm.save-internal-tx")
@@ -1542,7 +1679,7 @@ func gtron(ctx *cli.Context) error {
 			drainAndCloseRestartFailure(bc.WaitForCommitSettled, bc.WaitForFlushSettled, closeStores)
 			return restartErr
 		}
-		if err := reconcileStageSnapshotBuildAfterRewind(db, bc.ChainDB(), syncDB, journal, stateSnapshotDir, target); err != nil {
+		if err := finishOfflineRewind(cfg.DataDir, chainConfig, db, bc.ChainDB(), syncDB, journal, stateSnapshotManager, target); err != nil {
 			closeErr := bc.Close()
 			closeStores()
 			return errors.Join(err, closeErr, storesCloseErr)
@@ -1553,6 +1690,11 @@ func gtron(ctx *cli.Context) error {
 			closeStores()
 			return errors.Join(closeErr, storesCloseErr)
 		}
+	}
+	if err := runCtx.Err(); err != nil {
+		closeErr := bc.Close()
+		closeStores()
+		return errors.Join(err, closeErr, storesCloseErr)
 	}
 	// Create transaction pool
 	pool := newProductionTxPool(bc)
@@ -1660,6 +1802,8 @@ func gtron(ctx *cli.Context) error {
 	if apiCfg.GRPCPort > 0 {
 		grpcServer = grpcapi.NewServerWithOptions(backend, formatServerListenAddr(apiCfg.GRPCAddr, apiCfg.GRPCPort), grpcapi.ServerOptions{
 			MaxConcurrentStreams: uint32(cfg.GRPCMaxConcurrentStreams),
+			MaxRequestSize:       cfg.RPCMaxRequestSize,
+			SolidityAddr:         apiCfg.GRPCSolidityAddr,
 			RateLimiter:          rateLimitMgr,
 		})
 	}
@@ -1675,9 +1819,6 @@ func gtron(ctx *cli.Context) error {
 	}
 	if ctx.IsSet("sync.stop-at") {
 		stopHeight := ctx.Uint64("sync.stop-at")
-		if bc.CurrentBlock().Number() > stopHeight {
-			return fmt.Errorf("--sync.stop-at %d is below current head %d", stopHeight, bc.CurrentBlock().Number())
-		}
 		syncService.SetStopAtHeight(stopHeight)
 		nodeLog.Info("Sync stop height configured", "target", stopHeight)
 	}
@@ -1833,6 +1974,7 @@ func gtron(ctx *cli.Context) error {
 
 	var witnessKey *ecdsa.PrivateKey
 	var witnessAddr tcommon.Address
+	var srKeys []*ecdsa.PrivateKey
 	if ctx.Bool("witness") {
 		if devWitnessKey != nil {
 			witnessKey = devWitnessKey
@@ -1842,9 +1984,37 @@ func gtron(ctx *cli.Context) error {
 				return fmt.Errorf("witness key: %w", err)
 			}
 		}
-		witnessAddr = crypto.PubkeyToAddress(&witnessKey.PublicKey)
+		key := witnessKey
+		// Load optional multi-SR keys from --witness.keys-file so both the
+		// DPoS block producer and the PBFT producer can act for multiple SRs
+		// in a single process (matching java-tron Param.miners). Deduplicate
+		// by signer address so standalone --witness.keys-file (where keys[0]
+		// is also the primary key) never registers duplicate miners/PBFT keys.
+		srKeys = []*ecdsa.PrivateKey{key}
+		primarySignerAddr := crypto.PubkeyToAddress(&key.PublicKey)
+		seenSigners := map[tcommon.Address]struct{}{primarySignerAddr: {}}
+
+		if path := ctx.String("witness.keys-file"); path != "" {
+			extra, err := parseWitnessKeysFile(path)
+			if err != nil {
+				return fmt.Errorf("witness keys file: %w", err)
+			}
+			for _, ek := range extra {
+				signer := crypto.PubkeyToAddress(&ek.PublicKey)
+				if _, dup := seenSigners[signer]; dup {
+					continue
+				}
+				seenSigners[signer] = struct{}{}
+
+				srKeys = append(srKeys, ek)
+			}
+		}
+
+		witnessAddr = primarySignerAddr
 	}
-	if cfg.WitnessAddress != "" {
+	if len(srKeys) > 1 && cfg.WitnessAddress != "" {
+		nodeLog.Warn("Ignoring --witness.address with multiple SR keys, each signer represents its own witness")
+	} else if cfg.WitnessAddress != "" {
 		witnessAddr, err = parseWitnessAddress(cfg.WitnessAddress)
 		if err != nil {
 			return err
@@ -1929,15 +2099,23 @@ func gtron(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	stack.RegisterLifecycle(p2pServer)
+	stack.RegisterLifecycle(handler.PbftHandler())
+	stack.RegisterLifecycle(pbftDataSync)
+	registerDrain := func(lc node.Lifecycle) *onceStopLifecycle {
+		wrapped := newOnceStopLifecycle(lc)
+		stack.RegisterLifecycle(wrapped)
+		return wrapped
+	}
+	p2pLifecycle := registerDrain(p2pServer)
+	var apiLifecycle, grpcLifecycle, debugLifecycle, metricsLifecycle, backupLifecycle, prodLifecycle *onceStopLifecycle
 	if apiServer != nil {
-		stack.RegisterLifecycle(apiServer)
+		apiLifecycle = registerDrain(apiServer)
 	}
 	if jrpcLifecycle != nil {
 		stack.RegisterLifecycle(jrpcLifecycle)
 	}
 	if grpcServer != nil {
-		stack.RegisterLifecycle(grpcServer)
+		grpcLifecycle = registerDrain(grpcServer)
 	}
 	var debugServer *debugapi.Server
 	if cfg.PProfPort > 0 {
@@ -1946,11 +2124,13 @@ func gtron(ctx *cli.Context) error {
 			addr = "127.0.0.1"
 		}
 		debugServer = debugapi.NewServer(formatServerListenAddr(addr, cfg.PProfPort))
-		stack.RegisterLifecycle(debugServer)
+		debugLifecycle = registerDrain(debugServer)
 	}
+	var metricsServer *metricsapi.Server
 	if cfg.MetricsEnabled {
 		stack.RegisterLifecycle(metricsapi.NewNodeCollector(metricsapi.NodeSources{
-			RefreshMaintenanceMetrics: rawdbfreezer.RefreshV2WorkMetrics,
+			RefreshMaintenanceMetrics:   rawdbfreezer.RefreshV2WorkMetrics,
+			StateLifecycleFailureActive: maintRuntime.failureActive,
 			HeadBlock: func() uint64 {
 				return bc.CurrentBlock().Number()
 			},
@@ -1997,10 +2177,9 @@ func gtron(ctx *cli.Context) error {
 		chainMetrics := metricsapi.NewChainMetrics()
 		bc.AddTipBlockHook(chainMetrics.ObserveBlock)
 		bc.SetWitnessSetObserver(chainMetrics.ObserveWitnessSet)
-		stack.RegisterLifecycle(metricsapi.NewServerWithChainMetrics(formatServerListenAddr(cfg.MetricsAddr, cfg.MetricsPort), chainMetrics))
+		metricsServer = metricsapi.NewServerWithChainMetrics(formatServerListenAddr(cfg.MetricsAddr, cfg.MetricsPort), chainMetrics)
+		metricsLifecycle = registerDrain(metricsServer)
 	}
-	stack.RegisterLifecycle(handler.PbftHandler())
-	stack.RegisterLifecycle(pbftDataSync)
 
 	// Register independent greenfield maintenance workers in clean dependency
 	// order (ResourceScheduler -> ManifestPublisher -> HistoryColdWorker ->
@@ -2064,31 +2243,6 @@ func gtron(ctx *cli.Context) error {
 		if key == nil {
 			return fmt.Errorf("witness key: not configured")
 		}
-		// Load optional multi-SR keys from --witness.keys-file so both the
-		// DPoS block producer and the PBFT producer can act for multiple SRs
-		// in a single process (matching java-tron Param.miners). Deduplicate
-		// by signer address so standalone --witness.keys-file (where keys[0]
-		// is also the primary key) never registers duplicate miners/PBFT keys.
-		srKeys := []*ecdsa.PrivateKey{key}
-		primarySignerAddr := crypto.PubkeyToAddress(&key.PublicKey)
-		seenSigners := map[tcommon.Address]struct{}{primarySignerAddr: {}}
-		var extraKeys []*ecdsa.PrivateKey
-		if path := ctx.String("witness.keys-file"); path != "" {
-			extra, err := parseWitnessKeysFile(path)
-			if err != nil {
-				return fmt.Errorf("witness keys file: %w", err)
-			}
-			for _, ek := range extra {
-				signer := crypto.PubkeyToAddress(&ek.PublicKey)
-				if _, dup := seenSigners[signer]; dup {
-					continue
-				}
-				seenSigners[signer] = struct{}{}
-				extraKeys = append(extraKeys, ek)
-				srKeys = append(srKeys, ek)
-			}
-		}
-
 		prod = producer.New(bc, pool, engine, key)
 		// On Mainnet, Nile, or any non-dev chain with shielded transactions or
 		// shielded TRC-20 enabled, a witness node MUST be built with CGO + sapling
@@ -2112,12 +2266,11 @@ func gtron(ctx *cli.Context) error {
 				}
 			}
 		}
-		prod.SetWitnessAddress(witnessAddr)
+		if len(srKeys) == 1 {
+			prod.SetWitnessAddress(witnessAddr)
+		}
 		backend.SetMiningInfo(true, witnessAddr)
-		for _, ek := range extraKeys {
-			if crypto.PubkeyToAddress(&ek.PublicKey) == primarySignerAddr {
-				continue
-			}
+		for _, ek := range srKeys[1:] {
 			prod.AddMiner(tcommon.Address{}, ek)
 			if relayService != nil {
 				relayService.AddWitness(tcommon.Address{}, ek)
@@ -2185,7 +2338,7 @@ func gtron(ctx *cli.Context) error {
 					relayService.ReconcileActiveNodes()
 				})
 			}
-			stack.RegisterLifecycle(bm)
+			backupLifecycle = registerDrain(bm)
 		}
 		if relayService != nil {
 			relayService.ReconcileActiveNodes()
@@ -2212,14 +2365,7 @@ func gtron(ctx *cli.Context) error {
 			}
 			broadcaster.BroadcastBlockImmediate(block)
 		}
-		stack.RegisterLifecycle(prod)
-
-		for _, m := range prod.Miners() {
-			if m.WitnessAddr != (tcommon.Address{}) && m.SignerAddr != (tcommon.Address{}) && m.WitnessAddr != m.SignerAddr {
-				nodeLog.Warn("Delegated witness_permission key configured: DPoS block signing uses delegated key, but PBFT voting requires the raw witness owner key (java-tron PbftManager.verifyMsg compares recovered PBFT signer directly against raw activeWitnesses)",
-					"witness", m.WitnessAddr, "signer", m.SignerAddr)
-			}
-		}
+		prodLifecycle = registerDrain(prod)
 
 		// M6b slice 2: wire the SR-side PBFT producer. The producer:
 		//   - emits a BLOCK PREPREPARE on every successful InsertBlock
@@ -2228,6 +2374,9 @@ func gtron(ctx *cli.Context) error {
 		//     transitions (via PbftHandler.SetProducer)
 		pbftProducer := tnet.NewPbftProducer(bc, bc.DB(), p2pServer, syncService, srKeys...)
 		if pbftProducer != nil {
+			if !assignWitnessAddress(pbftProducer, len(srKeys), witnessAddr) && len(srKeys) == 1 && witnessAddr != crypto.PubkeyToAddress(&srKeys[0].PublicKey) {
+				nodeLog.Warn("This PBFT producer does not support a delegated witness address. PBFT votes use the signing key address", "witness", witnessAddr)
+			}
 			pbftProducer.SetHandler(handler.PbftHandler())
 			pbftProducer.SetPeersFunc(handler.HandshakedPeers)
 			handler.PbftHandler().SetProducer(pbftProducer)
@@ -2235,6 +2384,9 @@ func gtron(ctx *cli.Context) error {
 	}
 
 	// Start
+	if err := runCtx.Err(); err != nil {
+		return err
+	}
 	if err := stack.Start(); err != nil {
 		return err
 	}
@@ -2251,9 +2403,7 @@ func gtron(ctx *cli.Context) error {
 		"datadir", cfg.DataDir)
 
 	// Wait for interrupt
-	sigc := make(chan os.Signal, 1)
-	signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
-	<-sigc
+	<-runCtx.Done()
 
 	shutdownStart := time.Now()
 	nodeLog.Info("Shutting down")
@@ -2262,30 +2412,16 @@ func gtron(ctx *cli.Context) error {
 	stateSnapshotManager.BeginStopEventLogVerificationPrewarm()
 	// Stop block production and Master/Slave failover FIRST so the SR never
 	// signs an unbroadcast local block after P2P/broadcaster shutdown begins.
-	if prod != nil {
-		_ = prod.Stop()
-	}
-	if backupMgr != nil {
-		_ = backupMgr.Stop()
-	}
-	// Stop external RPC/HTTP/gRPC/debug surfaces BEFORE tearing down
-	// broadcaster and p2pServer so accepted broadcast transactions are relayed
-	// before peers disconnect and all in-flight RPC readers drain cleanly.
-	if apiServer != nil {
-		_ = apiServer.Stop()
-	}
-	if jrpcLifecycle != nil {
-		_ = jrpcLifecycle.Stop()
-	}
-	if grpcServer != nil {
-		_ = grpcServer.Stop()
-	}
-	if debugServer != nil {
-		_ = debugServer.Stop()
-	}
-	// Stop network ingress next so live peers cannot deliver frames to already-stopped
-	// handlers/broadcaster/sync or closed Pebble stores.
-	_ = p2pServer.Stop()
+	// Each wrapper returns the original drain error again to stack.Stop.
+	prodLifecycle.Stop()
+	backupLifecycle.Stop()
+	// Drain all external readers while peers and stores are still available.
+	apiLifecycle.Stop()
+	jrpcLifecycle.Stop()
+	grpcLifecycle.Stop()
+	debugLifecycle.Stop()
+	metricsLifecycle.Stop()
+	p2pLifecycle.Stop()
 	// Signal epoch runner cancellation before draining sync. The lifecycle Stop
 	// call below still joins all background workers before any store is closed,
 	// while safe rollback/fsync work overlaps the active sync-import drain.
@@ -2487,6 +2623,9 @@ func versionCmd(ctx *cli.Context) error {
 	protoVer := version.NetworkProtocolVersion(cliBool(ctx, "testnet"))
 	fmt.Printf("gtron version %s (client: %s, protocol: %s, sapling: %s, %s/%s, %s)\n",
 		ctx.App.Version, version.ClientCodeVersion(), protoVer, saplingStatus, runtime.GOOS, runtime.GOARCH, runtime.Version())
+	if d := version.BuildDate(); d != "" {
+		fmt.Printf("Git Date: %s\n", d)
+	}
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -539,6 +540,7 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFullFeaturesFlag, devMaintenanceIntervalFlag, witnessKeyFlag, witnessKeysFileFlag,
 					devFlag,
 					snapshotDirFlag,
 					snapshotFromBlockFlag,
@@ -571,6 +573,10 @@ func snapshotFetchCmd(ctx *cli.Context) error {
 }
 
 func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
+	return fetchSnapshotInto(ctx, snapshotDir(ctx, makeConfig(ctx).DataDir), acquireLock)
+}
+
+func fetchSnapshotInto(ctx *cli.Context, dir string, acquireLock bool) error {
 	cfg := makeConfig(ctx)
 	genesis, err := makeGenesis(ctx)
 	if err != nil {
@@ -588,7 +594,6 @@ func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
 	if err != nil {
 		return err
 	}
-	dir := snapshotDir(ctx, cfg.DataDir)
 	baseURL, err := snapshotRemoteURL(ctx)
 	if err != nil {
 		return err
@@ -616,7 +621,7 @@ func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
 		dir = resolvedDir
 	}
 	if ctx.Bool("snapshot.reset") {
-		if err := resetSnapshotFetchDir(dir); err != nil {
+		if err := resetSnapshotFetchDir(dir, cfg.DataDir); err != nil {
 			return err
 		}
 	}
@@ -649,6 +654,9 @@ func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
 // snapshotSyncCmd incrementally synchronizes new immutable snapshot segments
 // from a signed remote catalog without wiping already-verified local segments.
 func snapshotSyncCmd(ctx *cli.Context) error {
+	if ctx.Bool(snapshotResetFlag.Name) {
+		return errors.New("snapshot sync does not allow --snapshot.reset")
+	}
 	return snapshotFetchCmd(ctx)
 }
 
@@ -696,6 +704,13 @@ func snapshotVerifyCmd(ctx *cli.Context) error {
 }
 
 func snapshotBootstrapCmd(ctx *cli.Context) error {
+	genesis, err := makeGenesis(ctx)
+	if err != nil {
+		return err
+	}
+	if err := validateBootstrapHistory(ctx, genesis.Config); err != nil {
+		return err
+	}
 	return snapshotBootstrapWithLockOption(ctx, true)
 }
 
@@ -707,37 +722,100 @@ func snapshotBootstrapWithLockOption(ctx *cli.Context, acquireLock bool) error {
 	if profile == statesnapshots.FetchProfileLatest {
 		return fmt.Errorf("--snapshot.bootstrap requires block coverage (all|archive|blocks|full|minimal), got %q; use 'gtron snapshot fetch/sync --snapshot.fetch.mode=latest' for latest-only downloads", profile)
 	}
+	dataDir := makeConfig(ctx).DataDir
+	dir, local, unlock, err := lockRestoreDirs(ctx, dataDir, acquireLock)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// FetchRemoteSnapshot also publishes a mutable root. Preserve a shared
+	// external root by fetching into the node's own directory in that case.
+	if dir != local && !strings.HasPrefix(dir, local+string(filepath.Separator)) {
+		if _, err := os.Lstat(filepath.Join(dir, statesnapshots.ManifestFile)); err == nil {
+			dir = local
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
 	if err := snapshotBootstrapPreflightRestoreTarget(ctx); err != nil {
 		return err
 	}
-	if err := snapshotFetchWithLockOption(ctx, acquireLock); err != nil {
+	if err := fetchSnapshotInto(ctx, dir, false); err != nil {
 		return err
 	}
-	return snapshotRestoreCmd(ctx)
+	return restoreLockedSnapshot(ctx, dir, local, true)
 }
 
 // bootstrapRuntimeSnapshot keeps startup opt-in and reuses the same verified
 // restore path as the explicit snapshot bootstrap command.
 func bootstrapRuntimeSnapshot(ctx *cli.Context) error {
+	return bootstrapRuntimeSnapshotWithLock(ctx, nil)
+}
+
+func bootstrapRuntimeSnapshotWithLock(ctx *cli.Context, localLock *flock.Flock) error {
 	if !ctx.Bool("snapshot.bootstrap") {
 		return nil
 	}
 	if ctx.Bool("dev") {
 		return errors.New("--snapshot.bootstrap does not support --dev")
 	}
-	if err := snapshotBootstrapWithLockOption(ctx, false); err != nil {
+	var err error
+	if localLock == nil {
+		err = snapshotBootstrapCmd(ctx)
+	} else {
+		err = snapshotBootstrapWithLockOption(ctx, false)
+	}
+	if err != nil {
 		return fmt.Errorf("bootstrap remote snapshot: %w", err)
 	}
 	return nil
 }
 
+// Runtime bootstrap already holds the node's local writer lock. Offline
+// commands acquire both roots and retain them across preflight and publication.
+func lockRestoreDirs(ctx *cli.Context, dataDir string, lockLocal bool) (string, string, func(), error) {
+	local := stateSnapshotsDir(dataDir)
+	dir := snapshotDir(ctx, dataDir)
+	var locks []*flock.Flock
+	unlock := func() {
+		for _, l := range locks {
+			_ = l.Close()
+		}
+	}
+	if lockLocal {
+		l, err := acquireRuntimeSnapshotWriterLock(local)
+		if err != nil {
+			return "", "", nil, err
+		}
+		locks = append(locks, l)
+	}
+	local = evalAbsCleanPath(local)
+	if evalAbsCleanPath(dir) != local {
+		l, err := acquireRuntimeSnapshotWriterLock(dir)
+		if err != nil {
+			unlock()
+			return "", "", nil, err
+		}
+		locks = append(locks, l)
+	}
+	return evalAbsCleanPath(dir), local, unlock, nil
+}
+
 func snapshotRestoreCmd(ctx *cli.Context) error {
+	dir, local, unlock, err := lockRestoreDirs(ctx, makeConfig(ctx).DataDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return restoreLockedSnapshot(ctx, dir, local, false)
+}
+
+func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir bool) error {
 	cfg := makeConfig(ctx)
 	genesis, err := makeGenesis(ctx)
 	if err != nil {
 		return err
 	}
-	dir := snapshotDir(ctx, cfg.DataDir)
 	trustedKeys, err := snapshotTrustedCatalogKeys(ctx)
 	if err != nil {
 		return err
@@ -802,6 +880,11 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	var restoreAlignHead, restoreAlignAnchor uint64
 	var restoreAlignHash common.Hash
 	restoreOpts.BeforePublish = func(staged ethdb.KeyValueStore, manifest *statesnapshots.Manifest) error {
+		// The ingest API reopens the signed catalog. Pin its actual verified cut
+		// and complete segment set to the preflight under the same writer lock.
+		if manifest.Generation != verifiedScopedManifest.Generation || manifest.LatestStateTxNum != verifiedScopedManifest.LatestStateTxNum || !slices.Equal(manifest.Segments, verifiedScopedManifest.Segments) {
+			return errors.New("snapshot catalog changed after restore preflight")
+		}
 		var cutBlock uint64
 		if head, ok, headErr := rawdb.ReadStateCommitmentHead(staged); headErr != nil {
 			return headErr
@@ -839,6 +922,9 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 		}
 		if !cutPresent {
 			return errors.New("snapshot restore missing cut block")
+		}
+		if err := validateSyncStopHeight(ctx, canonicalBoundary.BlockNum); err != nil {
+			return err
 		}
 		javaRoot := cut.AccountStateRoot()
 		if javaRoot != (common.Hash{}) && javaRoot != common.Hash(ethtypes.EmptyRootHash) {
@@ -889,7 +975,16 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 				restoreAlignHash = anchorBlk.Hash()
 			}
 		}
-		return nil
+		// Make the runtime root durable before the batch that makes HEAD visible.
+		// Reconcile dir itself when bootstrap just fetched into dir, dir sits under
+		// local, or dir is a selective fetch directory whose manifest.json points to
+		// skipped segments (while preserving complete shared external archive roots).
+		if dir != local && (ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator)) || rootManifestHasMissingFiles(dir)) {
+			if err := reconcileRestoreManifest(dir, dir, manifest, windowed); err != nil {
+				return err
+			}
+		}
+		return reconcileRestoreManifest(dir, local, manifest, windowed)
 	}
 	restoreOpts.FinalMetadata = func(writer ethdb.KeyValueWriter, head rawdb.StateCommitmentHead) error {
 		guarded := &snapshotMetadataWriter{KeyValueWriter: writer}
@@ -923,12 +1018,23 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 			if err := rawdb.WriteStageProgressWithHash(guarded, rawdb.StageSnapshotBuild, head.BlockNum, head.BlockHash); err != nil {
 				return err
 			}
-			// Keep StageSnapshotInstall aligned with the restored latest cut for
-			// archive/latest restores (never full/minimal/blocks profiles) so
-			// startup validation recognizes the restored cut even when cold V7
-			// history segments are absent or trail behind LatestStateTxNum.
-			if head.TxNum > 0 && (profile == statesnapshots.FetchProfileAll || profile == statesnapshots.FetchProfileLatest) {
-				if err := rawdb.WriteStageProgress(guarded, rawdb.StageSnapshotInstall, head.TxNum); err != nil {
+		}
+		// Persist StageSnapshotInstall only for full-history profiles (all / archive),
+		// including when LatestStateTxNum leads cold V7 VisibleTxEnd. Selective/windowed
+		// profiles (blocks / full / minimal) skip state-history segments and authenticate
+		// their restored cut via HistoryPruneMode + canonical cut-block StateTxRange.
+		if head.TxNum > 0 && (profile == statesnapshots.FetchProfileAll || profile == statesnapshots.FetchProfileArchive) {
+			if err := rawdb.WriteStageProgress(guarded, rawdb.StageSnapshotInstall, head.TxNum); err != nil {
+				return err
+			}
+		} else {
+			if err := rawdb.DeleteStageProgress(guarded, rawdb.StageSnapshotInstall); err != nil {
+				return err
+			}
+		}
+		if windowed {
+			for _, stage := range []rawdb.StageID{rawdb.StageSnapshotLatest, rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotCommitmentFlush} {
+				if err := rawdb.DeleteStageProgress(guarded, stage); err != nil {
 					return err
 				}
 			}
@@ -942,26 +1048,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	// Reconcile the mutable root manifest.json with the restored profile so
-	// stateSnapshotManager on subsequent startup never opens skipped cold
-	// segments (ENOENT). Signed snapshot-catalog.json and its immutable
-	// published manifest remain untouched.
-	switch profile {
-	case statesnapshots.FetchProfileFull, statesnapshots.FetchProfileMinimal:
-		if err := os.Remove(filepath.Join(dir, statesnapshots.ManifestFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("reconcile local snapshot manifest for %s mode: %w", profile, err)
-		}
-	case statesnapshots.FetchProfileBlocks:
-		if verifiedScopedManifest != nil {
-			if err := statesnapshots.PublishManifest(dir, verifiedScopedManifest); err != nil {
-				return fmt.Errorf("publish scoped local snapshot manifest for %s mode: %w", profile, err)
-			}
-		}
-	}
-	var snapshotInstallTxNum uint64
-	if result.Progress != nil {
-		snapshotInstallTxNum = result.Progress.HistoryBuildTxNum
-	}
+	snapshotInstallTxNum := result.RestoredTxNum
 	fmt.Printf("Snapshot restored: txNum=%d activeSegments=%d changes=%d txRanges=%d snapshotInstall=%d\n",
 		result.RestoredTxNum,
 		result.Verification.ActiveSegments,
@@ -994,6 +1081,76 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 	return nil
 }
 
+func rootManifestHasMissingFiles(dir string) bool {
+	m, err := statesnapshots.LoadManifest(dir)
+	if err != nil || m == nil {
+		return false
+	}
+	for _, ref := range m.Segments {
+		rel := filepath.FromSlash(ref.Path)
+		if !filepath.IsLocal(rel) {
+			return true
+		}
+		if _, err := os.Stat(filepath.Join(dir, rel)); os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep immutable segments reachable after an external catalog is taken
+// offline. Never publish or remove the shared source's mutable manifest.
+func reconcileRestoreManifest(src, local string, m *statesnapshots.Manifest, windowed bool) error {
+	if windowed {
+		if _, err := os.Stat(local); os.IsNotExist(err) {
+			return nil
+		}
+		local = evalAbsCleanPath(local)
+		if err := os.Remove(filepath.Join(local, statesnapshots.ManifestFile)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return statesnapshots.EnsureManifestDirSyncedForce(local)
+	}
+	if err := os.MkdirAll(local, 0755); err != nil {
+		return err
+	}
+	src = evalAbsCleanPath(src)
+	local = evalAbsCleanPath(local)
+	if src != local {
+		parents := make(map[string]bool)
+		for _, ref := range m.Segments {
+			rel := filepath.FromSlash(ref.Path)
+			if !filepath.IsLocal(rel) {
+				return fmt.Errorf("invalid snapshot segment %q", rel)
+			}
+			dest := filepath.Join(local, rel)
+			parent := filepath.Dir(dest)
+			if err := os.MkdirAll(parent, 0755); err != nil {
+				return err
+			}
+			if evalAbsCleanPath(parent) != parent {
+				return fmt.Errorf("unsafe local snapshot segment parent %q", parent)
+			}
+			if err := copyOrLinkFile(filepath.Join(src, rel), dest); err != nil {
+				return err
+			}
+			parents[parent] = true
+		}
+		if _, err := statesnapshots.VerifyLoadedManifestFiles(local, m, statesnapshots.VerifyManifestOptions{RequireRegistered: true, RequireChecksums: true}); err != nil {
+			return fmt.Errorf("verify installed segments: %w", err)
+		}
+		for parent := range parents {
+			if err := statesnapshots.EnsureManifestDirSyncedForce(parent); err != nil {
+				return err
+			}
+		}
+	}
+	if err := statesnapshots.PublishManifest(local, m); err != nil {
+		return fmt.Errorf("publish local snapshot manifest: %w", err)
+	}
+	return statesnapshots.EnsureManifestDirSyncedForce(local)
+}
+
 func snapshotPublishCatalogCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	dir := snapshotDir(ctx, cfg.DataDir)
@@ -1001,6 +1158,12 @@ func snapshotPublishCatalogCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
 	catalog, err := statesnapshots.PublishSignedSnapshotCatalog(dir, key)
 	if err != nil {
 		return err
@@ -1097,6 +1260,17 @@ func snapshotBuildLatestCmd(ctx *cli.Context) error {
 	return nil
 }
 
+type offlineFreezerSource struct {
+	chain *rawdb.ChainDB
+	to    uint64
+}
+
+func (s offlineFreezerSource) DB() statesnapshots.AggregatorDB { return s.chain }
+func (s offlineFreezerSource) LatestSolidifiedBlockNum() int64 { return int64(s.to) }
+func (s offlineFreezerSource) CanonicalBlockHashStrict(n uint64) (common.Hash, bool, error) {
+	return readCanonicalJavaBlockHashByNumberStrict(s.chain, n)
+}
+
 func snapshotBuildFreezerCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	if !ctx.IsSet("snapshot.to-block") {
@@ -1124,18 +1298,55 @@ func snapshotBuildFreezerCmd(ctx *cli.Context) error {
 	} else if !info.IsDir() {
 		return fmt.Errorf("stat freezer: %s is not a directory", ancientPath)
 	}
-	fz, err := rawdbfreezer.NewFreezer(ancientPath, "", false, freezerTableSize, chainfreezer.FreezerTableSet())
+	dir := snapshotDir(ctx, cfg.DataDir)
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
+
+	fz, err := rawdbfreezer.NewFreezer(ancientPath, "", true, freezerTableSize, chainfreezer.FreezerTableSet())
 	if err != nil {
 		return fmt.Errorf("open freezer: %w", err)
 	}
 	defer fz.Close()
-
-	dir := snapshotDir(ctx, cfg.DataDir)
+	var db ethdb.KeyValueStore
+	path := chainDataDir(cfg.DataDir)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		// A standalone freezer export can have no hot store.
+		db = rawdb.NewMemoryDatabase()
+	} else {
+		db, err = rawdb.NewPebbleDBReadOnly(path, 64, 128)
+		if err != nil {
+			return fmt.Errorf("open chaindata read-only: %w", err)
+		}
+	}
+	defer db.Close()
+	mgr, err := statesnapshots.OpenManager(dir)
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	chain := rawdb.NewChainDB(db, rawdb.NewFreezerReader(fz))
+	chain.SetChainIndexReader(mgr)
+	// A log segment may extend past the requested export range. Bound
+	// source verification by the frozen tip and the verified Finish row.
+	frozen, err := fz.Ancients()
+	if err != nil {
+		return err
+	}
+	if frozen == 0 || toBlock >= frozen {
+		return fmt.Errorf("freezer build through block %d exceeds frozen count %d", toBlock, frozen)
+	}
+	mgr.SetEventLogCanonicalSource(offlineFreezerSource{chain, frozen - 1})
+	mgr.SetEventLogTxHashResolver(statesnapshots.NewChainDBEventLogTxHashResolver(chain))
+	chain.SetEventLogReader(mgr)
 	etlOpts, err := snapshotETLOptions(ctx)
 	if err != nil {
 		return err
 	}
-	result, err := statesnapshots.NewAggregator(dir).BuildChainFreezerWithOptions(rawdb.NewFreezerReader(fz), fromBlock, toBlock, statesnapshots.AggregatorBuildChainFreezerOptions{
+	result, err := statesnapshots.NewAggregator(dir).BuildChainFreezerWithOptions(chain, fromBlock, toBlock, statesnapshots.AggregatorBuildChainFreezerOptions{
 		ETL: etlOpts,
 	})
 	if err != nil {
@@ -1187,12 +1398,19 @@ func snapshotBuildBalanceTracesCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
 	var result *statesnapshots.AggregatorBuildResult
 	if ctx.Bool("snapshot.from-cold") {
 		mgr, err := statesnapshots.OpenManager(dir)
 		if err != nil {
 			return err
 		}
+		defer mgr.Close()
 		if err := requireSnapshotColdCoverage("balance-trace", fromBlock, toBlock, mgr.BalanceTraceRangeCovered); err != nil {
 			return err
 		}
@@ -1286,12 +1504,19 @@ func snapshotBuildSectionBloomsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
 	var result *statesnapshots.AggregatorBuildResult
 	if ctx.Bool("snapshot.from-cold") {
 		mgr, err := statesnapshots.OpenManager(dir)
 		if err != nil {
 			return err
 		}
+		defer mgr.Close()
 		if err := requireSnapshotColdCoverage("section-bloom", fromBlock, toBlock, mgr.SectionBloomRangeCovered); err != nil {
 			return err
 		}
@@ -1439,6 +1664,12 @@ func snapshotBuildEventLogsCmd(ctx *cli.Context) (retErr error) {
 		printSnapshotBuildResult("Event log snapshot built", fromBlock, toBlock, result)
 		return nil
 	}
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
 	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -1523,6 +1754,12 @@ func snapshotBuildDerivedIndexesCmd(ctx *cli.Context) (retErr error) {
 		printSnapshotBuildResult("Derived snapshot indexes built", fromBlock, toBlock, result)
 		return nil
 	}
+	snapLock, err := acquireRuntimeSnapshotWriterLock(dir)
+	if err != nil {
+		return err
+	}
+	defer snapLock.Close()
+	dir = evalAbsCleanPath(dir)
 	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -1692,13 +1929,60 @@ func snapshotETLOptions(ctx *cli.Context) (statesnapshots.RestoreETLOptions, err
 	}, nil
 }
 
+// A signed catalog can outlive a rewind or a selective restore. Only
+// identical active refs in the durable runtime root can replace hot rows.
+func verifyActivePruneSegments(local string, identity statesnapshots.ChainIdentity, signed *statesnapshots.Manifest, dataset statesnapshots.SegmentDataset) error {
+	active, err := statesnapshots.LoadProductionManifestReadOnly(local)
+	if err != nil {
+		return fmt.Errorf("read active runtime manifest: %w", err)
+	}
+	if active == nil {
+		return errors.New("missing active runtime snapshot manifest")
+	}
+	if err := active.ValidateChainIdentity(identity); err != nil {
+		return err
+	}
+	refs := make(map[statesnapshots.SegmentRef]bool, len(active.Segments))
+	for _, ref := range active.Segments {
+		refs[ref] = true
+	}
+	for _, ref := range signed.Segments {
+		if ref.NormalizedDataset() != dataset {
+			continue
+		}
+		if !refs[ref] {
+			return fmt.Errorf("refusing hot prune: %q is not active in runtime manifest", ref.Path)
+		}
+		switch ref.Kind {
+		case statesnapshots.SegmentChainFreezer:
+			err = statesnapshots.CheckChainFreezerSegment(local, ref)
+		case statesnapshots.SegmentChainFreezerAccessor:
+			err = statesnapshots.CheckChainFreezerAccessorSegment(local, ref)
+		case statesnapshots.SegmentChainIndex:
+			err = statesnapshots.CheckChainIndexSegment(local, ref)
+		case statesnapshots.SegmentBalanceTrace:
+			err = statesnapshots.CheckBalanceTraceSegment(local, ref)
+		case statesnapshots.SegmentSectionBloom:
+			err = statesnapshots.CheckSectionBloomSegment(local, ref)
+		}
+		if err != nil {
+			return fmt.Errorf("verify active runtime segment %q: %w", ref.Path, err)
+		}
+	}
+	return statesnapshots.EnsureManifestDirSyncedForce(local)
+}
+
 func snapshotPruneChainLookupsCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
-	dir := snapshotDir(ctx, cfg.DataDir)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	trustedKeys, err := snapshotTrustedCatalogKeys(ctx)
 	if err != nil {
 		return err
@@ -1725,7 +2009,7 @@ func snapshotPruneChainLookupsCmd(ctx *cli.Context) error {
 		return fmt.Errorf("setup genesis: %w", err)
 	}
 	identity := snapshotExpectedChainIdentity(chainConfig, genesis, genesisHash, forkConfigHash)
-	result, err := pruneVerifiedHotChainLookups(rawdb.NewChainDB(db, ancientReader), dir, identity, trustedKeys)
+	result, err := pruneVerifiedHotChainLookups(rawdb.NewChainDB(db, ancientReader), dir, identity, trustedKeys, local)
 	if err != nil {
 		return err
 	}
@@ -1745,12 +2029,19 @@ func snapshotPruneChainLookupsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotChainLookups(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey) (*statesnapshots.PruneHotChainLookupResult, error) {
+func pruneVerifiedHotChainLookups(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotChainLookupResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotChainLookupsWithProgress(db, dir, manifest)
+	local := dir
+	if len(localDirs) > 0 {
+		local = localDirs[0]
+	}
+	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetChainFreezer); err != nil {
+		return nil, err
+	}
+	return statesnapshots.PruneHotChainLookupsWithProgress(db, local, manifest)
 }
 
 func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
@@ -1759,7 +2050,11 @@ func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dir := snapshotDir(ctx, cfg.DataDir)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	trustedKeys, err := snapshotTrustedCatalogKeys(ctx)
 	if err != nil {
 		return err
@@ -1786,7 +2081,7 @@ func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
 		return fmt.Errorf("setup genesis: %w", err)
 	}
 	identity := snapshotExpectedChainIdentity(chainConfig, genesis, genesisHash, forkConfigHash)
-	result, err := pruneVerifiedHotBalanceTraces(db, dir, identity, trustedKeys)
+	result, err := pruneVerifiedHotBalanceTraces(db, dir, identity, trustedKeys, local)
 	if err != nil {
 		return err
 	}
@@ -1803,12 +2098,19 @@ func snapshotPruneBalanceTracesCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotBalanceTraces(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey) (*statesnapshots.PruneHotBalanceTraceResult, error) {
+func pruneVerifiedHotBalanceTraces(db ethdb.KeyValueStore, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotBalanceTraceResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotBalanceTracesWithProgress(db, dir, manifest)
+	local := dir
+	if len(localDirs) > 0 {
+		local = localDirs[0]
+	}
+	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetBalanceTrace); err != nil {
+		return nil, err
+	}
+	return statesnapshots.PruneHotBalanceTracesWithProgress(db, local, manifest)
 }
 
 func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
@@ -1817,7 +2119,11 @@ func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	dir := snapshotDir(ctx, cfg.DataDir)
+	dir, local, unlock, err := lockRestoreDirs(ctx, cfg.DataDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	trustedKeys, err := snapshotTrustedCatalogKeys(ctx)
 	if err != nil {
 		return err
@@ -1844,7 +2150,7 @@ func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
 		return fmt.Errorf("setup genesis: %w", err)
 	}
 	identity := snapshotExpectedChainIdentity(chainConfig, genesis, genesisHash, forkConfigHash)
-	result, err := pruneVerifiedHotSectionBlooms(rawdb.NewChainDB(db, ancientReader), dir, identity, trustedKeys)
+	result, err := pruneVerifiedHotSectionBlooms(rawdb.NewChainDB(db, ancientReader), dir, identity, trustedKeys, local)
 	if err != nil {
 		return err
 	}
@@ -1860,12 +2166,19 @@ func snapshotPruneSectionBloomsCmd(ctx *cli.Context) error {
 	return nil
 }
 
-func pruneVerifiedHotSectionBlooms(db *rawdb.ChainDB, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey) (*statesnapshots.PruneHotSectionBloomResult, error) {
+func pruneVerifiedHotSectionBlooms(db *rawdb.ChainDB, dir string, identity statesnapshots.ChainIdentity, trustedKeys []ed25519.PublicKey, localDirs ...string) (*statesnapshots.PruneHotSectionBloomResult, error) {
 	_, manifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifest(dir, identity, trustedKeys)
 	if err != nil {
 		return nil, err
 	}
-	return statesnapshots.PruneHotSectionBloomsWithProgress(db, dir, manifest)
+	local := dir
+	if len(localDirs) > 0 {
+		local = localDirs[0]
+	}
+	if err := verifyActivePruneSegments(local, identity, manifest, statesnapshots.SegmentDatasetSectionBloom); err != nil {
+		return nil, err
+	}
+	return statesnapshots.PruneHotSectionBloomsWithProgress(db, local, manifest)
 }
 
 func snapshotPruneRetiredCmd(ctx *cli.Context) error {
@@ -2289,7 +2602,24 @@ func acquireRuntimeSnapshotWriterLock(dir string) (*flock.Flock, error) {
 	return snapLock, nil
 }
 
-func resetSnapshotFetchDir(dir string) error {
+// Resolve missing leaf paths through their closest existing ancestor too.
+func canonicalStoragePath(path string) (string, error) {
+	path = absCleanPath(path)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !os.IsNotExist(err) || filepath.Dir(path) == path {
+		return "", err
+	}
+	parent, err := canonicalStoragePath(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
+func resetSnapshotFetchDir(dir string, dataDirs ...string) error {
 	clean := filepath.Clean(strings.TrimSpace(dir))
 	if clean == "" || clean == "." || clean == string(filepath.Separator) {
 		return fmt.Errorf("refusing to reset unsafe snapshot directory %q", dir)
@@ -2302,14 +2632,41 @@ func resetSnapshotFetchDir(dir string) error {
 		return fmt.Errorf("inspect snapshot directory %s: %w", clean, err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		if err := os.RemoveAll(clean); err != nil {
-			return fmt.Errorf("reset snapshot directory %s: %w", clean, err)
+		return fmt.Errorf("refusing to reset non-directory or symlink %q", dir)
+	}
+	clean, err = canonicalStoragePath(clean)
+	if err != nil {
+		return err
+	}
+	if clean == string(filepath.Separator) || clean == evalAbsCleanPath(".") {
+		return fmt.Errorf("refusing to reset unsafe snapshot directory %q", dir)
+	}
+	for _, data := range dataDirs {
+		for _, protected := range []string{data, filepath.Join(data, "gtron"), chainDataDir(data), journalDataDir(data), ancientDataDir(data), filepath.Join(data, "gtron", "syncdata")} {
+			path, err := canonicalStoragePath(protected)
+			if err != nil {
+				return err
+			}
+			if err := validateGreenfieldStoragePaths(clean, path); err != nil {
+				return fmt.Errorf("refusing to reset snapshot directory: %w", err)
+			}
 		}
-		return nil
 	}
 	entries, err := os.ReadDir(clean)
 	if err != nil {
 		return fmt.Errorf("read snapshot directory %s: %w", clean, err)
+	}
+	// Inspect every entry before removing even the first one.
+	for _, entry := range entries {
+		if entry.IsDir() {
+			switch entry.Name() {
+			case "history", "latest", "chain", "trace", "traces", "log", "etl", "published":
+			default:
+				return fmt.Errorf("refusing to reset %q containing non-snapshot directory %q", clean, entry.Name())
+			}
+		} else if entry.Type()&os.ModeSymlink != 0 || entry.Name() == "CURRENT" || entry.Name() == "LOCK" || strings.HasPrefix(entry.Name(), "MANIFEST-") {
+			return fmt.Errorf("refusing to reset %q containing %q", clean, entry.Name())
+		}
 	}
 	for _, entry := range entries {
 		// Preserve the shared snapshot writer lock inode when resetting so an

@@ -402,10 +402,18 @@ func dbStoragePruneEvidenceFromStageRows(rows []dbStageStatusRow) dbStoragePrune
 	return evidence
 }
 
+func openDiagnosticDB(ctx *cli.Context, dataDir string) (ethdb.KeyValueStore, error) {
+	cache, handles, _, err := makePebbleConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return rawdb.NewPebbleDBReadOnly(chainDataDir(dataDir), cache, handles)
+}
+
 func dbFreezerAlertsCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	stateSnapshotDir := snapshotDir(ctx, cfg.DataDir)
-	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
+	db, err := openDiagnosticDB(ctx, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -416,10 +424,11 @@ func dbFreezerAlertsCmd(ctx *cli.Context) error {
 		return fmt.Errorf("open freezer: %w", err)
 	}
 	defer f.Close()
-	chainDB, err := dbFreezerAlertChainDB(db, f, stateSnapshotDir)
+	chainDB, closeSnapshots, err := dbFreezerAlertChainDB(db, f, stateSnapshotDir)
 	if err != nil {
 		return err
 	}
+	defer closeSnapshots()
 
 	stats, err := f.Stats()
 	if err != nil {
@@ -471,7 +480,7 @@ func dbStorageAlertsCmd(ctx *cli.Context) error {
 	if ctx.Bool(dbAlertJSONFlag.Name) && ctx.Bool(dbAlertPrometheusFlag.Name) {
 		return fmt.Errorf("--%s and --%s are mutually exclusive", dbAlertJSONFlag.Name, dbAlertPrometheusFlag.Name)
 	}
-	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
+	db, err := openDiagnosticDB(ctx, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -482,10 +491,11 @@ func dbStorageAlertsCmd(ctx *cli.Context) error {
 		return fmt.Errorf("open freezer: %w", err)
 	}
 	defer f.Close()
-	chainDB, err := dbFreezerAlertChainDB(db, f, stateSnapshotDir)
+	chainDB, closeSnapshots, err := dbFreezerAlertChainDB(db, f, stateSnapshotDir)
 	if err != nil {
 		return err
 	}
+	defer closeSnapshots()
 
 	stats, err := f.Stats()
 	if err != nil {
@@ -511,7 +521,7 @@ func dbStorageAlertsCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	stageIssueDetails := dbStageStatusIssueDetails(stageRows, db, stateSnapshotDir)
+	stageIssueDetails := dbStageStatusIssueDetails(stageRows, db, chainDB, stateSnapshotDir, ctx)
 	stageIssues := dbStageStatusIssueStrings(stageIssueDetails)
 	stageStatus := "ok"
 	if len(stageIssues) > 0 {
@@ -995,17 +1005,17 @@ func dbSnapshotAlertStatus(issues []dbSnapshotAlertIssue) string {
 	return "ok"
 }
 
-func dbFreezerAlertChainDB(db ethdb.KeyValueStore, freezer *rawdbfreezer.Freezer, stateSnapshotDir string) (*rawdb.ChainDB, error) {
+func dbFreezerAlertChainDB(db ethdb.KeyValueStore, freezer *rawdbfreezer.Freezer, stateSnapshotDir string) (*rawdb.ChainDB, func() error, error) {
 	if db == nil {
-		return nil, errors.New("nil freezer alert database")
+		return nil, nil, errors.New("nil freezer alert database")
 	}
 	snapshotManager, err := statesnapshots.OpenManager(stateSnapshotDir)
 	if err != nil {
-		return nil, fmt.Errorf("open state snapshots: %w", err)
+		return nil, nil, fmt.Errorf("open state snapshots: %w", err)
 	}
 	chainDB := rawdb.NewChainDB(db, rawdb.NewFallbackAncientReader(rawdb.NewFreezerReader(freezer), snapshotManager))
 	chainDB.SetChainIndexReader(snapshotManager)
-	return chainDB, nil
+	return chainDB, snapshotManager.Close, nil
 }
 
 func dbFreezerAlertIssues(stats rawdbfreezer.Stats, chainFreezerStage rawdb.StageProgress, hasChainFreezerStage bool, tailPruneStage rawdb.StageProgress, hasTailPruneStage bool) []dbFreezerAlertIssue {
@@ -1129,7 +1139,7 @@ func dbFreezerAlertOneStageProofIssues(chainDB ethdb.KeyValueReader, stage rawdb
 	if chainDB == nil || !hasStage || !stage.HasBlockHash {
 		return nil
 	}
-	canonical, ok, err := rawdb.ReadBlockHashByNumberStrict(chainDB, stage.BlockNum)
+	canonical, ok, err := readCanonicalJavaBlockHashByNumberStrict(chainDB, stage.BlockNum)
 	if err != nil {
 		return []dbFreezerAlertIssue{{
 			severity: "critical",
@@ -1246,7 +1256,7 @@ func openSnapshotPruneChainDB(db ethdb.KeyValueStore, dataDir, stateSnapshotDir 
 func dbStageStatusCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
 	stateSnapshotDir := snapshotDir(ctx, cfg.DataDir)
-	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
+	db, err := openDiagnosticDB(ctx, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -1259,8 +1269,9 @@ func dbStageStatusCmd(ctx *cli.Context) error {
 	defer closeAncient()
 
 	return dbPrintStageStatus(db, chainDB, cfg.DataDir, stateSnapshotDir, dbStageStatusOptions{
-		Verify: ctx.Bool("db.stage.verify"),
-		JSON:   ctx.Bool(dbAlertJSONFlag.Name),
+		context: ctx,
+		Verify:  ctx.Bool("db.stage.verify"),
+		JSON:    ctx.Bool(dbAlertJSONFlag.Name),
 	})
 }
 
@@ -1275,8 +1286,9 @@ type dbStageStatusRow struct {
 }
 
 type dbStageStatusOptions struct {
-	Verify bool
-	JSON   bool
+	context *cli.Context
+	Verify  bool
+	JSON    bool
 }
 
 type dbStageStatusJSON struct {
@@ -1349,7 +1361,7 @@ func dbPrintStageStatus(db ethdb.KeyValueStore, canonical ethdb.KeyValueReader, 
 	var issues []string
 	var issueDetails []dbStageStatusIssueJSON
 	if opts.JSON || opts.Verify {
-		issueDetails = dbStageStatusIssueDetails(rows, db, stateSnapshotDir)
+		issueDetails = dbStageStatusIssueDetails(rows, db, canonical, stateSnapshotDir, opts.context)
 		issues = dbStageStatusIssueStrings(issueDetails)
 	}
 	pipeline := dbStageStatusPipeline(rows)
@@ -1500,13 +1512,17 @@ func dbStageStatusIssueStrings(details []dbStageStatusIssueJSON) []string {
 	return issues
 }
 
-func dbStageStatusIssueDetails(rows []dbStageStatusRow, db ethdb.KeyValueReader, snapshotDir string) []dbStageStatusIssueJSON {
+func dbStageStatusIssueDetails(rows []dbStageStatusRow, db ethdb.KeyValueStore, canonical ethdb.KeyValueReader, snapshotDir string, ctx *cli.Context) []dbStageStatusIssueJSON {
 	var details []dbStageStatusIssueJSON
 	details = append(details, dbStageStatusVerificationIssueDetails(rows)...)
 	for _, issue := range dbStageStatusStagedBodyIssues(db, rows) {
 		details = append(details, dbStageStatusTextIssueJSON("staged-body", issue))
 	}
-	for _, issue := range dbStageStatusSnapshotCoverageIssues(rows, snapshotDir) {
+	chain, ok := canonical.(*rawdb.ChainDB)
+	if !ok {
+		chain = rawdb.NewChainDB(db, rawdb.NoopAncient{})
+	}
+	for _, issue := range dbStageStatusSnapshotCoverageForNode(rows, snapshotDir, chain, ctx) {
 		details = append(details, dbStageStatusTextIssueJSON("snapshot-coverage", issue))
 	}
 	return details
@@ -1761,6 +1777,10 @@ func dbStageStatusSyncProgressRows(rows map[rawdb.StageID]dbStageStatusRow) map[
 }
 
 func dbStageStatusSnapshotCoverageIssues(rows []dbStageStatusRow, snapshotDir string) []string {
+	return dbStageStatusSnapshotCoverageForNode(rows, snapshotDir, nil, nil)
+}
+
+func dbStageStatusSnapshotCoverageForNode(rows []dbStageStatusRow, snapshotDir string, chain *rawdb.ChainDB, ctx *cli.Context) []string {
 	byStage := make(map[rawdb.StageID]dbStageStatusRow, len(rows))
 	for _, row := range rows {
 		if row.present {
@@ -1769,6 +1789,8 @@ func dbStageStatusSnapshotCoverageIssues(rows []dbStageStatusRow, snapshotDir st
 	}
 	needsCoverage := false
 	for _, stage := range []rawdb.StageID{
+		rawdb.StageSnapshotBuild,
+		rawdb.StageSnapshotCallTraceBuild,
 		rawdb.StageSnapshotEventLogBuild,
 		rawdb.StageSnapshotLatest,
 		rawdb.StageSnapshotHistory,
@@ -1795,6 +1817,36 @@ func dbStageStatusSnapshotCoverageIssues(rows []dbStageStatusRow, snapshotDir st
 	defer mgr.Close()
 	var issues []string
 	manifest := mgr.Manifest()
+	var windowedCut uint64
+	if chain != nil {
+		db := chain.KeyValueStore
+		mode, _, modeErr := rawdb.ReadHistoryPruneMode(db)
+		if modeErr != nil {
+			return []string{fmt.Sprintf("snapshot coverage prune mode: %v", modeErr)}
+		}
+		cfg := &params.ChainConfig{HistoryMode: mode, HistoryEnabled: true}
+		if ctx != nil {
+			if err := applyHistoryConfig(ctx, cfg); err != nil {
+				return []string{fmt.Sprintf("snapshot coverage configuration: %v", err)}
+			}
+		}
+		if _, _, err := resolveGreenfieldColdCoverageForConfig(db, chain, mgr, cfg); err != nil {
+			issues = append(issues, fmt.Sprintf("snapshot cold coverage: %v", err))
+		} else if manifest == nil && (mode == params.HistoryModeFull || mode == params.HistoryModeMinimal) {
+			// Legacy windowed restores persisted publication rows even though the
+			// runtime root was intentionally removed. Require a verified cut.
+			build := byStage[rawdb.StageSnapshotBuild]
+			install := byStage[rawdb.StageSnapshotInstall].progress.BlockNum
+			expiry := byStage[rawdb.StageChainBlockExpiry]
+			if build.verified == "canonical" && build.progress.HasBlockHash {
+				tr, ok, err := rawdb.ReadStateTxRange(db, build.progress.BlockNum)
+				if err == nil && ok && tr.BlockHash == build.progress.BlockHash &&
+					((install > 0 && tr.EndTxNum == install) || (expiry.verified == "canonical" && expiry.progress.BlockNum > 0)) {
+					windowedCut = tr.EndTxNum
+				}
+			}
+		}
+	}
 	var progress *statesnapshots.Progress
 	if manifest != nil {
 		progress = manifest.Progress
@@ -1802,6 +1854,9 @@ func dbStageStatusSnapshotCoverageIssues(rows []dbStageStatusRow, snapshotDir st
 	checkProgress := func(stage rawdb.StageID, label string, covered uint64) {
 		row, ok := byStage[stage]
 		if !ok || row.progress.BlockNum == 0 {
+			return
+		}
+		if windowedCut > 0 && row.progress.BlockNum <= windowedCut && (stage == rawdb.StageSnapshotLatest || stage == rawdb.StageSnapshotHistory || stage == rawdb.StageSnapshotAccessor || stage == rawdb.StageSnapshotCommitmentFlush) {
 			return
 		}
 		if progress == nil || covered == 0 {
@@ -1878,6 +1933,7 @@ func dbStageStatusRequiresCanonicalVerification(stage rawdb.StageID) bool {
 		rawdb.StageChainFreezerBlockHashPrune,
 		rawdb.StageChainBlockExpiry,
 		rawdb.StageSnapshotBuild,
+		rawdb.StageSnapshotCallTraceBuild,
 		rawdb.StageSnapshotLatestBuild,
 		rawdb.StageSnapshotEventLogBuild,
 		rawdb.StageSnapshotChainLookupPrune,
@@ -1973,7 +2029,7 @@ func dbStageStatusVerification(stage rawdb.StageID, progress rawdb.StageProgress
 
 func dbStageAllowsExpiredBeforeBlockTail(stage rawdb.StageID) bool {
 	switch stage {
-	case rawdb.StageChainFreezer,
+	case rawdb.StageSnapshotBuild, rawdb.StageSnapshotCallTraceBuild, rawdb.StageChainFreezer,
 		rawdb.StageChainFreezerStateRootPrune,
 		rawdb.StageChainFreezerBlockHashPrune,
 		rawdb.StageSyncImport,
@@ -1987,7 +2043,7 @@ func dbStageAllowsExpiredBeforeBlockTail(stage rawdb.StageID) bool {
 }
 
 func dbStageStatusCanonicalHash(canonical ethdb.KeyValueReader, progress rawdb.StageProgress) (common.Hash, []string) {
-	canonicalHash, ok, err := rawdb.ReadBlockHashByNumberStrict(canonical, progress.BlockNum)
+	canonicalHash, ok, err := readCanonicalJavaBlockHashByNumberStrict(canonical, progress.BlockNum)
 	if err != nil {
 		return common.Hash{}, []string{fmt.Sprintf("canonicalError=%q", err.Error())}
 	}
@@ -2208,7 +2264,7 @@ func dbRebuildAccountTracesCmd(ctx *cli.Context) error {
 
 func dbAuditBalanceTracesCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
-	db, err := openPebbleDB(ctx, chainDataDir(cfg.DataDir))
+	db, err := openDiagnosticDB(ctx, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

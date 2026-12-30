@@ -144,6 +144,7 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	if err != nil {
 		return err
 	}
+	dir = evalAbsCleanPath(dir)
 	db, err := rawdb.NewPebbleDBReadOnly(path, 64, 128)
 	if err != nil {
 		return err
@@ -176,7 +177,9 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	defer closeAncient()
 	// Keep the freezer read-only and reuse it across the RO/RW hot transition.
 	canonical := rawdb.NewChainDB(db, ancient)
-	opts.CanonicalHash = func(n uint64) (common.Hash, bool, error) { return rawdb.ReadBlockHashByNumberStrict(canonical, n) }
+	opts.CanonicalHash = func(n uint64) (common.Hash, bool, error) {
+		return readCanonicalJavaBlockHashByNumberStrict(canonical, n)
+	}
 	plan, err := statepruning.PlanOfflineHistoryContext(contextOrBackground(ctx), db, opts)
 	if err != nil {
 		return err
@@ -219,6 +222,13 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		if err := offlineHistoryCheckWAL(path); err != nil {
 			return err
 		}
+		// Planning and admission stay read-only. The pass revalidates the
+		// manifest digest and block range under this lock before writing.
+		lock, err := acquireRuntimeSnapshotWriterLock(dir)
+		if err != nil {
+			return err
+		}
+		defer func() { retErr = errors.Join(retErr, lock.Close()) }()
 		writable, writableErr := offlineHistoryReopenWritable(contextOrBackground(ctx), db, path)
 		if writableErr != nil {
 			return writableErr

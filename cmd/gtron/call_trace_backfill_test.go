@@ -105,12 +105,12 @@ func TestCallTraceOfflineParallelBackfillAndAtomicImport(t *testing.T) {
 	// Initcode: CODECOPY(0, 12, len(runtimeCode)) + RETURN(0, len(runtimeCode)) + runtimeCode
 	initPrecompileCaller := append([]byte{
 		0x60, byte(len(runtimeCode)), // PUSH1 size
-		0x60, 0x0c,                   // PUSH1 offset (12)
-		0x60, 0x00,                   // PUSH1 destOffset (0)
+		0x60, 0x0c, // PUSH1 offset (12)
+		0x60, 0x00, // PUSH1 destOffset (0)
 		0x39,                         // CODECOPY
 		0x60, byte(len(runtimeCode)), // PUSH1 size
-		0x60, 0x00,                   // PUSH1 offset (0)
-		0xf3,                         // RETURN
+		0x60, 0x00, // PUSH1 offset (0)
+		0xf3, // RETURN
 	}, runtimeCode...)
 
 	var callerContract tcommon.Address

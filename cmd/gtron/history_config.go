@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	statepruning "github.com/tronprotocol/go-tron/core/state/pruning"
+	statesnapshots "github.com/tronprotocol/go-tron/core/state/snapshots"
 	"github.com/tronprotocol/go-tron/params"
 	"github.com/urfave/cli/v2"
 )
@@ -139,6 +140,30 @@ func applyHistoryConfig(ctx *cli.Context, cfg *params.ChainConfig) error {
 			return fmt.Errorf("invalid --prune.distance.history %d for %s mode: minimum safe state retention window is %d blocks",
 				cfg.HistoryPruneWindow, mode, minStateWindow)
 		}
+	}
+	return nil
+}
+
+// Resolve TOML and CLI overrides before a bootstrap can lock in its
+// selective profile. An unspecified mode follows the requested restore.
+func validateBootstrapHistory(ctx *cli.Context, genesis *params.ChainConfig) error {
+	cfg := *genesis
+	profile, err := statesnapshots.NormalizeFetchProfile(ctx.String("snapshot.fetch.mode"))
+	if err != nil {
+		return err
+	}
+	selective := profile == statesnapshots.FetchProfileBlocks || profile == statesnapshots.FetchProfileFull || profile == statesnapshots.FetchProfileMinimal
+	if selective {
+		cfg.HistoryMode = string(profile)
+	}
+	if err := applyHistoryConfig(ctx, &cfg); err != nil {
+		return err
+	}
+	if selective && cfg.EffectiveHistoryMode() != string(profile) {
+		return fmt.Errorf("--prune.mode=%s conflicts with --snapshot.fetch.mode=%s", cfg.EffectiveHistoryMode(), profile)
+	}
+	if selective {
+		genesis.HistoryMode = cfg.HistoryMode
 	}
 	return nil
 }

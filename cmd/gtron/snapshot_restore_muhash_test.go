@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
-	for _, mode := range []string{"success", "latest-ahead", "boundary-hash", "chain-root", "no-freezer", "java-trie"} {
+	for _, mode := range []string{"success", "archive", "blocks", "full", "minimal", "latest-ahead", "boundary-hash", "chain-root", "no-freezer", "java-trie"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "snapshot")
@@ -40,7 +41,7 @@ func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 			latestT := uint64(1)
-			if mode == "latest-ahead" {
+			if mode == "latest-ahead" || mode == "archive" {
 				latestT = 2
 			}
 			head := snapshotCmdSeedMuHashHead(t, source, block, latestT)
@@ -75,7 +76,7 @@ func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
 			historySource := source
 			historyBlock := uint64(1)
 			historyHash := identityHash
-			if mode == "latest-ahead" {
+			if mode == "latest-ahead" || mode == "archive" {
 				historySource = rawdb.NewMemoryDatabase()
 				defer historySource.Close()
 				historyBlock = 0
@@ -124,8 +125,21 @@ func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
 			if _, err := statesnapshots.PublishSignedSnapshotCatalog(dir, priv); err != nil {
 				t.Fatal(err)
 			}
-			ctx := makeSnapshotRestoreTestContext(t, []string{"--datadir", dataDir, "--snapshot.dir", dir, "--snapshot.trusted-key", hex.EncodeToString(pub)})
+			sourceManifest, err := os.ReadFile(filepath.Join(dir, statesnapshots.ManifestFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := "all"
+			switch mode {
+			case "archive", "blocks", "full", "minimal":
+				profile = mode
+			}
+			ctx := makeSnapshotRestoreTestContext(t, []string{"--datadir", dataDir, "--snapshot.dir", dir, "--snapshot.trusted-key", hex.EncodeToString(pub), "--snapshot.fetch.mode", profile})
 			err = snapshotRestoreCmd(ctx)
+			if err == nil && (mode == "full" || mode == "minimal") {
+				requireOpsOK(t, dbStageStatusCmd(makeDBTestContext(t, []string{"--datadir", dataDir, "--db.stage.verify"})))
+				requireOpsOK(t, dbStorageAlertsCmd(makeDBTestContext(t, []string{"--datadir", dataDir})))
+			}
 			db, openErr := openPebbleDB(ctx, chainDataDir(dataDir))
 			if openErr != nil {
 				t.Fatal(openErr)
@@ -139,7 +153,7 @@ func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if mode != "success" && mode != "latest-ahead" {
+			if profile == "all" && mode != "success" && mode != "latest-ahead" {
 				if err == nil || present || !marker || rawdb.ReadHeadBlockHash(db) != (common.Hash{}) {
 					t.Fatalf("failure published: err=%v HEAD=%v marker=%v", err, present, marker)
 				}
@@ -150,6 +164,56 @@ func TestSnapshotRestoreMuHashFreshCLI(t *testing.T) {
 			}
 			if err != nil || !present || marker || restored != head {
 				t.Fatalf("restore err=%v head=%+v marker=%v", err, restored, marker)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, statesnapshots.ManifestFile)); err != nil || !bytes.Equal(got, sourceManifest) {
+				t.Fatalf("shared root changed: %v", err)
+			}
+			install, ok, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotInstall)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if profile == "all" || profile == "archive" {
+				if !ok || install != latestT {
+					t.Fatalf("install=%d present=%t want=%d", install, ok, latestT)
+				}
+			} else if ok {
+				t.Fatalf("selective/windowed profile %s persisted phantom SnapshotInstall=%d", profile, install)
+			}
+			local := stateSnapshotsDir(dataDir)
+			if mode == "full" || mode == "minimal" {
+				if _, err := os.Stat(filepath.Join(local, statesnapshots.ManifestFile)); !os.IsNotExist(err) {
+					t.Fatalf("windowed restore manifest: %v", err)
+				}
+				for _, stage := range []rawdb.StageID{rawdb.StageSnapshotHistory, rawdb.StageSnapshotAccessor, rawdb.StageSnapshotLatest, rawdb.StageSnapshotCommitmentFlush} {
+					if _, ok, err := rawdb.ReadStageProgress(db, stage); err != nil || ok {
+						t.Fatalf("published %s: %v", stage, err)
+					}
+				}
+			}
+			mgr, err := statesnapshots.OpenManager(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.Close()
+			if mode == "blocks" && (mgr.Manifest() == nil || mgr.Manifest().VisibleTxEnd != 0) {
+				t.Fatal("missing scoped blocks manifest")
+			}
+			chain, closeChain, err := openSnapshotPruneChainDB(db, dataDir, local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeChain()
+			if n, _, err := resolveGreenfieldColdCoverageWithWindow(db, chain, mgr, 100); err != nil || n != head.BlockNum {
+				t.Fatalf("restored coverage=%d err=%v", n, err)
+			}
+			if mode == "full" || mode == "minimal" {
+				rows, err := dbStageStatusRows(db, chain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if issues := dbStageStatusIssueDetails(rows, db, chain, local, ctx); len(issues) != 0 {
+					t.Fatalf("restore diagnostics: %+v", issues)
+				}
 			}
 			allocator, ok, rangeErr := rawdb.ReadStateTxRange(db, head.BlockNum)
 			if rangeErr != nil || !ok || allocator.EndTxNum != latestT {

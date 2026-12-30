@@ -833,6 +833,57 @@ func TestSnapshotExpectedChainIdentityFromGenesis(t *testing.T) {
 	}
 }
 
+func TestSnapshotBuildFreezerHydratesExternalizedLogs(t *testing.T) {
+	data := t.TempDir()
+	dir := stateSnapshotsDir(data)
+	ctx := makeSnapshotRestoreTestContext(t, []string{
+		"--datadir", data, "--snapshot.dir", dir,
+		"--snapshot.from-block=1", "--snapshot.to-block=1",
+		"--dev", "--witness.key", snapshotTestWitnessKey,
+	})
+	block, id, _ := snapshotCmdBlockWithTx(t, 1)
+	topic := common.Hash{0xc1}
+	info := &corepb.TransactionInfo{Id: id[:], BlockNumber: 1, Fee: 777, Log: []*corepb.TransactionInfo_Log{{
+		Address: bytes.Repeat([]byte{0x33}, 20), Topics: [][]byte{topic[:]}, Data: bytes.Repeat([]byte{0x42}, 1024),
+	}}}
+	db, err := openPebbleDB(ctx, chainDataDir(data))
+	requireOpsOK(t, err)
+	requireOpsOK(t, rawdb.WriteBlock(db, block))
+	requireOpsOK(t, rawdb.WriteStageProgressWithHash(db, rawdb.StageFinish, 1, block.Hash()))
+	requireOpsOK(t, rawdb.WriteTransactionInfosByBlock(db, 1, []*corepb.TransactionInfo{info}))
+	encoded, ok, err := rawdb.ReadTransactionInfosRawStrict(db, 1)
+	requireOpsOK(t, err)
+	if !ok {
+		t.Fatal("missing receipt")
+	}
+	external, removed, err := rawdb.ExternalizeTransactionInfoLogs(encoded)
+	requireOpsOK(t, err)
+	if removed == 0 {
+		t.Fatal("test receipt has no externalized logs")
+	}
+	requireOpsOK(t, db.Close())
+	requireOpsOK(t, snapshotBuildEventLogsCmd(ctx))
+	db, err = openPebbleDB(ctx, chainDataDir(data))
+	requireOpsOK(t, err)
+	requireOpsOK(t, rawdb.DeleteTransactionInfosByBlock(db, 1))
+	requireOpsOK(t, rawdb.DeleteBlockBody(db, 1))
+	requireOpsOK(t, db.Close())
+	src := openSnapshotCmdFreezer(t, ancientDataDir(data))
+	appendSnapshotCmdFreezerRows(t, src, []snapshotCmdFreezerRow{{block: snapshotCmdBlock(0)}, {block: block, txInfosRaw: external}})
+	requireOpsOK(t, src.Close())
+	requireOpsOK(t, snapshotBuildFreezerCmd(ctx))
+	mgr, err := statesnapshots.OpenManager(dir)
+	requireOpsOK(t, err)
+	defer mgr.Close()
+	raw, err := mgr.Ancient(rawdb.AncientTxInfosTable, 1)
+	requireOpsOK(t, err)
+	var ret corepb.TransactionRet
+	requireOpsOK(t, proto.Unmarshal(raw, &ret))
+	if len(ret.Transactioninfo) != 1 || !proto.Equal(ret.Transactioninfo[0], info) {
+		t.Fatal("exported receipt does not contain the original logs")
+	}
+}
+
 func TestSnapshotBuildFreezerCmdWritesDevChainIdentity(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "datadir")
@@ -981,6 +1032,12 @@ func TestSnapshotBuildBalanceTracesCmdWritesColdSegment(t *testing.T) {
 		"--dev",
 		"--witness.key", snapshotTestWitnessKey,
 	})
+	if err := snapshotPruneBalanceTracesCmd(pruneCtx); err == nil || !strings.Contains(err.Error(), "active runtime") {
+		t.Fatalf("pruning from a catalog without an active local manifest: %v", err)
+	}
+	if err := reconcileRestoreManifest(snapshotDir, stateSnapshotsDir(dataDir), manifest, false); err != nil {
+		t.Fatalf("activate local segments: %v", err)
+	}
 	if err := snapshotPruneBalanceTracesCmd(pruneCtx); err != nil {
 		t.Fatalf("snapshotPruneBalanceTracesCmd: %v", err)
 	}
@@ -1185,6 +1242,12 @@ func TestSnapshotBuildSectionBloomsCmdWritesColdSegment(t *testing.T) {
 		"--dev",
 		"--witness.key", snapshotTestWitnessKey,
 	})
+	if err := snapshotPruneSectionBloomsCmd(pruneCtx); err == nil || !strings.Contains(err.Error(), "active runtime") {
+		t.Fatalf("pruning from a catalog without an active local manifest: %v", err)
+	}
+	if err := reconcileRestoreManifest(snapshotDir, stateSnapshotsDir(dataDir), manifest, false); err != nil {
+		t.Fatalf("activate local segments: %v", err)
+	}
 	if err := snapshotPruneSectionBloomsCmd(pruneCtx); err != nil {
 		t.Fatalf("snapshotPruneSectionBloomsCmd: %v", err)
 	}
@@ -1995,6 +2058,16 @@ func TestPruneVerifiedHotChainLookupsRequiresSignedCatalog(t *testing.T) {
 		t.Fatalf("WriteStageProgressWithHash ChainFreezer: %v", err)
 	}
 
+	local := t.TempDir()
+	if err := statesnapshots.PublishManifest(local, statesnapshots.NewManifestForChain(0, 0, nil, identity)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pruneVerifiedHotChainLookups(hot, snapshotDir, identity, []ed25519.PublicKey{pub}, local); err == nil || !strings.Contains(err.Error(), "not active") {
+		t.Fatalf("inactive catalog prune: %v", err)
+	}
+	if num := rawdb.ReadBlockNumber(hotOnly, block1.Hash()); num == nil || *num != 1 {
+		t.Fatal("inactive catalog deleted a hot lookup")
+	}
 	result, err := pruneVerifiedHotChainLookups(hot, snapshotDir, identity, []ed25519.PublicKey{pub})
 	if err != nil {
 		t.Fatalf("pruneVerifiedHotChainLookups: %v", err)
@@ -2624,8 +2697,8 @@ func TestSnapshotRestoreCmdRestartsWithColdChainIndexLookups(t *testing.T) {
 			t.Fatalf("%s/getaccount balance = %v, want %d: %v", prefix, accountJSON["balance"], archiveBalance1, accountJSON)
 		}
 		resourceJSON := postSnapshotTestJSON(t, tronServer.URL+prefix+"/getaccountresource", fmt.Sprintf(`{"address":"%s"}`, hex.EncodeToString(archiveAddr.Bytes())))
-		if _, ok := resourceJSON["freeNetUsed"]; !ok {
-			t.Fatalf("%s/getaccountresource response missing freeNetUsed: %v", prefix, resourceJSON)
+		if got := asFloat64(resourceJSON["freeNetLimit"]); got <= 0 {
+			t.Fatalf("%s/getaccountresource response missing positive freeNetLimit: %v", prefix, resourceJSON)
 		}
 		rewardJSON := postSnapshotTestJSON(t, tronServer.URL+prefix+"/getreward", fmt.Sprintf(`{"address":"%s"}`, hex.EncodeToString(archiveAddr.Bytes())))
 		if got := asFloat64(rewardJSON["reward"]); got != float64(archiveReward1) {

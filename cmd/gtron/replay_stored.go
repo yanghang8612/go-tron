@@ -105,6 +105,12 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 			retErr = errors.Join(retErr, closeStores())
 		}
 	}()
+	closed := bc == nil
+	defer func() {
+		if !closed {
+			retErr = errors.Join(retErr, bc.Close())
+		}
+	}()
 	if err := validateStoredReplayOptions(ctx); err != nil {
 		return err
 	}
@@ -186,17 +192,12 @@ func runStoredReplay(ctx *cli.Context, bc *core.BlockChain, historyEnabled bool,
 		retErr = errors.Join(profile.Sync(), profile.Close())
 	}
 	if replayErr != nil {
+		closed = true // Never flush a partially replayed image.
 		// Match the existing restart failure policy: do not flush a failed
 		// materialized image through Close. There is no successful completion
 		// record; the operator starts the next attempt from a fresh checkpoint.
 		return errors.Join(retErr, replayErr)
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			retErr = errors.Join(retErr, bc.Close())
-		}
-	}()
 	if retErr != nil {
 		return retErr
 	}

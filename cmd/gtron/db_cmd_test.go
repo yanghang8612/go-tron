@@ -3367,4 +3367,3 @@ func TestDBStageStatusVerificationWithBlockExpiry(t *testing.T) {
 		t.Fatalf("expired StageChainFreezer verification = (%q, %v), want canonical [expiredBefore=4]", verified, details)
 	}
 }
-

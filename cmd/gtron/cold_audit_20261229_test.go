@@ -23,8 +23,8 @@ func TestColdAudit20261229_MultiVolumeDiskProbeNoHysteresisWedge(t *testing.T) {
 	)
 	now := time.Unix(1_700_000_000, 0)
 	usages := map[string]vfs.DiskUsage{
-		"/vol-small": {AvailBytes: 4 * giB, TotalBytes: 50 * giB},   // 8% free (>= 4 GiB low watermark -> healthy!)
-		"/vol-large": {AvailBytes: 60 * giB, TotalBytes: 4 * tiB},   // ~1.46% free (< 2% of 4 TiB = 81.92 GiB -> breached!)
+		"/vol-small": {AvailBytes: 4 * giB, TotalBytes: 50 * giB}, // 8% free (>= 4 GiB low watermark -> healthy!)
+		"/vol-large": {AvailBytes: 60 * giB, TotalBytes: 4 * tiB}, // ~1.46% free (< 2% of 4 TiB = 81.92 GiB -> breached!)
 	}
 	probe := &cachedDiskAvailProbe{
 		paths: []string{"/vol-small", "/vol-large"},

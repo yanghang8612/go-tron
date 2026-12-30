@@ -192,7 +192,7 @@ func (a *greenfieldSnapshotChainSource) CanonicalBlockHashStrict(blockNum uint64
 	if a == nil || a.chain == nil {
 		return tcommon.Hash{}, false, nil
 	}
-	return rawdb.ReadBlockHashByNumberStrict(a.chain.ChainDB(), blockNum)
+	return readCanonicalJavaBlockHashByNumberStrict(a.chain.ChainDB(), blockNum)
 }
 
 // ensureGreenfieldNoLegacyHistoryDir fails closed when a legacy split-Pebble
@@ -487,21 +487,7 @@ func resolveGreenfieldColdCoverageForConfig(
 	snapMgr *statesnapshots.Manager,
 	chainConfig *params.ChainConfig,
 ) (coldStateCovered, coldCallTraceCovered uint64, err error) {
-	if chainConfig != nil && !chainConfig.HistoryEnabled {
-		if !chainConfig.CallTracesEnabled {
-			return 0, 0, nil
-		}
-		lookup := func(n uint64) (tcommon.Hash, bool, error) {
-			return rawdb.ReadBlockHashByNumberStrict(chainDB, n)
-		}
-		head, hasHead, headErr := rawdb.ReadStateCommitmentHead(db)
-		if headErr != nil {
-			return 0, 0, fmt.Errorf("read commitment head for cold call-trace coverage: %w", headErr)
-		}
-		ctCov, ctErr := resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead)
-		return 0, ctCov, ctErr
-	}
-	return resolveGreenfieldColdCoverageWithWindow(db, chainDB, snapMgr, historyRetentionWindow(chainConfig))
+	return resolveColdCoverage(db, chainDB, snapMgr, historyRetentionWindow(chainConfig), chainConfig == nil || chainConfig.HistoryEnabled, chainConfig == nil || chainConfig.CallTracesEnabled)
 }
 
 func resolveGreenfieldColdCoverageWithWindow(
@@ -510,8 +496,42 @@ func resolveGreenfieldColdCoverageWithWindow(
 	snapMgr *statesnapshots.Manager,
 	historyWindowBlocks uint64,
 ) (coldStateCovered, coldCallTraceCovered uint64, err error) {
+	return resolveColdCoverage(db, chainDB, snapMgr, historyWindowBlocks, true, true)
+}
+
+// An expired body is never a substitute for a hash binding. The caller
+// must also establish surviving coverage before using such a row.
+func readColdStage(db ethdb.KeyValueReader, stage rawdb.StageID, lookup func(uint64) (tcommon.Hash, bool, error), floor uint64) (n uint64, present, expired bool, err error) {
+	row, ok, err := rawdb.ReadStageProgressRow(db, stage)
+	if err != nil || !ok {
+		return 0, ok, false, err
+	}
+	n = row.BlockNum
+	if !row.HasBlockHash || row.BlockHash == (tcommon.Hash{}) {
+		return 0, true, false, fmt.Errorf("%s stage %d is not hash-bound", stage, n)
+	}
+	h, found, err := lookup(n)
+	if err != nil {
+		return 0, true, false, err
+	}
+	if !found && n > 0 && n < floor {
+		return n, true, true, nil
+	}
+	if !found {
+		return 0, true, false, fmt.Errorf("%s stage %d canonical block is unavailable", stage, n)
+	}
+	if row.BlockHash != h {
+		return 0, true, false, fmt.Errorf("%s stage %d hash %x does not match canonical hash %x", stage, n, row.BlockHash, h)
+	}
+	return n, true, false, nil
+}
+
+func resolveColdCoverage(db ethdb.KeyValueStore, chainDB *rawdb.ChainDB, snapMgr *statesnapshots.Manager, historyWindowBlocks uint64, historyEnabled, callTracesEnabled bool) (coldStateCovered, coldCallTraceCovered uint64, err error) {
+	if !historyEnabled && !callTracesEnabled {
+		return 0, 0, nil
+	}
 	lookup := func(n uint64) (tcommon.Hash, bool, error) {
-		return rawdb.ReadBlockHashByNumberStrict(chainDB, n)
+		return readCanonicalJavaBlockHashByNumberStrict(chainDB, n)
 	}
 
 	head, hasHead, headErr := rawdb.ReadStateCommitmentHead(db)
@@ -519,6 +539,14 @@ func resolveGreenfieldColdCoverageWithWindow(
 		return 0, 0, fmt.Errorf("read commitment head for cold state coverage: %w", headErr)
 	}
 
+	expiryFloor, _, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageChainBlockExpiry, lookup)
+	if err != nil {
+		return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageChainBlockExpiry, err)
+	}
+	if !historyEnabled {
+		ct, err := resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead, callTracesEnabled, expiryFloor)
+		return 0, ct, err
+	}
 	// Resolve verified snapshot-restore ceilings BEFORE validating
 	// StageSnapshotBuild so latest-only or partial-history restored datadirs
 	// (where snapshot restore wrote StageSnapshotBuild = head.BlockNum alongside
@@ -529,8 +557,15 @@ func resolveGreenfieldColdCoverageWithWindow(
 	var (
 		restoredInstallBlock uint64
 		restoredExpiryBlock  uint64
+		selectiveRestoreMode bool
 	)
 	if hasHead && head.BlockNum > 0 {
+		persistedMode, hasMode, modeErr := rawdb.ReadHistoryPruneMode(db)
+		if modeErr != nil {
+			return 0, 0, fmt.Errorf("read persisted history prune mode: %w", modeErr)
+		}
+		selectiveRestoreMode = hasMode && (persistedMode == "blocks" || persistedMode == "full" || persistedMode == "minimal")
+
 		installTx, hasInstall, instErr := rawdb.ReadStageProgress(db, rawdb.StageSnapshotInstall)
 		if instErr != nil {
 			return 0, 0, fmt.Errorf("read %s stage: %w", rawdb.StageSnapshotInstall, instErr)
@@ -548,20 +583,16 @@ func resolveGreenfieldColdCoverageWithWindow(
 				}
 			}
 		}
-		expBlock, hasExp, expErr := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageChainBlockExpiry, lookup)
-		if expErr != nil {
-			return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageChainBlockExpiry, expErr)
+		if expiryFloor > 0 {
+			restoredExpiryBlock = min(expiryFloor, head.BlockNum)
 		}
-		if hasExp {
-			if expCov := min(expBlock, head.BlockNum); expCov > restoredExpiryBlock {
-				restoredExpiryBlock = expCov
-			}
-			// Windowed full/minimal restore may expire through WindowTailBlock
-			// while restoring hot blocks through a higher cut block H (leaving
-			// one canonical StateTxRange row at H and no journal files <= H).
+		if expiryFloor > 0 || selectiveRestoreMode {
+			// Selective/windowed restores (blocks, and full/minimal with or without
+			// a freezer window gap) omit cold state-history segments while restoring
+			// hot blocks through cut block H (leaving canonical StateTxRange at H).
 			cutBlk, okCut, cutErr := findVerifiedRestoredCutBlock(db, head.BlockNum, 0, lookup)
 			if cutErr != nil {
-				return 0, 0, fmt.Errorf("resolve windowed restore cut block: %w", cutErr)
+				return 0, 0, fmt.Errorf("resolve selective/windowed restore cut block: %w", cutErr)
 			}
 			if okCut && cutBlk > restoredExpiryBlock {
 				restoredExpiryBlock = cutBlk
@@ -569,7 +600,11 @@ func resolveGreenfieldColdCoverageWithWindow(
 		}
 	}
 
-	stageStateBlock, hasStageState, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageSnapshotBuild, lookup)
+	var retentionFloor uint64
+	if hasHead && historyWindowBlocks > 0 && head.BlockNum > historyWindowBlocks {
+		retentionFloor = head.BlockNum - historyWindowBlocks
+	}
+	stageStateBlock, hasStageState, expired, err := readColdStage(db, rawdb.StageSnapshotBuild, lookup, max(expiryFloor, retentionFloor))
 	if err != nil {
 		return 0, 0, fmt.Errorf("verify %s stage: %w", rawdb.StageSnapshotBuild, err)
 	}
@@ -580,35 +615,21 @@ func resolveGreenfieldColdCoverageWithWindow(
 				rawdb.StageSnapshotBuild, stageStateBlock, head.BlockNum,
 			)
 		}
-		if snapMgr != nil && stageStateBlock > 0 {
-			_, coldTo, _, hasCold, covErr := snapMgr.StateHistoryColdBlockCoverage(context.Background())
+		if (snapMgr != nil || expired) && stageStateBlock > 0 {
+			coldFrom, coldTo, _, hasCold, covErr := snapMgr.StateHistoryColdBlockCoverage(context.Background())
 			if covErr != nil {
 				return 0, 0, fmt.Errorf("inspect surviving cold state manifest coverage: %w", covErr)
 			}
 			restoredCeiling := restoredInstallBlock
-			if historyWindowBlocks > 0 && restoredExpiryBlock > restoredCeiling {
+			if (historyWindowBlocks > 0 || selectiveRestoreMode) && restoredExpiryBlock > restoredCeiling {
 				restoredCeiling = restoredExpiryBlock
 			}
-			var maxAllowed uint64
-			if hasCold {
-				maxAllowed = coldTo
+			covered := hasCold && stageStateBlock <= coldTo
+			if expired && stageStateBlock < coldFrom {
+				covered = false
 			}
-			if restoredCeiling > maxAllowed {
-				maxAllowed = restoredCeiling
-			}
-			withinRetention := historyWindowBlocks == 0 || !hasHead || head.BlockNum <= historyWindowBlocks || stageStateBlock >= head.BlockNum-historyWindowBlocks
-			if historyWindowBlocks == 0 {
-				if (!hasCold && restoredCeiling == 0) || stageStateBlock > maxAllowed {
-					return 0, 0, fmt.Errorf(
-						"stale %s stage block %d exceeds surviving cold state coverage %d and restored ceiling %d (hasCold=%t; refusing ArchiveJournal.Recover to prevent unlinking uncoldified extents)",
-						rawdb.StageSnapshotBuild, stageStateBlock, coldTo, restoredCeiling, hasCold,
-					)
-				}
-			} else if withinRetention && ((!hasCold && restoredCeiling == 0) || stageStateBlock > maxAllowed) {
-				return 0, 0, fmt.Errorf(
-					"stale %s stage block %d inside active retention window exceeds surviving cold state coverage %d and restored ceiling %d (hasCold=%t; refusing ArchiveJournal.Recover to prevent unlinking uncoldified extents)",
-					rawdb.StageSnapshotBuild, stageStateBlock, coldTo, restoredCeiling, hasCold,
-				)
+			if (expired || stageStateBlock >= retentionFloor) && !covered && stageStateBlock > restoredCeiling {
+				return 0, 0, fmt.Errorf("stale %s stage block %d exceeds surviving cold state coverage %d and restored ceiling %d (hasCold=%t)", rawdb.StageSnapshotBuild, stageStateBlock, coldTo, restoredCeiling, hasCold)
 			}
 		}
 		coldStateCovered = stageStateBlock
@@ -616,7 +637,7 @@ func resolveGreenfieldColdCoverageWithWindow(
 		coldStateCovered = max(restoredInstallBlock, restoredExpiryBlock)
 	}
 
-	coldCallTraceCovered, err = resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead)
+	coldCallTraceCovered, err = resolveGreenfieldColdCallTraceCoverage(db, lookup, snapMgr, head, hasHead, callTracesEnabled, expiryFloor)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -628,10 +649,10 @@ func resolveGreenfieldColdCallTraceCoverage(
 	lookup func(uint64) (tcommon.Hash, bool, error),
 	snapMgr *statesnapshots.Manager,
 	head rawdb.StateCommitmentHead,
-	hasHead bool,
+	hasHead bool, callTracesEnabled bool, expiryFloor uint64,
 ) (uint64, error) {
 	var coldCallTraceCovered uint64
-	stageCTBlock, hasStageCT, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(db, rawdb.StageSnapshotCallTraceBuild, lookup)
+	stageCTBlock, hasStageCT, expired, err := readColdStage(db, rawdb.StageSnapshotCallTraceBuild, lookup, expiryFloor)
 	if err != nil {
 		return 0, fmt.Errorf("verify %s stage: %w", rawdb.StageSnapshotCallTraceBuild, err)
 	}
@@ -641,6 +662,12 @@ func resolveGreenfieldColdCallTraceCoverage(
 				"stale %s stage block %d exceeds durable commitment HEAD %d (refusing ArchiveJournal.Recover to prevent unlinking uncoldified call-trace extents)",
 				rawdb.StageSnapshotCallTraceBuild, stageCTBlock, head.BlockNum,
 			)
+		}
+		if expired && !callTracesEnabled {
+			return 0, nil
+		}
+		if expired && snapMgr == nil {
+			return 0, fmt.Errorf("%s stage %d missing cold coverage", rawdb.StageSnapshotCallTraceBuild, stageCTBlock)
 		}
 		coldCallTraceCovered = stageCTBlock
 	}
@@ -679,7 +706,7 @@ func preflightGreenfieldRestartSync(
 	snapMgr *statesnapshots.Manager,
 	target uint64,
 ) error {
-	if target == 0 || journal == nil || chainCfg == nil || snapMgr == nil {
+	if target == 0 || snapMgr == nil {
 		return nil
 	}
 	manifest := snapMgr.Manifest()
@@ -687,6 +714,14 @@ func preflightGreenfieldRestartSync(
 		return nil
 	}
 
+	_, _, _, hasHistory, err := snapMgr.StateHistoryColdBlockCoverage(context.Background())
+	if err != nil {
+		return fmt.Errorf("restart sync: state coverage: %w", err)
+	}
+	_, _, hasTraces, err := snapMgr.CallTraceColdCoverage()
+	if err != nil {
+		return fmt.Errorf("restart sync: call-trace coverage: %w", err)
+	}
 	resolveEndTxNum := func(blockNum uint64) (uint64, bool) {
 		sv, release := journal.PinStateView(blockNum)
 		tr, ok, err := sv.ReadStateTxRange(blockNum)
@@ -705,7 +740,7 @@ func preflightGreenfieldRestartSync(
 		return 0, false
 	}
 
-	if chainCfg.HistoryEnabled {
+	if hasHistory || (chainCfg != nil && chainCfg.HistoryEnabled) {
 		sv, release := journal.PinStateView(target)
 		jFrom, jTo, jHas := sv.Bounds()
 		release()
@@ -738,7 +773,7 @@ func preflightGreenfieldRestartSync(
 		}
 	}
 
-	if chainCfg.CallTracesEnabled {
+	if hasTraces || (chainCfg != nil && chainCfg.CallTracesEnabled) {
 		cv, release := journal.PinCallTraceView(target)
 		cFrom, cTo, cHas := cv.Bounds()
 		release()
@@ -779,90 +814,97 @@ func reconcileStageSnapshotBuildAfterRewind(
 	if db == nil {
 		return nil
 	}
-	row, present, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotBuild)
+	mgr, err := statesnapshots.OpenManager(snapshotDir)
 	if err != nil {
-		return fmt.Errorf("read %s after rewind to %d: %w", rawdb.StageSnapshotBuild, target, err)
+		return err
 	}
-	if !present {
-		return nil
-	}
+	defer mgr.Close()
+	return reconcileColdStages(db, chainDB, syncDB, journal, mgr, target)
+}
+
+func reconcileColdStages(db ethdb.KeyValueStore, chainDB *rawdb.ChainDB, syncDB func() error, journal *archivejournal.Journal, mgr *statesnapshots.Manager, target uint64) error {
 	lookup := func(n uint64) (tcommon.Hash, bool, error) {
-		return rawdb.ReadBlockHashByNumberStrict(chainDB, n)
+		return readCanonicalJavaBlockHashByNumberStrict(chainDB, n)
 	}
-	if row.BlockNum <= target {
-		if row.HasBlockHash {
-			canonHash, ok, lookupErr := lookup(row.BlockNum)
-			if lookupErr != nil {
-				return fmt.Errorf("verify %s block %d after rewind: %w", rawdb.StageSnapshotBuild, row.BlockNum, lookupErr)
+	_, coldTo, _, hasCold, err := mgr.StateHistoryColdBlockCoverage(context.Background())
+	if err != nil {
+		return err
+	}
+	if !hasCold {
+		coldTo = 0
+	}
+	ctFrom, ctTo, hasCT, err := mgr.CallTraceColdCoverage()
+	if err != nil {
+		return err
+	}
+	if !hasCT || ctFrom > 1 {
+		ctTo = 0
+	}
+	install, _, err := rawdb.ReadStageProgress(db, rawdb.StageSnapshotInstall)
+	if err != nil {
+		return err
+	}
+	expiry, _, err := rawdb.ReadChainBlockExpiryTail(db)
+	if err != nil {
+		return err
+	}
+	if install > 0 || expiry > 0 {
+		cut, ok, err := findVerifiedRestoredCutBlock(db, target, install, lookup)
+		if err != nil {
+			return err
+		}
+		if ok {
+			coldTo = max(coldTo, cut)
+		}
+		if head, ok, err := rawdb.ReadStateCommitmentHead(db); err != nil {
+			return err
+		} else if ok && head.TxNum > 0 && head.TxNum == install && head.BlockNum == target {
+			coldTo = target
+		}
+	}
+	// A surviving journal suffix cannot be reclaimed based on stale coverage.
+	sv, release := journal.PinStateView(target)
+	from, _, ok := sv.Bounds()
+	release()
+	if ok && from > 0 {
+		coldTo = min(coldTo, from-1)
+	}
+	for _, item := range []struct {
+		stage   rawdb.StageID
+		ceiling uint64
+	}{{rawdb.StageSnapshotBuild, coldTo}, {rawdb.StageSnapshotCallTraceBuild, ctTo}} {
+		row, present, err := rawdb.ReadStageProgressRow(db, item.stage)
+		if err != nil {
+			return err
+		}
+		if !present {
+			continue
+		}
+		n := min(row.BlockNum, target, item.ceiling)
+		if n == 0 {
+			if err := rawdb.DeleteStageProgress(db, item.stage); err != nil {
+				return err
 			}
-			if ok && canonHash == row.BlockHash {
-				return nil
+			continue
+		}
+		h, found, err := lookup(n)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if n < expiry && n == row.BlockNum && row.HasBlockHash {
+				continue
 			}
+			return fmt.Errorf("canonical block %d missing while clamping %s after rewind to %d", n, item.stage, target)
+		}
+		if err := rawdb.WriteStageProgressWithHash(db, item.stage, n, h); err != nil {
+			return err
 		}
 	}
-
-	deleteStage := func() error {
-		if err := rawdb.DeleteStageProgress(db, rawdb.StageSnapshotBuild); err != nil {
-			return fmt.Errorf("delete stale %s after rewind to %d: %w", rawdb.StageSnapshotBuild, target, err)
-		}
-		if syncDB != nil {
-			if err := syncDB(); err != nil {
-				return fmt.Errorf("sync %s deletion after rewind to %d: %w", rawdb.StageSnapshotBuild, target, err)
-			}
-		}
-		return nil
+	if syncDB != nil {
+		return syncDB()
 	}
-	writeStage := func(blockNum uint64) error {
-		hash, ok, lookupErr := lookup(blockNum)
-		if lookupErr != nil {
-			return fmt.Errorf("lookup canonical block %d for %s after rewind: %w", blockNum, rawdb.StageSnapshotBuild, lookupErr)
-		}
-		if !ok {
-			return fmt.Errorf("canonical block %d missing while clamping %s after rewind to %d", blockNum, rawdb.StageSnapshotBuild, target)
-		}
-		if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotBuild, blockNum, hash); err != nil {
-			return fmt.Errorf("clamp %s to block %d after rewind: %w", rawdb.StageSnapshotBuild, blockNum, err)
-		}
-		if syncDB != nil {
-			if err := syncDB(); err != nil {
-				return fmt.Errorf("sync clamped %s block %d after rewind: %w", rawdb.StageSnapshotBuild, blockNum, err)
-			}
-		}
-		return nil
-	}
-
-	if target == 0 {
-		return deleteStage()
-	}
-
-	if journal != nil {
-		sv, release := journal.PinStateView(target)
-		jFrom, _, jHas := sv.Bounds()
-		release()
-		if jHas {
-			if jFrom <= 1 {
-				return deleteStage()
-			}
-			return writeStage(jFrom - 1)
-		}
-	}
-
-	// Journal is empty through target (or disabled): retain StageSnapshotBuild
-	// at target only if an on-disk manifest actually covers state history.
-	hasColdCoverage := false
-	if snapshotDir != "" {
-		manifest, loadErr := statesnapshots.LoadProductionManifestReadOnly(snapshotDir)
-		if loadErr != nil && !os.IsNotExist(loadErr) {
-			return fmt.Errorf("load snapshot manifest after rewind to %d: %w", target, loadErr)
-		}
-		if manifest != nil && manifest.VisibleTxEnd > 0 {
-			hasColdCoverage = true
-		}
-	}
-	if hasColdCoverage {
-		return writeStage(target)
-	}
-	return deleteStage()
+	return nil
 }
 
 func resolveGreenfieldCPUWorkers(override, gomaxprocs int) (syncWorkers, idleWorkers int, err error) {
@@ -1236,8 +1278,13 @@ type greenfieldMaintenanceRuntime struct {
 	EpochRunner       *chainfreezer.EpochRunner
 	MaintenanceWorker *statesnapshots.ColdMaintenanceWorker
 
-	closeOnce sync.Once
-	closeErr  error
+	workersOnce   sync.Once
+	workers       []*onceStopLifecycle
+	failureMu     sync.Mutex
+	previousEpoch chainfreezer.EpochRunnerStats
+	epochFailures [3]bool
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // currentDurableSolidifiedBlock returns the highest block number that is BOTH
@@ -1525,7 +1572,7 @@ func newGreenfieldMaintenanceRuntime(cfg greenfieldMaintenanceConfig) (*greenfie
 				VerificationCache: cfg.VerificationCache,
 				DB:                cfg.DB,
 				CanonicalHash: func(n uint64) (tcommon.Hash, bool, error) {
-					return rawdb.ReadBlockHashByNumberStrict(cfg.BlockChain.ChainDB(), n)
+					return readCanonicalJavaBlockHashByNumberStrict(cfg.BlockChain.ChainDB(), n)
 				},
 				Priority: statesnapshots.PublishCoalesce,
 			})
@@ -1653,24 +1700,66 @@ func (rt *greenfieldMaintenanceRuntime) RegisterLifecycles(stack *node.Node) {
 	if rt == nil || stack == nil {
 		return
 	}
-	if rt.Scheduler != nil {
-		stack.RegisterLifecycle(schedulerCloseLifecycle{sched: rt.Scheduler})
+	for _, worker := range rt.lifecycles() {
+		stack.RegisterLifecycle(worker)
 	}
-	if rt.Publisher != nil {
-		stack.RegisterLifecycle(rt.Publisher)
+}
+
+func (rt *greenfieldMaintenanceRuntime) lifecycles() []*onceStopLifecycle {
+	rt.workersOnce.Do(func() {
+		add := func(lc node.Lifecycle) { rt.workers = append(rt.workers, newOnceStopLifecycle(lc)) }
+		if rt.Scheduler != nil {
+			add(schedulerCloseLifecycle{sched: rt.Scheduler})
+		}
+		if rt.Publisher != nil {
+			add(rt.Publisher)
+		}
+		if rt.HistoryWorker != nil {
+			add(rt.HistoryWorker)
+		}
+		if rt.CallTraceWorker != nil {
+			add(rt.CallTraceWorker)
+		}
+		if rt.EpochRunner != nil {
+			add(rt.EpochRunner)
+		}
+		if rt.MaintenanceWorker != nil {
+			add(rt.MaintenanceWorker)
+		}
+	})
+	return rt.workers
+}
+
+// EpochRunner exports cumulative counters. Latch each new error until its
+// own lane makes progress, so a recovered transient does not page forever.
+func (rt *greenfieldMaintenanceRuntime) epochFailureActive(s chainfreezer.EpochRunnerStats) bool {
+	rt.failureMu.Lock()
+	defer rt.failureMu.Unlock()
+	prev := rt.previousEpoch
+	rt.previousEpoch = s
+	update := func(i int, failed, progress bool) { rt.epochFailures[i] = failed || (rt.epochFailures[i] && !progress) }
+	update(0, s.EpochErrors > prev.EpochErrors, s.EpochsFrozen > prev.EpochsFrozen || s.O1HotPrunes > prev.O1HotPrunes)
+	update(1, s.BlockExpiryErrors > prev.BlockExpiryErrors, s.BlockExpiryTail > prev.BlockExpiryTail)
+	update(2, s.TxCompactErrors > prev.TxCompactErrors, s.TxCompactMerges > prev.TxCompactMerges)
+	return rt.epochFailures != [3]bool{}
+}
+
+func (rt *greenfieldMaintenanceRuntime) failureActive() bool {
+	if rt == nil {
+		return false
 	}
-	if rt.HistoryWorker != nil {
-		stack.RegisterLifecycle(rt.HistoryWorker)
+	if rt.EpochRunner != nil && rt.epochFailureActive(rt.EpochRunner.Snapshot()) {
+		return true
 	}
-	if rt.CallTraceWorker != nil {
-		stack.RegisterLifecycle(rt.CallTraceWorker)
+	if rt.Backpressure != nil {
+		s := rt.Backpressure.Snapshot()
+		if s.ChainDataStalled || s.Reasons&maintenance.BackpressureDiskSpace != 0 {
+			return true
+		}
 	}
-	if rt.EpochRunner != nil {
-		stack.RegisterLifecycle(rt.EpochRunner)
-	}
-	if rt.MaintenanceWorker != nil {
-		stack.RegisterLifecycle(rt.MaintenanceWorker)
-	}
+	return rt.HistoryWorker != nil && rt.HistoryWorker.Stats().LastError != "" ||
+		rt.CallTraceWorker != nil && rt.CallTraceWorker.Stats().LastError != "" ||
+		rt.MaintenanceWorker != nil && rt.MaintenanceWorker.Stats().LastError != ""
 }
 
 // BeginStop signals non-blocking cancellation to long-running background
@@ -1691,26 +1780,12 @@ func (rt *greenfieldMaintenanceRuntime) Close() error {
 		return nil
 	}
 	rt.closeOnce.Do(func() {
-		if rt.MaintenanceWorker != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.MaintenanceWorker.Stop())
-		}
-		if rt.EpochRunner != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.EpochRunner.Stop())
-		}
-		if rt.CallTraceWorker != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.CallTraceWorker.Stop())
-		}
-		if rt.HistoryWorker != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.HistoryWorker.Stop())
-		}
-		if rt.Publisher != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.Publisher.Close())
+		workers := rt.lifecycles()
+		for i := len(workers) - 1; i >= 0; i-- {
+			rt.closeErr = errors.Join(rt.closeErr, workers[i].Stop())
 		}
 		if rt.EventLogPublisher != nil {
 			rt.closeErr = errors.Join(rt.closeErr, rt.EventLogPublisher.Close())
-		}
-		if rt.Scheduler != nil {
-			rt.closeErr = errors.Join(rt.closeErr, rt.Scheduler.Close())
 		}
 	})
 	return rt.closeErr

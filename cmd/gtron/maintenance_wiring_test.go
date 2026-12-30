@@ -723,17 +723,20 @@ func TestSystemdServiceGreenfieldDefaults(t *testing.T) {
 		sections[curSection] = append(sections[curSection], trimmed)
 	}
 
-	// Active [Service] directives (excluding comments; CentOS 7 systemd 219 + cgroup v1 compatible).
+	// Active [Service] directives (excluding comments; CentOS 7 systemd 219 + cgroup v1/v2 compatible).
 	for _, wantSvc := range []string{
-		"Environment=GOMEMLIMIT=20GiB",
+		"Environment=GOMEMLIMIT=18GiB",
 		"Environment=GOGC=100",
 		"Environment=MALLOC_ARENA_MAX=4",
 		"Environment=GTRON_ASYNC_COMMIT_DEPTH=4",
 		"StartLimitInterval=300",
 		"StartLimitBurst=5",
 		"LimitNOFILE=131072",
-		"MemoryLimit=40G",
-		"MemoryMax=40G",
+		"MemorySoftLimit=38G",
+		"MemoryLimit=48G",
+		"MemoryHigh=38G",
+		"MemoryMax=48G",
+		"NoNewPrivileges=true",
 		"TimeoutStopSec=600",
 	} {
 		if !slices.Contains(sections["[Service]"], wantSvc) {

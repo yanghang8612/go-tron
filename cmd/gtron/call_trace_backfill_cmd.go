@@ -426,7 +426,11 @@ func (u *bfUnwinder) unwindRange(ctx context.Context, dst ethdb.KeyValueStore, f
 		}
 		hasHot := false
 		if u.histDB != nil {
-			_, hasHot, _ = rawdb.ReadStateTxRange(u.histDB, cur)
+			var err error
+			_, hasHot, err = rawdb.ReadStateTxRange(u.histDB, cur)
+			if err != nil {
+				return err
+			}
 		}
 		hasJournal := false
 		var jIdx *archivejournal.ReadOnlyStateJournalIndex
@@ -447,11 +451,16 @@ func (u *bfUnwinder) unwindRange(ctx context.Context, dst ethdb.KeyValueStore, f
 			}
 			actual := cur
 			for b := cur; b >= chunkStart; b-- {
-				if _, ok, _ := rawdb.ReadStateTxRange(u.histDB, b); !ok {
+				tr, ok, err := rawdb.ReadStateTxRange(u.histDB, b)
+				if err != nil {
+					return err
+				}
+				if !ok {
 					break
 				}
-				actual = b
+				hasChanges := false
 				if err := rawdb.IterateStateDomainChanges(u.histDB, b, func(c *rawdb.StateDomainChange) (bool, error) {
+					hasChanges = true
 					k, err := bfChangeKey(c)
 					if err != nil {
 						return false, err
@@ -463,6 +472,17 @@ func (u *bfUnwinder) unwindRange(ctx context.Context, dst ethdb.KeyValueStore, f
 				}); err != nil {
 					return err
 				}
+				if !hasChanges && tr.EndTxNum > tr.BeginTxNum {
+					// Flush any higher hot rows before applying a sparse boundary
+					// through the same multi-tier lookup as single-block replay.
+					if b == cur {
+						if _, err := u.unwindBlock(dst, b); err != nil {
+							return err
+						}
+					}
+					break
+				}
+				actual = b
 				if b == chunkStart {
 					break
 				}
@@ -552,8 +572,13 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 		return false, errors.New("unwind: cannot unwind genesis block 0")
 	}
 	var changes []*rawdb.StateDomainChange
+	var needChanges bool
 	if u.histDB != nil {
-		if _, hasHot, herr := rawdb.ReadStateTxRange(u.histDB, blockNum); herr == nil && hasHot {
+		if tr, hasHot, herr := rawdb.ReadStateTxRange(u.histDB, blockNum); herr != nil {
+			return false, herr
+		} else if hasHot {
+			// The restore cut has a sparse range row even when all changes are cold.
+			needChanges = tr.EndTxNum > tr.BeginTxNum
 			earliest := make(map[string]*rawdb.StateDomainChange, 128)
 			if err := rawdb.IterateStateDomainChanges(u.histDB, blockNum, func(c *rawdb.StateDomainChange) (bool, error) {
 				k, kerr := bfChangeKey(c)
@@ -567,7 +592,9 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 			}); err != nil {
 				return false, err
 			}
-			changes = make([]*rawdb.StateDomainChange, 0, len(earliest))
+			if len(earliest) > 0 || !needChanges {
+				changes = make([]*rawdb.StateDomainChange, 0, len(earliest))
+			}
 			for _, c := range earliest {
 				changes = append(changes, c)
 			}
@@ -592,7 +619,9 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 			}); err != nil {
 				return false, err
 			}
-			changes = make([]*rawdb.StateDomainChange, 0, len(earliest))
+			if len(earliest) > 0 || !needChanges {
+				changes = make([]*rawdb.StateDomainChange, 0, len(earliest))
+			}
 			for _, c := range earliest {
 				changes = append(changes, c)
 			}
@@ -600,17 +629,21 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 	}
 	if changes == nil {
 		if u.snapMgr == nil {
-			return false, fmt.Errorf("unwind: block %d missing from hot history and state-snapshots", blockNum)
+			return false, fmt.Errorf("unwind: block %d missing changesets in hot history, journal and state-snapshots", blockNum)
 		}
 		if u.coldByBlock == nil || blockNum < u.coldFrom || blockNum > u.coldTo {
 			start := uint64(1)
-			if blockNum >= u.coldChunkBlocks {
+			if u.coldChunkBlocks > 0 && blockNum >= u.coldChunkBlocks {
 				start = blockNum - u.coldChunkBlocks + 1
 			}
 			endTR, found, err := u.snapMgr.StateTxRangeForBlock(blockNum)
-			if err != nil || !found {
-				return false, fmt.Errorf("unwind: cold tx-range %d: found=%v err=%w", blockNum, found, err)
+			if err != nil {
+				return false, fmt.Errorf("unwind: cold tx-range %d: %w", blockNum, err)
 			}
+			if !found {
+				return false, fmt.Errorf("unwind: missing cold tx-range and changesets for block %d", blockNum)
+			}
+			needChanges = needChanges || endTR.EndTxNum > endTR.BeginTxNum
 			startTR, found, err := u.snapMgr.StateTxRangeForBlock(start)
 			if err != nil || !found {
 				start = blockNum
@@ -652,6 +685,9 @@ func (u *bfUnwinder) unwindBlock(dst ethdb.KeyValueStore, blockNum uint64) (dpTo
 		delete(u.coldByBlock, blockNum)
 	}
 	if len(changes) == 0 {
+		if needChanges {
+			return false, fmt.Errorf("unwind: missing changesets for non-empty block %d across hot history, journal and cold snapshots", blockNum)
+		}
 		return false, nil
 	}
 	batch := dst.NewBatch()
@@ -1225,6 +1261,36 @@ func copyOrLinkFile(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
+func importCanonicalHash(db *rawdb.ChainDB, n uint64) (tcommon.Hash, error) {
+	if db != nil {
+		h, ok, err := readCanonicalJavaBlockHashByNumberStrict(db, n)
+		if err != nil {
+			return tcommon.Hash{}, err
+		}
+		if !ok {
+			h, ok = rawdb.ReadBlockHash(db, n)
+		}
+		if ok && h != (tcommon.Hash{}) {
+			return h, nil
+		}
+	}
+	return tcommon.Hash{}, fmt.Errorf("import: canonical block %d not found in chainDB", n)
+}
+
+func verifyImportSegment(dir string, ref statesnapshots.SegmentRef, db *rawdb.ChainDB) error {
+	if err := statesnapshots.CheckCallTraceSegment(dir, ref); err != nil {
+		return fmt.Errorf("import: verify %s: %w", ref.Path, err)
+	}
+	hash, err := importCanonicalHash(db, ref.ToTxNum)
+	if err != nil {
+		return err
+	}
+	if ref.SourceBlockHash != "" && hash.Hex() != ref.SourceBlockHash {
+		return fmt.Errorf("import: terminal block %d hash mismatch (segment %s != canonical %s)", ref.ToTxNum, ref.SourceBlockHash, hash.Hex())
+	}
+	return nil
+}
+
 func runCallTraceImport(
 	inputDir, snapshotDir string,
 	db ethdb.KeyValueStore,
@@ -1249,18 +1315,8 @@ func runCallTraceImport(
 		if i > 0 && ref.FromTxNum != indexRefs[i-1].ToTxNum+1 {
 			return 0, 0, fmt.Errorf("import: non-contiguous .cti gap between %d and %d", indexRefs[i-1].ToTxNum, ref.FromTxNum)
 		}
-		if err := statesnapshots.CheckCallTraceSegment(inputDir, ref); err != nil {
-			return 0, 0, fmt.Errorf("import: verify %s: %w", ref.Path, err)
-		}
-		if chainDB != nil && ref.SourceBlockHash != "" {
-			canonHash, ok := rawdb.ReadBlockHash(chainDB, ref.ToTxNum)
-			if !ok {
-				return 0, 0, fmt.Errorf("import: canonical block %d not found in chainDB", ref.ToTxNum)
-			}
-			if canonHash.Hex() != ref.SourceBlockHash {
-				return 0, 0, fmt.Errorf("import: terminal block %d hash mismatch (segment %s != canonical %s)",
-					ref.ToTxNum, ref.SourceBlockHash, canonHash.Hex())
-			}
+		if err := verifyImportSegment(inputDir, ref, chainDB); err != nil {
+			return 0, 0, err
 		}
 	}
 	for _, rref := range prog.Routing {
@@ -1285,80 +1341,76 @@ func runCallTraceImport(
 		}
 	}
 
+	// A windowed restore intentionally has no mutable manifest. Create
+	// the empty base only after the incoming files have been authenticated.
+	if _, err := os.Stat(filepath.Join(snapshotDir, statesnapshots.ManifestFile)); os.IsNotExist(err) {
+		if err := statesnapshots.PublishManifest(snapshotDir, statesnapshots.NewManifest(0, 0, nil)); err != nil {
+			return 0, 0, err
+		}
+	} else if err != nil {
+		return 0, 0, err
+	}
 	// 3. Atomically publish into manifest.json.
 	publishedManifest, err := statesnapshots.PublishCallTraceSegments(snapshotDir, indexRefs, prog.Routing)
 	if err != nil {
 		return 0, 0, fmt.Errorf("import publish manifest: %w", err)
 	}
 
-	// 4. Advance StageSnapshotCallTraceBuild & optionally reclaim overlapping hot epochs.
-	lastRef := indexRefs[len(indexRefs)-1]
-	prunedEpochs := 0
-	if db != nil {
-		if chainDB != nil {
-			if h, ok := rawdb.ReadBlockHash(chainDB, lastRef.ToTxNum); ok {
-				if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum, h); err != nil {
-					return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
-				}
-			} else if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum); err != nil {
-				return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
-			}
-		} else if err := rawdb.WriteStageProgress(db, rawdb.StageSnapshotCallTraceBuild, lastRef.ToTxNum); err != nil {
-			return len(indexRefs), 0, fmt.Errorf("import write StageSnapshotCallTraceBuild: %w", err)
-		}
-		if pruneHot {
-			// Compute contiguous cold .cti coverage starting at block <= 1 so
-			// sharded imports never prune hot epochs unless the prefix is also
-			// covered in manifest.json (or only prune strictly within the
-			// contiguous cold range [contigFrom, contigTo]).
-			contigFrom, contigTo := indexRefs[0].FromTxNum, lastRef.ToTxNum
-			if publishedManifest != nil {
-				ctSegs := publishedManifest.CallTraceIndexSegments()
-				if len(ctSegs) > 0 && ctSegs[0].FromTxNum <= 1 {
-					contigFrom = ctSegs[0].FromTxNum
-					contigTo = ctSegs[0].ToTxNum
-					for i := 1; i < len(ctSegs); i++ {
-						if ctSegs[i].FromTxNum > contigTo+1 {
-							break
-						}
-						if ctSegs[i].ToTxNum > contigTo {
-							contigTo = ctSegs[i].ToTxNum
-						}
-					}
-				}
-			}
-			dropped, err := rawdb.PruneHotCallTraceEpochsFrom(db, contigFrom, contigTo)
-			if err != nil {
-				return len(indexRefs), 0, fmt.Errorf("import prune hot epochs: %w", err)
-			}
-			prunedEpochs = dropped
-			if dropped > 0 && contigFrom <= 1 {
-				endEpoch := rawdb.StateChangePostingExpiredEndEpoch(contigTo)
-				if endEpoch > 0 {
-					prunedThrough := endEpoch*rawdb.CallTracePostingEpochBlocks - 1
-					if chainDB != nil {
-						if h, ok := rawdb.ReadBlockHash(chainDB, prunedThrough); ok {
-							if err := rawdb.WriteStageProgressWithHash(db, rawdb.StageCallTraceHotPrune, prunedThrough, h); err != nil {
-								return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
-							}
-						} else if err := rawdb.WriteStageProgress(db, rawdb.StageCallTraceHotPrune, prunedThrough); err != nil {
-							return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
-						}
-					} else if err := rawdb.WriteStageProgress(db, rawdb.StageCallTraceHotPrune, prunedThrough); err != nil {
-						return len(indexRefs), prunedEpochs, fmt.Errorf("import write StageCallTraceHotPrune: %w", err)
-					}
-				}
-			}
-		}
+	// Only a verified prefix authorizes journal reclamation. Recheck earlier
+	// imports too, including any suffix that became contiguous with this shard.
+	count := len(indexRefs)
+	if db == nil {
+		return count, 0, nil
 	}
-	return len(indexRefs), prunedEpochs, nil
+	segs := publishedManifest.CallTraceIndexSegments()
+	if len(segs) == 0 || segs[0].FromTxNum > 1 {
+		return count, 0, nil
+	}
+	contigFrom, contigTo := segs[0].FromTxNum, segs[0].ToTxNum
+	for _, ref := range segs {
+		if ref.FromTxNum > contigTo+1 {
+			break
+		}
+		if err := verifyImportSegment(snapshotDir, ref, chainDB); err != nil {
+			return count, 0, err
+		}
+		contigTo = max(contigTo, ref.ToTxNum)
+	}
+	if err := statesnapshots.EnsureManifestDirSyncedForce(snapshotDir); err != nil {
+		return count, 0, err
+	}
+	hash, err := importCanonicalHash(chainDB, contigTo)
+	if err != nil {
+		return count, 0, err
+	}
+	syncDB := resolveKeyValueSyncer(db)
+	if err := writeMonotonicVerifiedStageSync(db, syncDB, rawdb.StageSnapshotCallTraceBuild, contigTo, hash); err != nil {
+		return count, 0, err
+	}
+	endEpoch := rawdb.StateChangePostingExpiredEndEpoch(contigTo)
+	if !pruneHot || endEpoch == 0 {
+		return count, 0, nil
+	}
+	through := endEpoch*rawdb.CallTracePostingEpochBlocks - 1
+	hash, err = importCanonicalHash(chainDB, through)
+	if err != nil {
+		return count, 0, err
+	}
+	dropped, err := rawdb.PruneHotCallTraceEpochsFrom(db, contigFrom, contigTo)
+	if err != nil {
+		return count, 0, fmt.Errorf("import prune hot epochs: %w", err)
+	}
+	if dropped > 0 {
+		err = writeMonotonicVerifiedStageSync(db, syncDB, rawdb.StageCallTraceHotPrune, through, hash)
+	}
+	return count, dropped, err
 }
 
 // ── CLI entry points wired under `gtron snapshot` ────────────────────────────
 
 func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	cfg := makeConfig(c)
-	genesis, err := makeGenesis(c)
+	genesis, err := dbReplayGenesis(c)
 	if err != nil {
 		return err
 	}
@@ -1413,6 +1465,13 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	if snapMgr != nil {
 		chainDB.SetChainIndexReader(snapMgr)
 	}
+	genesisHash := genesis.Config.GenesisHash
+	if genesisHash == (tcommon.Hash{}) {
+		genesisHash, err = importCanonicalHash(chainDB, 0)
+		if err != nil {
+			return fmt.Errorf("backfill genesis: %w", err)
+		}
+	}
 	headHash := rawdb.ReadHeadBlockHash(hotDB)
 	headPtr := rawdb.ReadBlockNumber(chainDB, headHash)
 	if headPtr == nil {
@@ -1445,7 +1504,7 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 		Workers:                 c.Int(backfillWorkersFlag.Name),
 		ColdChunkBlocks:         c.Uint64(backfillColdChunkFlag.Name),
 		Compact:                 c.Bool(backfillCompactFlag.Name),
-		GenesisHash:             genesis.Config.GenesisHash,
+		GenesisHash:             genesisHash,
 		GenesisTimestamp:        genesis.Timestamp,
 		EnergyLimitForkBlockNum: genesis.Config.EnergyLimitForkBlockNum(),
 		OutputDir:               outDir,
@@ -1459,7 +1518,7 @@ func snapshotBackfillCallTracesCmd(c *cli.Context) error {
 	return nil
 }
 
-func snapshotImportCallTracesCmd(c *cli.Context) error {
+func snapshotImportCallTracesCmd(c *cli.Context) (retErr error) {
 	cfg := makeConfig(c)
 	inDir := c.String(backfillInputFlag.Name)
 	if inDir == "" {
@@ -1483,11 +1542,10 @@ func snapshotImportCallTracesCmd(c *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("open chaindata: %w", err)
 	}
-	defer hotDB.Close()
+	defer func() { retErr = errors.Join(retErr, hotDB.Close()) }()
 	if err := ensureGreenfieldChaindataMetadata(hotDB); err != nil {
 		return err
 	}
-
 	var fullDB ethdb.KeyValueStore = hotDB
 	var ancientReader rawdb.AncientReader = rawdb.NoopAncient{}
 	if _, err := os.Stat(ancientDir); err == nil {
@@ -1498,7 +1556,13 @@ func snapshotImportCallTracesCmd(c *cli.Context) error {
 		defer fz.Close()
 		ancientReader = rawdb.NewFreezerReader(fz)
 	}
-	chainDB := rawdb.NewChainDB(fullDB, ancientReader)
+	snapMgr, err := statesnapshots.OpenManager(snapDir)
+	if err != nil {
+		return fmt.Errorf("open state-snapshots: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, snapMgr.Close()) }()
+	chainDB := rawdb.NewChainDB(fullDB, rawdb.NewFallbackAncientReader(ancientReader, snapMgr))
+	chainDB.SetChainIndexReader(snapMgr)
 
 	imported, prunedEpochs, err := runCallTraceImport(inDir, snapDir, fullDB, chainDB, c.Bool(backfillPruneHotFlag.Name))
 	if err != nil {
