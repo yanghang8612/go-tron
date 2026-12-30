@@ -1072,6 +1072,9 @@ func (b *TronBackend) validateBroadcastWithMode(tx *types.Transaction, runActuat
 			return err
 		}
 	}
+	if _, err := tx.DecodedContract(); err != nil {
+		return contractValidationFailure(err)
+	}
 	nile := b.isNileNetwork()
 	votes := &strictForkStatsReader{statedb: statedb}
 	pq := nile && forks.PassVersionFromStore(votes, 37, dp.LatestBlockHeaderTimestamp(), dp.MaintenanceTimeInterval(), true)
@@ -8368,15 +8371,19 @@ var delegationCapacityDynamicPropertyKeys = []string{
 }
 
 func (b *TronBackend) CanDelegateResource(addr tcommon.Address, amount int64, resource corepb.ResourceCode) (*tronapi.CanDelegateInfo, error) {
+	return b.CanDelegateResourceWithPQ(addr, amount, resource, corepb.PQScheme_UNKNOWN_PQ_SCHEME)
+}
+
+func (b *TronBackend) CanDelegateResourceWithPQ(addr tcommon.Address, amount int64, resource corepb.ResourceCode, pqScheme corepb.PQScheme) (*tronapi.CanDelegateInfo, error) {
 	session, statedb, err := b.openPinnedHeadState()
 	if err != nil {
 		return nil, fmt.Errorf("open head state: %w", err)
 	}
 	defer session.Close()
-	return b.canDelegateResourceAtHeadSession(addr, amount, resource, statedb, session)
+	return b.canDelegateResourceAtHeadSession(addr, amount, resource, pqScheme, statedb, session)
 }
 
-func (b *TronBackend) canDelegateResourceAtHeadSession(addr tcommon.Address, amount int64, resource corepb.ResourceCode, statedb *state.StateDB, session *archiveStateSession) (*tronapi.CanDelegateInfo, error) {
+func (b *TronBackend) canDelegateResourceAtHeadSession(addr tcommon.Address, amount int64, resource corepb.ResourceCode, pqScheme corepb.PQScheme, statedb *state.StateDB, session *archiveStateSession) (*tronapi.CanDelegateInfo, error) {
 	acc := statedb.GetAccount(addr)
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("read account: %w", stateErr)
@@ -8394,7 +8401,7 @@ func (b *TronBackend) canDelegateResourceAtHeadSession(addr tcommon.Address, amo
 	}
 	nowSlot, _ := b.accountResourceNowSlot(headBlock)
 	selfFrozen := statedb.GetFrozenV2Amount(addr, resource)
-	available := delegation.CalcCanDelegatedMaxSize(statedb, dp, addr, resource, nowSlot)
+	available := delegation.CalcCanDelegatedMaxSize(statedb, dp, addr, resource, nowSlot, pqScheme)
 	if stateErr := statedb.Error(); stateErr != nil {
 		return nil, fmt.Errorf("compute delegatable balance: %w", stateErr)
 	}
@@ -8406,6 +8413,10 @@ func (b *TronBackend) canDelegateResourceAtHeadSession(addr tcommon.Address, amo
 }
 
 func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, resource corepb.ResourceCode, blockNum uint64) (*tronapi.CanDelegateInfo, error) {
+	return b.CanDelegateResourceWithPQAt(addr, amount, resource, corepb.PQScheme_UNKNOWN_PQ_SCHEME, blockNum)
+}
+
+func (b *TronBackend) CanDelegateResourceWithPQAt(addr tcommon.Address, amount int64, resource corepb.ResourceCode, pqScheme corepb.PQScheme, blockNum uint64) (*tronapi.CanDelegateInfo, error) {
 	session, err := b.archiveStateAt(blockNum)
 	if err != nil {
 		return nil, err
@@ -8417,7 +8428,7 @@ func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, 
 		if err != nil {
 			return nil, fmt.Errorf("open head state: %w", err)
 		}
-		return b.canDelegateResourceAtHeadSession(addr, amount, resource, statedb, session)
+		return b.canDelegateResourceAtHeadSession(addr, amount, resource, pqScheme, statedb, session)
 	}
 
 	acc, err := session.reader.AccountAtDomains(addr, blockNum,
@@ -8441,7 +8452,7 @@ func (b *TronBackend) CanDelegateResourceAt(addr tcommon.Address, amount int64, 
 	}
 	nowSlot, _ := b.accountResourceNowSlot(block)
 	selfFrozen := acc.GetFrozenV2Amount(resource)
-	available := delegation.CalcCanDelegatedMaxSizeFromAccount(acc, dp, resource, nowSlot)
+	available := delegation.CalcCanDelegatedMaxSizeFromAccount(acc, dp, resource, nowSlot, pqScheme)
 	return &tronapi.CanDelegateInfo{
 		MaxSize:         selfFrozen,
 		CanDelegateSize: available,
@@ -9825,11 +9836,9 @@ func marketPricesForAPI(list *corepb.MarketPriceList, sell, buy []byte) *corepb.
 }
 
 func limitMarketPairs(pairs *corepb.MarketOrderPairList) *corepb.MarketOrderPairList {
-	// Wallet.getMarketPairList checks count > limit after appending.
-	if len(pairs.GetOrderPair()) > maxJavaPaginationLimit+1 {
-		return &corepb.MarketOrderPairList{OrderPair: pairs.OrderPair[:maxJavaPaginationLimit+1]}
-	}
-	return pairs
+	// ProjectJavaMarketPairList sorts by MarketUtils.createPairKey (19-byte
+	// zero-padded unsigned lex order) and caps at 1001 (Wallet.getMarketPairList).
+	return state.ProjectJavaMarketPairList(pairs, maxJavaPaginationLimit+1)
 }
 
 func (b *TronBackend) GetMarketPriceByPair(sellTokenID, buyTokenID []byte) (*corepb.MarketPriceList, error) {

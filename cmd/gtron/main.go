@@ -1901,9 +1901,13 @@ func gtron(ctx *cli.Context) error {
 	if discoverPort == 0 {
 		discoverPort = cfg.P2PPort
 	}
-	discSvc, err = discover.NewServiceWithIPv6(
-		fmt.Sprintf(":%d", discoverPort), nodeID, networkID, cfg.EnableIPv6, nil,
-	)
+	discSvc, err = discover.NewServiceWithConfig(discover.Config{
+		ListenAddr: fmt.Sprintf(":%d", discoverPort),
+		NodeID:     nodeID,
+		NetworkID:  networkID,
+		EnableIPv6: cfg.EnableIPv6,
+		TCPPort:    cfg.P2PPort,
+	})
 	if err != nil {
 		return fmt.Errorf("create discovery service: %w", err)
 	}

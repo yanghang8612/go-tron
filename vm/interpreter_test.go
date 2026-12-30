@@ -1642,6 +1642,7 @@ func TestSelfDestructKeepsCodeVisibleUntilCommit(t *testing.T) {
 	code := []byte{byte(PUSH1), 0x2a, byte(PUSH1), 0x00, byte(MSTORE), byte(STOP)}
 	evm.StateDB.CreateAccount(contractAddr, corepb.AccountType_Contract)
 	evm.StateDB.SetCode(contractAddr, code)
+	evm.StateDB.SetContract(contractAddr, &contractpb.SmartContract{ContractAddress: contractAddr.Bytes(), Bytecode: code})
 
 	contract := NewContract(tcommon.Address{0x41, 0x02}, contractAddr, 0, 100_000)
 	stack := newStack()

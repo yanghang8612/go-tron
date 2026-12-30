@@ -212,7 +212,7 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 		}
 		return nil
 	}
-	if ctx.Bool("yes") && plan.Blocks > 0 {
+	if ctx.Bool("yes") && (plan.Blocks > 0 || plan.StageRepairNeeded) {
 		if err := admit(plan); err != nil {
 			return err
 		}

@@ -193,6 +193,9 @@ func writeGenesisMaterializedState(db ethdb.KeyValueStore, genesis *params.Genes
 	if err = rawdb.WriteStateGenesisRecipe(db, block.Hash(), payload); err != nil {
 		return err
 	}
+	if err := rawdb.WriteGenesisBlackholeAddress(db, genesis.BlackholeAddress()); err != nil {
+		return fmt.Errorf("write genesis blackhole address: %w", err)
+	}
 
 	if err := rawdb.WriteBlock(db, block); err != nil {
 		return fmt.Errorf("write genesis block: %w", err)

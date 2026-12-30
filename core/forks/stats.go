@@ -4,10 +4,8 @@ import (
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
-	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
 
 // ForkStatsStrictReader is an optional extension. A missing bitmap is
@@ -30,8 +28,7 @@ func readForkStatsChecked(store ForkStatsReader, version int32) ([]byte, error) 
 	case ForkStatsStrictReader:
 		stats, err = s.ReadForkStatsStrict(version)
 	case *state.StateDB:
-		// StateDB.ReadForkStats currently collapses a GetAccountKV error to nil.
-		stats, _, err = s.GetAccountKV(common.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
+		stats, _, err = s.ReadForkStatsStrict(version)
 	default:
 		stats = store.ReadForkStats(version)
 	}

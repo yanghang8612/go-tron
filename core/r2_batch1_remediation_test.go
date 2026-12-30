@@ -64,7 +64,15 @@ func TestR2Batch1UnwindRecovery(t *testing.T) {
 	if err := rawdb.WriteTransactionIndex(db, h[:], 3); err != nil {
 		t.Fatal(err)
 	}
-	if err := rawdb.WriteBlockSignData(db, 2, &corepb.PBFTCommitResult{Data: []byte("target")}); err != nil {
+	pbftRaw, err := proto.Marshal(&corepb.PBFTMessage_Raw{
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    2,
+		Data:     blocks[2].Hash().Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteBlockSignData(db, 2, &corepb.PBFTCommitResult{Data: pbftRaw}); err != nil {
 		t.Fatal(err)
 	}
 	rawdb.WriteLatestPbftBlockNum(db, 4)

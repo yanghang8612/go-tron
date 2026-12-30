@@ -432,7 +432,7 @@ func (bc *BlockChain) RestartSyncFromHeightWithOptions(height uint64, genesis *p
 			return fmt.Errorf("restart sync: sync ancient truncate: %w", err)
 		}
 	}
-	if err := rawdb.ResetMutableStateKeepingRestoreMarker(bc.db); err != nil {
+	if err := rawdb.ResetMutableStateKeepingRestoreMarkerAbove(bc.db, height); err != nil {
 		return fmt.Errorf("restart sync: reset mutable state: %w", err)
 	}
 	if bc.resetReplayTestHook != nil {
@@ -660,6 +660,13 @@ func (bc *BlockChain) replayFromGenesisAndFinalizeLocked(
 	if err := bc.rewindColdSnapshotsToWithTxNum(height, head.TxNum, true); err != nil {
 		return fmt.Errorf("restart sync: rewind cold snapshots to %d: %w", height, err)
 	}
+	if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+		if m := snapMgr.Manifest(); m != nil {
+			if err := snapshots.ClampSnapshotPruneStagesAbove(bc.db, bc.db, m, height); err != nil {
+				return fmt.Errorf("restart sync: clamp snapshot prune stages to %d: %w", height, err)
+			}
+		}
+	}
 	if err := bc.reconcileColdBuildStagesLocked(height, final.Hash()); err != nil {
 		return fmt.Errorf("restart sync: reconcile cold build stages to %d: %w", height, err)
 	}
@@ -787,7 +794,7 @@ func ResumeResetReplayFromHeight(
 			return nil, fmt.Errorf("resume reset replay: sync ancient truncate: %w", err)
 		}
 	}
-	if err := rawdb.ResetMutableStateKeepingRestoreMarker(db); err != nil {
+	if err := rawdb.ResetMutableStateKeepingRestoreMarkerAbove(db, height); err != nil {
 		return nil, fmt.Errorf("resume reset replay: reset mutable state: %w", err)
 	}
 
@@ -1629,7 +1636,7 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 		}
 	}
 	tx, known := bc.resolveRewindTargetTxNum(height)
-	if err := mgr.PreflightRewindManifestWithTxNum(height, cov, tx, known); err != nil {
+	if err := mgr.PreflightRewindManifestProgress(height, cov, tx, known); err != nil {
 		return err
 	}
 	manifest := mgr.Manifest()
@@ -1705,12 +1712,39 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 					continue
 				}
 			}
+			if n, ok, err := rawdb.ReadStageProgress(bc.db, rawdb.StageCallTraceHotPrune); err != nil {
+				return err
+			} else if ok && n >= from {
+				return gap()
+			}
 			for n := max(from, 1); n <= height; n++ {
 				if _, ok, err := rawdb.ReadCallTraceBlock(bc.db, n); err != nil {
 					return err
 				} else if !ok {
 					return gap()
 				}
+			}
+		case snapshots.SegmentSectionBloom:
+			if from > height || to <= height {
+				continue
+			}
+			if n, ok, err := rawdb.ReadStageProgress(bc.db, rawdb.StageSnapshotSectionBloomPrune); err != nil {
+				return err
+			} else if ok && n >= from {
+				return gap()
+			}
+			rowErr := mgr.IterateSectionBloomRows(from/rawdb.SectionBloomBlockPerSection, height/rawdb.SectionBloomBlockPerSection, func(section, bit uint64, _ []byte) error {
+				_, found, err := rawdb.ReadSectionBloomStrict(bc.db, section, bit)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return gap()
+				}
+				return nil
+			})
+			if rowErr != nil {
+				return rowErr
 			}
 		case snapshots.SegmentBalanceTrace, snapshots.SegmentChainFreezer, snapshots.SegmentChainIndex:
 			if from > height || to <= height {
@@ -1731,6 +1765,11 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 			// A progress row can be absent after a restore. Check hot-only
 			// readers, otherwise the retiring segment could prove itself.
 			hot := rawdb.NewChainDB(bc.db, nil)
+			if n, ok, err := rawdb.ReadStageProgress(bc.db, rawdb.StageCallTraceHotPrune); err != nil {
+				return err
+			} else if ok && n >= from {
+				return gap()
+			}
 			for n := max(from, 1); n <= height; n++ {
 				if seg.Kind == snapshots.SegmentBalanceTrace {
 					if _, found, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(n)); err != nil {
@@ -2489,6 +2528,9 @@ func (bc *BlockChain) resetRuntimeStateLocked(head *types.Block, root tcommon.Ha
 	if bc.readAheadCaches != nil {
 		bc.readAheadCaches.Reset()
 	}
+	if bc.stateDB != nil {
+		bc.stateDB.ResetStoragePreimageCache()
+	}
 	return nil
 }
 
@@ -2660,6 +2702,13 @@ func (bc *BlockChain) completeUnwindCleanup(target *types.Block, currentHead, ta
 	// that causes Journal.Recover to unlink newly re-synced journal extents.
 	if err := clampDerivedStages(bc.db, bc.db, height, target.Hash()); err != nil {
 		return err
+	}
+	if snapMgr := bc.rewindSnapshotManager(); snapMgr != nil {
+		if m := snapMgr.Manifest(); m != nil {
+			if err := snapshots.ClampSnapshotPruneStagesAbove(bc.db, bc.db, m, height); err != nil {
+				return fmt.Errorf("clamp snapshot prune stages to %d: %w", height, err)
+			}
+		}
 	}
 	if err := bc.reconcileColdBuildStagesLocked(height, target.Hash()); err != nil {
 		return fmt.Errorf("reconcile cold build stages to %d: %w", height, err)

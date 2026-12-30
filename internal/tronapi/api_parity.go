@@ -356,10 +356,49 @@ func (api *API) getPbftCanDelegatedMaxSize(w http.ResponseWriter, r *http.Reques
 	api.handleGetCanDelegatedMaxSize(w, r, api.pbftBoundNum)
 }
 
+type pqCanDelegateHTTPBackend interface {
+	CanDelegateResourceWithPQ(common.Address, int64, corepb.ResourceCode, corepb.PQScheme) (*CanDelegateInfo, error)
+}
+
+type pqCanDelegateAtHTTPBackend interface {
+	CanDelegateResourceWithPQAt(common.Address, int64, corepb.ResourceCode, corepb.PQScheme, uint64) (*CanDelegateInfo, error)
+}
+
+func parseHTTPPQSchemeField(raw json.RawMessage) (corepb.PQScheme, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return corepb.PQScheme_UNKNOWN_PQ_SCHEME, nil
+	}
+	var num int32
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return corepb.PQScheme(num), nil
+	}
+	var name string
+	if err := json.Unmarshal(raw, &name); err == nil {
+		return parseHTTPPQSchemeString(name)
+	}
+	return 0, errors.New("invalid pq_scheme")
+}
+
+func parseHTTPPQSchemeString(s string) (corepb.PQScheme, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return corepb.PQScheme_UNKNOWN_PQ_SCHEME, nil
+	}
+	if n, err := strconv.ParseInt(s, 10, 32); err == nil {
+		return corepb.PQScheme(n), nil
+	}
+	if v, ok := corepb.PQScheme_value[s]; ok {
+		return corepb.PQScheme(v), nil
+	}
+	return 0, errors.New("invalid pq_scheme")
+}
+
 func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Request, boundFn blockBoundFunc) {
 	var (
 		ownerStr string
 		resType  int32
+		pqScheme corepb.PQScheme
 		visible  bool
 	)
 	if r.Method == http.MethodGet {
@@ -374,11 +413,20 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 			}
 			resType = int32(t)
 		}
+		if ps := q.Get("pq_scheme"); ps != "" {
+			scheme, err := parseHTTPPQSchemeString(ps)
+			if err != nil {
+				http.Error(w, "invalid pq_scheme", http.StatusBadRequest)
+				return
+			}
+			pqScheme = scheme
+		}
 	} else {
 		var body struct {
-			OwnerAddress string `json:"owner_address"`
-			Type         int32  `json:"type"`
-			Visible      bool   `json:"visible"`
+			OwnerAddress string          `json:"owner_address"`
+			Type         int32           `json:"type"`
+			PQScheme     json.RawMessage `json:"pq_scheme"`
+			Visible      bool            `json:"visible"`
 		}
 		if !api.decodeQueryBody(w, r, &body) {
 			return
@@ -386,6 +434,14 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 		ownerStr = body.OwnerAddress
 		resType = body.Type
 		visible = body.Visible
+		if len(body.PQScheme) > 0 {
+			scheme, err := parseHTTPPQSchemeField(body.PQScheme)
+			if err != nil {
+				http.Error(w, "invalid pq_scheme", http.StatusBadRequest)
+				return
+			}
+			pqScheme = scheme
+		}
 	}
 	if ownerStr == "" {
 		http.Error(w, "owner_address required", http.StatusBadRequest)
@@ -399,13 +455,21 @@ func (api *API) handleGetCanDelegatedMaxSize(w http.ResponseWriter, r *http.Requ
 
 	var info *CanDelegateInfo
 	if boundFn == nil {
-		info, err = api.backend.CanDelegateResource(addr, 0, corepb.ResourceCode(resType))
+		if pqScheme != 0 && api.archiveOpt.pqCanDelegate != nil {
+			info, err = api.archiveOpt.pqCanDelegate.CanDelegateResourceWithPQ(addr, 0, corepb.ResourceCode(resType), pqScheme)
+		} else {
+			info, err = api.backend.CanDelegateResource(addr, 0, corepb.ResourceCode(resType))
+		}
 	} else {
 		blockNum, ok := resolveBound(w, boundFn)
 		if !ok {
 			return
 		}
-		info, err = api.backend.CanDelegateResourceAt(addr, 0, corepb.ResourceCode(resType), blockNum)
+		if pqScheme != 0 && api.archiveOpt.pqCanDelegateAt != nil {
+			info, err = api.archiveOpt.pqCanDelegateAt.CanDelegateResourceWithPQAt(addr, 0, corepb.ResourceCode(resType), pqScheme, blockNum)
+		} else {
+			info, err = api.backend.CanDelegateResourceAt(addr, 0, corepb.ResourceCode(resType), blockNum)
+		}
 	}
 	if err != nil {
 		if isPrunedHistoryError(err) {

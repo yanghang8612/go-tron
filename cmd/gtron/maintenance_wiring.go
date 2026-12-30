@@ -1198,10 +1198,12 @@ func (p *cachedDiskAvailProbe) sample() (uint64, uint64, bool) {
 		worstTotal uint64
 		worstTier  int
 		haveAny    bool
+		complete   = true
 	)
 	for _, path := range p.paths {
 		usage, err := p.diskFn(path)
 		if err != nil || usage.TotalBytes == 0 {
+			complete = false
 			continue
 		}
 		tier := diskSeverityTier(usage.AvailBytes, usage.TotalBytes)
@@ -1212,10 +1214,20 @@ func (p *cachedDiskAvailProbe) sample() (uint64, uint64, bool) {
 			haveAny = true
 		}
 	}
+	if !haveAny && !complete && len(p.paths) > 0 {
+		// Fail safe when every volume Statfs failed so BackpressureController
+		// latches BackpressureDiskSpace instead of treating (0, 0, false) on
+		// startup as an unlatched outage.
+		if p.total > 0 {
+			worstTotal = p.total
+		} else {
+			worstTotal = 1
+		}
+	}
 	p.cachedAt = now
 	p.avail = worstAvail
 	p.total = worstTotal
-	p.ok = haveAny
+	p.ok = haveAny && complete
 	return p.avail, p.total, p.ok
 }
 
@@ -1636,6 +1648,9 @@ func (rt *greenfieldMaintenanceRuntime) AttachHooks(bc *core.BlockChain, syncSer
 			}
 			if rt.CallTraceWorker != nil {
 				resumes = append(resumes, rt.CallTraceWorker.Pause())
+			}
+			if rt.EpochRunner != nil {
+				resumes = append(resumes, rt.EpochRunner.Pause())
 			}
 			if rt.MaintenanceWorker != nil {
 				resumes = append(resumes, rt.MaintenanceWorker.Pause())

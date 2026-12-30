@@ -1,11 +1,8 @@
 package core
 
 import (
-	tcommon "github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/forks"
-	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/state"
-	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/params"
 )
 
@@ -23,13 +20,7 @@ func (s *cachedForkStatsStore) ReadForkStatsStrict(version int32) ([]byte, error
 	if cached, ok := s.cache[version]; ok {
 		return cloneForkStats(cached), nil
 	}
-	var stats []byte
-	var err error
-	if strict, ok := any(s.statedb).(forks.ForkStatsStrictReader); ok {
-		stats, err = strict.ReadForkStatsStrict(version)
-	} else {
-		stats, _, err = s.statedb.GetAccountKV(tcommon.SystemAccountAddress, kvdomains.SystemForkVote, rawdb.ForkStatsStateKey(version))
-	}
+	stats, _, err := s.statedb.ReadForkStatsStrict(version)
 	if err != nil {
 		return nil, err
 	}

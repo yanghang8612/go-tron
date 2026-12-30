@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -64,6 +65,7 @@ type FilterManager struct {
 	maxPendingItems int
 	blockCh         chan *types.Block
 	eventCh         chan []FilterBlockEvent
+	eventOverflow   *atomic.Bool
 	quit            chan struct{}
 	wg              sync.WaitGroup
 	started         bool
@@ -101,6 +103,13 @@ func (fm *FilterManager) SetLimits(maxFilters, maxPendingItems int) {
 	fm.mu.Unlock()
 }
 
+// FilterEventOverflowBackend is an optional extension of FilterEventBackend
+// returning a sticky channel-drop loss indicator when the subscriber falls behind.
+type FilterEventOverflowBackend interface {
+	FilterEventBackend
+	SubscribeFilterEventsWithOverflow(chan<- []FilterBlockEvent, func() bool) *atomic.Bool
+}
+
 // Start subscribes to new blocks and begins the GC loop.
 // Calling Start after Stop is a no-op.
 func (fm *FilterManager) Start() {
@@ -109,7 +118,13 @@ func (fm *FilterManager) Start() {
 	if fm.started || fm.stopped {
 		return
 	}
-	if backend, ok := fm.backend.(FilterEventBackend); ok {
+	if backend, ok := fm.backend.(FilterEventOverflowBackend); ok {
+		fm.eventCh = make(chan []FilterBlockEvent, 64)
+		fm.eventOverflow = backend.SubscribeFilterEventsWithOverflow(fm.eventCh, func() bool {
+			_, logs := fm.eventDemand()
+			return logs
+		})
+	} else if backend, ok := fm.backend.(FilterEventBackend); ok {
 		fm.eventCh = make(chan []FilterBlockEvent, 64)
 		backend.SubscribeFilterEvents(fm.eventCh, func() bool {
 			_, logs := fm.eventDemand()
@@ -160,10 +175,12 @@ func (fm *FilterManager) run() {
 				fm.fanOut(block)
 			}
 		case batch := <-fm.eventCh:
+			fm.latchDroppedEventStream()
 			for _, event := range batch {
 				fm.publish(event)
 			}
 		case <-gc.C:
+			fm.latchDroppedEventStream()
 			fm.gc()
 		}
 	}
@@ -395,6 +412,31 @@ func (fm *FilterManager) UninstallFilter(id string) bool {
 	return true
 }
 
+func (fm *FilterManager) latchDroppedEventStreamLocked() {
+	if fm.eventOverflow == nil || !fm.eventOverflow.Swap(false) {
+		return
+	}
+	limit := fm.maxPendingItems
+	for _, f := range fm.filters {
+		if f.overflowed {
+			continue
+		}
+		f.overflowed = true
+		f.overflowLimit = limit
+		f.pendingHashes = nil
+		f.pendingLogs = nil
+	}
+}
+
+func (fm *FilterManager) latchDroppedEventStream() {
+	if fm.eventOverflow == nil || !fm.eventOverflow.Load() {
+		return
+	}
+	fm.mu.Lock()
+	fm.latchDroppedEventStreamLocked()
+	fm.mu.Unlock()
+}
+
 // GetFilterChangesChecked returns and clears accumulated changes since last
 // poll. If the filter exceeded maxPendingItems, it deletes the filter and
 // returns a -32005 overflow error rather than silently truncated data.
@@ -402,6 +444,7 @@ func (fm *FilterManager) GetFilterChangesChecked(id string) (interface{}, error)
 	id = normalizeFilterID(id)
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
+	fm.latchDroppedEventStreamLocked()
 	f, ok := fm.filters[id]
 	if !ok {
 		return nil, fmt.Errorf("filter not found")

@@ -63,13 +63,13 @@ proto:
 		core/TronInventoryItems.proto \
 		core/Discover.proto \
 		p2p/Connect.proto \
-		api/zksnark.proto \
 		$$(ls core/contract/*.proto | grep -v 'contract/common\.proto')
 	cd proto && protoc \
 		--proto_path=. \
 		--go_out=. --go_opt=paths=source_relative \
 		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
-		api/api.proto
+		api/api.proto \
+		api/zksnark.proto
 	@echo "Done."
 
 clean:

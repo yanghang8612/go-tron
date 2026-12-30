@@ -1004,6 +1004,9 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 		if err := rawdb.WriteStateGenesisRecipe(guarded, genesisHash, recipe); err != nil {
 			return err
 		}
+		if err := rawdb.WriteGenesisBlackholeAddress(guarded, genesis.BlackholeAddress()); err != nil {
+			return err
+		}
 		witnesses := make([]rawdb.GenesisWitness, 0, len(genesis.Witnesses))
 		for _, w := range genesis.Witnesses {
 			witnesses = append(witnesses, rawdb.GenesisWitness{Address: w.Address, VoteCount: w.VoteCount})
@@ -1235,8 +1238,9 @@ func snapshotBuildLatestCmd(ctx *cli.Context) error {
 		return archivejournal.ReadStateTxRangeReadOnly(journalDir, blockNum)
 	})
 	result, err := statesnapshots.NewAggregator(dir).BuildLatestContext(buildCtx, roDB, statesnapshots.AggregatorBuildOptions{
-		FromTxNum: 1,
-		ToTxNum:   head.TxNum,
+		ExpectedChain: &identity,
+		FromTxNum:     1,
+		ToTxNum:       head.TxNum,
 	})
 	if err != nil {
 		return err
@@ -1347,7 +1351,8 @@ func snapshotBuildFreezerCmd(ctx *cli.Context) error {
 		return err
 	}
 	result, err := statesnapshots.NewAggregator(dir).BuildChainFreezerWithOptions(chain, fromBlock, toBlock, statesnapshots.AggregatorBuildChainFreezerOptions{
-		ETL: etlOpts,
+		ExpectedChain: &identity,
+		ETL:           etlOpts,
 	})
 	if err != nil {
 		return err

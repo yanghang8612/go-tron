@@ -1179,7 +1179,19 @@ func (m *Manager) PreflightRewindManifestWithDB(db ethdb.KeyValueReader, maxBloc
 	return m.preflightRewindManifest(db, maxBlock, v2Coverage, maxTxNum, true)
 }
 
+// PreflightRewindManifestProgress checks frozen V2 EventLog bounds and
+// manifest.Progress state-history hot-prune watermarks for callers (such as
+// BlockChain.preflightColdRewind) that subsequently verify straddling segment
+// hot coverage across both ArchiveJournal and Pebble.
+func (m *Manager) PreflightRewindManifestProgress(maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum bool) error {
+	return m.preflightRewindManifestWithMode(nil, maxBlock, v2Coverage, maxTxNum, hasMaxTxNum, false)
+}
+
 func (m *Manager) preflightRewindManifest(db ethdb.KeyValueReader, maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum bool) error {
+	return m.preflightRewindManifestWithMode(db, maxBlock, v2Coverage, maxTxNum, hasMaxTxNum, true)
+}
+
+func (m *Manager) preflightRewindManifestWithMode(db ethdb.KeyValueReader, maxBlock, v2Coverage, maxTxNum uint64, hasMaxTxNum, checkStraddlingHot bool) error {
 	if m == nil || m.dir == "" {
 		return nil
 	}
@@ -1222,6 +1234,9 @@ func (m *Manager) preflightRewindManifest(db ethdb.KeyValueReader, maxBlock, v2C
 				}
 			}
 		}
+	}
+	if !checkStraddlingHot {
+		return nil
 	}
 	for _, seg := range manifest.Segments {
 		var stage rawdb.StageID

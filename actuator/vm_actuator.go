@@ -399,7 +399,13 @@ func (a *VMActuator) executeCreate(ctx *Context) (*Result, error) {
 	}
 
 	vmStarted := time.Now()
+	if ctx.State != nil {
+		ctx.State.BeginBalanceTraceRepositoryScope()
+	}
 	ret, createdAddr, energyLeft, vmErr := evm.CreateAtWithTokenAndContract(owner, contractAddr, bytecode, energyLimit, callValue, tokenID, tokenValue, sc)
+	if ctx.State != nil {
+		ctx.State.CommitBalanceTraceRepositoryScope()
+	}
 	result.VMExecutionDuration = time.Since(vmStarted)
 	if !createdAddr.IsEmpty() {
 		contractAddr = createdAddr
@@ -503,10 +509,16 @@ func (a *VMActuator) executeTrigger(ctx *Context) (*Result, error) {
 		vmErr      error
 	)
 	vmStarted := time.Now()
+	if ctx.State != nil {
+		ctx.State.BeginBalanceTraceRepositoryScope()
+	}
 	if cfg.TransferTrc10 {
 		ret, energyLeft, vmErr = evm.CallToken(owner, contractAddr, data, energyLimit, callValue, tokenID, tokenValue)
 	} else {
 		ret, energyLeft, vmErr = evm.Call(owner, contractAddr, data, energyLimit, callValue)
+	}
+	if ctx.State != nil {
+		ctx.State.CommitBalanceTraceRepositoryScope()
 	}
 	result.VMExecutionDuration = time.Since(vmStarted)
 

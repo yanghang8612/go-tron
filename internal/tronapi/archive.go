@@ -111,6 +111,8 @@ type archiveOptionalBackends struct {
 	listExchangesPaginatedAt             listExchangesPaginatedAtContextBackend
 	getContractInfoAt                    getContractInfoAtContextBackend
 	getMemoFeePricesAt                   getMemoFeePricesAtContextBackend
+	pqCanDelegate                        pqCanDelegateHTTPBackend
+	pqCanDelegateAt                      pqCanDelegateAtHTTPBackend
 }
 
 func newArchiveOptionalBackends(backend Backend) archiveOptionalBackends {
@@ -136,6 +138,8 @@ func newArchiveOptionalBackends(backend Backend) archiveOptionalBackends {
 	opt.listExchangesPaginatedAt, _ = backend.(listExchangesPaginatedAtContextBackend)
 	opt.getContractInfoAt, _ = backend.(getContractInfoAtContextBackend)
 	opt.getMemoFeePricesAt, _ = backend.(getMemoFeePricesAtContextBackend)
+	opt.pqCanDelegate, _ = backend.(pqCanDelegateHTTPBackend)
+	opt.pqCanDelegateAt, _ = backend.(pqCanDelegateAtHTTPBackend)
 	return opt
 }
 

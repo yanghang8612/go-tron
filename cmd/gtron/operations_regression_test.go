@@ -193,8 +193,10 @@ func TestColdCoverageExpiryAndDiagnostics(t *testing.T) {
 func TestCanonicalJavaBlockHashStrictAndHotTail(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
-	// raw_data.number (field 7) precedes timestamp (field 1).
-	raw := []byte{0x12, 6, 0x0a, 4, 0x38, 1, 0x08, 2}
+	// raw_data.number (field 7) precedes timestamp (field 1), with out-of-order
+	// unknown fields 99 (0x98,0x06,1) and 98 (0x90,0x06,2) so Go wire hash
+	// preserves unknown-field wire order while Java UnknownFieldSet sorts them.
+	raw := []byte{0x12, 12, 0x0a, 10, 0x38, 1, 0x08, 2, 0x98, 0x06, 1, 0x90, 0x06, 2}
 	block, err := types.UnmarshalBlock(raw)
 	requireOpsOK(t, err)
 	requireOpsOK(t, rawdb.WriteBlockEncoded(db, block, raw))
