@@ -295,8 +295,8 @@ func (c *comparer) compareAdditionalStateStores(gtron ethdb.KeyValueStore, sdb *
 		name string
 		fn   func() error
 	}{
-		{"account-index", func() error { return c.compareAccountIndex(sdb, java.Store("account-index"), false) }},
-		{"accountid-index", func() error { return c.compareAccountIndex(sdb, java.Store("accountid-index"), true) }},
+		{"account-index", func() error { return c.compareAccountIndex(gtron, sdb, java.Store("account-index"), false) }},
+		{"accountid-index", func() error { return c.compareAccountIndex(gtron, sdb, java.Store("accountid-index"), true) }},
 		{"account-asset", func() error { return c.compareAccountAssets(gtron, java.Store("account-asset"), java.Account) }},
 		{"account-asset-issue", func() error {
 			return c.compareJavaOnlyCompatibilityStore("account-asset-issue", "state-index", java.Store("account-asset-issue"))
@@ -358,20 +358,53 @@ func (c *comparer) compareJavaOnlyCompatibilityStore(name, scope string, java et
 	})
 }
 
-func (c *comparer) compareAccountIndex(sdb *state.StateDB, java ethdb.KeyValueStore, id bool) error {
-	name := "account-index"
-	if id {
-		name = "accountid-index"
+func (c *comparer) compareAccountIndex(gtron ethdb.KeyValueStore, sdb *state.StateDB, java ethdb.KeyValueStore, id bool) error {
+	if !id {
+		return c.compareByteStore("account-index", "state", java, func(key []byte) ([]byte, bool, error) {
+			value := sdb.ReadAccountNameIndex(key)
+			return value, len(value) != 0, nil
+		})
 	}
-	return c.compareByteStore(name, "state", java, func(key []byte) ([]byte, bool, error) {
-		var value []byte
-		if id {
-			value = sdb.ReadAccountIdIndex(key)
-		} else {
-			value = sdb.ReadAccountNameIndex(key)
+	const name = "accountid-index"
+	r := StoreResult{Name: name, Scope: "state", Present: java != nil}
+	defer c.trackStore(&r)()
+	if java == nil {
+		return nil
+	}
+	emptyKeyOwner, hasEmptyKeyOwner, err := expectedJavaGenesisEmptyAccountIDOwner(gtron)
+	if err != nil {
+		return err
+	}
+	progress := c.newProgressCounter(&r, "comparing java rows")
+	it := java.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		progress.Add(1)
+		key := append([]byte(nil), it.Key()...)
+		got := sdb.ReadAccountIdIndex(key)
+		if len(got) == 0 {
+			// Fresh from-genesis java-tron nodes run Manager.initAccount() over all
+			// genesis assets and call AccountIdIndexStore.put(accountCapsule) even
+			// though every genesis account has an empty account_id, leaving "" ->
+			// lastGenesisAccount.address in accountid-index. SetAccountIdContract
+			// requires 8..32 ASCII bytes, so "" is never reachable on-chain.
+			if len(key) == 0 && hasEmptyKeyOwner && bytes.Equal(it.Value(), emptyKeyOwner.Bytes()) {
+				r.Skipped++
+				continue
+			}
+			r.MissingGtron++
+			c.addDiff(name, printableKey(key), "missing_gtron", "corresponding gtron state row not found")
+			continue
 		}
-		return value, len(value) != 0, nil
-	})
+		r.Compared++
+		if bytes.Equal(it.Value(), got) {
+			r.Equal++
+		} else {
+			r.Different++
+			c.addByteDiff(name, printableKey(key), it.Value(), got)
+		}
+	}
+	return it.Error()
 }
 
 func (c *comparer) compareAccountAssets(gtron ethdb.KeyValueStore, java ethdb.KeyValueStore, javaAccounts ...ethdb.KeyValueStore) error {

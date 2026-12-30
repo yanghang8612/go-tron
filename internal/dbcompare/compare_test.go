@@ -3,6 +3,7 @@ package dbcompare
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/tronprotocol/go-tron/core/state/domains"
 	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 	"github.com/tronprotocol/go-tron/core/types"
+	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -1262,5 +1264,142 @@ func TestCheckpointMetadataIncludesStrictLegacyStats(t *testing.T) {
 	}
 	if fpBase == fpStrict {
 		t.Fatalf("StrictLegacyStats did not change checkpoint fingerprint: %s", fpBase)
+	}
+}
+
+func TestComparePropertiesCustomGenesisLazyCommitteeSeeds(t *testing.T) {
+	recipe := &params.Genesis{
+		DynamicProperties: map[string]int64{
+			"allow_tvm_cancun":   1,
+			"allow_tvm_shanghai": 1,
+		},
+	}
+	recipeBytes, err := json.Marshal(recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeCase := func(net string, cancunVal int64, extraNonLazy bool) StoreResult {
+		gtron := rawdb.NewMemoryDatabase()
+		if err := rawdb.WriteStateGenesisRecipe(gtron, tcommon.Hash{1}, recipeBytes); err != nil {
+			t.Fatal(err)
+		}
+		sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sdb.GetOrCreateAccount(tcommon.SystemAccountAddress)
+		putProp := func(k string, v int64) {
+			if err := sdb.SystemKVPut(kvdomains.SystemDynamicProperty, []byte(k), binary.BigEndian.AppendUint64(nil, uint64(v))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		putProp("allow_tvm_cancun", cancunVal)
+		putProp("allow_tvm_shanghai", 1)
+		if extraNonLazy {
+			putProp("allow_tvm_osaka", 1)
+		}
+		if _, err := sdb.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		sdb2, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp2, err := state.LoadDynamicPropertiesStrict(gtron, sdb2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		java := rawdb.NewMemoryDatabase()
+		c := &comparer{
+			opts:   Options{MaxDifferences: 10},
+			isNile: net == "nile",
+			report: &Report{Network: net},
+		}
+		if err := c.compareProperties(gtron, sdb2, dp2, java); err != nil {
+			t.Fatal(err)
+		}
+		return c.report.Stores[0]
+	}
+
+	if got := makeCase("unknown", 1, false); got.MissingJava != 0 || got.Skipped != 2 {
+		t.Fatalf("custom genesis matching lazy committee seeds = %+v, want missing_java=0 skipped=2", got)
+	}
+	if got := makeCase("unknown", 0, false); got.MissingJava != 1 {
+		t.Fatalf("custom genesis diverged value = %+v, want missing_java=1", got)
+	}
+	if got := makeCase("unknown", 1, true); got.MissingJava != 1 {
+		t.Fatalf("custom genesis non-lazy property = %+v, want missing_java=1", got)
+	}
+	if got := makeCase("mainnet", 1, false); got.MissingJava != 2 {
+		t.Fatalf("mainnet must remain strict = %+v, want missing_java=2", got)
+	}
+	if got := makeCase("nile", 1, false); got.MissingJava != 2 {
+		t.Fatalf("nile must remain strict = %+v, want missing_java=2", got)
+	}
+}
+
+func TestCompareAccountIdIndexFreshJavaGenesisEmptyKey(t *testing.T) {
+	addrFirst := tcommon.BytesToAddress(address(1))
+	addrBlackhole := tcommon.BytesToAddress(address(9))
+	recipe := &params.Genesis{
+		Accounts: []params.GenesisAccount{
+			{Address: addrFirst, Balance: 100},
+			{Address: addrBlackhole, Balance: 0, AccountName: "Blackhole"},
+		},
+	}
+	recipeBytes, err := json.Marshal(recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gtron := rawdb.NewMemoryDatabase()
+	if err := rawdb.WriteStateGenesisRecipe(gtron, tcommon.Hash{2}, recipeBytes); err != nil {
+		t.Fatal(err)
+	}
+	sdb, err := state.New([32]byte{}, state.NewDatabase(rawdb.WrapKeyValueStore(gtron)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	realUser := tcommon.BytesToAddress(address(3))
+	if err := sdb.WriteAccountIdIndex([]byte("alice1234"), realUser); err != nil {
+		t.Fatal(err)
+	}
+
+	javaOK := rawdb.NewMemoryDatabase()
+	if err := javaOK.Put([]byte{}, addrBlackhole.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := javaOK.Put([]byte("alice1234"), realUser.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	c := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+	if err := c.compareAccountIndex(gtron, sdb, javaOK, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.report.Stores[0]; got.Mismatches() != 0 || got.Equal != 1 || got.Skipped != 1 {
+		t.Fatalf("accountid-index matching genesis empty key = %+v, want eq=1 skip=1 mism=0", got)
+	}
+
+	// Wrong address at "" must fail closed instead of skipping.
+	javaWrong := rawdb.NewMemoryDatabase()
+	if err := javaWrong.Put([]byte{}, addrFirst.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	cWrong := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+	if err := cWrong.compareAccountIndex(gtron, sdb, javaWrong, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := cWrong.report.Stores[0]; got.MissingGtron != 1 || got.Skipped != 0 {
+		t.Fatalf("accountid-index wrong empty-key owner = %+v, want missing_gtron=1 skip=0", got)
+	}
+
+	// account-index (names) must never skip empty key "".
+	cName := &comparer{opts: Options{MaxDifferences: 10}, report: new(Report)}
+	if err := cName.compareAccountIndex(gtron, sdb, javaOK, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := cName.report.Stores[0]; got.MissingGtron != 2 || got.Skipped != 0 {
+		t.Fatalf("account-index must not skip empty key = %+v, want missing_gtron=2 skip=0", got)
 	}
 }

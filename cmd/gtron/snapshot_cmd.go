@@ -191,6 +191,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					snapshotDirFlag,
@@ -205,6 +209,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
@@ -230,6 +238,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					snapshotDirFlag,
 					snapshotURLFlag,
 					snapshotResetFlag,
@@ -249,6 +261,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					snapshotDirFlag,
 					snapshotURLFlag,
 					snapshotFetchConcurrencyFlag,
@@ -267,6 +283,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					snapshotDirFlag,
 					snapshotFetchModeFlag,
 					snapshotFetchWindowFlag,
@@ -283,6 +303,10 @@ func snapshotCommand() *cli.Command {
 					dataDirFlag,
 					testnetFlag,
 					genesisFileFlag,
+					devFlag,
+					witnessKeyFlag,
+					devFullFeaturesFlag,
+					devMaintenanceIntervalFlag,
 					dbCacheFlag,
 					dbHandlesFlag,
 					dbMemtableFlag,
@@ -578,7 +602,7 @@ func snapshotFetchWithLockOption(ctx *cli.Context, acquireLock bool) error {
 
 func fetchSnapshotInto(ctx *cli.Context, dir string, acquireLock bool) error {
 	cfg := makeConfig(ctx)
-	genesis, err := makeGenesis(ctx)
+	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -662,7 +686,7 @@ func snapshotSyncCmd(ctx *cli.Context) error {
 
 func snapshotVerifyCmd(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
-	genesis, err := makeGenesis(ctx)
+	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -704,7 +728,7 @@ func snapshotVerifyCmd(ctx *cli.Context) error {
 }
 
 func snapshotBootstrapCmd(ctx *cli.Context) error {
-	genesis, err := makeGenesis(ctx)
+	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -838,7 +862,7 @@ func snapshotRestoreCmd(ctx *cli.Context) error {
 
 func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir bool) error {
 	cfg := makeConfig(ctx)
-	genesis, err := makeGenesis(ctx)
+	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -2554,7 +2578,7 @@ func snapshotRemoteURL(ctx *cli.Context) (string, error) {
 
 func snapshotBootstrapPreflightRestoreTarget(ctx *cli.Context) error {
 	cfg := makeConfig(ctx)
-	genesis, err := makeGenesis(ctx)
+	genesis, err := snapshotGenesisFromContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -2904,7 +2928,7 @@ func snapshotGenesisFromContext(ctx *cli.Context) (*params.Genesis, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ctx.Bool("dev") {
+	if !cliBool(ctx, "dev") {
 		return genesis, nil
 	}
 	key, err := parseWitnessKey(ctx)
@@ -2912,7 +2936,7 @@ func snapshotGenesisFromContext(ctx *cli.Context) (*params.Genesis, error) {
 		return nil, fmt.Errorf("dev snapshot command requires --witness.key: %w", err)
 	}
 	witnessAddr := crypto.PubkeyToAddress(&key.PublicKey)
-	return makeDevGenesis(witnessAddr, ctx.Bool("dev.full-features"), ctx.Int64("dev.maintenance-interval")), nil
+	return makeDevGenesis(witnessAddr, cliBool(ctx, "dev.full-features"), cliInt64(ctx, "dev.maintenance-interval")), nil
 }
 
 func snapshotExpectedChainIdentityFromGenesis(genesis *params.Genesis, forkConfigHash string) (statesnapshots.ChainIdentity, error) {

@@ -50,6 +50,9 @@ func (b *walletBoundaryBackend) GetMarketOrderByID(id []byte) (*corepb.MarketOrd
 	if bytes.Equal(id, []byte{0xab, 0xcd}) {
 		return &corepb.MarketOrder{OrderId: id, OwnerAddress: b.asset.OwnerAddress}, nil
 	}
+	if bytes.Equal(id, []byte{0x02}) {
+		return nil, errors.New("order not found in store")
+	}
 	return nil, nil
 }
 func (b *walletBoundaryBackend) GetMarketOrderByIDAt([]byte, uint64) (*corepb.MarketOrder, error) {
@@ -203,6 +206,9 @@ func TestWalletReadKeysVisibilityAndPruning(t *testing.T) {
 		}
 	}
 	if got := boundaryRequest(t, b, "/wallet/getmarketorderbyid?value=01", "", 200); got["Error"] != "order not found in store" {
+		t.Fatal(got)
+	}
+	if got := boundaryRequest(t, b, "/wallet/getmarketorderbyid?value=02", "", 200); got["Error"] != "order not found in store" {
 		t.Fatal(got)
 	}
 	boundaryRequest(t, b, "/walletsolidity/getmarketorderbyid?value=01", "", 410)

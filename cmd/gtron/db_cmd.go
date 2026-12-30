@@ -1044,7 +1044,9 @@ func dbFreezerAlertIssuesWithExpiry(stats rawdbfreezer.Stats, chainFreezerStage 
 		add("critical", "repair-applied", "last writable open repaired %d table(s) to head=%d tail=%d recordedAt=%s",
 			len(stats.Repair.Tables), stats.Repair.TargetHead, stats.Repair.TargetTail, stats.Repair.RecordedAt)
 	}
-	if stats.Head > 0 && !hasChainFreezerStage {
+	windowedEmptyAtExpiry := stats.V2Coverage > 0 && stats.Head > 0 && effectiveTail == stats.Head &&
+		hasBlockExpiryStage && blockExpiryStage.HasBlockHash && blockExpiryStage.BlockNum == effectiveTail
+	if stats.Head > 0 && !hasChainFreezerStage && !windowedEmptyAtExpiry {
 		add("critical", "chain-freezer-stage-missing", "freezer head=%d but %s stage is missing", stats.Head, rawdb.StageChainFreezer)
 	}
 	if hasChainFreezerStage {

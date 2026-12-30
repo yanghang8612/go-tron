@@ -500,9 +500,9 @@ func stateSnapshotsDir(dataDir string) string {
 }
 
 func parseWitnessKey(ctx *cli.Context) (*ecdsa.PrivateKey, error) {
-	hexKey := strings.TrimSpace(ctx.String("witness.key"))
+	hexKey := strings.TrimSpace(cliString(ctx, "witness.key"))
 	if hexKey == "" {
-		if path := strings.TrimSpace(ctx.String("witness.keys-file")); path != "" {
+		if path := strings.TrimSpace(cliString(ctx, "witness.keys-file")); path != "" {
 			keys, err := parseWitnessKeysFile(path)
 			if err != nil {
 				return nil, fmt.Errorf("witness.keys-file: %w", err)
@@ -714,16 +714,22 @@ func makeDevGenesis(witnessAddr tcommon.Address, fullFeatures bool, maintenanceI
 			"allow_account_asset_optimization":   1,
 			"allow_asset_optimization":           1,
 			"allow_blackhole_optimization":       1,
+			"allow_harden_exchange_calculation":  1,
 		}
 		for k, v := range featureFlags {
 			dp[k] = v
 		}
 	}
+	blockNumForEnergyLimit := params.MainnetChainConfig.BlockNumForEnergyLimit
+	if fullFeatures {
+		zero := int64(0)
+		blockNumForEnergyLimit = &zero
+	}
 	return &params.Genesis{
 		Config: &params.ChainConfig{
 			ChainID:                9999,
 			P2PVersion:             1,
-			BlockNumForEnergyLimit: params.MainnetChainConfig.BlockNumForEnergyLimit,
+			BlockNumForEnergyLimit: blockNumForEnergyLimit,
 		},
 		Timestamp: 0,
 		Accounts: []params.GenesisAccount{

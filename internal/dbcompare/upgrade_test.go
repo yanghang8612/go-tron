@@ -1006,3 +1006,77 @@ func TestCompareAccountAssetsDetectsSpuriousGtronRowOnOptimizedAccount(t *testin
 		t.Fatalf("expected MissingJava=1 for extra gtron AccountAssetV2 row, got %+v (diffs=%+v)", got, c.report.Differences)
 	}
 }
+
+func TestReconstructCycleRewardPendingBlock1GridInitCycleZero(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	chainDB := rawdb.NewChainDB(db, rawdb.NoopAncient{})
+	wit := tcommon.BytesToAddress(address(0x11))
+
+	// Genesis at timestamp 0 with change_delegation=1; block 1 only aligns
+	// next_maintenance_time to 1798632000000 (interval=21600000, prevBoundary=1798610400000)
+	// while skipping doMaintenance (current_cycle_number stays 0). Blocks 1..3
+	// all contribute to cycle-0 pending rewards.
+	timestamps := []int64{0, 1798615500000, 1798615503000, 1798615506000}
+	var prevHash tcommon.Hash
+	var targetBlock *types.Block
+	for n, ts := range timestamps {
+		var witnessBytes []byte
+		if n > 0 {
+			witnessBytes = wit.Bytes()
+		}
+		b := types.NewBlockFromPB(&corepb.Block{
+			BlockHeader: &corepb.BlockHeader{
+				RawData: &corepb.BlockHeaderRaw{
+					Number:         int64(n),
+					Timestamp:      ts,
+					ParentHash:     prevHash.Bytes(),
+					WitnessAddress: witnessBytes,
+				},
+			},
+		})
+		prevHash = b.Hash()
+		if err := rawdb.WriteBlock(db, b); err != nil {
+			t.Fatal(err)
+		}
+		if n == 3 {
+			targetBlock = b
+		}
+	}
+
+	sdb, err := state.New(tcommon.Hash{}, state.NewDatabase(rawdb.WrapKeyValueStore(db)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCap := types.NewWitness(wit, "https://sr1")
+	wCap.SetVoteCount(1000)
+	wCap.SetIsJobs(true)
+	if err := sdb.SetWitnessCapsule(wCap); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.WriteWitnessIndex([]tcommon.Address{wit}); err != nil {
+		t.Fatal(err)
+	}
+	sdb.WriteCycleBrokerage(0, wit.Bytes(), 20)
+
+	dp := state.NewDynamicProperties()
+	dp.Set("change_delegation", 1)
+	dp.Set("current_cycle_number", 0)
+	dp.Set("maintenance_time_interval", 21_600_000)
+	dp.Set("next_maintenance_time", 1_798_632_000_000)
+	dp.Set("witness_pay_per_block", 16_000_000)
+	dp.Set("witness_127_pay_per_block", 32_000_000)
+
+	out := rawdb.NewMemoryDatabase()
+	if err := reconstructCycleRewardPendingAtHeight(out, chainDB, sdb, dp, targetBlock, func(string, ...any) {}); err != nil {
+		t.Fatalf("reconstructCycleRewardPendingAtHeight failed in cycle 0 after block-1 grid init: %v", err)
+	}
+	gotCycle, gotRewards, ok, err := rawdb.ReadCycleRewardPending(out)
+	if err != nil || !ok || gotCycle != 0 {
+		t.Fatalf("ReadCycleRewardPending = cycle=%d ok=%t err=%v, want cycle=0 ok=true", gotCycle, ok, err)
+	}
+	// Blocks 1, 2, and 3 (all 3 blocks in cycle 0): per block voter share at 20%
+	// brokerage is 80% of (16_000_000 + 32_000_000) = 38_400_000 -> 115_200_000.
+	if gotRewards[wit] != 115_200_000 {
+		t.Fatalf("pending voter reward = %d, want 115200000", gotRewards[wit])
+	}
+}

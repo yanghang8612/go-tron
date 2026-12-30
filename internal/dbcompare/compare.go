@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1502,6 +1503,17 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 	}); err != nil {
 		return fmt.Errorf("iterate gtron dynamic properties: %w", err)
 	}
+	var (
+		genesisRecipe    *params.Genesis
+		hasGenesisRecipe bool
+	)
+	if c.report != nil && c.report.Network == "unknown" {
+		var err error
+		genesisRecipe, hasGenesisRecipe, err = loadStateGenesisRecipe(gtron)
+		if err != nil {
+			return err
+		}
+	}
 	for name := range gtronKeys {
 		// block_hash_history_installed is a gtron-internal TIP-2935 installation
 		// sentinel; Java derives installation by checking contract/code presence
@@ -1511,6 +1523,10 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 			continue
 		}
 		if _, ok := javaKeys[name]; !ok {
+			if c.isCustomGenesisLazyCommitteeSeed(name, dp, genesisRecipe, hasGenesisRecipe) {
+				r.Skipped++
+				continue
+			}
 			r.MissingJava++
 			c.addDiff("properties", name, "missing_java", "persisted gtron property has no normalized java key")
 		}
@@ -1519,6 +1535,91 @@ func (c *comparer) compareProperties(gtron ethdb.KeyValueStore, sdb *state.State
 		return fmt.Errorf("compare gtron properties state: %w", err)
 	}
 	return nil
+}
+
+// javaLazyCommitteeConfigProperties lists DynamicPropertiesStore getters in
+// java-tron that fall back directly to CommonParameter.getInstance().get*()
+// without persisting an initial genesis row in DynamicPropertiesStore.init()
+// until an on-chain governance proposal calls save*(). On custom/private
+// genesis chains, gtron materializes genesis.DynamicProperties into state so
+// subsequent restarts remain self-contained without --genesis.
+var javaLazyCommitteeConfigProperties = map[string]struct{}{
+	"allow_cancel_all_unfreeze_v2": {},
+	"allow_energy_adjustment":      {},
+	"allow_old_reward_opt":         {},
+	"allow_strict_math":            {},
+	"allow_tvm_blob":               {},
+	"allow_tvm_cancun":             {},
+	"allow_tvm_shanghai":           {},
+	"consensus_logic_optimization": {},
+	"max_create_account_tx_size":   {},
+	"proposal_expire_time":         {},
+}
+
+func loadStateGenesisRecipe(gtron ethdb.KeyValueStore) (*params.Genesis, bool, error) {
+	if gtron == nil {
+		return nil, false, nil
+	}
+	_, raw, present, err := rawdb.ReadStateGenesisRecipe(gtron)
+	if err != nil {
+		return nil, false, fmt.Errorf("read gtron genesis recipe: %w", err)
+	}
+	if !present || len(raw) == 0 {
+		return nil, false, nil
+	}
+	var gen params.Genesis
+	if err := json.Unmarshal(raw, &gen); err != nil {
+		return nil, false, fmt.Errorf("decode gtron genesis recipe: %w", err)
+	}
+	return &gen, true, nil
+}
+
+func (c *comparer) isCustomGenesisLazyCommitteeSeed(name string, dp *state.DynamicProperties, recipe *params.Genesis, hasRecipe bool) bool {
+	if c.report == nil || c.report.Network != "unknown" || !hasRecipe || recipe == nil || len(recipe.DynamicProperties) == 0 {
+		return false
+	}
+	if _, lazy := javaLazyCommitteeConfigProperties[name]; !lazy {
+		return false
+	}
+	seedVal, ok := recipe.DynamicProperties[name]
+	if !ok {
+		found := false
+		for k, v := range recipe.DynamicProperties {
+			if normalizePropertyKey([]byte(k)) == name {
+				seedVal = v
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	curVal, ok := dp.Get(name)
+	return ok && curVal == seedVal
+}
+
+func expectedJavaGenesisEmptyAccountIDOwner(gtron ethdb.KeyValueStore) (tcommon.Address, bool, error) {
+	recipe, ok, err := loadStateGenesisRecipe(gtron)
+	if err != nil {
+		return tcommon.Address{}, false, err
+	}
+	if ok && recipe != nil && len(recipe.Accounts) > 0 {
+		last := recipe.Accounts[len(recipe.Accounts)-1].Address
+		if last != (tcommon.Address{}) {
+			return last, true, nil
+		}
+	}
+	if gtron != nil {
+		bh, present, err := rawdb.ReadGenesisBlackholeAddressStrict(gtron)
+		if err != nil {
+			return tcommon.Address{}, false, fmt.Errorf("read gtron genesis blackhole address: %w", err)
+		}
+		if present && bh != (tcommon.Address{}) {
+			return bh, true, nil
+		}
+	}
+	return tcommon.Address{}, false, nil
 }
 
 type accountComparisonKind uint8

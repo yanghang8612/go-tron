@@ -9561,6 +9561,10 @@ func (api *API) handleGetMarketOrderByID(w http.ResponseWriter, r *http.Request,
 		order, err = api.backend.GetMarketOrderByIDAt(orderID, blockNum)
 	}
 	if err != nil {
+		if err.Error() == "order not found in store" {
+			writeJSONError(w, http.StatusOK, err)
+			return
+		}
 		writeBackendError(w, err)
 		return
 	}

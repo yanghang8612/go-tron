@@ -1164,24 +1164,35 @@ func reconstructCycleRewardPendingAtHeight(
 	// Find the maintenance boundary block M <= targetBlock where the current
 	// cycle started: M is the earliest block in this cycle whose timestamp >=
 	// prevBoundary (its predecessor had timestamp < prevBoundary).
+	//
+	// In java-tron (Manager.processBlock: if (block.getNum() != 1)), block #1
+	// only initializes next_maintenance_time to the grid and skips doMaintenance,
+	// so cycle 0 is never flushed at block #1 and accumulates rewards across all
+	// blocks [1, targetBlock] (maintBlock = 0). Any real doMaintenance (block >= 2)
+	// with change_delegation active increments current_cycle_number to >= 1.
 	var maintBlock uint64
 	foundMaint := false
 	const maxCycleLookback = 20000
-	minSearch := uint64(0)
-	if targetBlock.Number() > maxCycleLookback {
-		minSearch = targetBlock.Number() - maxCycleLookback
-	}
-	for n := targetBlock.Number(); n > minSearch; n-- {
-		b := rawdb.ReadBlock(chainDB, n)
-		if b == nil {
-			return fmt.Errorf("block %d missing while locating maintenance boundary", n)
+	if cycle == 0 {
+		maintBlock = 0
+		foundMaint = true
+	} else {
+		minSearch := uint64(0)
+		if targetBlock.Number() > maxCycleLookback {
+			minSearch = targetBlock.Number() - maxCycleLookback
 		}
-		if b.Timestamp() < prevBoundary {
-			// Block n is the last block BEFORE prevBoundary, so n+1 was the
-			// maintenance boundary block M that flushed the previous cycle.
-			maintBlock = n + 1
-			foundMaint = true
-			break
+		for n := targetBlock.Number(); n > minSearch; n-- {
+			b := rawdb.ReadBlock(chainDB, n)
+			if b == nil {
+				return fmt.Errorf("block %d missing while locating maintenance boundary", n)
+			}
+			if b.Timestamp() < prevBoundary {
+				// Block n (n >= 1) is the last block BEFORE prevBoundary, so n+1
+				// (M >= 2) was the maintenance boundary block that flushed cycle-1.
+				maintBlock = n + 1
+				foundMaint = true
+				break
+			}
 		}
 	}
 	if !foundMaint {

@@ -95,7 +95,7 @@ json_field() {
     python3 -B -c "import sys,json;
 try:
     d=json.load(sys.stdin)
-    if (not isinstance(d, dict) or not d or 'Error' in d or 'error' in d
+    if (not isinstance(d, dict) or 'Error' in d or 'error' in d
             or ('code' in d and 'message' in d) or d.get('result') is False):
         raise ValueError()
     value = $1
@@ -543,13 +543,14 @@ flow_asset_issue() {
         return
     fi
 
-    local now_ms
+    local now_ms start_ms
     now_ms=$(date +%s)000
-    local end_ms=$((now_ms + 30 * 86400000))  # +30 days
+    start_ms=$((now_ms + 30000))
+    local end_ms=$((start_ms + 30 * 86400000))  # +30 days
     local name="CROSSXX$$"
     local body
     body=$(cat <<EOF
-{"owner_address":"$SR_ADDR_HEX","name":"$(printf '%s' "$name" | xxd -p | tr -d '\n')","abbr":"$(printf 'CROSS' | xxd -p)","total_supply":1000000,"trx_num":1,"num":1,"start_time":$now_ms,"end_time":$end_ms,"description":"$(printf 'cross-impl' | xxd -p)","url":"$(printf 'http://t.io' | xxd -p)","precision":0}
+{"owner_address":"$SR_ADDR_HEX","name":"$(printf '%s' "$name" | xxd -p | tr -d '\n')","abbr":"$(printf 'CROSS' | xxd -p)","total_supply":1000000,"trx_num":1,"num":1,"start_time":$start_ms,"end_time":$end_ms,"description":"$(printf 'cross-impl' | xxd -p)","url":"$(printf 'http://t.io' | xxd -p)","precision":0}
 EOF
 )
     local unsigned

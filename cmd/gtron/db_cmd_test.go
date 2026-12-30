@@ -915,6 +915,21 @@ func TestDBFreezerAlertIssuesDetectChainFreezerStageInvariants(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("windowed-v2-expiry-at-head-without-chain-freezer-stage", func(t *testing.T) {
+		windowedStats := rawdbfreezer.Stats{Head: 6, Tail: 0, V2Coverage: 6, V2Tail: 6}
+		expiry := rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 6, HasBlockHash: true, BlockHash: common.Hash{0x66}}
+		issues := dbFreezerAlertIssuesWithExpiry(windowedStats, rawdb.StageProgress{}, false, rawdb.StageProgress{}, false, expiry, true)
+		if len(issues) != 0 {
+			t.Fatalf("expected zero issues for windowed-restore empty V2 freezer at expiry tail, got %+v", issues)
+		}
+		// Unbound or mismatched expiry stage must still flag missing ChainFreezer stage.
+		unbound := rawdb.StageProgress{Stage: rawdb.StageChainBlockExpiry, BlockNum: 6}
+		issuesUnbound := dbFreezerAlertIssuesWithExpiry(windowedStats, rawdb.StageProgress{}, false, rawdb.StageProgress{}, false, unbound, true)
+		if !dbFreezerAlertIssueKindsContain(issuesUnbound, "chain-freezer-stage-missing") {
+			t.Fatalf("expected chain-freezer-stage-missing when expiry stage is unbound, got %+v", issuesUnbound)
+		}
+	})
 }
 
 func TestDBFreezerAlertIssuesDetectTailPruneStageInvariants(t *testing.T) {

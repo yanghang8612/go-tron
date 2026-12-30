@@ -329,11 +329,15 @@ func TestMakeDevGenesisFullFeatures(t *testing.T) {
 		"allow_new_resource_model",
 		"allow_creation_of_contracts",
 		"allow_tvm_istanbul",
+		"allow_harden_exchange_calculation",
 	}
 	for _, key := range checks {
 		if dp[key] != 1 {
 			t.Errorf("expected DynamicProperties[%q] == 1, got %d", key, dp[key])
 		}
+	}
+	if g.Config == nil || g.Config.EnergyLimitForkBlockNum() != 0 {
+		t.Errorf("expected fullFeatures BlockNumForEnergyLimit == 0, got %v", g.Config)
 	}
 	if dp["maintenance_time_interval"] != 21600000 {
 		t.Errorf("expected maintenance_time_interval == 21600000, got %d", dp["maintenance_time_interval"])
@@ -477,5 +481,57 @@ func TestMakeConfigMaxOutboundPeersDefaultsAndClamping(t *testing.T) {
 	cfgClamped := makeConfig(makeNodeConfigFlagSet(t, []string{"--p2p.min-active", "6", "--p2p.max-outbound", "2"}))
 	if cfgClamped.MaxOutboundPeers != 6 {
 		t.Fatalf("clamped MaxOutboundPeers = %d, want 6", cfgClamped.MaxOutboundPeers)
+	}
+}
+
+func TestSnapshotDevGenesisFlags(t *testing.T) {
+	restoreFlags := restoreSnapshotTestCLIFlagState()
+	defer restoreFlags()
+
+	cmd := snapshotCommand()
+	for _, subName := range []string{"build-latest", "restore", "fetch", "sync", "verify", "bootstrap"} {
+		var found *cli.Command
+		for _, sub := range cmd.Subcommands {
+			if sub.Name == subName {
+				found = sub
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("missing snapshot subcommand %q", subName)
+		}
+		var gotGenesis *params.Genesis
+		app := &cli.App{
+			Commands: []*cli.Command{
+				{
+					Name: "snapshot",
+					Subcommands: []*cli.Command{
+						{
+							Name:  found.Name,
+							Flags: found.Flags,
+							Action: func(ctx *cli.Context) error {
+								var err error
+								gotGenesis, err = snapshotGenesisFromContext(ctx)
+								return err
+							},
+						},
+					},
+				},
+			},
+		}
+		err := app.Run([]string{
+			"gtron", "snapshot", subName,
+			"--dev",
+			"--witness.key", snapshotTestWitnessKey,
+		})
+		if err != nil {
+			t.Fatalf("snapshot %s --dev failed: %v", subName, err)
+		}
+		if gotGenesis == nil || gotGenesis.Config == nil || gotGenesis.Config.ChainID != 9999 {
+			t.Fatalf("snapshot %s --dev genesis = %+v, want dev ChainID 9999", subName, gotGenesis)
+		}
+		if gotGenesis.Config.EnergyLimitForkBlockNum() != 0 {
+			t.Fatalf("snapshot %s --dev BlockNumForEnergyLimit = %d, want 0", subName, gotGenesis.Config.EnergyLimitForkBlockNum())
+		}
 	}
 }

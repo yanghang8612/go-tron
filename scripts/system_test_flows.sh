@@ -127,14 +127,36 @@ balance_of() {
     | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('balance',0))" 2>/dev/null
 }
 
-# A rejection needs a signed transaction and an explicit Wallet API verdict.
+# A rejection needs an explicit Wallet API JSON rejection (either from the
+# builder via {"Error":"Contract validate error : ..."} matching java-tron
+# Wallet.createTransactionCapsule, or from /wallet/broadcasttransaction after
+# signing); transport errors, empty bodies, or non-JSON responses fail closed.
 run_tx_expect_reject() {
-  local desc="$1" path="$2" body="$3" raw signed bcast
-  if ! raw=$(http_post "$path" "$body") || ! python3 -B -c '
+  local desc="$1" path="$2" body="$3" raw signed bcast builder_state
+  if ! raw=$(http_post "$path" "$body"); then
+    fail "$desc" "builder HTTP request failed"
+    return
+  fi
+  builder_state=$(python3 -B -c '
 import json, sys
-d = json.load(sys.stdin)
-sys.exit(not (isinstance(d, dict) and d.get("raw_data_hex")))' <<<"$raw" 2>/dev/null; then
-    fail "$desc" "builder did not return a transaction"
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("bad"); sys.exit(0)
+if not isinstance(d, dict):
+    print("bad")
+elif isinstance(d.get("raw_data_hex"), str) and d.get("raw_data_hex"):
+    print("tx")
+elif (isinstance(d.get("Error"), str) and d.get("Error").strip()) or d.get("result") is False:
+    print("rejected")
+else:
+    print("bad")' <<<"$raw" 2>/dev/null)
+  if [ "$builder_state" = "rejected" ]; then
+    ok "$desc (builder rejected with explicit Wallet API JSON error as expected)"
+    return
+  fi
+  if [ "$builder_state" != "tx" ]; then
+    fail "$desc" "builder did not return a transaction or explicit JSON rejection"
     return
   fi
   if ! signed=$(printf '%s\n' "$raw" | "$TXSIGN" "$WITNESS_KEY" 2>/dev/null) || [ -z "$signed" ]; then
@@ -217,9 +239,11 @@ run_tx "F1/2 updateAccount rename" /wallet/updateaccount \
 run_tx "F1/3 setAccountId" /wallet/setaccountid \
   "{\"owner_address\":\"$WITNESS_ADDR\",\"account_id\":\"6d796e616d653031\"}"
 
-run_tx "F1/4 accountPermissionUpdate (owner+actives)" /wallet/accountpermissionupdate \
+run_tx "F1/4 accountPermissionUpdate (owner+witness+actives)" /wallet/accountpermissionupdate \
   "{\"owner_address\":\"$WITNESS_ADDR\",
     \"owner\":{\"type\":0,\"id\":0,\"permission_name\":\"owner\",\"threshold\":1,
+      \"keys\":[{\"address\":\"$WITNESS_ADDR\",\"weight\":1}]},
+    \"witness\":{\"type\":1,\"id\":1,\"permission_name\":\"witness\",\"threshold\":1,
       \"keys\":[{\"address\":\"$WITNESS_ADDR\",\"weight\":1}]},
     \"actives\":[{\"type\":2,\"id\":2,\"permission_name\":\"active\",\"threshold\":1,
       \"operations\":\"7fff1fc0033e0000000000000000000000000000000000000000000000000000\",
@@ -311,8 +335,9 @@ else
   RWD_POST=$(http_post /wallet/getreward "{\"address\":\"$WITNESS_ADDR\"}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('reward',0))" 2>/dev/null)
   [ "${RWD_POST:-0}" -gt 0 ] 2>/dev/null && ok "F5/m1 post-maintenance reward > 0 (got $RWD_POST)" \
     || warn "F5/m1 post-maintenance reward" "got $RWD_POST"
-  # withdrawBalance — first withdrawal ever on this fresh chain, should succeed.
-  run_tx "F5/m2 withdrawBalance post-maintenance" /wallet/withdrawbalance \
+  # Genesis witness is a Guard Representative; java-tron WithdrawBalanceActuator
+  # forbids GR balance withdrawal ("guard representative is not allowed to withdraw balance").
+  run_tx_expect_reject "F5/m2 withdrawBalance on genesis GR rejected" /wallet/withdrawbalance \
     "{\"owner_address\":\"$WITNESS_ADDR\"}"
 fi
 
@@ -339,11 +364,16 @@ print(max((p.get('proposal_id',-1) for p in ps),default=-1))
 
 if [ -n "$PROPOSAL_ID" ] && [ "$PROPOSAL_ID" != "-1" ]; then
   GP=$(http_post /wallet/getproposalbyid "{\"id\":$PROPOSAL_ID}")
-  GP_KEY=$(echo "$GP" | python3 -c "
+  GP_KEY=$(echo "$GP" | python3 -B -c "
 import sys,json
 d=json.load(sys.stdin)
-ps=d.get('parameters',{})
-print(list(ps.keys())[0] if ps else '')" 2>/dev/null)
+ps=d.get('parameters')
+if isinstance(ps, dict) and ps:
+    print(list(ps.keys())[0])
+elif isinstance(ps, list) and ps and isinstance(ps[0], dict):
+    print(ps[0].get('key',''))
+else:
+    print('')" 2>/dev/null)
   [ -n "$GP_KEY" ] && ok "F6/q2 getProposalById id=$PROPOSAL_ID returned param" \
     || warn "F6/q2 getProposalById" "no parameters key"
 
