@@ -21,6 +21,33 @@ func ChainBlockExpiryStageGeneration() uint64 {
 	return chainBlockExpiryStageGen.Load()
 }
 
+// BumpChainBlockExpiryStageGen invalidates cached expiry tails. Call this
+// after a successful Write of an externally managed batch containing an expiry
+// mutation if that batch does not support OnCommit. Never bump while staging.
+func BumpChainBlockExpiryStageGen() { chainBlockExpiryStageGen.Add(1) }
+
+func noteStageMutation(db ethdb.KeyValueWriter, stage StageID, err error) error {
+	if err == nil && stage == StageChainBlockExpiry {
+		if b, ok := db.(interface{ OnCommit(func()) }); ok {
+			b.OnCommit(BumpChainBlockExpiryStageGen)
+		} else if _, batched := db.(ethdb.Batch); !batched {
+			BumpChainBlockExpiryStageGen()
+		}
+	}
+	return err
+}
+
+type stageCommitHooks []func()
+
+func (h *stageCommitHooks) OnCommit(fn func()) { *h = append(*h, fn) }
+
+func (h *stageCommitHooks) run() {
+	for _, fn := range *h {
+		fn()
+	}
+	*h = nil
+}
+
 type StageID string
 
 const (
@@ -204,12 +231,12 @@ func (v *StageProgressValue) Write(db ethdb.KeyValueWriter, stage StageID) error
 	}
 	value := v.data[:v.size:v.size]
 	if writer, ok := db.(stringOwnedValueWriter); ok {
-		return writer.PutStringOwnedValue(stageProgressKeyString(stage), value)
+		return noteStageMutation(db, stage, writer.PutStringOwnedValue(stageProgressKeyString(stage), value))
 	}
 	if writer, ok := db.(ownedValueWriter); ok {
-		return writer.PutOwnedValue(stageProgressKey(stage), value)
+		return noteStageMutation(db, stage, writer.PutOwnedValue(stageProgressKey(stage), value))
 	}
-	return db.Put(stageProgressKey(stage), value)
+	return noteStageMutation(db, stage, db.Put(stageProgressKey(stage), value))
 }
 
 type SyncInventoryTargetRestore struct {
@@ -569,10 +596,7 @@ func WriteStageProgress(db ethdb.KeyValueWriter, stage StageID, blockNum uint64)
 		return errors.New("rawdb: empty stage id")
 	}
 	err := db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, common.Hash{}, false))
-	if err == nil && stage == StageChainBlockExpiry {
-		chainBlockExpiryStageGen.Add(1)
-	}
-	return err
+	return noteStageMutation(db, stage, err)
 }
 
 func WriteStageProgressWithHash(db ethdb.KeyValueWriter, stage StageID, blockNum uint64, blockHash common.Hash) error {
@@ -583,10 +607,7 @@ func WriteStageProgressWithHash(db ethdb.KeyValueWriter, stage StageID, blockNum
 		return errors.New("rawdb: empty stage id")
 	}
 	err := db.Put(stageProgressKey(stage), encodeStageProgress(blockNum, blockHash, true))
-	if err == nil && stage == StageChainBlockExpiry {
-		chainBlockExpiryStageGen.Add(1)
-	}
-	return err
+	return noteStageMutation(db, stage, err)
 }
 
 // WriteStageProgressRows persists a group of stage progress rows. When the
@@ -614,16 +635,19 @@ func WriteStageProgressRows(db ethdb.KeyValueWriter, rows []StageProgress) error
 		if err := writer.Put(stageProgressKey(row.Stage), encodeStageProgress(row.BlockNum, row.BlockHash, row.HasBlockHash)); err != nil {
 			return fmt.Errorf("rawdb: write stage progress %s at %d: %w", row.Stage, row.BlockNum, err)
 		}
+		if batch == nil {
+			noteStageMutation(writer, row.Stage, nil)
+		}
 	}
 	if batch != nil {
 		if err := batch.Write(); err != nil {
 			return fmt.Errorf("rawdb: write stage progress batch: %w", err)
 		}
-	}
-	for _, row := range rows {
-		if row.Stage == StageChainBlockExpiry {
-			chainBlockExpiryStageGen.Add(1)
-			break
+		for _, row := range rows {
+			if row.Stage == StageChainBlockExpiry {
+				BumpChainBlockExpiryStageGen()
+				break
+			}
 		}
 	}
 	return nil
@@ -779,10 +803,7 @@ func DeleteStageProgress(db ethdb.KeyValueWriter, stage StageID) error {
 		return nil
 	}
 	err := db.Delete(stageProgressKey(stage))
-	if err == nil && stage == StageChainBlockExpiry {
-		chainBlockExpiryStageGen.Add(1)
-	}
-	return err
+	return noteStageMutation(db, stage, err)
 }
 
 // ReadChainBlockExpiryTail returns the lowest retained non-genesis block number

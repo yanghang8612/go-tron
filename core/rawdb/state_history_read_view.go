@@ -61,6 +61,16 @@ type stateHistorySnapshotDatabase struct {
 	source ethdb.KeyValueStore
 }
 
+func (db *stateHistorySnapshotDatabase) Unwrap() ethdb.KeyValueStore { return db.source }
+
+func (db *stateHistorySnapshotDatabase) GetWithPresence(key []byte) ([]byte, bool, error) {
+	return readPresentValue(db.source, key, "history database")
+}
+
+func (db *stateHistorySnapshotDatabase) IsKeyNotFound(err error) bool {
+	return isHotKeyNotFoundError(db.source, err)
+}
+
 func (db *stateHistorySnapshotDatabase) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	if factory, ok := db.source.(pointread.KeyValueSnapshotter); ok {
 		return factory.NewKeyValueSnapshot()
@@ -90,6 +100,10 @@ func (v *stateHistoryReadView) Has(key []byte) (bool, error) {
 		return false, errors.New("rawdb: history view does not support point reads")
 	}
 	return v.reader.Has(key)
+}
+
+func (v *stateHistoryReadView) IsKeyNotFound(err error) bool {
+	return isHotKeyNotFoundError(v.reader, err)
 }
 
 func (v *stateHistoryReadView) GetWithPresence(key []byte) ([]byte, bool, error) {

@@ -942,38 +942,22 @@ func (s *codeSizeIndexStore) GetPrefixedHash8(prefix []byte, hash [32]byte) (val
 
 func (s *codeSizeIndexStore) View(key []byte, fn func([]byte) error) error {
 	hash, isCode := DecodeStateCodeKey(key)
-	if v, ok := s.KeyValueStore.(interface {
-		View([]byte, func([]byte) error) error
-	}); ok {
-		if s.idx == nil || !isCode || hash == (common.Hash{}) {
-			return v.View(key, fn)
-		}
-		return v.View(key, func(val []byte) error {
+	if s.idx != nil && isCode && hash != (common.Hash{}) {
+		return sidecarView(s.KeyValueStore, key, func(val []byte) error {
 			if len(val) > 0 && uint64(len(val)) <= math.MaxUint32 {
 				s.idx.Put(hash, uint32(len(val)))
 			}
 			return fn(val)
 		})
 	}
-	if s.idx == nil || !isCode || hash == (common.Hash{}) {
-		val, err := s.KeyValueStore.Get(key)
-		if err != nil {
-			return err
-		}
-		return fn(val)
-	}
-	val, err := s.Get(key)
-	if err != nil {
-		return err
-	}
-	return fn(val)
+	return sidecarView(s.KeyValueStore, key, fn)
 }
 
 func (s *codeSizeIndexStore) IsKeyNotFound(err error) bool {
-	if c, ok := s.KeyValueStore.(keyNotFoundClassifier); ok {
-		return c.IsKeyNotFound(err)
+	if err == errSidecarNotFound {
+		return true
 	}
-	return false
+	return isHotKeyNotFoundError(s.KeyValueStore, err)
 }
 
 func (s *codeSizeIndexStore) Put(key, value []byte) error {
@@ -1037,24 +1021,11 @@ func (s *codeSizeIndexStore) Path() string {
 }
 
 func (s *codeSizeIndexStore) SeekPrefix(prefix, start []byte) ([]byte, []byte, bool, error) {
-	if seeker, ok := s.KeyValueStore.(pointread.PrefixSeeker); ok {
-		k, v, found, err := seeker.SeekPrefix(prefix, start)
-		if err == nil && found && len(v) > 0 {
-			s.idx.ObserveRawPut(k, v)
-		}
-		return k, v, found, err
-	}
-	it := s.NewIterator(prefix, start)
-	defer it.Release()
-	if !it.Next() {
-		return nil, nil, false, it.Error()
-	}
-	k := bytes.Clone(it.Key())
-	v := bytes.Clone(it.Value())
-	if len(v) > 0 {
+	k, v, found, err := pointread.SeekFirst(s.KeyValueStore, prefix, start)
+	if found && len(v) > 0 {
 		s.idx.ObserveRawPut(k, v)
 	}
-	return k, v, true, it.Error()
+	return k, v, found, err
 }
 
 func rangeOverlapsStateCodePrefix(start, end []byte) bool {
@@ -1140,7 +1111,7 @@ func (s *codeSizeIndexSnapshotStore) NewPointReadView() (pointread.View, error) 
 	return nil, pointread.ErrKeyValueSnapshotUnsupported
 }
 
-func (s *codeSizeIndexSnapshotStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+func (s *codeSizeIndexStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	if kvSnap, ok := s.KeyValueStore.(pointread.KeyValueSnapshotter); ok {
 		return kvSnap.NewKeyValueSnapshot()
 	}
@@ -1159,6 +1130,7 @@ type codeSizeBatchMutation struct {
 
 type codeSizeIndexBatch struct {
 	ethdb.Batch
+	stageCommitHooks
 	idx       *CodeSizeIndex
 	mutations []codeSizeBatchMutation
 	resetAll  bool
@@ -1282,6 +1254,7 @@ func (b *codeSizeIndexBatch) Write() error {
 	if err := b.Batch.Write(); err != nil {
 		return err
 	}
+	b.stageCommitHooks.run()
 	if b.resetAll {
 		b.idx.Reset()
 	}
@@ -1296,12 +1269,14 @@ func (b *codeSizeIndexBatch) Write() error {
 }
 
 func (b *codeSizeIndexBatch) Reset() {
+	b.stageCommitHooks = nil
 	b.Batch.Reset()
 	b.mutations = b.mutations[:0]
 	b.resetAll = false
 }
 
 func (b *codeSizeIndexBatch) Close() {
+	b.stageCommitHooks = nil
 	if closer, ok := b.Batch.(interface{ Close() }); ok {
 		closer.Close()
 	}

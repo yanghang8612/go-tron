@@ -223,9 +223,12 @@ func (m *MaintenanceDB) SamplePrefixHashes(start, end []byte, limit int) ([]Main
 		return nil, err
 	}
 	out := make([]MaintenanceSample, 0, limit)
-	for ok := it.First(); ok && len(out) < limit; ok = it.Next() {
+	for ok := it.First(); ok; ok = it.Next() {
 		sum := sha256.Sum256(it.Value())
 		out = append(out, MaintenanceSample{KeyHex: hex.EncodeToString(it.Key()), ValueSHA256: hex.EncodeToString(sum[:])})
+		if len(out) == limit {
+			break
+		}
 	}
 	return out, errors.Join(it.Error(), it.Close())
 }
@@ -267,7 +270,8 @@ func (m *MaintenanceDB) inspectPreserving(start, end []byte, allowEmptyStart boo
 	var smallest, largest []byte
 	for level, files := range tables {
 		for _, f := range files {
-			if bytes.Compare(f.Smallest.UserKey, end) <= 0 && bytes.Compare(f.Largest.UserKey, start) >= 0 {
+			cmp := bytes.Compare(f.Largest.UserKey, start)
+			if bytes.Compare(f.Smallest.UserKey, end) < 0 && (cmp > 0 || cmp == 0 && !f.Largest.IsExclusiveSentinel()) {
 				out.LevelOverlapBytes[level] += f.Size
 				out.OverlappingTableBytes += f.Size
 				if smallest == nil || bytes.Compare(f.Smallest.UserKey, smallest) < 0 {

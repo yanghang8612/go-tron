@@ -1,6 +1,7 @@
 package rawdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -8,13 +9,11 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 )
 
-var (
-	latestPbftBlockNumKey = []byte("LATEST_PBFT_BLOCK_NUM")
-	latestPbftNumMu       sync.Mutex
-)
+var latestPbftNumMu sync.Mutex
 
 // DeleteLatestPbftBlockNum removes the LATEST_PBFT_BLOCK_NUM singleton key.
 // Called by ResetMutableState's singleton list or when clamping down to zero.
@@ -25,36 +24,43 @@ func DeleteLatestPbftBlockNum(db ethdb.KeyValueWriter) error {
 // ClampLatestPbftBlockNum reconciles LATEST_PBFT_BLOCK_NUM after a rewind,
 // fork switch, or post-crash cleanup so it never exceeds maxBlockNum and never
 // points to an unconfirmed block lacking a surviving psd-BLOCK<num> proof.
-// Valid cursors <= maxBlockNum are preserved when backed by surviving sign
-// data (or when r does not support prefix iteration); cursors > maxBlockNum
-// are clamped to the highest surviving psd-BLOCK<num> <= maxBlockNum, or
-// deleted when none exists.
+// Reconciliation never advances an existing cursor.
 func ClampLatestPbftBlockNum(r ethdb.KeyValueReader, w ethdb.KeyValueWriter, maxBlockNum int64) error {
 	latestPbftNumMu.Lock()
 	defer latestPbftNumMu.Unlock()
-	cur := ReadLatestPbftBlockNum(r)
+	cur, present, err := ReadLatestPbftBlockNumStrict(r)
+	if err != nil || !present {
+		return err
+	}
 	if cur < 0 {
-		return nil
+		return fmt.Errorf("rawdb: negative latest PBFT block number %d", cur)
 	}
 	if maxBlockNum < 0 {
 		return w.Delete(latestPbftBlockNumKey)
 	}
+	limit := min(cur, maxBlockNum)
 	if cur <= maxBlockNum {
-		return nil
+		valid, err := survivingBlockSignData(r, cur)
+		if err != nil || valid {
+			return err
+		}
+		limit--
 	}
 	target := int64(-1)
 	if itdb, ok := r.(ethdb.Iteratee); ok {
-		best, found, err := maxSurvivingBlockSignDataAtOrBelow(itdb, maxBlockNum)
+		best, found, err := maxSurvivingBlockSignDataAtOrBelow(itdb, limit)
 		if err != nil {
 			return err
 		}
 		if found {
 			target = best
 		}
-	} else if ok, err := readKeyPresence(r, pbftBlockSignKey(maxBlockNum), fmt.Sprintf("pbft block sign data %d", maxBlockNum)); err != nil {
-		return err
-	} else if ok {
-		target = maxBlockNum
+	} else if limit >= 0 {
+		if valid, err := survivingBlockSignData(r, limit); err != nil {
+			return err
+		} else if valid {
+			target = limit
+		}
 	}
 	if target < 0 {
 		return w.Delete(latestPbftBlockNumKey)
@@ -64,6 +70,59 @@ func ClampLatestPbftBlockNum(r ethdb.KeyValueReader, w ethdb.KeyValueWriter, max
 	return w.Put(latestPbftBlockNumKey, val)
 }
 
+func survivingBlockSignData(r ethdb.KeyValueReader, num int64) (bool, error) {
+	result, ok, err := ReadBlockSignDataStrict(r, num)
+	if err != nil || !ok {
+		return false, err
+	}
+	return canonicalBlockCertificate(r, num, result)
+}
+
+// BLOCK commits store the serialized PBFTMessage.Raw in Data. Check the
+// signed height and hash against the surviving body, or its recent hash ring
+// entry when the body is unavailable. A reverse mapping alone may be stale.
+func canonicalBlockCertificate(r ethdb.KeyValueReader, num int64, result *corepb.PBFTCommitResult) (bool, error) {
+	var raw corepb.PBFTMessage_Raw
+	if len(result.Data) == 0 || proto.Unmarshal(result.Data, &raw) != nil ||
+		raw.DataType != corepb.PBFTMessage_BLOCK || raw.ViewN != num || len(raw.Data) != common.HashLength {
+		return false, nil
+	}
+	height := uint64(num)
+	var hash common.Hash
+	var ok bool
+	var err error
+	if reader, yes := r.(BlockHashReaderStrict); yes {
+		hash, ok, err = reader.BlockHashByNumberStrict(height)
+	} else {
+		hash, ok, err = ReadBlockHashByNumberStrict(r, height)
+	}
+	if err != nil || ok {
+		return err == nil && bytes.Equal(raw.Data, hash[:]), err
+	}
+	ring, present, err := readPresentValue(r, blockNumberHashKey(height), "PBFT block hash")
+	if err != nil {
+		return false, err
+	}
+	if present {
+		if len(ring) != common.HashLength {
+			return false, fmt.Errorf("rawdb: malformed block hash ring entry at %d", height)
+		}
+		if binary.BigEndian.Uint64(ring[:8]) == height {
+			return bytes.Equal(raw.Data, ring), nil
+		}
+	}
+	// On stores retaining only hash lookups, require the certificate's own
+	// hash to map back to its height.
+	lookup, present, err := readPresentValue(r, blockHashKey(raw.Data), "PBFT block number")
+	if err != nil || !present {
+		return false, err
+	}
+	if len(lookup) != 8 {
+		return false, fmt.Errorf("rawdb: malformed PBFT block number lookup at %d", height)
+	}
+	return binary.BigEndian.Uint64(lookup) == height, nil
+}
+
 func maxSurvivingBlockSignDataAtOrBelow(itdb ethdb.Iteratee, maxBlockNum int64) (int64, bool, error) {
 	if itdb == nil || maxBlockNum < 0 {
 		return -1, false, nil
@@ -71,8 +130,11 @@ func maxSurvivingBlockSignDataAtOrBelow(itdb ethdb.Iteratee, maxBlockNum int64) 
 	prefix := make([]byte, len(pbftSignDataPrefix)+len("BLOCK"))
 	copy(prefix, pbftSignDataPrefix)
 	copy(prefix[len(pbftSignDataPrefix):], "BLOCK")
+	r, ok := itdb.(ethdb.KeyValueReader)
+	if !ok {
+		return -1, false, fmt.Errorf("rawdb: PBFT reconciliation requires a block reader")
+	}
 	it := itdb.NewIterator(prefix, nil)
-	defer it.Release()
 	best := int64(-1)
 	found := false
 	for it.Next() {
@@ -80,11 +142,24 @@ func maxSurvivingBlockSignDataAtOrBelow(itdb ethdb.Iteratee, maxBlockNum int64) 
 		if !ok || num < 0 || num > maxBlockNum {
 			continue
 		}
-		if !found || num > best {
-			best = num
-			found = true
+		if num <= best || !bytes.Equal(it.Key(), pbftBlockSignKey(num)) {
+			continue
+		}
+		var result corepb.PBFTCommitResult
+		if err := proto.Unmarshal(it.Value(), &result); err != nil {
+			it.Release()
+			return -1, false, fmt.Errorf("rawdb: decode pbft block sign data %d: %w", num, err)
+		}
+		valid, err := canonicalBlockCertificate(r, num, &result)
+		if err != nil {
+			it.Release()
+			return -1, false, err
+		}
+		if valid {
+			best, found = num, true
 		}
 	}
+	it.Release()
 	if err := it.Error(); err != nil {
 		return -1, false, err
 	}

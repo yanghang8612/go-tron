@@ -2,6 +2,7 @@ package pebbledb
 
 import (
 	"errors"
+
 	"github.com/cockroachdb/pebble"
 	"github.com/tronprotocol/go-tron/core/pointread"
 )
@@ -13,7 +14,12 @@ var storageCursorMetrics = newGetCursorMetrics("blockbuffer/storage_read/pebble/
 type storagePointCursor struct{ inner *pebble.GetCursor }
 
 func (s *keyValueSnapshot) NewPointReadCursor() (pointread.Cursor, error) {
-	if s == nil || s.snapshot == nil {
+	if s == nil {
+		return nil, pebble.ErrClosed
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() || s.snapshot == nil {
 		return nil, pebble.ErrClosed
 	}
 	// Exact foreground lookups use any existing L6 full-key Bloom filter.

@@ -533,3 +533,76 @@ func TestFaultInjectingFSCrossDirRenameOverlayFaultRuleAndObserver(t *testing.T)
 	_ = af.Close()
 	fs.SetFaultRule(nil)
 }
+
+func TestConcurrentOpenReadWriteSharesCreatedInode(t *testing.T) {
+	fs := NewFaultInjectingFS()
+	const workers = 32
+	for round := 0; round < 10; round++ {
+		name := fmt.Sprintf("shared-%d", round)
+		start := make(chan struct{})
+		results := make(chan *faultInode, workers)
+		for range workers {
+			go func() {
+				<-start
+				f, err := fs.OpenReadWrite(name)
+				if err != nil {
+					t.Error(err)
+					results <- nil
+					return
+				}
+				ino := f.(*faultFile).ino
+				if err := f.Close(); err != nil {
+					t.Error(err)
+				}
+				results <- ino
+			}()
+		}
+		close(start)
+		first := <-results
+		for i := 1; i < workers; i++ {
+			if ino := <-results; ino == nil || ino != first {
+				t.Errorf("open created distinct inodes %p and %p", first, ino)
+			}
+		}
+	}
+}
+
+func TestVolatileWALSkipsSyncFaultsOnlyForLogs(t *testing.T) {
+	fs := NewFaultInjectingFS()
+	if err := fs.MkdirAll("db", 0755); err != nil {
+		t.Fatal(err)
+	}
+	wal, err := fs.Create("db/000001.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	table, err := fs.Create("db/000002.sst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	fs.SetFaultRule(func(ev OpEvent) error {
+		if ev.Kind == OpFileSync || ev.Kind == OpFileSyncData {
+			return syscall.EIO
+		}
+		return nil
+	})
+	fs.beginVolatileWALFlush("db")
+	if err := wal.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.SyncData(); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.Sync(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("table sync %v", err)
+	}
+	fs.endVolatileWALFlush("db")
+	if err := wal.Sync(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("WAL sync %v", err)
+	}
+	if err := wal.SyncData(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("WAL sync data %v", err)
+	}
+}

@@ -1,10 +1,13 @@
 package rawdb
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/tronprotocol/go-tron/common"
 )
 
 const resetScanBatch = 10000
@@ -20,6 +23,41 @@ func ResetMutableState(db ethdb.KeyValueStore) error { return resetMutableState(
 func ResetMutableStateKeepingRestoreMarker(db ethdb.KeyValueStore) error {
 	return resetMutableState(db, true)
 }
+
+// ResetMutableStateKeepingRestoreMarkerAbove also drops stale hash lookups
+// above the replay target while retaining the caller's durable restore guard.
+func ResetMutableStateKeepingRestoreMarkerAbove(db ethdb.KeyValueStore, height uint64) error {
+	if err := ResetMutableStateKeepingRestoreMarker(db); err != nil {
+		return err
+	}
+	return DeleteBlockHashesAbove(db, height)
+}
+
+// DeleteBlockHashesAbove removes fork lookups and roots even when the matching
+// bodies have already gone. TRON block IDs start with the big-endian height.
+func DeleteBlockHashesAbove(db ethdb.KeyValueStore, height uint64) error {
+	if db == nil {
+		return errors.New("rawdb: nil database deleting block hashes")
+	}
+	if height == ^uint64(0) {
+		return nil
+	}
+	var start common.Hash
+	binary.BigEndian.PutUint64(start[:8], height+1)
+	for _, prefix := range [][]byte{blockStateRootPrefix, blockHashPrefix} {
+		first := append(bytes.Clone(prefix), start[:]...)
+		if err := db.DeleteRange(first, prefixUpperBound(prefix)); err != nil {
+			if !errors.Is(err, ethdb.ErrTooManyKeys) {
+				return err
+			}
+			if err := deletePrefixFromByScan(db, prefix, start[:]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func resetMutableState(db ethdb.KeyValueStore, keepMarker bool) error {
 	if db == nil {
 		return errors.New("reset mutable state: nil database")
@@ -56,7 +94,12 @@ func resetMutableState(db ethdb.KeyValueStore, keepMarker bool) error {
 		return err
 	}
 	for _, prefix := range resetMutablePrefixes {
-		if err := deletePrefix(db, prefix); err != nil {
+		err := deletePrefix(db, prefix)
+		if bytes.Equal(prefix, stageProgressPrefix) {
+			// A scan fallback can commit a partial deletion before failing.
+			BumpChainBlockExpiryStageGen()
+		}
+		if err != nil {
 			return fmt.Errorf("delete prefix %q: %w", prefix, err)
 		}
 	}
@@ -144,6 +187,8 @@ func resetMutableHistoryReferences(db ethdb.KeyValueStore) error {
 }
 
 var resetMutableSingletons = [][]byte{
+	pagedDelegationLayoutKey,
+	ancientRestoreAlignmentBoundaryKey,
 	stateMuHashCommitmentHeadKey,
 	stateCommitmentRestoreMarkerKey,
 	stateCommitmentUnwindCleanupKey,
@@ -171,8 +216,12 @@ func deletePrefix(db ethdb.KeyValueStore, prefix []byte) error {
 }
 
 func deletePrefixByScan(db ethdb.KeyValueStore, prefix []byte) error {
+	return deletePrefixFromByScan(db, prefix, nil)
+}
+
+func deletePrefixFromByScan(db ethdb.KeyValueStore, prefix, start []byte) error {
 	for {
-		it := db.NewIterator(prefix, nil)
+		it := db.NewIterator(prefix, start)
 		keys := make([][]byte, 0, resetScanBatch)
 		for it.Next() {
 			keys = append(keys, append([]byte(nil), it.Key()...))
@@ -180,8 +229,8 @@ func deletePrefixByScan(db ethdb.KeyValueStore, prefix []byte) error {
 				break
 			}
 		}
-		err := it.Error()
 		it.Release()
+		err := it.Error()
 		if err != nil {
 			return err
 		}

@@ -38,6 +38,8 @@ type ChainDB struct {
 	ancientTxInfos *ancientTxInfoCache
 }
 
+func (db *ChainDB) Unwrap() ethdb.KeyValueStore { return db.KeyValueStore }
+
 // ChainDBReadView composes an immutable hot KV snapshot with the same ancient
 // reader as its live ChainDB. Derived stages use it to scan a stable canonical
 // prefix without holding BlockChain.chainmu for the duration of ETL work.
@@ -207,18 +209,23 @@ func hasAncientTransactionIndexForReader(anc AncientReader, blockNum uint64) boo
 	if !ok || blockNum >= index.TransactionIndexCoverage() {
 		return false
 	}
-	if tailReader, hasTail := anc.(interface{ TransactionIndexTail() uint64 }); hasTail {
-		if blockNum < tailReader.TransactionIndexTail() {
-			return false
-		}
+	return blockNum >= transactionIndexTail(anc)
+}
+
+// A failed tail read cannot establish coverage of any block.
+func transactionIndexTail(anc AncientReader) uint64 {
+	var tail uint64
+	if r, ok := anc.(interface{ TransactionIndexTail() uint64 }); ok {
+		tail = r.TransactionIndexTail()
 	}
-	if ancTail, hasAncTail := anc.(AncientTailReader); hasAncTail {
-		tail, err := ancTail.Tail()
-		if err != nil || (blockNum > 0 && blockNum < tail) {
-			return false
+	if r, ok := anc.(AncientTailReader); ok {
+		bodyTail, err := r.Tail()
+		if err != nil {
+			return ^uint64(0)
 		}
+		tail = max(tail, bodyTail)
 	}
-	return true
+	return tail
 }
 
 func (db *ChainDBReadView) HasAncientTransactionIndex(blockNum uint64) bool {
@@ -824,7 +831,7 @@ func (db *ChainDB) validateCoveredEventLogCanonicalRow(row EventLog, blockCache 
 	if !ok {
 		return nil
 	}
-	canonicalHash := block.Hash()
+	canonicalHash := types.CanonicalJavaBlockHash(block)
 	if row.BlockHash != canonicalHash {
 		return fmt.Errorf("rawdb: cold event log row block=%d hash %x does not match canonical hash %x", row.BlockNum, row.BlockHash, canonicalHash)
 	}
@@ -836,7 +843,7 @@ func (db *ChainDB) validateCoveredEventLogCanonicalRow(row EventLog, blockCache 
 	if tx == nil {
 		return fmt.Errorf("rawdb: cold event log row block=%d tx index %d is nil in canonical block", row.BlockNum, row.TxIndex)
 	}
-	canonicalTxHash := tx.Hash()
+	canonicalTxHash := types.CanonicalJavaTransactionHash(tx)
 	if row.TxHash != canonicalTxHash {
 		return fmt.Errorf("rawdb: cold event log row block=%d tx index %d hash %x does not match canonical transaction hash %x", row.BlockNum, row.TxIndex, row.TxHash, canonicalTxHash)
 	}
@@ -999,6 +1006,8 @@ func (r freezerReader) Stats() (freezer.Stats, error) {
 func (r freezerReader) Tail() (uint64, error) {
 	return r.f.Tail()
 }
+
+func (r freezerReader) TransactionIndexTail() uint64 { return r.f.TransactionIndexTail() }
 
 func (r freezerReader) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 	return r.f.TransactionIndexCandidates(hash)

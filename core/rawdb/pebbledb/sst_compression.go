@@ -252,10 +252,6 @@ func (d *Database) CompactLegacyL6SSTs(ctx context.Context, opts LegacyL6Compact
 			prevMatched = false
 			continue
 		}
-		if len(tbl.Smallest.UserKey) == 0 && len(tbl.Largest.UserKey) == 0 {
-			prevMatched = false
-			continue
-		}
 		if opts.MaxBatchBytes > 0 && tbl.Size > opts.MaxBatchBytes {
 			res.SkippedOversizedFiles++
 			res.SkippedOversizedBytes += tbl.Size

@@ -216,6 +216,10 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 	if db == nil {
 		return 0, false, fmt.Errorf("rawdb: nil database during read block number")
 	}
+	return readBlockNumberStrict(db, db.AncientReader, db.chainIndex, hash)
+}
+
+func readBlockNumberStrict(db ethdb.KeyValueReader, anc AncientReader, index ChainIndexReader, hash common.Hash) (uint64, bool, error) {
 	key := blockHashKey(hash.Bytes())
 	data, exists, err := readValueThenVerifyMiss(db, key, fmt.Sprintf("block number lookup %x", hash.Bytes()), nil)
 	if err != nil {
@@ -227,8 +231,8 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 		}
 		return binary.BigEndian.Uint64(data), true, nil
 	}
-	if db.chainIndex != nil {
-		num, ok, err := db.chainIndex.BlockNumberByHash(hash)
+	if index != nil {
+		num, ok, err := index.BlockNumberByHash(hash)
 		if err != nil {
 			return 0, false, err
 		}
@@ -236,15 +240,15 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 			return num, true, nil
 		}
 	}
-	if db.AncientReader != nil {
+	if anc != nil {
 		candidate := binary.BigEndian.Uint64(hash[:8])
-		has, err := db.HasAncient(ancientBlocks, candidate)
+		has, err := anc.HasAncient(ancientBlocks, candidate)
 		if err != nil {
 			if !errors.Is(err, ErrNotInAncient) {
 				return 0, false, err
 			}
 		} else if has {
-			canonicalHash, ok, err := readAncientBlockHashStrict(db, candidate)
+			canonicalHash, ok, err := readAncientBlockHashStrict(anc, candidate)
 			if err != nil {
 				return 0, false, err
 			}
@@ -256,23 +260,12 @@ func ReadBlockNumberStrict(db *ChainDB, hash common.Hash) (uint64, bool, error) 
 	return 0, false, nil
 }
 
-func readAncientBlockHashStrict(db *ChainDB, number uint64) (common.Hash, bool, error) {
+func readAncientBlockHashStrict(db AncientReader, number uint64) (common.Hash, bool, error) {
 	data, ok, err := readAncientStrict(db, ancientBlocks, number)
 	if err != nil || !ok {
 		return common.Hash{}, ok, err
 	}
-	hash, scanErr := types.BlockHashFromRaw(data)
-	if scanErr == nil && binary.BigEndian.Uint64(hash[:8]) == number {
-		return hash, true, nil
-	}
-	id, err := types.BlockIDFromRaw(data)
-	if err != nil {
-		return common.Hash{}, true, fmt.Errorf("rawdb: ancient block %d decode during read block number: %w", number, err)
-	}
-	if id.Num != number {
-		return common.Hash{}, true, fmt.Errorf("rawdb: ancient block row %d contains block number %d", number, id.Num)
-	}
-	return id.Hash, true, nil
+	return canonicalBlockHashStrict(data, number)
 }
 
 // ReadBlockHash returns the canonical BlockID at number without fully decoding
@@ -375,8 +368,8 @@ func readAncient(db *ChainDB, kind string, number uint64) ([]byte, bool) {
 	return data, true
 }
 
-func readAncientStrict(db *ChainDB, kind string, number uint64) ([]byte, bool, error) {
-	if db == nil || db.AncientReader == nil {
+func readAncientStrict(db AncientReader, kind string, number uint64) ([]byte, bool, error) {
+	if db == nil {
 		return nil, false, nil
 	}
 	data, err := db.Ancient(kind, number)

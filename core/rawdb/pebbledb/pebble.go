@@ -445,6 +445,7 @@ type pointReadSnapshot struct {
 // database lifecycle read lease as pointReadSnapshot, so Database.Close cannot
 // invalidate it while an RPC is still reading.
 type keyValueSnapshot struct {
+	mu       sync.RWMutex // excludes Close while acquiring a value or iterator
 	db       *Database
 	snapshot *pebble.Snapshot
 	closed   atomic.Bool
@@ -495,8 +496,8 @@ func (v *pointReadView) Get(key []byte, fn func(value []byte) error) (err error)
 		return err
 	}
 	defer func() {
-		if closeErr := closer.Close(); err == nil && closeErr != nil {
-			err = closeErr
+		if closeErr := closer.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 	}()
 	return fn(dat)
@@ -566,7 +567,12 @@ func (d *Database) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 }
 
 func (s *keyValueSnapshot) Has(key []byte) (bool, error) {
-	if s == nil || s.snapshot == nil {
+	if s == nil {
+		return false, pebble.ErrClosed
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() || s.snapshot == nil {
 		return false, pebble.ErrClosed
 	}
 	_, closer, err := s.snapshot.Get(key)
@@ -591,10 +597,25 @@ func (s *keyValueSnapshot) GetReturnsOwnedBytes() bool { return true }
 // ConcurrentOwnedHistoryReads applies only to this immutable Pebble snapshot.
 // Each Get copies its value and each NewIterator owns a separate engine iterator;
 // users must join all reads before closing the snapshot.
-func (s *keyValueSnapshot) ConcurrentOwnedHistoryReads() bool { return s != nil && s.snapshot != nil }
+func (s *keyValueSnapshot) ConcurrentOwnedHistoryReads() bool { return s.IsPinnedKeyValueView() }
+
+func (s *keyValueSnapshot) IsKeyNotFound(err error) bool { return err == pebble.ErrNotFound }
+
+func (s *keyValueSnapshot) GetWithPresence(key []byte) ([]byte, bool, error) {
+	value, err := s.Get(key)
+	if err == pebble.ErrNotFound {
+		return nil, false, nil
+	}
+	return value, err == nil, err
+}
 
 func (s *keyValueSnapshot) Get(key []byte) ([]byte, error) {
-	if s == nil || s.snapshot == nil {
+	if s == nil {
+		return nil, pebble.ErrClosed
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() || s.snapshot == nil {
 		return nil, pebble.ErrClosed
 	}
 	value, closer, err := s.snapshot.Get(key)
@@ -609,45 +630,38 @@ func (s *keyValueSnapshot) Get(key []byte) ([]byte, error) {
 }
 
 func (s *keyValueSnapshot) NewIterator(prefix, start []byte) ethdb.Iterator {
-	if s == nil || s.snapshot == nil {
+	if s == nil {
 		return &pebbleIterator{err: pebble.ErrClosed, released: true}
 	}
-	lower := make([]byte, 0, len(prefix)+len(start))
-	lower = append(lower, prefix...)
-	lower = append(lower, start...)
-	iter, err := s.snapshot.NewIter(&pebble.IterOptions{
-		LowerBound: lower,
-		UpperBound: upperBound(prefix),
-	})
-	if err != nil {
-		return &pebbleIterator{err: err, released: true}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() || s.snapshot == nil || s.db == nil {
+		return &pebbleIterator{err: pebble.ErrClosed, released: true}
 	}
-	iter.First()
-	return &pebbleIterator{iter: iter, moved: true}
+	return s.db.newIterator(s.snapshot, prefix, start)
 }
 
 func (s *keyValueSnapshot) SeekPrefix(prefix, start []byte) (key, value []byte, ok bool, err error) {
 	it := s.NewIterator(prefix, start)
-	defer it.Release()
-	if !it.Next() {
-		return nil, nil, false, it.Error()
+	if ok = it.Next(); ok {
+		key = bytes.Clone(it.Key())
+		value = bytes.Clone(it.Value())
 	}
-	key = append([]byte(nil), it.Key()...)
-	value = append([]byte(nil), it.Value()...)
+	it.Release()
 	if err := it.Error(); err != nil {
 		return nil, nil, false, err
 	}
-	return key, value, true, nil
+	return key, value, ok, nil
 }
 
 func (s *keyValueSnapshot) Close() error {
 	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	snap := s.snapshot
 	db := s.db
-	s.snapshot = nil
-	s.db = nil
 	if db != nil {
 		defer db.releaseHandleRef()
 	}
@@ -1421,8 +1435,8 @@ func (d *Database) View(key []byte, fn func([]byte) error) (err error) {
 		return err
 	}
 	defer func() {
-		if closeErr := closer.Close(); err == nil && closeErr != nil {
-			err = closeErr
+		if closeErr := closer.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 	}()
 	return fn(dat)
@@ -1431,7 +1445,7 @@ func (d *Database) View(key []byte, fn func([]byte) error) (err error) {
 // IsKeyNotFound exposes Pebble's native absence sentinel to generic caching
 // wrappers without making those packages import Pebble directly.
 func (d *Database) IsKeyNotFound(err error) bool {
-	return errors.Is(err, pebble.ErrNotFound)
+	return err == pebble.ErrNotFound
 }
 
 // Put inserts the given value into the key-value store.
@@ -1778,6 +1792,8 @@ type batch struct {
 	pooledDataClass    int
 	pebbleData         []byte
 	flushedWithoutRepr bool
+	openRanges         map[uint32]struct{} // operation ordinals with a logical nil end
+	afterCommit        []func()
 }
 
 // Put inserts the given value into the batch for later committing.
@@ -1895,32 +1911,48 @@ func (b *batch) DeleteRange(start, end []byte) error {
 	if b.poisonErr != nil {
 		return b.poisonErr
 	}
-	if end == nil {
-		if b.db != nil {
-			b.db.quitLock.RLock()
-			if !b.db.closed {
-				if bound, err := b.db.openEndedUpperBoundLocked(start); err == nil {
-					end = bound
-				}
+	if b.b == nil {
+		return pebble.ErrClosed
+	}
+	open := end == nil
+	if open {
+		if b.db == nil {
+			return pebble.ErrClosed
+		}
+		b.db.quitLock.RLock()
+		defer b.db.quitLock.RUnlock()
+		if b.db.closed {
+			return pebble.ErrClosed
+		}
+		bound, err := b.db.openEndedUpperBoundLocked(start)
+		if err != nil {
+			return err
+		}
+		// Scan only for open-ended tombstones. This covers every buffered Set
+		// variant without adding key copies or comparisons to ordinary puts.
+		reader := b.b.Reader()
+		for {
+			kind, k, _, ok, err := reader.Next()
+			if err != nil {
+				return err
 			}
-			b.db.quitLock.RUnlock()
-		}
-		if end == nil {
-			end = ethdb.MaximumKey
-			if len(start) >= len(end) && bytes.Compare(start, end) >= 0 {
-				ext := make([]byte, len(start)+1)
-				for i := range ext {
-					ext[i] = 0xff
-				}
-				end = ext
+			if !ok {
+				break
+			}
+			if kind == pebble.InternalKeyKindSet && bytes.Compare(k, bound) >= 0 {
+				bound = append(bytes.Clone(k), 0)
 			}
 		}
-		if bytes.Compare(start, end) >= 0 {
-			return nil
-		}
+		end = bound
 	}
 	if err := b.b.DeleteRange(start, end, nil); err != nil {
 		return err
+	}
+	if open {
+		if b.openRanges == nil {
+			b.openRanges = make(map[uint32]struct{})
+		}
+		b.openRanges[b.b.Count()-1] = struct{}{}
 	}
 	// Approximate size impact - just the keys
 	b.size += len(start) + len(end)
@@ -1931,6 +1963,10 @@ func (b *batch) DeleteRange(start, end []byte) error {
 func (b *batch) ValueSize() int {
 	return b.size
 }
+
+// OnCommit schedules a cache invalidation for the next successful Write.
+// Reset and Close discard callbacks for abandoned mutations.
+func (b *batch) OnCommit(fn func()) { b.afterCommit = append(b.afterCommit, fn) }
 
 // Write flushes any accumulated data to disk.
 func (b *batch) Write() error {
@@ -1948,15 +1984,12 @@ func (b *batch) Write() error {
 	// retained the data as a large flushable batch.
 	pooledAttached := b.pooledData != nil && sameBatchBacking(b.b.Repr(), b.pooledData)
 	if err := b.b.Commit(b.db.writeOptions); err != nil {
-		if pooledAttached {
-			// Commit errors have deliberately conservative ownership semantics.
-			// Let GC recover this buffer instead of risking reuse while Pebble may
-			// still reference it.
-			b.pooledData = nil
+		// A detached array was never submitted. Pebble may still own an
+		// attached array, so do not put that one in our pool or reattach it.
+		if !pooledAttached && b.pooledData != nil {
+			returnBatchBuffer(b.pooledData, b.pooledDataClass)
 		}
-		// Don't manipulate a Pebble batch after an ambiguous commit error. The
-		// saved native buffer was detached before Commit, so GC can safely recover
-		// it without involving Pebble's batch pool.
+		b.pooledData = nil
 		b.pebbleData = nil
 		return err
 	}
@@ -1966,11 +1999,17 @@ func (b *batch) Write() error {
 	if b.size > 0 && len(b.b.Repr()) <= pebbleBatchHeaderSize {
 		b.flushedWithoutRepr = true
 	}
+	for _, fn := range b.afterCommit {
+		fn()
+	}
+	b.afterCommit = nil
 	return nil
 }
 
 // Reset resets the batch for reuse.
 func (b *batch) Reset() {
+	b.openRanges = nil
+	b.afterCommit = nil
 	b.b.Reset()
 	if b.pooledData != nil {
 		data := b.pooledData[:pebbleBatchHeaderSize]
@@ -1993,7 +2032,7 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 		return errors.New("pebbledb: cannot replay flushed large batch whose buffer was transferred to Pebble")
 	}
 	reader := b.b.Reader()
-	for {
+	for ordinal := uint32(0); ; ordinal++ {
 		kind, k, v, ok, err := reader.Next()
 		if !ok || err != nil {
 			return err
@@ -2009,7 +2048,9 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 				return err
 			}
 		} else if kind == pebble.InternalKeyKindRangeDelete {
-			// For range deletion, k is the start key and v is the end key
+			if _, open := b.openRanges[ordinal]; open {
+				v = nil
+			}
 			if rangeDeleter, ok := w.(ethdb.KeyValueRangeDeleter); ok {
 				if err = rangeDeleter.DeleteRange(k, v); err != nil {
 					return err
@@ -2026,30 +2067,33 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 // Close closes the batch and releases all associated resources. After it is
 // closed, any subsequent operations on this batch are undefined.
 func (b *batch) Close() {
+	if b.b == nil {
+		return
+	}
+	pb := b.b
+	b.b = nil
+	b.openRanges = nil
+	b.afterCommit = nil
 	b.poisonErr = nil
 	data, class := b.pooledData, b.pooledDataClass
 	b.pooledData = nil
 	if b.pebbleData != nil {
-		b.b.Reset()
+		pb.Reset()
 		pebbleData := b.pebbleData[:pebbleBatchHeaderSize]
 		clear(pebbleData)
-		if err := b.b.SetRepr(pebbleData); err != nil {
+		if err := pb.SetRepr(pebbleData); err != nil {
 			panic(fmt.Sprintf("pebbledb: restore native batch before close: %v", err))
 		}
 		b.pebbleData = nil
 	}
-	b.b.Close()
+	pb.Close()
 	returnBatchBuffer(data, class)
 }
 
 // pebbleIterator is a wrapper of underlying iterator in storage engine.
 // The purpose of this structure is to implement the missing APIs.
 //
-// When created from (*Database).NewIterator, db is non-nil and the iterator
-// holds an active-handle reference until Release() so Database.Close waits
-// for iter.Close() before closing Pebble without blocking re-entrant DB calls
-// inside an active iteration loop. Snapshot iterators leave db nil because the
-// owning snapshot already holds a handle reference.
+// Both live and snapshot iterators hold a database handle until Release.
 //
 // The pebble iterator is not thread-safe.
 type pebbleIterator struct {
@@ -2064,6 +2108,10 @@ type pebbleIterator struct {
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
 func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
+	return d.newIterator(d.db, prefix, start)
+}
+
+func (d *Database) newIterator(source reverseIterSource, prefix, start []byte) ethdb.Iterator {
 	if !d.acquireHandleRef() {
 		return &pebbleIterator{err: pebble.ErrClosed, released: true}
 	}
@@ -2085,7 +2133,7 @@ func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
 		}
 	}()
 	var err error
-	iter, err = d.db.NewIter(&pebble.IterOptions{
+	iter, err = source.NewIter(&pebble.IterOptions{
 		LowerBound: lower,
 		UpperBound: upperBound(prefix),
 	})
@@ -2159,7 +2207,9 @@ func (iter *pebbleIterator) Release() {
 			if iter.err == nil {
 				iter.err = iter.iter.Error()
 			}
-			_ = iter.iter.Close()
+			if closeErr := iter.iter.Close(); closeErr != nil {
+				iter.err = errors.Join(iter.err, closeErr)
+			}
 			iter.iter = nil
 		}
 	}

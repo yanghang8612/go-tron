@@ -279,7 +279,12 @@ func WriteBlockStateRoot(db ethdb.KeyValueWriter, blockHash, root common.Hash) e
 // StateDB at the (now-absent) root. State-history-aware pruning and tests that
 // simulate a pruned state root use this.
 func DeleteBlockStateRoot(db ethdb.KeyValueWriter, blockHash common.Hash) {
-	db.Delete(blockStateRootKey(blockHash.Bytes()))
+	_ = DeleteBlockStateRootStrict(db, blockHash)
+}
+
+// DeleteBlockStateRootStrict reports storage failures to pruning callers.
+func DeleteBlockStateRootStrict(db ethdb.KeyValueWriter, blockHash common.Hash) error {
+	return db.Delete(blockStateRootKey(blockHash.Bytes()))
 }
 
 // HasHotTransactionInfos checks whether tib-<blockNum> exists directly in hot KV.

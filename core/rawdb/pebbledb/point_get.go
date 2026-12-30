@@ -75,10 +75,8 @@ func (c *pointReadCursor) viewGet(key []byte, fn func([]byte) error) (found bool
 			c.getErrors++
 			if c.unbounded {
 				closeErr = c.discardUnboundedGet(closeErr)
-				err = errors.Join(err, closeErr)
-			} else if err == nil {
-				err = closeErr
 			}
+			err = errors.Join(err, closeErr)
 		}
 	}()
 	return true, fn(value)

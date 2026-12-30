@@ -1,6 +1,7 @@
 package rawdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -67,4 +68,24 @@ func readValueThenVerifyMiss(db ethdb.KeyValueReader, key []byte, context string
 		return value, true, nil
 	}
 	return verifyStateReadMiss(db, key, context, err)
+}
+
+var errSidecarNotFound = errors.New("rawdb: sidecar key not found")
+
+// Preserve native zero-copy views. For stores lacking View, couple the
+// value with its presence and return an unambiguous miss sentinel.
+func sidecarView(store ethdb.KeyValueStore, key []byte, fn func([]byte) error) error {
+	if v, ok := store.(interface {
+		View([]byte, func([]byte) error) error
+	}); ok {
+		return v.View(key, fn)
+	}
+	val, found, err := readPresentValue(store, key, "sidecar view")
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errSidecarNotFound
+	}
+	return fn(val)
 }

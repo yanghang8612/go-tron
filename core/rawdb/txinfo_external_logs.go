@@ -156,18 +156,21 @@ func hydrateExternalTransactionInfoLogsWithBlock(db *ChainDB, blockNum uint64, i
 	txHashes := make([]common.Hash, len(txs))
 	for i, tx := range txs {
 		if tx != nil {
-			txHashes[i] = tx.Hash()
+			txHashes[i] = types.CanonicalJavaTransactionHash(tx)
 		}
 	}
-	return hydrateExternalTransactionInfoLogsForIdentity(db, blockNum, infos, expected, true, block.Hash(), txHashes)
+	return hydrateValidatedExternalLogs(db, blockNum, infos, expected, types.CanonicalJavaBlockHash(block), txHashes)
 }
 
 func hydrateExternalTransactionInfoLogsForIdentity(db *ChainDB, blockNum uint64, infos []*corepb.TransactionInfo, expected uint64, hasIdentity bool, blockHash common.Hash, txHashes []common.Hash) error {
 	if db == nil || db.eventLog == nil {
 		return fmt.Errorf("rawdb: transaction receipts for block %d require cold event-log coverage", blockNum)
 	}
+	var data []byte
 	if !hasIdentity {
-		data, ok, err := ReadBlockRawStrict(db, blockNum)
+		var ok bool
+		var err error
+		data, ok, err = ReadBlockRawStrict(db, blockNum)
 		if err != nil {
 			return fmt.Errorf("rawdb: read block %d for external transaction logs: %w", blockNum, err)
 		}
@@ -184,8 +187,31 @@ func hydrateExternalTransactionInfoLogsForIdentity(db *ChainDB, blockNum uint64,
 		}
 	}
 	if err := ValidateTransactionInfosForHashes(blockNum, txHashes, infos, "external transaction logs"); err != nil {
-		return err
+		// A retained ID may be the original wire hash. Prove it against the
+		// same body while keeping the event-log row checks canonical-only.
+		if data == nil {
+			var ok bool
+			var readErr error
+			data, ok, readErr = ReadBlockRawStrict(db, blockNum)
+			if readErr != nil {
+				return readErr
+			}
+			if !ok {
+				return err
+			}
+		}
+		block, decodeErr := types.UnmarshalBlockBorrowed(data)
+		if decodeErr != nil || block.Number() != blockNum || types.CanonicalJavaBlockHash(block) != blockHash {
+			return err
+		}
+		if err := ValidateTransactionInfosForBlock(blockNum, block.Transactions(), infos, "external transaction logs"); err != nil {
+			return err
+		}
 	}
+	return hydrateValidatedExternalLogs(db, blockNum, infos, expected, blockHash, txHashes)
+}
+
+func hydrateValidatedExternalLogs(db *ChainDB, blockNum uint64, infos []*corepb.TransactionInfo, expected uint64, blockHash common.Hash, txHashes []common.Hash) error {
 	for _, info := range infos {
 		info.Log = nil
 	}

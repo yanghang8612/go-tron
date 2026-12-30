@@ -203,23 +203,9 @@ func (r fallbackAncientReader) TransactionIndexCandidatesSince(hash [32]byte, mi
 
 func (r fallbackAncientReader) HasTransactionIndexBlock(blockNum uint64) bool {
 	for _, reader := range r.readers {
-		indexed, ok := reader.(AncientTransactionIndexReader)
-		if !ok {
-			continue
+		if hasAncientTransactionIndexForReader(reader, blockNum) {
+			return true
 		}
-		if blockNum >= indexed.TransactionIndexCoverage() {
-			continue
-		}
-		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
-			if blockNum < tailer.TransactionIndexTail() {
-				continue
-			}
-		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
-			if tail, err := ancTail.Tail(); err != nil || (blockNum > 0 && blockNum < tail) {
-				continue
-			}
-		}
-		return true
 	}
 	return false
 }
@@ -232,14 +218,7 @@ func (r fallbackAncientReader) TransactionIndexCoverage() uint64 {
 			continue
 		}
 		cov := indexed.TransactionIndexCoverage()
-		var tail uint64
-		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
-			tail = tailer.TransactionIndexTail()
-		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
-			if t, err := ancTail.Tail(); err == nil {
-				tail = t
-			}
-		}
+		tail := transactionIndexTail(reader)
 		if cov > tail && cov > maxCov {
 			maxCov = cov
 		}
@@ -270,14 +249,7 @@ func (r fallbackAncientReader) TransactionIndexTail() uint64 {
 			continue
 		}
 		cov := indexed.TransactionIndexCoverage()
-		var tail uint64
-		if tailer, hasTail := reader.(interface{ TransactionIndexTail() uint64 }); hasTail {
-			tail = tailer.TransactionIndexTail()
-		} else if ancTail, hasAncTail := reader.(AncientTailReader); hasAncTail {
-			if t, err := ancTail.Tail(); err == nil {
-				tail = t
-			}
-		}
+		tail := transactionIndexTail(reader)
 		if cov > tail {
 			intervals = append(intervals, [2]uint64{tail, cov})
 		}
@@ -309,8 +281,24 @@ func (r fallbackAncientReader) TransactionIndexTail() uint64 {
 }
 
 func (r fallbackAncientReader) Ancient(kind string, number uint64) ([]byte, error) {
+	return r.read(kind, number, false)
+}
+
+func (r fallbackAncientReader) AncientNoCopy(kind string, number uint64) ([]byte, error) {
+	return r.read(kind, number, true)
+}
+
+func (r fallbackAncientReader) read(kind string, number uint64, borrow bool) ([]byte, error) {
 	for _, reader := range r.readers {
-		data, err := reader.Ancient(kind, number)
+		var data []byte
+		var err error
+		if nc, ok := reader.(interface {
+			AncientNoCopy(string, uint64) ([]byte, error)
+		}); borrow && ok {
+			data, err = nc.AncientNoCopy(kind, number)
+		} else {
+			data, err = reader.Ancient(kind, number)
+		}
 		if err == nil {
 			return data, nil
 		}

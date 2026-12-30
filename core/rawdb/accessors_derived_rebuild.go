@@ -148,16 +148,11 @@ func RebuildTransactionDerivedIndexesFromBlocks(chain *ChainDB, writer ethdb.Key
 			return nil, fmt.Errorf("rawdb: missing block %d during transaction derived index rebuild", blockNum)
 		}
 		result.BlocksScanned++
-		for _, tx := range block.Transactions() {
-			if tx == nil {
-				continue
-			}
-			txHash := tx.Hash()
-			if err := collector.PutTransactionIndex(txHash[:], blockNum); err != nil {
-				return nil, err
-			}
-			result.TransactionsIndexed++
+		count, err := collectBlockTransactionIndices(collector, block)
+		if err != nil {
+			return nil, err
 		}
+		result.TransactionsIndexed += count
 		infos, hasInfos, err := ReadTransactionInfosByBlockStrict(chain, blockNum)
 		if err != nil {
 			return nil, err
@@ -313,7 +308,7 @@ func RebuildTransactionLookupFromBlocks(chain TransactionLookupBlockReader, writ
 
 // RebuildTransactionLookupFromBlocksInterruptible rebuilds tx-hash lookup
 // rows while allowing a sync-service shutdown to abandon an unpublished ETL
-// pass. Ancient bodies are fetched as one contiguous range and hot Pebble
+// pass. Ancient bodies are fetched in bounded chunks and hot Pebble
 // bodies are consumed by a single prefix iterator; this avoids the Has+Get
 // random-point-read pair previously issued for every block.
 func RebuildTransactionLookupFromBlocksInterruptible(chain TransactionLookupBlockReader, writer ethdb.KeyValueWriter, fromBlock, toBlock uint64, opts etl.Options, interrupted func() bool) (*RebuildTransactionLookupResult, error) {
@@ -355,16 +350,30 @@ func CollectTransactionLookupFromBlocksInterruptible(chain TransactionLookupBloc
 	}()
 
 	result := &RebuildTransactionLookupResult{FromBlock: fromBlock, ToBlock: toBlock}
-	var txHashScratch []common.Hash
 	consume := func(blockNum uint64, encoded []byte, ancient bool) error {
 		if interrupted != nil && interrupted() {
 			return ErrTransactionLookupRebuildInterrupted
 		}
-		gotNum, gotHash, txHashes, err := types.ExtractBlockWireIdentity(context.Background(), encoded, txHashScratch)
+		covered := chain.HasAncientTransactionIndex(blockNum)
+		var block *types.Block
+		var gotNum uint64
+		var gotHash common.Hash
+		var err error
+		if covered {
+			gotNum, gotHash, err = types.ExtractBlockWireHeader(context.Background(), encoded)
+		} else {
+			// Wire identity alone omits the original hash of noncanonical transactions.
+			block, err = types.UnmarshalBlockBorrowed(encoded)
+			if err == nil {
+				gotNum = block.Number()
+				if blockNum == toBlock {
+					gotHash = types.CanonicalJavaBlockHash(block)
+				}
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("rawdb: block %d decode: %w", blockNum, err)
 		}
-		txHashScratch = txHashes[:0]
 		if gotNum != blockNum {
 			return fmt.Errorf("rawdb: block row %d contains block number %d", blockNum, gotNum)
 		}
@@ -377,18 +386,14 @@ func CollectTransactionLookupFromBlocksInterruptible(chain TransactionLookupBloc
 		} else {
 			result.HotBlocksScanned++
 		}
-		if chain.HasAncientTransactionIndex(blockNum) {
+		if covered {
 			return nil
 		}
-		for _, txHash := range txHashes {
-			if err := collector.PutTransactionIndex(txHash[:], blockNum); err != nil {
-				return err
-			}
-			result.TransactionsIndexed++
-		}
-		return nil
+		count, err := collectBlockTransactionIndices(collector, block)
+		result.TransactionsIndexed += count
+		return err
 	}
-	if err := iterateTransactionLookupBlockRange(chain, fromBlock, toBlock, consume); err != nil {
+	if err := iterateTransactionLookupBlockRange(chain, fromBlock, toBlock, interrupted, consume); err != nil {
 		return nil, err
 	}
 	if interrupted != nil && interrupted() {
@@ -505,17 +510,36 @@ func RebuildStateHistoryIndexInterruptible(source StateKVHistoryReader, writer e
 	return result, nil
 }
 
-func iterateTransactionLookupBlockRange(chain TransactionLookupBlockReader, fromBlock, toBlock uint64, consume func(uint64, []byte, bool) error) error {
+func collectBlockTransactionIndices(collector *DerivedIndexCollector, block *types.Block) (uint64, error) {
+	var err error
+	count := visitTransactionIndexHashes(block.Transactions(), func(hash common.Hash) {
+		if err == nil {
+			err = collector.PutTransactionIndex(hash[:], block.Number())
+		}
+	})
+	return uint64(count), err
+}
+
+func iterateTransactionLookupBlockRange(chain TransactionLookupBlockReader, fromBlock, toBlock uint64, interrupted func() bool, consume func(uint64, []byte, bool) error) error {
 	next := fromBlock
-	hasAncient, err := chain.HasAncient(ancientBlocks, next)
-	if err != nil {
-		return fmt.Errorf("rawdb: check ancient block %d: %w", next, err)
-	}
-	if hasAncient {
-		count := toBlock - next + 1
-		rows, rangeErr := chain.AncientRange(ancientBlocks, next, count, 0)
+	for {
+		if interrupted != nil && interrupted() {
+			return ErrTransactionLookupRebuildInterrupted
+		}
+		hasAncient, err := chain.HasAncient(ancientBlocks, next)
+		if err != nil {
+			return fmt.Errorf("rawdb: check ancient block %d: %w", next, err)
+		}
+		if !hasAncient {
+			break
+		}
+		count := min(toBlock-next, 1023) + 1
+		rows, rangeErr := chain.AncientRange(ancientBlocks, next, count, 16<<20)
 		if rangeErr != nil {
 			return fmt.Errorf("rawdb: read ancient block range [%d,%d]: %w", next, toBlock, rangeErr)
+		}
+		if len(rows) == 0 || uint64(len(rows)) > count {
+			return fmt.Errorf("rawdb: invalid ancient range length %d at block %d", len(rows), next)
 		}
 		for _, encoded := range rows {
 			if len(encoded) == 0 {
@@ -524,11 +548,11 @@ func iterateTransactionLookupBlockRange(chain TransactionLookupBlockReader, from
 			if err := consume(next, encoded, true); err != nil {
 				return err
 			}
+			if next == toBlock {
+				return nil
+			}
 			next++
 		}
-	}
-	if next > toBlock {
-		return nil
 	}
 
 	var seek [8]byte
@@ -934,7 +958,7 @@ func ValidateTransactionInfosForBlock(blockNum uint64, txs []*types.Transaction,
 		if tx == nil {
 			return fmt.Errorf("rawdb: nil canonical transaction at block %d index %d during %s", blockNum, txIndex, context)
 		}
-		if len(info.Id) == 0 {
+		if len(info.Id) == 0 || matchesTransactionIndexHash(tx, info.Id) {
 			continue
 		}
 		if err := validateTransactionInfoEntryHash(blockNum, txIndex, info, tx.Hash(), context); err != nil {

@@ -179,6 +179,10 @@ func ClassifyPhysicalKeyString(key string) PhysicalKeyFamily {
 			strings.HasPrefix(key, string(callTraceMetaPrefix)) {
 			return PhysicalKeyFamilyStateChangeIndex
 		}
+	case 'p', 'a':
+		if key == string(pagedDelegationLayoutKey) || key == string(ancientRestoreAlignmentBoundaryKey) {
+			return PhysicalKeyFamilyChainMetadata
+		}
 	case 'G':
 		if key == string(genesisBlackholeAddrKey) {
 			return PhysicalKeyFamilyChainMetadata
@@ -201,9 +205,8 @@ const (
 )
 
 var (
+	latestPbftBlockNumKey    = []byte("LATEST_PBFT_BLOCK_NUM")
 	headBlockKey             = []byte("LastBlock")
-	directHistoryLayoutKey   = []byte("direct-history-layout-v1")
-	directHistoryPairKey     = []byte("direct-history-pair-v1")
 	headSolidBlockKey        = []byte("LastSolidBlock")
 	totalTransactionCountKey = []byte("total-tx-count")
 	historyPruneModeKey      = []byte("history-prune-mode-v1")

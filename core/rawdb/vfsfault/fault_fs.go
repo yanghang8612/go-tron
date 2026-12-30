@@ -513,6 +513,11 @@ func (fs *FaultInjectingFS) appendVolatileOpLocked(op VolatileOp) uint64 {
 // Create implements vfs.FS.
 func (fs *FaultInjectingFS) Create(fullname string) (vfs.File, error) {
 	fs.mu.Lock()
+	return fs.createAndUnlock(fullname)
+}
+
+// createAndUnlock consumes the caller's lock and dispatches observers outside it.
+func (fs *FaultInjectingFS) createAndUnlock(fullname string) (vfs.File, error) {
 	if err := fs.checkFaultLocked(OpDirSetEntry, fullname, 0, false); err != nil {
 		fs.mu.Unlock()
 		return nil, err
@@ -655,11 +660,9 @@ func (fs *FaultInjectingFS) OpenReadWrite(fullname string, opts ...vfs.OpenOptio
 		}
 		return f, nil
 	}
-	fs.mu.Unlock()
-
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && errors.Is(pathErr.Err, oserror.ErrNotExist) {
-		f, createErr := fs.Create(fullname)
+		f, createErr := fs.createAndUnlock(fullname)
 		if createErr != nil {
 			return nil, createErr
 		}
@@ -668,6 +671,7 @@ func (fs *FaultInjectingFS) OpenReadWrite(fullname string, opts ...vfs.OpenOptio
 		}
 		return f, nil
 	}
+	fs.mu.Unlock()
 	return nil, err
 }
 
@@ -1522,15 +1526,15 @@ func (f *faultFile) syncImpl(dataOnly bool) error {
 	} else if dataOnly {
 		kind = OpFileSyncData
 	}
+	if !isDir && strings.HasSuffix(f.path, ".log") && f.fs.isVolatileWALFlushLocked(f.path) {
+		f.fs.mu.Unlock()
+		return nil
+	}
 	if err := f.fs.checkFaultLocked(kind, f.path, 0, isDir); err != nil {
 		f.fs.mu.Unlock()
 		return err
 	}
 	tier := ClassifyTier(f.path)
-	if !isDir && strings.HasSuffix(f.path, ".log") && f.fs.isVolatileWALFlushLocked(f.path) {
-		f.fs.mu.Unlock()
-		return nil
-	}
 	if !f.fs.ignoreSyncs {
 		if isDir {
 			f.fs.syncDirDurableLocked(f.ino)

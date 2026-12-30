@@ -1273,10 +1273,10 @@ func (s *storageFilterStore) CodeSizeIndex() *CodeSizeIndex {
 }
 
 func (s *storageFilterStore) IsKeyNotFound(err error) bool {
-	if c, ok := s.KeyValueStore.(keyNotFoundClassifier); ok {
-		return c.IsKeyNotFound(err)
+	if err == errSidecarNotFound {
+		return true
 	}
-	return false
+	return isHotKeyNotFoundError(s.KeyValueStore, err)
 }
 
 func (s *storageFilterStore) GetWithPresence(key []byte) ([]byte, bool, error) {
@@ -1316,16 +1316,7 @@ func (s *storageFilterStore) GetPrefixedHash8(prefix []byte, hash [32]byte) (val
 }
 
 func (s *storageFilterStore) View(key []byte, fn func([]byte) error) error {
-	if v, ok := s.KeyValueStore.(interface {
-		View([]byte, func([]byte) error) error
-	}); ok {
-		return v.View(key, fn)
-	}
-	val, err := s.KeyValueStore.Get(key)
-	if err != nil {
-		return err
-	}
-	return fn(val)
+	return sidecarView(s.KeyValueStore, key, fn)
 }
 
 func (s *storageFilterStore) Put(key, value []byte) error {
@@ -1429,15 +1420,7 @@ func (s *storageFilterStore) Path() string {
 }
 
 func (s *storageFilterStore) SeekPrefix(prefix, start []byte) ([]byte, []byte, bool, error) {
-	if seeker, ok := s.KeyValueStore.(pointread.PrefixSeeker); ok {
-		return seeker.SeekPrefix(prefix, start)
-	}
-	it := s.NewIterator(prefix, start)
-	defer it.Release()
-	if !it.Next() {
-		return nil, nil, false, it.Error()
-	}
-	return bytes.Clone(it.Key()), bytes.Clone(it.Value()), true, it.Error()
+	return pointread.SeekFirst(s.KeyValueStore, prefix, start)
 }
 
 func (s *storageFilterStore) DeleteRange(start, end []byte) error {
@@ -1506,7 +1489,7 @@ func (s *storageFilterSnapshotStore) NewPointReadView() (pointread.View, error) 
 	return nil, pointread.ErrKeyValueSnapshotUnsupported
 }
 
-func (s *storageFilterSnapshotStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
+func (s *storageFilterStore) NewKeyValueSnapshot() (pointread.KeyValueSnapshot, error) {
 	if kvSnap, ok := s.KeyValueStore.(pointread.KeyValueSnapshotter); ok {
 		return kvSnap.NewKeyValueSnapshot()
 	}
@@ -1519,6 +1502,7 @@ func (s *storageFilterSnapshotStore) SeekPrefixBefore(prefix, upper []byte) ([]b
 
 type storageFilterBatch struct {
 	ethdb.Batch
+	stageCommitHooks
 	tracker *EmptySloadTracker
 	keySlab []byte
 	offsets []uint32
@@ -1634,16 +1618,22 @@ func (b *storageFilterBatch) Write() error {
 		start, end := b.offsets[i], b.offsets[i+1]
 		b.tracker.ObserveSolidifiedKVWrite(b.keySlab[start:end])
 	}
-	return b.Batch.Write()
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	b.stageCommitHooks.run()
+	return nil
 }
 
 func (b *storageFilterBatch) Reset() {
+	b.stageCommitHooks = nil
 	b.Batch.Reset()
 	b.keySlab = b.keySlab[:0]
 	b.offsets = b.offsets[:0]
 }
 
 func (b *storageFilterBatch) Close() {
+	b.stageCommitHooks = nil
 	if closer, ok := b.Batch.(interface{ Close() }); ok {
 		closer.Close()
 	}

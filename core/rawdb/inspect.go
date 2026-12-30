@@ -55,6 +55,8 @@ type inspectKeyspace struct {
 }
 
 var inspectSingletons = []inspectKeyspace{
+	{name: "paged-delegation-layout", pattern: "=" + string(pagedDelegationLayoutKey), key: pagedDelegationLayoutKey},
+	{name: "ancient-restore-alignment", pattern: "=" + string(ancientRestoreAlignmentBoundaryKey), key: ancientRestoreAlignmentBoundaryKey},
 	{name: "genesis-blackhole-address", pattern: "=GenesisBlackholeAddr", key: genesisBlackholeAddrKey},
 	{name: "state-genesis-recipe", pattern: "=state-muhash3072-genesis-recipe-v1", key: stateGenesisRecipeKey},
 	{name: "state-muhash3072-head", pattern: "=state-muhash3072-head-v1", key: stateMuHashCommitmentHeadKey},
@@ -77,6 +79,10 @@ var inspectSingletons = []inspectKeyspace{
 }
 
 var inspectPrefixes = []inspectKeyspace{
+	{name: "call-trace-block", pattern: string(callTraceBlockPrefix) + "*", prefix: callTraceBlockPrefix},
+	{name: "call-trace-posting", pattern: string(callTracePostingPrefix) + "*", prefix: callTracePostingPrefix},
+	{name: "call-trace-meta", pattern: string(callTraceMetaPrefix) + "*", prefix: callTraceMetaPrefix},
+	{name: "state-history-index-meta", pattern: string(stateHistoryIndexMetaPrefix) + "*", prefix: stateHistoryIndexMetaPrefix},
 	{name: "state-commitment-domain", pattern: "state-commitment-domain-v1-*", prefix: stateCommitmentDomainPrefix},
 	{name: "state-account-latest", pattern: "state-account-latest-v1-*", prefix: stateAccountLatestPrefix},
 	{name: "state-kv-generation", pattern: "state-kv-generation-v2-*", prefix: stateKVGenerationPrefix},

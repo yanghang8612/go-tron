@@ -824,3 +824,34 @@ func TestCollectorIterateExternalSort(t *testing.T) {
 		t.Fatalf("stats=%+v", stats)
 	}
 }
+
+func TestSpillRunRejectsRecordAlignedTruncation(t *testing.T) {
+	for _, name := range []string{"initial", "merged"} {
+		t.Run(name, func(t *testing.T) {
+			c := newTestCollector(t, Options{BufferLimit: 1024})
+			defer c.Close()
+			mustPut(t, c, "a", "1")
+			mustPut(t, c, "b", "2")
+			if err := c.spillBuffer(); err != nil {
+				t.Fatal(err)
+			}
+			if name == "merged" {
+				mustPut(t, c, "b", "3")
+				mustPut(t, c, "c", "4")
+				if err := c.spillBuffer(); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.mergeRunChunkToFile(2, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Keep a complete header and exactly the first complete record.
+			if err := os.Truncate(c.runFiles[0], int64(len(runFileMagic)+8+runEntryHeaderSize+2)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Load(newRecordingWriter()); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("truncated %s run: %v", name, err)
+			}
+		})
+	}
+}

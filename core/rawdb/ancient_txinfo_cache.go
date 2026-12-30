@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -76,29 +77,37 @@ func (c *ancientTxInfoCache) get(key ancientTxInfoCacheKey) ([]*corepb.Transacti
 	return cloneTransactionInfos(src), true
 }
 
-func (c *ancientTxInfoCache) getAt(key ancientTxInfoCacheKey, txIndex int) (*corepb.TransactionInfo, int, bool) {
+func (c *ancientTxInfoCache) getAt(key ancientTxInfoCacheKey, txIndex int, block *types.Block) (*corepb.TransactionInfo, int, bool, error) {
 	if c == nil {
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	c.mu.Lock()
 	if c.entries == nil {
 		c.mu.Unlock()
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	elem, ok := c.entries[key]
 	if !ok {
 		c.mu.Unlock()
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	c.lru.MoveToFront(elem)
 	src := elem.Value.(*ancientTxInfoCacheEntry).infos
+	c.mu.Unlock()
+	// The by-number reader can populate the cache without a block. Verify
+	// explicit IDs against the current body before trusting a positional hit.
+	txs := block.Transactions()
+	if txIndex >= 0 && txIndex < len(src) && txIndex < len(txs) {
+		if info := src[txIndex]; info != nil && len(info.Id) != 0 && !matchesTransactionIndexHash(txs[txIndex], info.Id) {
+			return nil, 0, true, errTransactionInfoEntryHashMismatch(key.blockNum, txIndex, info.Id, types.CanonicalJavaTransactionHash(txs[txIndex]), "cached transaction info")
+		}
+	}
 	n := len(src)
 	var item *corepb.TransactionInfo
 	if txIndex >= 0 && txIndex < n && src[txIndex] != nil {
 		item = proto.Clone(src[txIndex]).(*corepb.TransactionInfo)
 	}
-	c.mu.Unlock()
-	return item, n, true
+	return item, n, true, nil
 }
 
 func (c *ancientTxInfoCache) put(key ancientTxInfoCacheKey, infos []*corepb.TransactionInfo) {

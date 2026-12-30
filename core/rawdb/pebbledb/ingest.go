@@ -534,17 +534,6 @@ func (s *pebbleSSTIngestSession) NewShardWriter(name string) (SSTShardWriter, er
 	return w, nil
 }
 
-func (s *pebbleSSTIngestSession) recordShardResult(files []SSTFileMeta, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil && s.shardErr == nil {
-		s.shardErr = err
-	}
-	if err == nil && len(files) > 0 {
-		s.files = append(s.files, files...)
-	}
-}
-
 func (s *pebbleSSTIngestSession) Commit() (SSTIngestStats, error) {
 	s.mu.Lock()
 	if s.closed || s.aborted {
@@ -556,15 +545,18 @@ func (s *pebbleSSTIngestSession) Commit() (SSTIngestStats, error) {
 		err := s.shardErr
 		stageDir := s.stageDir
 		s.mu.Unlock()
+		for _, sh := range s.shards {
+			sh.abort(true)
+		}
 		_ = os.RemoveAll(stageDir)
 		return SSTIngestStats{}, err
 	}
 	for _, shard := range s.shards {
-		if !shard.finished.Load() {
+		if !shard.finished.Load() || shard.aborted.Load() {
 			stageDir := s.stageDir
 			s.mu.Unlock()
 			for _, sh := range s.shards {
-				sh.Abort()
+				sh.abort(true)
 			}
 			_ = os.RemoveAll(stageDir)
 			return SSTIngestStats{}, errSSTSessionShardPending
@@ -614,10 +606,11 @@ func (s *pebbleSSTIngestSession) Abort() error {
 	stageDir := s.stageDir
 	s.mu.Unlock()
 
-	if !wasClosed {
-		for _, shard := range shards {
-			shard.Abort()
-		}
+	if wasClosed {
+		return nil // Commit owns staged files and cleanup.
+	}
+	for _, shard := range shards {
+		shard.abort(true)
 	}
 	if stageDir != "" {
 		if err := os.RemoveAll(stageDir); err != nil && !os.IsNotExist(err) {
@@ -628,6 +621,7 @@ func (s *pebbleSSTIngestSession) Abort() error {
 }
 
 type pebbleSSTShardWriter struct {
+	mu       sync.Mutex // serialize cleanup with writes and finalization of this shard
 	session  *pebbleSSTIngestSession
 	id       uint64
 	name     string
@@ -642,6 +636,8 @@ type pebbleSSTShardWriter struct {
 }
 
 func (w *pebbleSSTShardWriter) Put(key, value []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.finished.Load() || w.aborted.Load() {
 		return errSSTWriterClosed
 	}
@@ -688,10 +684,12 @@ func (w *pebbleSSTShardWriter) Put(key, value []byte) error {
 }
 
 func (w *pebbleSSTShardWriter) Finish() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.aborted.Load() {
 		return errSSTWriterClosed
 	}
-	if !w.finished.CompareAndSwap(false, true) {
+	if w.finished.Load() {
 		return w.err
 	}
 	if w.current != nil {
@@ -714,11 +712,30 @@ func (w *pebbleSSTShardWriter) Finish() error {
 		}
 		w.files = nil
 	}
-	w.session.recordShardResult(w.files, w.err)
+	s := w.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w.err != nil && s.shardErr == nil {
+		s.shardErr = w.err
+	}
+	if w.err == nil {
+		s.files = append(s.files, w.files...)
+	}
+	w.finished.Store(true)
 	return w.err
 }
 
-func (w *pebbleSSTShardWriter) Abort() {
+func (w *pebbleSSTShardWriter) Abort() { w.abort(false) }
+
+func (w *pebbleSSTShardWriter) abort(sessionCleanup bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// Once Commit takes ownership, only session cleanup may discard data.
+	w.session.mu.Lock()
+	defer w.session.mu.Unlock()
+	if w.session.closed && !sessionCleanup {
+		return
+	}
 	if !w.aborted.CompareAndSwap(false, true) {
 		return
 	}
@@ -778,17 +795,17 @@ func (s *batchFallbackIngestSession) Commit() (SSTIngestStats, error) {
 		shards := append([]*batchFallbackShardWriter(nil), s.shards...)
 		s.mu.Unlock()
 		for _, sh := range shards {
-			sh.Abort()
+			sh.abort(true)
 		}
 		return SSTIngestStats{}, err
 	}
 	var nonEmpty []*batchFallbackShardWriter
 	for _, shard := range s.shards {
-		if !shard.finished.Load() {
+		if !shard.finished.Load() || shard.aborted.Load() {
 			shards := append([]*batchFallbackShardWriter(nil), s.shards...)
 			s.mu.Unlock()
 			for _, sh := range shards {
-				sh.Abort()
+				sh.abort(true)
 			}
 			return SSTIngestStats{}, errSSTSessionShardPending
 		}
@@ -810,8 +827,10 @@ func (s *batchFallbackIngestSession) Commit() (SSTIngestStats, error) {
 			return SSTIngestStats{}, fmt.Errorf("pebbledb: overlapping fallback shard key ranges [%x..%x] and [%x..%x]",
 				nonEmpty[i-1].smallestKey, nonEmpty[i-1].largestKey, shard.smallestKey, shard.largestKey)
 		}
+	}
+	for _, shard := range nonEmpty {
 		if shard.batcher != nil {
-			for _, b := range shard.batches {
+			for j, b := range shard.batches {
 				if err := b.Write(); err != nil {
 					for _, sh := range nonEmpty {
 						sh.closeBatches()
@@ -819,6 +838,7 @@ func (s *batchFallbackIngestSession) Commit() (SSTIngestStats, error) {
 					return SSTIngestStats{}, err
 				}
 				b.Close()
+				shard.batches[j] = nil
 			}
 			shard.batches = nil
 		} else {
@@ -848,13 +868,14 @@ func (s *batchFallbackIngestSession) Abort() error {
 	s.mu.Unlock()
 	if !wasClosed {
 		for _, shard := range shards {
-			shard.Abort()
+			shard.abort(true)
 		}
 	}
 	return nil
 }
 
 type batchFallbackShardWriter struct {
+	mu          sync.Mutex // serialize cleanup with writes and finalization of this shard
 	session     *batchFallbackIngestSession
 	name        string
 	batcher     ethdb.Batcher
@@ -871,6 +892,8 @@ type batchFallbackShardWriter struct {
 }
 
 func (w *batchFallbackShardWriter) Put(key, value []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.finished.Load() || w.aborted.Load() {
 		return errSSTWriterClosed
 	}
@@ -913,10 +936,12 @@ func (w *batchFallbackShardWriter) Put(key, value []byte) error {
 }
 
 func (w *batchFallbackShardWriter) Finish() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.aborted.Load() {
 		return errSSTWriterClosed
 	}
-	if !w.finished.CompareAndSwap(false, true) {
+	if w.finished.Load() {
 		return w.err
 	}
 	if w.curBatch != nil {
@@ -929,16 +954,27 @@ func (w *batchFallbackShardWriter) Finish() error {
 	}
 	if w.err != nil {
 		w.closeBatches()
-		w.session.mu.Lock()
-		if w.session.shardErr == nil {
-			w.session.shardErr = w.err
-		}
-		w.session.mu.Unlock()
 	}
+	w.session.mu.Lock()
+	defer w.session.mu.Unlock()
+	if w.err != nil && w.session.shardErr == nil {
+		w.session.shardErr = w.err
+	}
+	w.finished.Store(true)
 	return w.err
 }
 
-func (w *batchFallbackShardWriter) Abort() {
+func (w *batchFallbackShardWriter) Abort() { w.abort(false) }
+
+func (w *batchFallbackShardWriter) abort(sessionCleanup bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// Once Commit takes ownership, only session cleanup may discard data.
+	w.session.mu.Lock()
+	defer w.session.mu.Unlock()
+	if w.session.closed && !sessionCleanup {
+		return
+	}
 	if !w.aborted.CompareAndSwap(false, true) {
 		return
 	}
@@ -951,7 +987,9 @@ func (w *batchFallbackShardWriter) closeBatches() {
 		w.curBatch = nil
 	}
 	for _, b := range w.batches {
-		b.Close()
+		if b != nil {
+			b.Close()
+		}
 	}
 	w.batches = nil
 	w.direct = nil

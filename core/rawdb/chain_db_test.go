@@ -342,6 +342,9 @@ func TestChainDBFreezerReader(t *testing.T) {
 	}
 
 	cdb := NewChainDB(NewMemoryDatabase(), NewFreezerReader(f))
+	if tail, ok := cdb.AncientReader.(interface{ TransactionIndexTail() uint64 }); !ok || tail.TransactionIndexTail() != f.TransactionIndexTail() {
+		t.Fatal("freezer reader did not forward transaction index tail")
+	}
 
 	// In-bounds read works.
 	got, err := cdb.Ancient("headers", 0)

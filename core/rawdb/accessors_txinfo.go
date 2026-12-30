@@ -86,7 +86,9 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 				return nil, hasRaw, rawErr
 			} else if hasRaw {
 				ck := makeAncientTxInfoCacheKey(hit.blockNum, data)
-				if info, totalInfos, cached := db.ancientTxInfos.getAt(ck, hit.txIndex); cached {
+				if info, totalInfos, cached, err := db.ancientTxInfos.getAt(ck, hit.txIndex, hit.block); err != nil {
+					return nil, true, err
+				} else if cached {
 					if totalInfos == len(hit.block.Transactions()) {
 						if hit.txIndex >= totalInfos || info == nil {
 							return nil, false, nil
@@ -152,7 +154,7 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 		return nil, false, err
 	}
 	if ok && lookup.BlockNum == blockNum {
-		matchesBlock, err := coldTransactionPositionMatchesReadableBlock(db, txID, lookup)
+		tx, matchesBlock, err := matchColdTransactionPosition(db, txID, lookup)
 		if err != nil {
 			return nil, true, err
 		}
@@ -166,7 +168,9 @@ func readTransactionInfoFromCanonicalBlock(db *ChainDB, txID []byte) (*corepb.Tr
 				return info, true, nil
 			}
 			if err := validateTransactionInfoIDForKey(txID, info, "read transaction info by cold position"); err != nil {
-				return info, true, err
+				if tx == nil || !matchesTransactionIndexHash(tx, info.GetId()) {
+					return info, true, err
+				}
 			}
 			if transactionInfoBlockNumberMatches(info.BlockNumber, blockNum) {
 				return info, true, nil
@@ -321,45 +325,50 @@ func readColdTransactionIndexByHash(db *ChainDB, txHash []byte) (ChainIndexTxLoo
 }
 
 func coldTransactionPositionMatchesReadableBlock(db *ChainDB, txID []byte, lookup ChainIndexTxLookup) (bool, error) {
+	_, ok, err := matchColdTransactionPosition(db, txID, lookup)
+	return ok, err
+}
+
+// Below body retention, a sidecar position can still be used for an exact
+// ID match. Only a readable transaction can establish a second hash alias.
+func matchColdTransactionPosition(db *ChainDB, txID []byte, lookup ChainIndexTxLookup) (*types.Transaction, bool, error) {
 	block, ok, err := ReadBlockStrict(db, lookup.BlockNum)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if !ok {
-		return true, nil
+		return nil, true, nil
 	}
 	txs := block.Transactions()
-	txIndex := int(lookup.TxIndex)
-	if txIndex < 0 || txIndex >= len(txs) {
-		return false, nil
+	if uint64(lookup.TxIndex) >= uint64(len(txs)) {
+		return nil, false, nil
 	}
-	tx := txs[txIndex]
-	if tx == nil {
-		return false, nil
+	tx := txs[lookup.TxIndex]
+	return tx, matchesTransactionIndexHash(tx, txID), nil
+}
+
+func matchesTransactionIndexHash(tx *types.Transaction, want []byte) bool {
+	hashes, n := TransactionIndexHashes(tx)
+	for _, hash := range hashes[:n] {
+		if bytes.Equal(hash[:], want) {
+			return true
+		}
 	}
-	txHash := tx.Hash()
-	return bytes.Equal(txHash[:], txID), nil
+	return false
 }
 
 func findTransactionInBlock(block *types.Block, txID []byte, ordinal int, hasOrdinal bool) (*types.Transaction, int, bool) {
 	txs := block.Transactions()
 	if hasOrdinal && ordinal >= 0 && ordinal < len(txs) {
-		if tx := txs[ordinal]; tx != nil {
-			txHash := tx.Hash()
-			if bytes.Equal(txHash[:], txID) {
-				return tx, ordinal, true
-			}
+		if tx := txs[ordinal]; matchesTransactionIndexHash(tx, txID) {
+			return tx, ordinal, true
 		}
 	}
 	for txIndex, tx := range txs {
 		if hasOrdinal && txIndex == ordinal {
 			continue
 		}
-		if tx == nil {
-			continue
-		}
-		txHash := tx.Hash()
-		if bytes.Equal(txHash[:], txID) {
+		if matchesTransactionIndexHash(tx, txID) {
 			return tx, txIndex, true
 		}
 	}
@@ -708,7 +717,13 @@ func ReadTransactionInfosForBlockStrict(db *ChainDB, block *types.Block) ([]*cor
 			reuse = block
 		}
 	}
-	return readTransactionInfosByBlockStrict(db, block.Number(), reuse)
+	infos, ok, err := readTransactionInfosByBlockStrict(db, block.Number(), reuse)
+	if err == nil && ok {
+		if err := ValidateTransactionInfosForBlock(block.Number(), block.Transactions(), infos, "read transaction infos for block"); err != nil {
+			return nil, true, err
+		}
+	}
+	return infos, ok, err
 }
 
 // ReadBlockAndTransactionInfosStrict authenticates the body before decoding
@@ -1003,36 +1018,25 @@ func TransactionIndexHashes(tx *types.Transaction) (out [2]common.Hash, count in
 // CountTransactionIndexRows returns the exact number of deduplicated hot `tx-*`
 // index keys emitted by WriteTransactionIndices for txs.
 func CountTransactionIndexRows(txs []*types.Transaction) int {
-	if len(txs) == 0 {
-		return 0
-	}
-	var seen map[common.Hash]struct{}
-	total := 0
-	for i, tx := range txs {
+	return visitTransactionIndexHashes(txs, nil)
+}
+
+// visitTransactionIndexHashes enumerates unique hot keys in first-seen order.
+func visitTransactionIndexHashes(txs []*types.Transaction, visit func(common.Hash)) int {
+	seen := make(map[common.Hash]struct{}, len(txs))
+	for _, tx := range txs {
 		pair, n := TransactionIndexHashes(tx)
-		if n == 0 {
-			continue
-		}
-		if n == 1 && seen == nil {
-			total++
-			continue
-		}
-		if seen == nil {
-			seen = make(map[common.Hash]struct{}, len(txs)+2)
-			for j := 0; j < i; j++ {
-				if p, pn := TransactionIndexHashes(txs[j]); pn > 0 {
-					seen[p[0]] = struct{}{}
-				}
+		for _, hash := range pair[:n] {
+			if _, dup := seen[hash]; dup {
+				continue
 			}
-		}
-		for k := 0; k < n; k++ {
-			if _, dup := seen[pair[k]]; !dup {
-				seen[pair[k]] = struct{}{}
-				total++
+			seen[hash] = struct{}{}
+			if visit != nil {
+				visit(hash)
 			}
 		}
 	}
-	return total
+	return len(seen)
 }
 
 // WriteTransactionIndices stores tx-hash to block-number mappings for every
@@ -1043,30 +1047,13 @@ func WriteTransactionIndices(db ethdb.KeyValueWriter, txs []*types.Transaction, 
 	if len(txs) == 0 {
 		return nil
 	}
-	hashes := make([]common.Hash, 0, len(txs))
-	var seen map[common.Hash]struct{}
 	for _, tx := range txs {
 		if tx == nil {
 			return errors.New("rawdb: nil transaction during write transaction index")
 		}
-		pair, n := TransactionIndexHashes(tx)
-		if n == 1 && seen == nil {
-			hashes = append(hashes, pair[0])
-			continue
-		}
-		if seen == nil {
-			seen = make(map[common.Hash]struct{}, len(txs)+2)
-			for _, prev := range hashes {
-				seen[prev] = struct{}{}
-			}
-		}
-		for k := 0; k < n; k++ {
-			if _, dup := seen[pair[k]]; !dup {
-				seen[pair[k]] = struct{}{}
-				hashes = append(hashes, pair[k])
-			}
-		}
 	}
+	hashes := make([]common.Hash, 0, len(txs))
+	visitTransactionIndexHashes(txs, func(hash common.Hash) { hashes = append(hashes, hash) })
 	num := make([]byte, 8)
 	binary.BigEndian.PutUint64(num, blockNum)
 	keyBuf := make([]byte, len(txPrefix)+common.HashLength)
@@ -1201,9 +1188,9 @@ func ReadTransactionIndexSinceStrictWithCursorAndChainIndex(db *ChainDB, txCurso
 			return hit.blockNum, true, nil
 		}
 	}
-	if db != nil && db.chainIndex != nil && len(txHash) == common.HashLength {
+	if db != nil && (db.chainIndex != nil || chainIndex != nil) {
 		minChainIndex := minBlock
-		if ancientCoverage > minChainIndex {
+		if ancientCoverage > minChainIndex && transactionIndexTail(db.AncientReader) <= minBlock {
 			minChainIndex = ancientCoverage
 		}
 		var hash common.Hash
@@ -1222,13 +1209,11 @@ func ReadTransactionIndexSinceStrictWithCursorAndChainIndex(db *ChainDB, txCurso
 			}
 			return num, true, nil
 		}
-		if ancientCoverage <= minBlock {
-			num, ok, err := readColdChainIndexBlockNumberByHash(db, txHash)
-			if err != nil || !ok || num < minBlock {
-				return 0, false, err
-			}
-			return num, true, nil
+		num, ok, err := readColdChainIndexBlockNumberByHash(db, txHash)
+		if err != nil || !ok || num < minBlock {
+			return 0, false, err
 		}
+		return num, true, nil
 	}
 	return 0, false, nil
 }

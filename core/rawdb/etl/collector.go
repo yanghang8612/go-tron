@@ -21,7 +21,7 @@ const (
 	defaultBufferLimit            = 64 * 1024 * 1024
 	defaultBatchSize              = ethdb.IdealBatchSize
 	defaultMaxMergeFanIn          = 64
-	runFileMagic                  = "gtronetl1"
+	runFileMagic                  = "gtronetl2" // followed by the expected uint64 record count
 	runEntryHeaderSize            = 17
 	collectorRowSlabShift         = 12
 	collectorRowSlabSize          = 1 << collectorRowSlabShift
@@ -688,6 +688,10 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := binary.Write(w, binary.BigEndian, uint64(len(order))); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	for i, row := range order {
 		if i&1023 == 0 {
 			if err := c.checkpoint(0); err != nil {
@@ -991,6 +995,12 @@ func (c *Collector) mergeRunChunkToFile(chunkLen int, interrupted func() bool) e
 	if _, err := w.WriteString(runFileMagic); err != nil {
 		return err
 	}
+	// Duplicate groups collapse during a merge. Backfill the output count
+	// after flushing, before publishing the temporary file.
+	var entries uint64
+	if err := binary.Write(w, binary.BigEndian, entries); err != nil {
+		return err
+	}
 
 	var (
 		haveGroup   bool
@@ -1003,6 +1013,7 @@ func (c *Collector) mergeRunChunkToFile(chunkLen int, interrupted func() bool) e
 		if !haveGroup {
 			return nil
 		}
+		entries++
 		return writeRunEntry(w, entry{
 			key:   groupKey,
 			value: winnerValue,
@@ -1057,6 +1068,11 @@ func (c *Collector) mergeRunChunkToFile(chunkLen int, interrupted func() bool) e
 		return err
 	}
 	if err := w.Flush(); err != nil {
+		return err
+	}
+	var count [8]byte
+	binary.BigEndian.PutUint64(count[:], entries)
+	if _, err := tmp.WriteAt(count[:], int64(len(runFileMagic))); err != nil {
 		return err
 	}
 	tmpClosed = true
@@ -1540,14 +1556,15 @@ func resizeRunEntryBuffer(buffer []byte, size int) []byte {
 }
 
 type runReader struct {
-	index    int
-	file     *os.File
-	reader   *bufio.Reader
-	current  entry
-	prefix   [2]uint64
-	keyBuf   []byte
-	valueBuf []byte
-	has      bool
+	expectedEntries, entriesRead uint64
+	index                        int
+	file                         *os.File
+	reader                       *bufio.Reader
+	current                      entry
+	prefix                       [2]uint64
+	keyBuf                       []byte
+	valueBuf                     []byte
+	has                          bool
 }
 
 func openRunReader(path string, index int) (*runReader, error) {
@@ -1585,18 +1602,30 @@ func openRunReaderCheckpoint(path string, index int, checkpoint func(uint64) err
 		_ = file.Close()
 		return nil, fmt.Errorf("etl: invalid run file %q", path)
 	}
+	if err := binary.Read(rr.reader, binary.BigEndian, &rr.expectedEntries); err != nil {
+		releaseRunReader(rr.reader)
+		_ = file.Close()
+		return nil, err
+	}
 	return rr, nil
 }
 
 func (r *runReader) next() error {
 	e, err := readRunEntryReuse(r.reader, &r.keyBuf, &r.valueBuf)
-	if errors.Is(err, io.EOF) {
+	if err == io.EOF {
+		if r.entriesRead != r.expectedEntries {
+			return fmt.Errorf("etl: run %q read %d of %d entries: %w", r.file.Name(), r.entriesRead, r.expectedEntries, io.ErrUnexpectedEOF)
+		}
 		r.has = false
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	if r.entriesRead >= r.expectedEntries {
+		return fmt.Errorf("etl: extra record in run %q", r.file.Name())
+	}
+	r.entriesRead++
 	r.current = e
 	r.prefix = entryKeyPrefix(e.key)
 	r.has = true

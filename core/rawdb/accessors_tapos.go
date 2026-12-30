@@ -2,6 +2,7 @@ package rawdb
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -106,4 +107,48 @@ func ReadTaposRefNoCopy(db ethdb.KeyValueReader, refBlockBytes []byte) []byte {
 		return nil
 	}
 	return v
+}
+
+// ReadTaposRefStrict distinguishes an absent slot from malformed data or a
+// storage failure. Returned bytes are owned by the caller.
+func ReadTaposRefStrict(db ethdb.KeyValueReader, refBlockBytes []byte) ([]byte, bool, error) {
+	return readTaposRefStrict(db, refBlockBytes, false)
+}
+
+// ReadTaposRefNoCopyStrict may return immutable bytes borrowed from the reader.
+func ReadTaposRefNoCopyStrict(db ethdb.KeyValueReader, refBlockBytes []byte) ([]byte, bool, error) {
+	return readTaposRefStrict(db, refBlockBytes, true)
+}
+
+// ReadTaposRefByBlockNumStrict selects the low 16 bits of blockNum.
+func ReadTaposRefByBlockNumStrict(db ethdb.KeyValueReader, blockNum uint64) ([]byte, bool, error) {
+	ref := taposRefBytes(blockNum)
+	return ReadTaposRefStrict(db, ref[:])
+}
+
+func readTaposRefStrict(db ethdb.KeyValueReader, ref []byte, borrow bool) ([]byte, bool, error) {
+	if len(ref) != 2 {
+		return nil, false, fmt.Errorf("rawdb: TAPOS reference length %d, want 2", len(ref))
+	}
+	var v []byte
+	var err error
+	if r, ok := db.(cachedNoCopyKeyPartsReader); borrow && ok {
+		v, err = r.GetNoCopyCachedKeyParts(taposPrefix, ref)
+		if err != nil && isHotKeyNotFoundError(db, err) {
+			return nil, false, nil
+		}
+	} else {
+		var present bool
+		v, present, err = readPresentValue(db, taposKey(ref), "TAPOS slot")
+		if err == nil && !present {
+			return nil, false, nil
+		}
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(v) != 8 {
+		return nil, true, fmt.Errorf("rawdb: TAPOS slot %x has length %d, want 8", ref, len(v))
+	}
+	return v, true, nil
 }

@@ -888,22 +888,23 @@ func DeleteCallTraceBlocksRangeIfPresent(db ethdb.KeyValueStore, fromBlock, toBl
 // DeleteCallTracePostingsFromEpoch deletes all hot call-trace-posting-v1 keys
 // belonging to epochs >= fromEpoch when any such key is present.
 func DeleteCallTracePostingsFromEpoch(db ethdb.KeyValueStore, fromEpoch uint64) error {
+	_, err := deleteCallTracePostingsFromEpoch(db, fromEpoch)
+	return err
+}
+
+func deleteCallTracePostingsFromEpoch(db ethdb.KeyValueStore, fromEpoch uint64) (bool, error) {
 	if db == nil {
-		return errors.New("rawdb: nil db for DeleteCallTracePostingsFromEpoch")
+		return false, errors.New("rawdb: nil db for DeleteCallTracePostingsFromEpoch")
 	}
 	var startSuffix [8]byte
 	binary.BigEndian.PutUint64(startSuffix[:], fromEpoch)
 	it := db.NewIterator(callTracePostingPrefix, startSuffix[:])
 	hasAny := it.Next()
-	iterErr := it.Error()
 	it.Release()
-	if iterErr != nil {
-		return iterErr
+	if err := it.Error(); err != nil || !hasAny {
+		return false, err
 	}
-	if !hasAny {
-		return nil
-	}
-	return deleteKeyRange(db, callTracePostingEpochPrefix(fromEpoch), prefixUpperBound(callTracePostingPrefix))
+	return true, deleteKeyRange(db, callTracePostingEpochPrefix(fromEpoch), prefixUpperBound(callTracePostingPrefix))
 }
 
 // CleanupOrphanedCallTracesAbove deletes any hot call-trace-block-v1-* rows
@@ -917,8 +918,8 @@ func CleanupOrphanedCallTracesAbove(db ethdb.KeyValueStore, headNum uint64) (boo
 	binary.BigEndian.PutUint64(startSuffix[:], headNum+1)
 	it := db.NewIterator(callTraceBlockPrefix, startSuffix[:])
 	hasFutureBlocks := it.Next()
-	iterErr := it.Error()
 	it.Release()
+	iterErr := it.Error()
 	if iterErr != nil {
 		return false, iterErr
 	}
@@ -926,19 +927,12 @@ func CleanupOrphanedCallTracesAbove(db ethdb.KeyValueStore, headNum uint64) (boo
 	if err != nil {
 		return false, err
 	}
-	if !hasFutureBlocks && (!hasStage || ctRow.BlockNum <= headNum) {
-		return false, nil
-	}
-	if hasFutureBlocks {
-		if err := deleteKeyRange(db, callTraceBlockKey(headNum+1), prefixUpperBound(callTraceBlockPrefix)); err != nil {
-			return false, err
-		}
-	}
+	// Older interrupted cleanups may have removed the block rows already.
+	// Repair postings independently and keep the block rows until the last step.
 	headEpoch := CallTracePostingEpoch(headNum)
-	if headEpoch < ^uint64(0) {
-		if err := DeleteCallTracePostingsFromEpoch(db, headEpoch+1); err != nil {
-			return false, err
-		}
+	futurePostings, err := deleteCallTracePostingsFromEpoch(db, headEpoch+1)
+	if err != nil {
+		return false, err
 	}
 	// Trim or delete any posting frames in headEpoch that already recorded hits > headNum.
 	epPrefix := callTracePostingEpochPrefix(headEpoch)
@@ -978,8 +972,8 @@ func CleanupOrphanedCallTracesAbove(db ethdb.KeyValueStore, headNum uint64) (boo
 			pending++
 		}
 	}
-	pErr := pit.Error()
 	pit.Release()
+	pErr := pit.Error()
 	if pErr != nil {
 		return false, pErr
 	}
@@ -988,7 +982,12 @@ func CleanupOrphanedCallTracesAbove(db ethdb.KeyValueStore, headNum uint64) (boo
 			return false, err
 		}
 	}
-	return true, nil
+	if hasFutureBlocks {
+		if err := deleteKeyRange(db, callTraceBlockKey(headNum+1), prefixUpperBound(callTraceBlockPrefix)); err != nil {
+			return false, err
+		}
+	}
+	return hasFutureBlocks || futurePostings || pending > 0 || (hasStage && ctRow.BlockNum > headNum), nil
 }
 
 func deleteKeyRange(db ethdb.KeyValueStore, start, end []byte) error {

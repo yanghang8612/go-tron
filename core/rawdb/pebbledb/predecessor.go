@@ -32,7 +32,9 @@ func seekBefore(source reverseIterSource, prefix, upper []byte) (key, value []by
 		key = bytes.Clone(it.Key())
 		value = bytes.Clone(it.Value())
 	}
-	retErr = errors.Join(it.Error(), it.Close())
+	if retErr = errors.Join(it.Error(), it.Close()); retErr != nil {
+		return nil, nil, false, retErr
+	}
 	return
 }
 func (d *Database) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {
@@ -44,7 +46,12 @@ func (d *Database) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool,
 	return seekBefore(d.db, prefix, upper)
 }
 func (s *keyValueSnapshot) SeekPrefixBefore(prefix, upper []byte) ([]byte, []byte, bool, error) {
-	if s == nil || s.snapshot == nil {
+	if s == nil {
+		return nil, nil, false, pebble.ErrClosed
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() || s.snapshot == nil {
 		return nil, nil, false, pebble.ErrClosed
 	}
 	return seekBefore(s.snapshot, prefix, upper)
