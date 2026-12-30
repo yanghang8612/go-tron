@@ -21,8 +21,8 @@ type wsTestBackend struct {
 	subCh chan<- *types.Block
 }
 
-func (b *wsTestBackend) SubscribeBlocks(ch chan<- *types.Block)   { b.subCh = ch }
-func (b *wsTestBackend) UnsubscribeBlocks(_ chan<- *types.Block)  {}
+func (b *wsTestBackend) SubscribeBlocks(ch chan<- *types.Block)  { b.subCh = ch }
+func (b *wsTestBackend) UnsubscribeBlocks(_ chan<- *types.Block) {}
 
 func (b *wsTestBackend) injectBlock(block *types.Block) {
 	if b.subCh != nil {

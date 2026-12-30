@@ -109,6 +109,11 @@ func (e notificationsUnsupportedError) Is(other error) bool {
 	return false
 }
 
+// errors.Is invokes Is on the received error, not on the target.
+func (e *jsonError) Is(target error) bool {
+	return target == ErrNotificationsUnsupported && ErrNotificationsUnsupported.Is(e)
+}
+
 type subscriptionNotFoundError struct{ namespace, subscription string }
 
 func (e *subscriptionNotFoundError) ErrorCode() int { return -32601 }

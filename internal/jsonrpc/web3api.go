@@ -1,7 +1,6 @@
 package jsonrpc
 
 import (
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/tronprotocol/go-tron/version"
 )
@@ -19,10 +18,11 @@ type Web3API struct{}
 // ClientVersion serves web3_clientVersion.
 func (Web3API) ClientVersion() string { return version.Web3ClientVersion() }
 
-// Sha3 serves web3_sha3: keccak256 of the input, returned as 0x-hex. The input
-// arrives as a 0x-hex string positional argument, mirroring the legacy handler
-// (which json-decodes params[0] then common.FromHex's it); common.FromHex is
-// lenient (no error on malformed hex), so no error return is needed.
-func (Web3API) Sha3(input string) string {
-	return hexBytes(crypto.Keccak256(common.FromHex(input)))
+// Sha3 serves web3_sha3 using Java's lenient byte syntax.
+func (Web3API) Sha3(input string) (string, error) {
+	data, err := decodeAddressHex(input)
+	if err != nil {
+		return "", &invalidParamsError{message: "invalid input value"}
+	}
+	return hexBytes(crypto.Keccak256(data)), nil
 }

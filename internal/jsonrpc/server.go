@@ -72,24 +72,9 @@ func isParallelSafeJSONRPCMethod(method string) bool {
 		"eth_hashrate",
 		"eth_accounts",
 		"eth_protocolVersion",
-		"debug_traceCall",
-		"debug_traceTransaction",
-		"debug_traceBlockByNumber",
-		"debug_traceBlockByHash",
-		"trace_call",
-		"trace_callMany",
-		"trace_transaction",
-		"trace_block",
-		"trace_filter",
-		"trace_get",
-		"trace_replayTransaction",
-		"trace_replayBlockTransactions",
 		"ots_getApiLevel",
 		"ots_hasCode",
 		"ots_getTransactionError",
-		"ots_traceTransaction",
-		"ots_getInternalOperations",
-		"ots_getContractCreator",
 		"ots_searchTransactionsBefore",
 		"ots_searchTransactionsAfter",
 		"ots_getBlockDetails",
@@ -101,8 +86,7 @@ func isParallelSafeJSONRPCMethod(method string) bool {
 		"net_version",
 		"net_peerCount",
 		"net_listening",
-		"gtron_freezerStatus",
-		"gtron_getPrecompileCalls":
+		"gtron_freezerStatus":
 		return true
 	default:
 		return false
@@ -123,14 +107,16 @@ var log = gtronlog.NewModule("api/jsonrpc")
 // Web3API/NetAPI/EthAPI services; WebSocket upgrades are handed to the TRON
 // subscription manager (newHeads/logs), which the framework does not own.
 type Server struct {
-	httpServer *http.Server
-	filters    *FilterManager
-	subMgr     *SubscriptionManager
-	listener   net.Listener
-	baseCancel context.CancelFunc
-	inFlightWG sync.WaitGroup
-	stopOnce   sync.Once
-	stopErr    error
+	httpServer       *http.Server
+	filters          *FilterManager
+	subMgr           *SubscriptionManager
+	mu               sync.Mutex // serializes lifecycle and handler admission
+	started, stopped bool
+	listener         net.Listener
+	baseCancel       context.CancelFunc
+	inFlightWG       sync.WaitGroup
+	stopOnce         sync.Once
+	stopErr          error
 }
 
 // ServerOptions configures optional JSON-RPC server behavior.
@@ -139,7 +125,7 @@ type ServerOptions struct {
 	LogQueryLimits     LogQueryLimits
 	MaxBatchSize       int // <= 0 means unlimited
 	MaxResponseSize    int // <= 0 means unlimited
-	MaxRequestSize     int // <= 0 uses rpc package default
+	MaxRequestSize     int // <= 0 uses DefaultMaxRequestSize
 	MaxFilters         int // <= 0 uses DefaultMaxFilters (1000)
 	MaxFilterItems     int // <= 0 uses DefaultMaxFilterItems (10000)
 	RateLimiter        *ratelimit.Manager
@@ -161,7 +147,7 @@ func formatBindAddr(addr string, port int) string {
 
 // NewServer creates a JSON-RPC server on the given port with default options.
 func NewServer(backend Backend, port int) *Server {
-	return NewServerWithOptions(backend, port, ServerOptions{})
+	return NewServerWithOptions(backend, port, ServerOptions{MaxResponseSize: DefaultMaxResponseSize})
 }
 
 // NewServerWithOptions creates a JSON-RPC server on the given port with
@@ -169,15 +155,15 @@ func NewServer(backend Backend, port int) *Server {
 // shared API rate limiting.
 func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server {
 	limits := opts.LogQueryLimits.normalized()
-	wsReadLimit := int64(opts.MaxRequestSize)
-	if wsReadLimit <= 0 {
-		wsReadLimit = DefaultMaxRequestSize
+	if opts.MaxRequestSize <= 0 {
+		opts.MaxRequestSize = DefaultMaxRequestSize
 	}
+	maxReqBytes := int64(opts.MaxRequestSize)
 	sm := newSubscriptionManagerWithConfig(subscriptionManagerOptions{
 		LogLimits:          limits,
 		RateLimiter:        opts.RateLimiter,
 		CORSAllowedOrigins: opts.CORSAllowedOrigins,
-		MaxReadBytes:       wsReadLimit,
+		MaxReadBytes:       maxReqBytes,
 		MaxConns:           opts.WSMaxConns,
 		MaxSubsPerConn:     opts.WSMaxSubsPerConn,
 		PingInterval:       opts.WSPingInterval,
@@ -206,9 +192,7 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	if bcb, ok := backend.(BatchContextBackend); ok {
 		rpcSrv.SetBatchContextWrapper(bcb.BeginBatchContext)
 	}
-	if opts.MaxRequestSize > 0 {
-		rpcSrv.SetHTTPBodyLimit(opts.MaxRequestSize)
-	}
+	rpcSrv.SetHTTPBodyLimit(opts.MaxRequestSize)
 	if opts.RateLimiter.Enabled() {
 		rl := opts.RateLimiter
 		rpcSrv.SetBatchItemRateLimiter(func(ctx context.Context) error {
@@ -253,10 +237,6 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	}
 	httpHandler = rpc.NewCORSMiddleware(opts.CORSAllowedOrigins, httpHandler)
 
-	maxReqBytes := int64(opts.MaxRequestSize)
-	if maxReqBytes <= 0 {
-		maxReqBytes = int64(rpc.DefaultHTTPBodyLimit)
-	}
 	corsMatcher := rpc.NewCORSOriginMatcher(opts.CORSAllowedOrigins)
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	srv := &Server{
@@ -270,19 +250,33 @@ func NewServerWithOptions(backend Backend, port int, opts ServerOptions) *Server
 	// permits across their entire lifetime; ServeWS enforces handshake + per-message
 	// rate limits, read-size caps, and subscription bounds directly.
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Stop closes admission under the same lock before waiting on the group.
+		srv.mu.Lock()
+		if srv.stopped {
+			srv.mu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		srv.inFlightWG.Add(1)
+		srv.mu.Unlock()
+		defer srv.inFlightWG.Done()
 		if websocket.IsWebSocketUpgrade(r) {
 			sm.ServeWS(w, r)
 			return
 		}
 		if maxReqBytes > 0 && r.ContentLength > maxReqBytes {
+			w.Header().Set("Connection", "close")
 			corsMatcher.ApplyHeaders(w, r)
 			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		srv.inFlightWG.Add(1)
-		defer srv.inFlightWG.Done()
-		reqCtx, cancel := rpc.WithHTTPRequestDeadlineCancel(r.Context(), time.Now())
+		// Handler can also be mounted on another HTTP server, whose request
+		// contexts do not inherit our BaseContext.
+		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
+		defer context.AfterFunc(baseCtx, cancel)()
+		reqCtx, stopDeadline := rpc.WithHTTPRequestDeadlineCancel(ctx, time.Now())
+		defer stopDeadline()
 		r = r.WithContext(reqCtx)
 		httpHandler.ServeHTTP(w, r)
 	})
@@ -313,21 +307,37 @@ func (s *Server) Handler() http.Handler {
 // ListenAddr returns the actual bind address after Start. It is useful for
 // tests that start the server on port 0.
 func (s *Server) ListenAddr() string {
-	if s == nil || s.listener == nil {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listener == nil {
 		return ""
 	}
 	return s.listener.Addr().String()
 }
 
 func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return errors.New("jsonrpc server stopped")
+	}
+	if s.started {
+		return errors.New("jsonrpc server already started")
+	}
 	ln, err := net.Listen("tcp", s.httpServer.Addr)
 	if err != nil {
 		return fmt.Errorf("jsonrpc listen: %w", err)
 	}
 	s.listener = ln
+	s.started = true
+	s.inFlightWG.Add(1)
 	addr := ln.Addr().String()
 	log.Info("JSON-RPC listening", "addr", addr)
 	go func() {
+		defer s.inFlightWG.Done()
 		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("JSON-RPC serve failed", "addr", addr, "err", err)
 		}
@@ -340,14 +350,11 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	s.stopOnce.Do(func() {
-		if s.filters != nil {
-			s.filters.Stop()
-		}
-		var wsErr error
+		s.mu.Lock()
+		s.stopped = true
+		s.mu.Unlock()
 		if s.subMgr != nil {
-			wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			wsErr = s.subMgr.Close(wsCtx)
-			wsCancel()
+			s.subMgr.beginClose()
 		}
 		var httpErr error
 		if s.httpServer != nil {
@@ -358,8 +365,17 @@ func (s *Server) Stop() error {
 		if s.baseCancel != nil {
 			s.baseCancel()
 		}
+		if httpErr != nil {
+			_ = s.httpServer.Close()
+		}
+		if s.filters != nil {
+			s.filters.Stop()
+		}
 		s.inFlightWG.Wait()
-		s.stopErr = errors.Join(wsErr, httpErr)
+		if s.subMgr != nil {
+			s.subMgr.connWG.Wait()
+		}
+		s.stopErr = httpErr
 	})
 	return s.stopErr
 }

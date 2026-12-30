@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -180,7 +181,7 @@ func (fm *FilterManager) fanOut(block *types.Block) {
 	var logs []*RPCLog
 	if logDemand {
 		for i, tx := range block.Transactions() {
-			info, err := fm.backend.GetTransactionInfo(tx.Hash())
+			info, err := fm.backend.GetTransactionInfo(types.CanonicalJavaTransactionHash(tx))
 			if err == nil {
 				logs = AppendFilterBlockLogs(logs, block, i, info, false)
 			}
@@ -192,6 +193,11 @@ func (fm *FilterManager) fanOut(block *types.Block) {
 
 // AppendFilterBlockLogs formats one transaction's logs in the live filter stream.
 func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *corepb.TransactionInfo, removed bool) []*RPCLog {
+	if len(info.GetLog()) == 0 {
+		return logs
+	}
+	txHash := hexHash(types.CanonicalJavaTransactionHash(block.Transactions()[index]))
+	blockHash := hexHash(types.CanonicalJavaBlockHash(block))
 	for _, entry := range info.GetLog() {
 		topics := make([]string, len(entry.GetTopics()))
 		for i, topic := range entry.GetTopics() {
@@ -203,9 +209,9 @@ func AppendFilterBlockLogs(logs []*RPCLog, block *types.Block, index int, info *
 			Data:             hexBytes(entry.GetData()),
 			BlockNumber:      hexUint64(block.Number()),
 			BlockTimestamp:   hexUint64(uint64(block.Timestamp() / 1000)),
-			TransactionHash:  hexHash(block.Transactions()[index].Hash()),
+			TransactionHash:  txHash,
 			TransactionIndex: hexUint64(uint64(index)),
-			BlockHash:        hexHash(types.CanonicalJavaBlockHash(block)),
+			BlockHash:        blockHash,
 			LogIndex:         hexUint64(uint64(len(logs))),
 			Removed:          removed,
 		})
@@ -367,8 +373,19 @@ func (fm *FilterManager) NewBlockFilter() (string, error) {
 	return id, nil
 }
 
+func normalizeFilterID(id string) string {
+	if len(id) == 34 && strings.EqualFold(id[:2], "0x") {
+		id = id[2:]
+	}
+	if len(id) == 32 {
+		return "0x" + strings.ToLower(id)
+	}
+	return id
+}
+
 // UninstallFilter removes a filter. Returns false if not found.
 func (fm *FilterManager) UninstallFilter(id string) bool {
+	id = normalizeFilterID(id)
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
 	if _, ok := fm.filters[id]; !ok {
@@ -382,6 +399,7 @@ func (fm *FilterManager) UninstallFilter(id string) bool {
 // poll. If the filter exceeded maxPendingItems, it deletes the filter and
 // returns a -32005 overflow error rather than silently truncated data.
 func (fm *FilterManager) GetFilterChangesChecked(id string) (interface{}, error) {
+	id = normalizeFilterID(id)
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
 	f, ok := fm.filters[id]
@@ -434,6 +452,7 @@ func (fm *FilterManager) GetFilterLogs(id string) ([]*RPCLog, error) {
 // GetFilterLogsContext returns all current logs matching a log filter while
 // honoring request cancellation and early response-size cutoff.
 func (fm *FilterManager) GetFilterLogsContext(ctx context.Context, id string, maxResponseBytes int) ([]*RPCLog, error) {
+	id = normalizeFilterID(id)
 	fm.mu.Lock()
 	f, ok := fm.filters[id]
 	if !ok || f.kind != filterKindLog {
@@ -441,7 +460,6 @@ func (fm *FilterManager) GetFilterLogsContext(ctx context.Context, id string, ma
 		return nil, fmt.Errorf("filter not found")
 	}
 	lf := *f.logFilter
-	f.lastPoll = time.Now()
 	fm.mu.Unlock()
 
 	if err := validateLogBlockRangeWithLimit(lf, fm.backend.BlockNumber(), fm.logLimits.normalized().MaxBlockRange); err != nil {
@@ -550,7 +568,7 @@ func (cf *compiledLogFilter) matchesBlock(block *types.Block) bool {
 		return true
 	}
 	if cf.hasBlockHash {
-		return block.Hash() == cf.blockHash
+		return types.CanonicalJavaBlockHash(block) == cf.blockHash
 	}
 	num := block.Number()
 	if cf.hasFromBlock && num < cf.fromBlock {

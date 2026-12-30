@@ -116,7 +116,7 @@ func TestAPI19_MaxUint64DoesNotCollideWithLatestAndFinalizedWorks(t *testing.T) 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. "0xffffffffffffffff" must NOT return head block 100; must return null / route archive at ^uint64(0).
+	// Block selectors must fit a signed Java long.
 	for _, method := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0xffffffffffffffff",false]}`,
 		`{"jsonrpc":"2.0","id":2,"method":"eth_getBlockTransactionCountByNumber","params":["0xffffffffffffffff"]}`,
@@ -125,18 +125,13 @@ func TestAPI19_MaxUint64DoesNotCollideWithLatestAndFinalizedWorks(t *testing.T) 
 		`{"jsonrpc":"2.0","id":5,"method":"eth_getBlockReceipts","params":["0xffffffffffffffff"]}`,
 	} {
 		res, errObj := postRPC(t, ts.URL, method)
-		if errObj != nil {
-			t.Fatalf("%s returned error: %+v", method, errObj)
-		}
-		if string(res) != "null" {
-			t.Fatalf("%s returned %s, want null (must not resolve 0xffffffffffffffff as latest)", method, res)
+		if errObj == nil || errObj.Code != -32602 {
+			t.Fatalf("%s = (%s, %+v), want invalid params", method, res, errObj)
 		}
 	}
-
-	// State queries with "0xffffffffffffffff" must route to archive path at ^uint64(0), not live head.
 	res, errObj := postRPC(t, ts.URL, `{"jsonrpc":"2.0","id":6,"method":"eth_getBalance","params":["`+freezeContractAddr20+`","0xffffffffffffffff"]}`)
-	if errObj != nil || string(res) != `"0x22b"` || be.gotBalanceAtBlk.Load() != ^uint64(0) {
-		t.Fatalf("eth_getBalance(0xffffffffffffffff) = (%s, %+v) blk=%x", res, errObj, be.gotBalanceAtBlk.Load())
+	if errObj == nil || errObj.Code != -32602 || be.gotBalanceAtBlk.Load() != 0 {
+		t.Fatalf("oversized height: %s, %+v", res, errObj)
 	}
 
 	// 2. "finalized" works on eth_getBalance, eth_getCode, eth_getStorageAt, eth_call, eth_estimateGas.

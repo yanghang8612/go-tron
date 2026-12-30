@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -30,7 +28,7 @@ func CallArgsForTest(to, data string) callArgs {
 }
 
 // blockNumberOrHashArg accepts an EIP-1898 block selector: a JSON string tag
-// ("latest", "earliest", "pending", "finalized", hex/decimal number), null, or
+// ("latest", "earliest", "finalized", hex/decimal number), null, or
 // an object {"blockNumber":"..."} / {"blockHash":"...", "requireCanonical":bool}.
 //
 // Because TRON archive reads are strictly indexed by canonical height, blockHash
@@ -86,7 +84,7 @@ func (b *blockNumberOrHashArg) UnmarshalJSON(data []byte) error {
 			*b = blockNumberOrHashArg{tag: *obj.BlockNumber}
 			return nil
 		}
-		h, err := parseHash32Param(*obj.BlockHash, "blockHash")
+		h, err := parseHash32Param(*obj.BlockHash)
 		if err != nil {
 			return err
 		}
@@ -122,32 +120,18 @@ func (tx callArgs) callData() ([]byte, error) {
 	return data, nil
 }
 
-// parseCallValue strictly parses an unsigned hex ("0x...") or decimal call
-// value into a non-negative int64 (SUN), returning -32602 on negative,
-// malformed, empty-hex ("0x"/"0X"), or > math.MaxInt64 values.
-func parseCallValue(s string) (int64, error) {
-	if s == "" || s == "0x0" {
-		return 0, nil
-	}
-	if s[0] == '-' || s[0] == '+' {
-		return 0, &invalidParamsError{message: fmt.Sprintf("invalid call value %q", s)}
-	}
-	var (
-		v   uint64
-		err error
-	)
-	if len(s) >= 2 && (s[:2] == "0x" || s[:2] == "0X") {
-		if len(s) == 2 {
-			return 0, &invalidParamsError{message: fmt.Sprintf("invalid call value %q", s)}
+func parseCallValue(s string) (int64, error) { return parseBuildQuantity(s) }
+
+func (tx callArgs) sender() (*common.Address, error) {
+	addr := common.AccountID{}.Address(common.AddressPrefixMainnet)
+	if tx.From != "" {
+		var err error
+		addr, err = parseCompatibleAddress(tx.From)
+		if err != nil {
+			return nil, err
 		}
-		v, err = strconv.ParseUint(s[2:], 16, 64)
-	} else {
-		v, err = strconv.ParseUint(s, 10, 64)
 	}
-	if err != nil || v > math.MaxInt64 {
-		return 0, &invalidParamsError{message: fmt.Sprintf("invalid call value %q", s)}
-	}
-	return int64(v), nil
+	return &addr, nil
 }
 
 // EthAPI implements the "eth" JSON-RPC namespace on the reflection-based
@@ -156,8 +140,7 @@ func parseCallValue(s string) (int64, error) {
 //
 // Method names map by the framework's reflection rule (first letter lowered):
 // ChainId -> eth_chainId, GetBalance -> eth_getBalance, etc. Param-bearing
-// methods take string arguments (parsed via common.FromHex etc.), with a
-// trailing *string block tag that defaults to latest when omitted.
+// methods accept an optional trailing block selector for state queries.
 type EthAPI struct {
 	backend          Backend
 	miningInfo       MiningInfoBackend
@@ -165,6 +148,10 @@ type EthAPI struct {
 	headHash         headHashBackend
 	logsContext      LogsContextBackend
 	callContext      CallContextBackend
+	energy           ConstantCallEnergyBackend
+	energyAt         ConstantCallEnergyAtBackend
+	contracts        contractReader
+	contractsAt      archiveContractReader
 	solidifiedStrict strictSolidifiedBackend
 	reorgEpoch       reorgEpochBackend
 	filters          *FilterManager
@@ -186,7 +173,19 @@ func NewEthAPIWithLimits(backend Backend, filters *FilterManager, limits LogQuer
 // NewEthAPIWithOptions builds an EthAPI with explicit log query limits and
 // optional early response-size cutoff (<= 0 means unlimited).
 func NewEthAPIWithOptions(backend Backend, filters *FilterManager, limits LogQueryLimits, maxResponseBytes int) *EthAPI {
+	live, _ := backend.(ConstantCallEnergyBackend)
+	archive, _ := backend.(ConstantCallEnergyAtBackend)
+	if mode, ok := backend.(interface{ EstimateEnergyEnabled() bool }); ok && mode.EstimateEnergyEnabled() {
+		live = nil
+		archive = nil
+	}
+	contracts, _ := backend.(contractReader)
+	contractsAt, _ := backend.(archiveContractReader)
 	return &EthAPI{
+		energy:           live,
+		energyAt:         archive,
+		contracts:        contracts,
+		contractsAt:      contractsAt,
 		backend:          backend,
 		miningInfo:       asMiningInfoBackend(backend),
 		protoVersion:     asProtocolVersionBackend(backend),
@@ -202,7 +201,7 @@ func NewEthAPIWithOptions(backend Backend, filters *FilterManager, limits LogQue
 }
 
 // resolveBlock resolves an optional EIP-1898 block selector (string tag,
-// {"blockNumber":...}, or {"blockHash":...}). A nil or empty selector means
+// {"blockNumber":...}, or {"blockHash":...}). A nil selector means
 // "latest" (live read path); "finalized", explicit heights, and canonical
 // block hashes resolve to concrete heights on the archive read path.
 func (e *EthAPI) resolveBlock(block *blockNumberOrHashArg) (uint64, bool, error) {
@@ -260,18 +259,8 @@ func (e *EthAPI) verifyCanonicalBlockHash(blockNum uint64, block *blockNumberOrH
 	if block == nil || block.blockHash == nil {
 		return nil
 	}
-	targetHash := *block.blockHash
 	canon, err := e.backend.GetBlockByNumber(blockNum)
-	if err != nil {
-		if blockLookupNotFound(err) {
-			return fmt.Errorf("block %s is no longer canonical", hexHash(targetHash))
-		}
-		return err
-	}
-	if canon == nil || canon.Hash() != targetHash {
-		return fmt.Errorf("block %s is no longer canonical", hexHash(targetHash))
-	}
-	return nil
+	return verifyCanonicalBlockLookup(*block.blockHash, canon, err)
 }
 
 // ChainId serves eth_chainId. It is deliberately named ChainId (not ChainID)
@@ -355,7 +344,7 @@ func (e *EthAPI) Coinbase() (string, error) {
 			return "0x" + hex.EncodeToString(addr.Bytes()), nil
 		}
 	}
-	return "", &internalRPCError{message: "etherbase must be explicitly specified"}
+	return "", fmt.Errorf("etherbase must be explicitly specified")
 }
 
 // Mining serves eth_mining: reports whether the local node is running as a witness producer.
@@ -372,12 +361,12 @@ func (e *EthAPI) Hashrate() string { return "0x0" }
 // GetWork serves eth_getWork: returns [currentBlockHash, null, null] matching java-tron.
 func (e *EthAPI) GetWork() []interface{} {
 	var blockHash interface{}
-	if e.headHash != nil {
+	if block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber()); err == nil && block != nil {
+		blockHash = hexHash(types.CanonicalJavaBlockHash(block))
+	} else if e.headHash != nil {
 		if h, ok := e.headHash.CurrentBlockHash(); ok {
 			blockHash = hexHash(h)
 		}
-	} else if block, err := e.backend.GetBlockByNumber(e.backend.BlockNumber()); err == nil && block != nil {
-		blockHash = hexHash(block.Hash())
 	}
 	return []interface{}{blockHash, nil, nil}
 }
@@ -462,9 +451,12 @@ func (e *EthAPI) GetStorageAt(ctx context.Context, addrHex, slotHex string, bloc
 		return "", err
 	}
 	var slot common.Hash
-	slotBytes := common.FromHex(slotHex)
-	if len(slotBytes) > 32 {
-		slotBytes = slotBytes[len(slotBytes)-32:]
+	if len(strings.TrimPrefix(slotHex, "0x")) > 64 {
+		return "", &invalidParamsError{message: "invalid storage key value"}
+	}
+	slotBytes, err := decodeAddressHex(slotHex)
+	if err != nil {
+		return "", &invalidParamsError{message: "invalid storage key value"}
 	}
 	copy(slot[32-len(slotBytes):], slotBytes)
 	blockNum, isLatest, err := e.resolveBlock(block)
@@ -493,15 +485,11 @@ func (e *EthAPI) GetStorageAt(ctx context.Context, addrHex, slotHex string, bloc
 // objects ({"blockNumber":...} / {"blockHash":...}).
 func (e *EthAPI) Call(ctx context.Context, tx callArgs, block *blockNumberOrHashArg) (string, error) {
 	if tx.To == "" {
-		return "", fmt.Errorf("eth_call: 'to' required")
+		return "", &invalidRequestError{message: "invalid json request"}
 	}
-	var from *common.Address
-	if tx.From != "" {
-		a, err := parseCompatibleAddress(tx.From)
-		if err != nil {
-			return "", err
-		}
-		from = &a
+	from, err := tx.sender()
+	if err != nil {
+		return "", err
 	}
 	to, err := parseCompatibleAddress(tx.To)
 	if err != nil {
@@ -536,7 +524,7 @@ func (e *EthAPI) Call(ctx context.Context, tx callArgs, block *blockNumberOrHash
 		}
 	}
 	if err != nil {
-		return "", err
+		return "", simulationError(nil, err)
 	}
 	return hexBytes(result), nil
 }
@@ -545,15 +533,12 @@ func (e *EthAPI) Call(ctx context.Context, tx callArgs, block *blockNumberOrHash
 // as 0x-hex. Both from and to are optional (to may be nil for creation-style
 // estimates, unlike eth_call). Supports string tags and EIP-1898 selectors.
 func (e *EthAPI) EstimateGas(ctx context.Context, tx callArgs, block *blockNumberOrHashArg) (string, error) {
-	var from, to *common.Address
-	if tx.From != "" {
-		a, err := parseCompatibleAddress(tx.From)
-		if err != nil {
-			return "", err
-		}
-		from = &a
+	var to *common.Address
+	from, err := tx.sender()
+	if err != nil {
+		return "", err
 	}
-	if tx.To != "" {
+	if tx.To != "" && tx.To != "0x" {
 		a, err := parseCompatibleAddress(tx.To)
 		if err != nil {
 			return "", err
@@ -572,8 +557,47 @@ func (e *EthAPI) EstimateGas(ctx context.Context, tx callArgs, block *blockNumbe
 	if err != nil {
 		return "", err
 	}
+	if to == nil && len(data) == 0 {
+		return "", &invalidRequestError{message: "invalid json request"}
+	}
 	var energy uint64
-	if isLatest {
+	single := isLatest && e.energy != nil || !isLatest && e.energyAt != nil
+	// An EOA transfer needs TransferContract validation, not TVM execution.
+	if to != nil {
+		eoa, lookupErr := e.isEOA(*to, isLatest, blockNum)
+		if lookupErr != nil {
+			return "", lookupErr
+		}
+		if eoa {
+			if tx.Value == "" {
+				return "", &invalidRequestError{message: "invalid json request: invalid value"}
+			}
+			if val == 0 {
+				return "", &invalidRequestError{message: "Amount must be greater than 0."}
+			}
+			single = false
+		}
+	}
+	if single {
+		var target common.Address
+		if to != nil {
+			target = *to
+		}
+		opts := tronapi.ContractCallOptions{CallValue: val}
+		var res *tronapi.TriggerResult
+		if isLatest {
+			res, err = e.energy.TriggerConstantContractWithOptionsContext(ctx, *from, target, data, opts)
+		} else {
+			res, err = e.energyAt.TriggerConstantContractWithOptionsAtContext(e.withBlockHashCheck(ctx, blockNum, block), *from, target, data, opts, blockNum)
+		}
+		if failure := simulationError(res, err); failure != nil {
+			return "", failure
+		}
+		if res == nil || res.EnergyUsed < 0 {
+			return "", fmt.Errorf("invalid constant call energy result")
+		}
+		energy = uint64(res.EnergyUsed)
+	} else if isLatest {
 		if e.callContext != nil {
 			energy, err = e.callContext.EstimateGasContext(ctx, from, to, data, val)
 		} else {
@@ -584,20 +608,21 @@ func (e *EthAPI) EstimateGas(ctx context.Context, tx callArgs, block *blockNumbe
 		}
 	} else {
 		energy, err = e.backend.EstimateGasAtContext(e.withBlockHashCheck(ctx, blockNum, block), from, to, data, val, blockNum)
-		if err == nil {
-			err = e.verifyCanonicalBlockHash(blockNum, block)
-		}
 	}
 	if err != nil {
-		return "", err
+		return "", simulationError(nil, err)
+	}
+	if !isLatest {
+		if err := e.verifyCanonicalBlockHash(blockNum, block); err != nil {
+			return "", err
+		}
 	}
 	return hexUint64(energy), nil
 }
 
-// GetBlockByNumber serves eth_getBlockByNumber. The optional fullTx flag
-// (default false) selects full tx objects vs a hash list. An unknown block
-// resolves to null (Ethereum spec).
-func (e *EthAPI) GetBlockByNumber(blockTag string, fullTx *bool) (interface{}, error) {
+// GetBlockByNumber serves eth_getBlockByNumber. The required fullTx flag selects
+// full transactions or a hash list. An unknown block resolves to null.
+func (e *EthAPI) GetBlockByNumber(blockTag string, fullTx bool) (interface{}, error) {
 	num, _, err := resolveBlockTagStrict(blockTag, e.backend.BlockNumber, e.solidifiedBlockNumStrict)
 	if err != nil {
 		return nil, wrapBlockTagError("invalid params: ", err)
@@ -612,13 +637,15 @@ func (e *EthAPI) GetBlockByNumber(blockTag string, fullTx *bool) (interface{}, e
 	if block == nil {
 		return nil, nil
 	}
-	return blockToRPCWithBackend(e.backend, block, fullTx != nil && *fullTx)
+	return blockToRPCWithBackend(e.backend, block, fullTx)
 }
 
 // GetBlockByHash serves eth_getBlockByHash. Unknown block => null.
-func (e *EthAPI) GetBlockByHash(hashHex string, fullTx *bool) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+func (e *EthAPI) GetBlockByHash(hashHex string, fullTx bool) (interface{}, error) {
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	block, err := e.backend.GetBlockByHash(hash)
 	if err != nil {
 		if blockLookupNotFound(err) {
@@ -629,7 +656,7 @@ func (e *EthAPI) GetBlockByHash(hashHex string, fullTx *bool) (interface{}, erro
 	if block == nil {
 		return nil, nil
 	}
-	return blockToRPCWithBackend(e.backend, block, fullTx != nil && *fullTx)
+	return blockToRPCWithBackend(e.backend, block, fullTx)
 }
 
 // GetBlockTransactionCountByNumber serves
@@ -655,8 +682,10 @@ func (e *EthAPI) GetBlockTransactionCountByNumber(blockTag string) (interface{},
 // GetBlockTransactionCountByHash serves eth_getBlockTransactionCountByHash.
 // Unknown block => null.
 func (e *EthAPI) GetBlockTransactionCountByHash(hashHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	block, err := e.backend.GetBlockByHash(hash)
 	if err != nil {
 		if blockLookupNotFound(err) {
@@ -693,8 +722,10 @@ func (e *EthAPI) GetUncleCountByBlockNumber(blockTag string) (interface{}, error
 // GetUncleCountByBlockHash serves eth_getUncleCountByBlockHash. TRON has no
 // uncle blocks, so known blocks always return 0x0; unknown blocks return null.
 func (e *EthAPI) GetUncleCountByBlockHash(hashHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	block, err := e.backend.GetBlockByHash(hash)
 	if err != nil {
 		if blockLookupNotFound(err) {
@@ -715,8 +746,8 @@ func (e *EthAPI) GetUncleByBlockNumberAndIndex(blockTag, indexHex string) (inter
 	if err != nil {
 		return nil, wrapBlockTagError("invalid params: ", err)
 	}
-	if _, err := parseQuantityParam(indexHex, "uncle index"); err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
+	if _, err := parseIndexParam(indexHex); err != nil {
+		return nil, err
 	}
 	block, err := e.backend.GetBlockByNumber(num)
 	if err != nil {
@@ -734,10 +765,12 @@ func (e *EthAPI) GetUncleByBlockNumberAndIndex(blockTag, indexHex string) (inter
 // GetUncleByBlockHashAndIndex serves eth_getUncleByBlockHashAndIndex. Known
 // TRON blocks have no uncles, so every valid index resolves to null.
 func (e *EthAPI) GetUncleByBlockHashAndIndex(hashHex, indexHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
-	if _, err := parseQuantityParam(indexHex, "uncle index"); err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := parseIndexParam(indexHex); err != nil {
+		return nil, err
 	}
 	block, err := e.backend.GetBlockByHash(hash)
 	if err != nil {
@@ -754,8 +787,10 @@ func (e *EthAPI) GetUncleByBlockHashAndIndex(hashHex, indexHex string) (interfac
 
 // GetTransactionByHash serves eth_getTransactionByHash. Not found => null.
 func (e *EthAPI) GetTransactionByHash(hashHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	tx, block, index, err := e.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return nil, err
@@ -777,9 +812,9 @@ func (e *EthAPI) GetTransactionByBlockNumberAndIndex(blockTag, indexHex string) 
 	if err != nil {
 		return nil, wrapBlockTagError("invalid params: ", err)
 	}
-	index, err := parseQuantityParam(indexHex, "transaction index")
+	index, err := parseIndexParam(indexHex)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
+		return nil, err
 	}
 	block, err := e.backend.GetBlockByNumber(num)
 	if err != nil {
@@ -794,11 +829,13 @@ func (e *EthAPI) GetTransactionByBlockNumberAndIndex(blockTag, indexHex string) 
 // GetTransactionByBlockHashAndIndex serves eth_getTransactionByBlockHashAndIndex.
 // Unknown block or out-of-range index => null.
 func (e *EthAPI) GetTransactionByBlockHashAndIndex(hashHex, indexHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
-	index, err := parseQuantityParam(indexHex, "transaction index")
+	hash, err := parseHash32Param(hashHex)
 	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
+		return nil, err
+	}
+	index, err := parseIndexParam(indexHex)
+	if err != nil {
+		return nil, err
 	}
 	block, err := e.backend.GetBlockByHash(hash)
 	if err != nil {
@@ -812,8 +849,10 @@ func (e *EthAPI) GetTransactionByBlockHashAndIndex(hashHex, indexHex string) (in
 
 // GetTransactionReceipt serves eth_getTransactionReceipt. Not found => null.
 func (e *EthAPI) GetTransactionReceipt(hashHex string) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	return getTransactionReceiptRPC(e.backend, hash)
 }
 
@@ -856,6 +895,20 @@ func (e *EthAPI) GetBlockReceipts(blockParam string) (interface{}, error) {
 	return nil, &internalRPCError{message: "concurrent chain reorg during block receipts read"}
 }
 
+func (e *EthAPI) validateLogBlock(filter LogFilter) error {
+	if filter.BlockHash == nil {
+		return nil
+	}
+	block, err := e.backend.GetBlockByHash(*filter.BlockHash)
+	if err != nil && !blockLookupNotFound(err) {
+		return err
+	}
+	if block == nil || err != nil {
+		return &invalidParamsError{message: "invalid blockHash"}
+	}
+	return nil
+}
+
 // GetLogs serves eth_getLogs. A nil result is normalized to an empty array,
 // matching the legacy handler.
 func (e *EthAPI) GetLogs(ctx context.Context, filterObj logFilterArgs) ([]*RPCLog, error) {
@@ -871,6 +924,9 @@ func (e *EthAPI) GetLogs(ctx context.Context, filterObj logFilterArgs) ([]*RPCLo
 	}
 	filter, err := rpcLogFilterWithLimits(filterObj, head, resolveFinalized, limits)
 	if err != nil {
+		return nil, err
+	}
+	if err := e.validateLogBlock(filter); err != nil {
 		return nil, err
 	}
 	if err := validateLogBlockRangeWithLimit(filter, head, limits.MaxBlockRange); err != nil {
@@ -898,6 +954,9 @@ func (e *EthAPI) GetLogs(ctx context.Context, filterObj logFilterArgs) ([]*RPCLo
 func (e *EthAPI) NewFilter(filterObj logFilterArgs) (string, error) {
 	lf, err := rpcLogFilterWithLimits(filterObj, e.backend.BlockNumber(), nil, e.logLimits.normalized())
 	if err != nil {
+		return "", err
+	}
+	if err := e.validateLogBlock(lf); err != nil {
 		return "", err
 	}
 	return e.filters.NewLogFilter(lf)

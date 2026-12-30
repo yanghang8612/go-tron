@@ -62,12 +62,13 @@ type jsonrpcSubscriptionNotification struct {
 // A value of this type can a JSON-RPC request, notification, successful response or
 // error response. Which one it is depends on the fields.
 type jsonrpcMessage struct {
-	Version string          `json:"jsonrpc,omitempty"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Error   *jsonError      `json:"error,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
+	Version   string          `json:"jsonrpc,omitempty"`
+	ID        json.RawMessage `json:"id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	Error     *jsonError      `json:"error,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	oversized bool            // local size cutoff, never sent on the wire
 }
 
 func (msg *jsonrpcMessage) isNotification() bool {
@@ -91,7 +92,12 @@ func (msg *jsonrpcMessage) hasValidID() bool {
 // signed 64-bit integer range (rejecting explicit null, booleans, objects,
 // arrays, fractional numbers, exponents, and >int64 integers).
 func (msg *jsonrpcMessage) hasValidCallID() bool {
-	id := bytes.TrimSpace(msg.ID)
+	return ValidCallID(msg.ID)
+}
+
+// ValidCallID checks a parsed JSON request ID for both HTTP and WebSocket calls.
+func ValidCallID(raw json.RawMessage) bool {
+	id := bytes.TrimSpace(raw)
 	if len(id) == 0 {
 		return false
 	}
@@ -112,7 +118,12 @@ func (msg *jsonrpcMessage) hasValidCallID() bool {
 // failed the signed 64-bit integer check (e.g. 1.5, 1e2, 2^63). Java's
 // JsonRpcRequestValidator echoes that raw numeric ID with a specific message.
 func (msg *jsonrpcMessage) isInvalidNumericCallID() bool {
-	id := bytes.TrimSpace(msg.ID)
+	return InvalidNumericCallID(msg.ID)
+}
+
+// InvalidNumericCallID distinguishes invalid numeric IDs echoed by java-tron.
+func InvalidNumericCallID(raw json.RawMessage) bool {
+	id := bytes.TrimSpace(raw)
 	if len(id) == 0 {
 		return false
 	}
@@ -147,12 +158,19 @@ func (msg *jsonrpcMessage) String() string {
 
 func (msg *jsonrpcMessage) errorResponse(err error) *jsonrpcMessage {
 	resp := errorMessage(err)
-	resp.ID = msg.ID
+	if msg.hasValidCallID() || msg.isInvalidNumericCallID() {
+		resp.ID = msg.ID
+	}
 	return resp
 }
 
-func (msg *jsonrpcMessage) response(result interface{}) *jsonrpcMessage {
-	enc, err := json.Marshal(result)
+func (msg *jsonrpcMessage) response(result interface{}, limit int) *jsonrpcMessage {
+	enc, err := marshalResponse(result, limit)
+	if errors.Is(err, errResponseTooLarge) {
+		resp := msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge})
+		resp.oversized = true
+		return resp
+	}
 	if err != nil {
 		return msg.errorResponse(&internalServerError{errcodeMarshalError, err.Error()})
 	}
@@ -379,12 +397,17 @@ func parseArgumentArray(dec *json.Decoder, types []reflect.Type) ([]reflect.Valu
 		if i >= len(types) {
 			return args, fmt.Errorf("too many arguments, want at most %d", len(types))
 		}
-		argval := reflect.New(types[i])
-		if err := dec.Decode(argval.Interface()); err != nil {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
 			return args, fmt.Errorf("invalid argument %d: %v", i, err)
 		}
-		if argval.IsNil() && types[i].Kind() != reflect.Ptr {
+		typ := types[i]
+		argval := reflect.New(typ)
+		if bytes.Equal(raw, null) && typ.Kind() != reflect.Ptr && typ.Kind() != reflect.Interface && !argval.Type().Implements(reflect.TypeFor[json.Unmarshaler]()) {
 			return args, fmt.Errorf("missing value for required argument %d", i)
+		}
+		if err := json.Unmarshal(raw, argval.Interface()); err != nil {
+			return args, fmt.Errorf("invalid argument %d: %v", i, err)
 		}
 		args = append(args, argval.Elem())
 	}

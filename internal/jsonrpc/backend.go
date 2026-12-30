@@ -313,7 +313,7 @@ type Backend interface {
 	GetBlockByHash(hash common.Hash) (*types.Block, error)
 
 	// Account state (always reads latest/current state)
-	GetBalance(addr common.Address) (int64, error) // returns SUN; handler multiplies by 1e12
+	GetBalance(addr common.Address) (int64, error) // returns raw SUN
 	GetCode(addr common.Address) ([]byte, error)
 	GetStorageAt(addr common.Address, slot common.Hash) (common.Hash, error)
 
@@ -322,7 +322,7 @@ type Backend interface {
 	// handler turns "latest"/"earliest"/"pending"/hex into a number first).
 	// On a node not synced with --history.enabled, a query for a block older
 	// than head returns an error; a query at head resolves from live state.
-	GetBalanceAt(addr common.Address, blockNum uint64) (int64, error) // SUN; handler multiplies by 1e12
+	GetBalanceAt(addr common.Address, blockNum uint64) (int64, error) // raw SUN
 	GetBalanceAtContext(ctx context.Context, addr common.Address, blockNum uint64) (int64, error)
 	GetCodeAt(addr common.Address, blockNum uint64) ([]byte, error)
 	GetCodeAtContext(ctx context.Context, addr common.Address, blockNum uint64) ([]byte, error)
@@ -370,4 +370,31 @@ type Backend interface {
 	// Block subscriptions for the filter subsystem
 	SubscribeBlocks(ch chan<- *types.Block)
 	UnsubscribeBlocks(ch chan<- *types.Block)
+}
+
+// AssetIssueByAccountBackend resolves the issuer's single TRC-10 asset.
+type AssetIssueByAccountBackend interface {
+	GetAssetIssueByAccount(common.Address) (*contractpb.AssetIssueContract, error)
+}
+
+// ConstantTriggerBuildBackend builds and simulates a single capsule against
+// the same head and dedicated ABI store (Wallet.triggerContract).
+type ConstantTriggerBuildBackend interface {
+	BuildTriggerContractTransactionWithOptionsContext(context.Context, common.Address, common.Address, []byte, int64, tronapi.ContractCallOptions) (*corepb.Transaction, *tronapi.TriggerResult, error)
+}
+
+// ConstantCallEnergyBackend and its archive counterpart allow a single
+// simulation for eth_estimateGas without the fee-bound energy search.
+type ConstantCallEnergyBackend interface {
+	TriggerConstantContractWithOptionsContext(context.Context, common.Address, common.Address, []byte, tronapi.ContractCallOptions) (*tronapi.TriggerResult, error)
+}
+type ConstantCallEnergyAtBackend interface {
+	TriggerConstantContractWithOptionsAtContext(context.Context, common.Address, common.Address, []byte, tronapi.ContractCallOptions, uint64) (*tronapi.TriggerResult, error)
+}
+
+type contractReader interface {
+	GetContract(common.Address) (*contractpb.SmartContract, error)
+}
+type archiveContractReader interface {
+	GetContractAt(common.Address, uint64) (*contractpb.SmartContract, error)
 }

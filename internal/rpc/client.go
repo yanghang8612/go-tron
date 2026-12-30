@@ -89,6 +89,7 @@ type Client struct {
 	batchConcurrency     int
 	batchParallelSafe    func(method string) bool
 	batchContextWrapper  func(context.Context) (context.Context, func())
+	batchItemRateLimiter func(context.Context) error
 
 	// writeConn is used for writing to the connection on the caller's goroutine. It should
 	// only be accessed outside of dispatch, with the write lock held. The write lock is
@@ -124,6 +125,7 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	handler.batchConcurrency = c.batchConcurrency
 	handler.batchParallelSafe = c.batchParallelSafe
 	handler.batchContextWrapper = c.batchContextWrapper
+	handler.batchItemRateLimiter = c.batchItemRateLimiter
 	return &clientConn{conn, handler}
 }
 
@@ -254,6 +256,7 @@ func initClient(conn ServerCodec, services *serviceRegistry, cfg *clientConfig) 
 		batchConcurrency:     cfg.batchConcurrency,
 		batchParallelSafe:    cfg.batchParallelSafe,
 		batchContextWrapper:  cfg.batchContextWrapper,
+		batchItemRateLimiter: cfg.batchItemRateLimiter,
 		writeConn:            conn,
 		close:                make(chan struct{}),
 		closing:              make(chan struct{}),
@@ -459,7 +462,7 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElem) error {
 			elem.Error = resp.Error
 		case resp.Result == nil:
 			elem.Error = ErrNoResult
-		default:
+		case elem.Result != nil:
 			elem.Error = json.Unmarshal(resp.Result, elem.Result)
 		}
 	}

@@ -46,9 +46,9 @@ type Server struct {
 	services serviceRegistry
 	idgen    func() ID
 
-	mutex              sync.Mutex
-	codecs             map[ServerCodec]struct{}
-	run                atomic.Bool
+	mutex                sync.Mutex
+	codecs               map[ServerCodec]struct{}
+	run                  atomic.Bool
 	batchItemLimit       int
 	batchResponseLimit   int
 	batchItemRateLimiter func(context.Context) error
@@ -150,12 +150,13 @@ func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
 	defer s.untrackCodec(codec)
 
 	cfg := &clientConfig{
-		idgen:               s.idgen,
-		batchItemLimit:      s.batchItemLimit,
-		batchResponseLimit:  s.batchResponseLimit,
-		batchConcurrency:    s.batchConcurrency,
-		batchParallelSafe:   s.batchParallelSafe,
-		batchContextWrapper: s.batchContextWrapper,
+		idgen:                s.idgen,
+		batchItemLimit:       s.batchItemLimit,
+		batchResponseLimit:   s.batchResponseLimit,
+		batchConcurrency:     s.batchConcurrency,
+		batchParallelSafe:    s.batchParallelSafe,
+		batchContextWrapper:  s.batchContextWrapper,
+		batchItemRateLimiter: s.batchItemRateLimiter,
 	}
 	c := initClient(codec, &s.services, cfg)
 	<-codec.closed()

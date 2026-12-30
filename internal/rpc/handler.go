@@ -78,9 +78,11 @@ type handler struct {
 }
 
 type callProc struct {
-	ctx       context.Context
-	notifiers []*Notifier
-	isBatch   bool
+	ctx           context.Context
+	notifiers     []*Notifier
+	isBatch       bool
+	responseBytes int        // preceding serialized payloads in this batch
+	record        func(bool) // report the outcome after ordered size/deadline checks
 }
 
 func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *serviceRegistry, batchRequestLimit, batchResponseMaxSize int) *handler {
@@ -252,7 +254,6 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		if h.canRunBatchParallel(calls) {
 			h.executeBatchParallel(cp, calls, callBuffer)
 		} else {
-			responseBytes := 0
 			itemIdx := 0
 			for {
 				// No need to handle rest of calls if timed out.
@@ -267,22 +268,31 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 				// for every subsequent call so batches cannot amplify rate limits.
 				if itemIdx > 0 && h.batchItemRateLimiter != nil {
 					if rlErr := h.batchItemRateLimiter(cp.ctx); rlErr != nil {
+						if cp.ctx.Err() != nil {
+							break
+						}
 						callBuffer.respondWithError(cp.ctx, h.conn, rlErr)
 						break
 					}
 				}
 				itemIdx++
 				resp := h.handleCallMsg(cp, msg)
+				if cp.ctx.Err() != nil {
+					cp.finishCall(false)
+					break
+				}
 				respSize := respPayloadBytes(resp)
-				if resp != nil && h.batchResponseMaxSize != 0 && responseBytes+respSize > h.batchResponseMaxSize {
+				if h.exceedsResponseLimit(resp, cp.responseBytes, respSize) {
+					cp.finishCall(false)
 					resp = nil
 					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
 					callBuffer.respondWithError(cp.ctx, h.conn, err)
 					break
 				}
+				cp.finishCall(true)
 				callBuffer.pushResponse(resp)
 				if resp != nil && h.batchResponseMaxSize != 0 {
-					responseBytes += respSize
+					cp.responseBytes += respSize
 				}
 			}
 		}
@@ -296,7 +306,11 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		}
 
 		h.addSubscriptions(cp.notifiers)
-		callBuffer.write(cp.ctx, h.conn)
+		if errors.Is(cp.ctx.Err(), context.DeadlineExceeded) {
+			callBuffer.respondWithError(cp.ctx, h.conn, &internalServerError{errcodeTimeout, errMsgTimeout})
+		} else {
+			callBuffer.write(cp.ctx, h.conn)
+		}
 		for _, n := range cp.notifiers {
 			n.activate()
 		}
@@ -352,6 +366,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 		rateLimiting    bool
 		done            = make([]bool, total)
 		results         = make([]*jsonrpcMessage, total)
+		records         = make([]func(bool), total)
 		itemCancels     = make([]context.CancelFunc, total)
 	)
 
@@ -450,8 +465,11 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 				if !ok {
 					return
 				}
-				workerCP := &callProc{ctx: itemCtx, isBatch: true}
+				mu.Lock()
+				workerCP := &callProc{ctx: itemCtx, isBatch: true, responseBytes: prefixBytes}
+				mu.Unlock()
 				resp := h.handleCallMsg(workerCP, calls[idx])
+				records[idx] = workerCP.record
 
 				sendSizeErr := false
 				mu.Lock()
@@ -469,7 +487,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					r := results[prefixNext]
 					results[prefixNext] = nil
 					rSize := respPayloadBytes(r)
-					if r != nil && h.batchResponseMaxSize != 0 && prefixBytes+rSize > h.batchResponseMaxSize {
+					if h.exceedsResponseLimit(r, prefixBytes, rSize) {
 						sizeExceeded = true
 						sendSizeErr = true
 						shrinkDispatchLimitLocked(prefixNext)
@@ -504,7 +522,7 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 					for j := prefixNext; j < scanEnd; j++ {
 						if done[j] && results[j] != nil {
 							acc += respPayloadBytes(results[j])
-							if prefixBytes+acc > h.batchResponseMaxSize {
+							if h.exceedsResponseLimit(results[j], prefixBytes, acc) {
 								if j < sizeCutoffLimit {
 									sizeCutoffLimit = j
 								}
@@ -532,6 +550,13 @@ func (h *handler) executeBatchParallel(cp *callProc, calls []*jsonrpcMessage, ca
 		}()
 	}
 	wg.Wait()
+	// A speculative worker may have succeeded before an earlier item forced
+	// a cutoff. Only the committed prefix is eligible for success metrics.
+	for i, record := range records {
+		if record != nil {
+			record(i < prefixNext)
+		}
+	}
 
 	if rateLimitErr != nil && !sizeExceeded && cp.ctx.Err() == nil {
 		callBuffer.respondWithError(cp.ctx, h.conn, rateLimitErr)
@@ -605,18 +630,36 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 			<-timeoutDone
 		}
 	}
-	if answer != nil && h.batchResponseMaxSize != 0 && respPayloadBytes(answer) > h.batchResponseMaxSize {
+	oversized := h.exceedsResponseLimit(answer, 0, respPayloadBytes(answer))
+	if oversized {
 		answer = msg.errorResponse(&internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge})
 	}
 	h.addSubscriptions(cp.notifiers)
 	if answer != nil {
 		responded.Do(func() {
-			h.conn.writeJSON(cp.ctx, answer, false)
+			timedOut := errors.Is(cp.ctx.Err(), context.DeadlineExceeded)
+			if timedOut {
+				answer = msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
+			}
+			cp.finishCall(!timedOut && !oversized)
+			h.conn.writeJSON(cp.ctx, answer, timedOut)
 		})
 	}
+	cp.finishCall(msg.isNotification())
 	for _, n := range cp.notifiers {
 		n.activate()
 	}
+}
+
+func (cp *callProc) finishCall(accepted bool) {
+	if cp.record != nil {
+		cp.record(accepted)
+		cp.record = nil
+	}
+}
+
+func (h *handler) exceedsResponseLimit(msg *jsonrpcMessage, used, size int) bool {
+	return msg != nil && h.batchResponseMaxSize > 0 && (msg.oversized || size > h.batchResponseMaxSize-used)
 }
 
 func respPayloadBytes(msg *jsonrpcMessage) int {
@@ -876,7 +919,7 @@ func (h *handler) handleCall(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage 
 		if err != nil {
 			return msg.errorResponse(&invalidParamsError{err.Error()})
 		}
-		return h.runMethod(cp.ctx, msg, h.unsubscribeCb, args)
+		return h.runMethod(cp.ctx, cp.responseBytes, msg, h.unsubscribeCb, args)
 	}
 
 	// Check method name length
@@ -903,17 +946,20 @@ func (h *handler) handleCall(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage 
 	}
 	start := time.Now()
 
-	answer := h.runMethod(cp.ctx, msg, callb, args)
+	answer := h.runMethod(cp.ctx, cp.responseBytes, msg, callb, args)
 
-	// Collect the statistics for RPC calls if metrics is enabled.
-	rpcRequestGauge.Inc(1)
-	if answer.Error != nil {
-		failedRequestGauge.Inc(1)
-	} else {
-		successfulRequestGauge.Inc(1)
+	elapsed := time.Since(start)
+	success := answer.Error == nil
+	cp.record = func(accepted bool) {
+		rpcRequestGauge.Inc(1)
+		if success && accepted {
+			successfulRequestGauge.Inc(1)
+		} else {
+			failedRequestGauge.Inc(1)
+		}
+		rpcServingTimer.Update(elapsed)
+		updateServeTimeHistogram(msg.Method, success && accepted, elapsed)
 	}
-	rpcServingTimer.UpdateSince(start)
-	updateServeTimeHistogram(msg.Method, answer.Error == nil, time.Since(start))
 	return answer
 }
 
@@ -951,7 +997,7 @@ func (h *handler) handleSubscribe(cp *callProc, msg *jsonrpcMessage) *jsonrpcMes
 	n := &Notifier{h: h, namespace: namespace}
 	cp.notifiers = append(cp.notifiers, n)
 	ctx := context.WithValue(cp.ctx, notifierKey{}, n)
-	return h.runMethod(ctx, msg, callb, args)
+	return h.runMethod(ctx, cp.responseBytes, msg, callb, args)
 }
 
 // runMethod runs the Go callback for an RPC method.
@@ -960,12 +1006,16 @@ func (h *handler) handleSubscribe(cp *callProc, msg *jsonrpcMessage) *jsonrpcMes
 // and wrapped the response encoding in an OpenTelemetry span. Both were dropped during
 // vendoring because the go-ethereum internal/telemetry package is not importable from a
 // foreign module; all call sites passed no attributes. See docs/dev/rpc-vendor.md.
-func (h *handler) runMethod(ctx context.Context, msg *jsonrpcMessage, callb *callback, args []reflect.Value) *jsonrpcMessage {
+func (h *handler) runMethod(ctx context.Context, used int, msg *jsonrpcMessage, callb *callback, args []reflect.Value) *jsonrpcMessage {
 	result, err := callb.call(ctx, msg.Method, args)
 	if err != nil {
 		return msg.errorResponse(err)
 	}
-	return msg.response(result)
+	limit := -1
+	if h.batchResponseMaxSize > 0 {
+		limit = max(0, h.batchResponseMaxSize-used-max(0, len(msg.ID)-64))
+	}
+	return msg.response(result, limit)
 }
 
 // unsubscribe is the callback function for all *_unsubscribe calls.

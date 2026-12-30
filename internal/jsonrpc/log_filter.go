@@ -110,7 +110,7 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 
 	filter := LogFilter{}
 	if obj.BlockHash != nil {
-		h, err := parseHash32Param(*obj.BlockHash, "blockHash")
+		h, err := parseHash32Param(*obj.BlockHash)
 		if err != nil {
 			return filter, err
 		}
@@ -119,14 +119,14 @@ func logFilterFromArgsWithLimits(obj logFilterArgs, resolveLatest, resolveFinali
 		if obj.FromBlock != "" {
 			n, err := parseRangeBound(obj.FromBlock)
 			if err != nil {
-				return filter, &invalidParamsError{message: fmt.Sprintf("invalid fromBlock: %v", err)}
+				return filter, wrapBlockTagError("invalid fromBlock: ", err)
 			}
 			filter.FromBlock = n
 		}
 		if obj.ToBlock != "" {
 			n, err := parseRangeBound(obj.ToBlock)
 			if err != nil {
-				return filter, &invalidParamsError{message: fmt.Sprintf("invalid toBlock: %v", err)}
+				return filter, wrapBlockTagError("invalid toBlock: ", err)
 			}
 			filter.ToBlock = n
 		}

@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/big"
+	"math/bits"
 	"strings"
 
 	"github.com/tronprotocol/go-tron/common"
@@ -128,8 +128,10 @@ func (o *OtsAPI) HasCode(ctx context.Context, addrHex string, blockTag *string) 
 // GetTransactionError serves ots_getTransactionError: returns raw ABI-encoded
 // revert bytes ("0x...") for a failed transaction, or "0x" if none.
 func (o *OtsAPI) GetTransactionError(ctx context.Context, hashHex string) (string, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return "", err
+	}
 	tx, block, index, err := o.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return "", err
@@ -174,8 +176,10 @@ func (o *OtsAPI) GetTransactionError(ctx context.Context, hashHex string) (strin
 // TraceTransaction serves ots_traceTransaction: returns Otterscan's flattened
 // call trace entries for txHash.
 func (o *OtsAPI) TraceTransaction(ctx context.Context, hashHex string) ([]OtsTraceEntry, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	tx, block, index, err := o.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return nil, err
@@ -258,8 +262,10 @@ func (o *OtsAPI) TraceTransaction(ctx context.Context, hashHex string) ([]OtsTra
 // GetInternalOperations serves ots_getInternalOperations: returns internal value
 // transfers, SELFDESTRUCTs, and CREATE/CREATE2 operations emitted by txHash.
 func (o *OtsAPI) GetInternalOperations(ctx context.Context, hashHex string) ([]OtsInternalOperation, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	tx, block, index, err := o.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return nil, err
@@ -420,7 +426,8 @@ func (o *OtsAPI) resolveCreatorFromTx(ctx context.Context, blockNum uint64, txIn
 		return nil, nil
 	}
 	tx := txs[txIndex]
-	txHash := "0x" + tx.Hash().Hex()
+	hash := types.CanonicalJavaTransactionHash(tx)
+	txHash := hexHash(hash)
 
 	// Top-level CreateSmartContract fast path.
 	if tx.ContractType() == corepb.Transaction_Contract_CreateSmartContract {
@@ -441,9 +448,9 @@ func (o *OtsAPI) resolveCreatorFromTx(ctx context.Context, blockNum uint64, txIn
 	}
 	var raw interface{}
 	if o.traceResolved != nil {
-		raw, err = o.traceResolved.TraceResolvedTransactionContext(ctx, tx.Hash(), block, txIndex, parityFlatTraceConfig())
+		raw, err = o.traceResolved.TraceResolvedTransactionContext(ctx, hash, block, txIndex, parityFlatTraceConfig())
 	} else {
-		raw, err = o.backend.TraceTransactionContext(ctx, tx.Hash(), parityFlatTraceConfig())
+		raw, err = o.backend.TraceTransactionContext(ctx, hash, parityFlatTraceConfig())
 	}
 	if err != nil {
 		return nil, err
@@ -544,7 +551,7 @@ func (o *OtsAPI) hydrateSearchHits(ctx context.Context, hits []rawdb.CallTraceHi
 			continue
 		}
 		tx := blkTxs[idx]
-		txHash := tx.Hash()
+		txHash := types.CanonicalJavaTransactionHash(tx)
 		rpcTx, err := txToRPCWithBackend(o.backend, tx.Proto(), txHash, b.block, idx)
 		if err != nil {
 			return nil, nil, err
@@ -729,8 +736,10 @@ func (o *OtsAPI) GetBlockDetails(ctx context.Context, blockParam json.RawMessage
 
 // GetBlockDetailsByHash serves ots_getBlockDetailsByHash.
 func (o *OtsAPI) GetBlockDetailsByHash(ctx context.Context, hashHex string) (*OtsBlockDetails, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	block, err := o.backend.GetBlockByHash(hash)
 	if err != nil {
 		if blockLookupNotFound(err) {
@@ -759,11 +768,9 @@ func (o *OtsAPI) buildBlockDetails(block *types.Block) (*OtsBlockDetails, error)
 			}
 		}
 	}
-	// Convert SUN -> wei (1 SUN = 1e12 wei in go-tron JSON-RPC).
-	totalFeesWei := new(big.Int).Mul(big.NewInt(totalFeesSUN), big.NewInt(1_000_000_000_000))
 	return &OtsBlockDetails{
 		Block:     rpcBlk,
-		TotalFees: "0x" + totalFeesWei.Text(16),
+		TotalFees: hexUint64(uint64(totalFeesSUN)),
 		Issuance: OtsIssuance{
 			BlockReward: "0x0",
 			UncleReward: "0x0",
@@ -789,6 +796,14 @@ func (o *OtsAPI) GetBlockTransactions(ctx context.Context, blockParam json.RawMe
 	if block == nil {
 		return nil, nil
 	}
+	limit := normalizeOtsPageSize(pageSize)
+	hi, lo := bits.Mul64(pageNumber, uint64(limit))
+	if limit <= 0 || hi != 0 || lo >= uint64(len(block.Transactions())) {
+		rpcBlk := blockToRPC(block, false)
+		rpcBlk.Transactions = []rpcTransaction{}
+		return &OtsBlockTransactions{FullBlock: rpcBlk, Receipts: []*rpcReceipt{}}, nil
+	}
+	start := int(lo)
 	rpcBlk, err := blockToRPCWithBackend(o.backend, block, true)
 	if err != nil {
 		return nil, err
@@ -809,8 +824,6 @@ func (o *OtsAPI) GetBlockTransactions(ctx context.Context, blockParam json.RawMe
 		}
 	}
 
-	limit := normalizeOtsPageSize(pageSize)
-	start := int(pageNumber) * limit
 	switch fullTxs := rpcBlk.Transactions.(type) {
 	case []rpcTransaction:
 		if start >= len(fullTxs) {

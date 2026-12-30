@@ -97,9 +97,9 @@ type earlyCutoffLogsBackend struct {
 	seenMaxBytes atomic.Int64
 }
 
-func (*earlyCutoffLogsBackend) BlockNumber() uint64                 { return 10 }
-func (*earlyCutoffLogsBackend) SolidifiedBlockNum() uint64          { return 10 }
-func (*earlyCutoffLogsBackend) SubscribeBlocks(chan<- *types.Block) {}
+func (*earlyCutoffLogsBackend) BlockNumber() uint64                   { return 10 }
+func (*earlyCutoffLogsBackend) SolidifiedBlockNum() uint64            { return 10 }
+func (*earlyCutoffLogsBackend) SubscribeBlocks(chan<- *types.Block)   {}
 func (*earlyCutoffLogsBackend) UnsubscribeBlocks(chan<- *types.Block) {}
 
 func (b *earlyCutoffLogsBackend) GetLogsContext(ctx context.Context, filter LogFilter) ([]*RPCLog, error) {

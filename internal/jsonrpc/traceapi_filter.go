@@ -151,9 +151,10 @@ func (t *TraceAPI) traceSingleTxFlat(ctx context.Context, block *types.Block, tx
 		return nil, nil
 	}
 	tx := txs[txIndex]
-	blockHash := "0x" + block.Hash().Hex()
+	blockHash := hexHash(types.CanonicalJavaBlockHash(block))
 	blockNum := block.Number()
-	txHash := "0x" + tx.Hash().Hex()
+	hash := types.CanonicalJavaTransactionHash(tx)
+	txHash := hexHash(hash)
 	txPos := uint64(txIndex)
 
 	if !isVMTransaction(tx.Proto()) {
@@ -168,9 +169,9 @@ func (t *TraceAPI) traceSingleTxFlat(ctx context.Context, block *types.Block, tx
 		err error
 	)
 	if t.traceResolved != nil {
-		raw, err = t.traceResolved.TraceResolvedTransactionContext(ctx, tx.Hash(), block, txIndex, cfg)
+		raw, err = t.traceResolved.TraceResolvedTransactionContext(ctx, hash, block, txIndex, cfg)
 	} else {
-		raw, err = t.backend.TraceTransactionContext(ctx, tx.Hash(), cfg)
+		raw, err = t.backend.TraceTransactionContext(ctx, hash, cfg)
 	}
 	if err != nil {
 		return nil, err
@@ -508,13 +509,9 @@ func (t *TraceAPI) CallMany(ctx context.Context, calls []json.RawMessage, block 
 		if err != nil {
 			return nil, err
 		}
-		var from *common.Address
-		if ca.From != "" {
-			a, err := parseCompatibleAddress(ca.From)
-			if err != nil {
-				return nil, err
-			}
-			from = &a
+		from, err := ca.sender()
+		if err != nil {
+			return nil, err
 		}
 		to, err := parseCompatibleAddress(ca.To)
 		if err != nil {
@@ -604,8 +601,10 @@ func (t *TraceAPI) ReplayTransaction(ctx context.Context, hashHex string, traceT
 	if err != nil {
 		return nil, err
 	}
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	tx, block, index, err := t.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return nil, err
@@ -715,12 +714,19 @@ func (t *TraceAPI) ReplayBlockTransactions(ctx context.Context, blockParam strin
 		}
 	}
 
+	var infos []*corepb.TransactionInfo
+	if hasVM && !wantTrace {
+		infos, err = t.backend.GetTransactionInfoByBlockNum(block.Number())
+		if err != nil {
+			return nil, err
+		}
+	}
 	out := make([]*ParityReplayBlockTxResult, 0, len(txs))
 	for i, tx := range txs {
 		if tx == nil {
 			continue
 		}
-		txHash := "0x" + tx.Hash().Hex()
+		txHash := hexHash(types.CanonicalJavaTransactionHash(tx))
 		item := &ParityReplayBlockTxResult{
 			Output:          "0x",
 			TransactionHash: txHash,
@@ -738,6 +744,12 @@ func (t *TraceAPI) ReplayBlockTransactions(ctx context.Context, blockParam strin
 			}
 			out = append(out, item)
 			continue
+		}
+		if !wantTrace && i < len(infos) && len(infos[i].GetContractResult()) > 0 {
+			if err := validateTransactionInfoID(types.CanonicalJavaTransactionHash(tx), infos[i], "trace_replayBlockTransactions"); err != nil {
+				return nil, err
+			}
+			item.Output = hexBytes(infos[i].ContractResult[0])
 		}
 		if wantTrace && i < len(traceResults) {
 			if traceResults[i].Error != "" {

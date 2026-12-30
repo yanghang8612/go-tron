@@ -648,6 +648,20 @@ func TestC02_EIP1898AcceptsCanonicalJavaBlockHashWithNonMinimalProto(t *testing.
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	for _, method := range []string{"eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_call", "eth_estimateGas"} {
+		var arg any = debugTestAddr
+		if method == "eth_call" || method == "eth_estimateGas" {
+			arg = map[string]any{"to": debugTestAddr}
+		}
+		params := []any{arg}
+		if method == "eth_getStorageAt" {
+			params = append(params, "0x0")
+		}
+		params = append(params, map[string]any{"blockHash": javaHashHex})
+		if got := postParityRPC(t, srv.Handler(), method, params); got["error"] != nil {
+			t.Fatalf("%s rejected Java BlockID: %v", method, got)
+		}
+	}
 	if _, errObj := postRPC(t, ts.URL, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":[{"to":%q},{"blockHash":%q},null]}`, debugTestAddr, javaHashHex)); errObj != nil {
 		t.Fatalf("debug_traceCall with Java BlockID failed: %+v", errObj)
 	}

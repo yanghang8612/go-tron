@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/types"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	contractpb "github.com/tronprotocol/go-tron/proto/core/contract"
 	"github.com/tronprotocol/go-tron/vm/tracers"
@@ -182,8 +183,10 @@ func extractFlatCallFrames(raw interface{}) ([]tracers.FlatCallFrame, error) {
 // traces emitted by the given transaction hash, or null when the transaction is
 // not found.
 func (t *TraceAPI) Transaction(ctx context.Context, hashHex string) ([]tracers.FlatCallFrame, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	tx, block, index, err := t.backend.GetTransactionByHash(hash)
 	if err != nil {
 		return nil, err
@@ -194,7 +197,7 @@ func (t *TraceAPI) Transaction(ctx context.Context, hashHex string) ([]tracers.F
 	if err := validateTransactionLookupMetadata(hash, tx, block, index); err != nil {
 		return nil, err
 	}
-	blockHash := "0x" + block.Hash().Hex()
+	blockHash := hexHash(types.CanonicalJavaBlockHash(block))
 	blockNum := block.Number()
 	txHash := "0x" + hash.Hex()
 	txPos := uint64(index)
@@ -238,7 +241,7 @@ func (t *TraceAPI) Block(ctx context.Context, blockParam string) ([]tracers.Flat
 		return []tracers.FlatCallFrame{}, nil
 	}
 
-	blockHash := "0x" + block.Hash().Hex()
+	blockHash := hexHash(types.CanonicalJavaBlockHash(block))
 	blockNum := block.Number()
 
 	hasVM := false
@@ -265,7 +268,7 @@ func (t *TraceAPI) Block(ctx context.Context, blockParam string) ([]tracers.Flat
 		if tx == nil {
 			continue
 		}
-		txHash := "0x" + tx.Hash().Hex()
+		txHash := hexHash(types.CanonicalJavaTransactionHash(tx))
 		txPos := uint64(i)
 		if !isVMTransaction(tx.Proto()) {
 			if frame, ok := nativeTransferFlatFrame(tx.Proto()); ok {
@@ -352,13 +355,9 @@ func (t *TraceAPI) Call(ctx context.Context, tx callArgs, traceTypes []string, b
 		}
 	}
 
-	var from *common.Address
-	if tx.From != "" {
-		a, err := parseCompatibleAddress(tx.From)
-		if err != nil {
-			return nil, err
-		}
-		from = &a
+	from, err := tx.sender()
+	if err != nil {
+		return nil, err
 	}
 	to, err := parseCompatibleAddress(tx.To)
 	if err != nil {

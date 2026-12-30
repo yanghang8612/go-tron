@@ -189,6 +189,9 @@ func (c *Client) sendHTTP(ctx context.Context, op *requestOp, msg interface{}) e
 		return err
 	}
 	defer cleanlyCloseBody(respBody)
+	if op.resp == nil {
+		return nil
+	} // HTTP notification, no response to decode
 
 	var resp jsonrpcMessage
 	batch := [1]*jsonrpcMessage{&resp}
@@ -268,7 +271,7 @@ type httpServerConn struct {
 }
 
 func (s *Server) newHTTPServerConn(r *http.Request, w http.ResponseWriter) ServerCodec {
-	body := io.LimitReader(r.Body, int64(s.httpBodyLimit))
+	body := http.MaxBytesReader(w, r.Body, int64(s.httpBodyLimit))
 	conn := &httpServerConn{Reader: body, Writer: w, r: r}
 
 	encoder := func(v any, isErrorResponse bool) error {
@@ -308,16 +311,22 @@ func (s *Server) newHTTPServerConn(r *http.Request, w http.ResponseWriter) Serve
 		// BOM, and reject any trailing non-whitespace tokens after the first
 		// JSON value with a -32700 parse error.
 		raw, err := io.ReadAll(conn)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+			return io.EOF // already answered at HTTP level
+		}
 		if err != nil {
 			return err
-		}
-		if len(raw) == 0 {
-			return io.EOF
 		}
 		if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
 			return errors.New("invalid UTF-8")
 		}
 		payload := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		if len(bytes.TrimSpace(payload)) == 0 {
+			return errors.New("empty JSON body")
+		}
 		dec := json.NewDecoder(bytes.NewReader(payload))
 		dec.UseNumber()
 		if err := dec.Decode(v); err != nil {
@@ -353,6 +362,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code, err := s.validateRequest(r); err != nil {
+		if code == http.StatusRequestEntityTooLarge {
+			w.Header().Set("Connection", "close")
+		}
 		http.Error(w, err.Error(), code)
 		return
 	}

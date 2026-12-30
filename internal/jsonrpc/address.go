@@ -87,14 +87,14 @@ func parseLogAddress(input string) (common.Address, error) {
 // parseHash32Param strictly validates a 32-byte (64 hex char) hash with an
 // optional lowercase "0x" prefix, returning -32602 on malformed or wrong-length
 // input rather than silently zeroing or left-aligning.
-func parseHash32Param(input, name string) (common.Hash, error) {
+func parseHash32Param(input string) (common.Hash, error) {
 	hexInput := strings.TrimPrefix(input, "0x")
 	if len(hexInput) != common.HashLength*2 {
-		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+		return common.Hash{}, &invalidParamsError{message: "invalid hash value"}
 	}
 	var h common.Hash
 	if _, err := hex.Decode(h[:], []byte(hexInput)); err != nil {
-		return common.Hash{}, &invalidParamsError{message: fmt.Sprintf("invalid %s: %s", name, input)}
+		return common.Hash{}, &invalidParamsError{message: "invalid hash value"}
 	}
 	return h, nil
 }

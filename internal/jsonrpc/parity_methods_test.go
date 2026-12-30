@@ -267,7 +267,7 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 			// buildTransaction: wrapped TRON {"entrys":[...]} ABI (CreateSmartContract ignores extraData like java-tron TronJsonRpcImpl.java:1263)
 			r = postParityRPC(t, tc.handler, "buildTransaction", []any{map[string]any{
 				"from":      "0x1111111111111111111111111111111111111111",
-				"gas":       "0X100",
+				"gas":       "0x100",
 				"data":      "0X6080",
 				"extraData": "0Xdeadbeef",
 				"abi":       `{"entrys":[{"type":"function","name":"foo","stateMutability":"view"}]}`,
@@ -294,7 +294,7 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 				"data":                       "0x6080",
 				"consumeUserResourcePercent": 150,
 			}})
-			if r["error"] == nil {
+			if errObj, ok := r["error"].(map[string]any); !ok || errObj["code"] != float64(-32600) {
 				t.Fatalf("expected error for consumeUserResourcePercent=150, got %#v", r)
 			}
 		})
@@ -318,7 +318,7 @@ func TestParityJSONRPCMethods_ServerAndLegacy(t *testing.T) {
 	defer srv2.Stop()
 	r := postParityRPC(t, srv2.Handler(), "eth_coinbase", []any{})
 	errObj, ok := r["error"].(map[string]any)
-	if !ok || errObj["message"] != "etherbase must be explicitly specified" {
+	if !ok || errObj["code"] != float64(-32000) || errObj["message"] != "etherbase must be explicitly specified" {
 		t.Fatalf("expected etherbase error, got %#v", r["error"])
 	}
 	if r2 := postParityRPC(t, srv2.Handler(), "eth_mining", []any{}); r2["result"] != false {

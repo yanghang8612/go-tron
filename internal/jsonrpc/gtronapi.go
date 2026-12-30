@@ -3,6 +3,7 @@ package jsonrpc
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -58,7 +59,7 @@ type PrecompileCallsFilter struct {
 	CommittedOnly bool     `json:"committedOnly,omitempty"`
 	HydrateFrames bool     `json:"hydrateFrames,omitempty"`
 	Order         string   `json:"order,omitempty"`  // "desc" (default) | "asc"
-	Cursor        string   `json:"cursor,omitempty"` // hex txNum cursor
+	Cursor        string   `json:"cursor,omitempty"` // txNum[:target] in hex
 	Limit         uint64   `json:"limit,omitempty"`
 }
 
@@ -176,15 +177,20 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 	}
 
 	desc := !strings.EqualFold(strings.TrimSpace(filter.Order), "asc")
-	var cursorTxNum uint64
-	useCursor := false
-	if c := strings.TrimSpace(filter.Cursor); c != "" {
-		v, err := parseQuantityParam(c, "cursor")
-		if err != nil {
-			return nil, &invalidParamsError{message: fmt.Sprintf("gtron_getPrecompileCalls: invalid cursor: %v", err)}
+	var cursorTxNum, cursorTarget uint64
+	cursor := strings.TrimSpace(filter.Cursor)
+	useCursor := cursor != ""
+	var composite bool
+	if useCursor {
+		var tx, disc string
+		tx, disc, composite = strings.Cut(cursor, ":")
+		cursorTxNum, err = parseQuantityParam(tx, "cursor")
+		if err == nil && composite {
+			cursorTarget, err = strconv.ParseUint(strings.TrimPrefix(disc, "0x"), 16, 64)
 		}
-		cursorTxNum = v
-		useCursor = true
+		if err != nil {
+			return nil, &invalidParamsError{message: "gtron_getPrecompileCalls: invalid cursor"}
+		}
 	}
 
 	opFilter := strings.ToLower(strings.TrimSpace(filter.Op))
@@ -193,18 +199,18 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 	}
 	needHydrate := filter.HydrateFrames || opFilter != ""
 
-	limit := int(filter.Limit)
-	if limit <= 0 {
-		limit = precompileCallsDefaultLimit
-	}
 	maxLimit := precompileCallsMaxLimit
 	if needHydrate {
 		maxLimit = precompileCallsMaxHydratedLimit
 	}
-	if limit > maxLimit {
-		return nil, &invalidParamsError{message: fmt.Sprintf("gtron_getPrecompileCalls: limit %d exceeds max %d", limit, maxLimit)}
+	if filter.Limit > uint64(maxLimit) {
+		return nil, &invalidParamsError{message: fmt.Sprintf("gtron_getPrecompileCalls: limit %d exceeds max %d", filter.Limit, maxLimit)}
 	}
 
+	limit := int(filter.Limit)
+	if limit == 0 {
+		limit = precompileCallsDefaultLimit
+	}
 	roleFilter := rawdb.CallTraceRolePrecompile
 	switch strings.ToLower(strings.TrimSpace(filter.Status)) {
 	case "", "all":
@@ -219,100 +225,131 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 		roleFilter |= rawdb.CallTraceRolePrecompileCommit
 	}
 
-	type targetHit struct {
-		hit    rawdb.CallTraceHit
-		target common.AccountID
+	// Each index is ordered by TxNum. Merge bounded windows instead of
+	// materializing the range or cutting it off before the opcode filter.
+	type stream struct {
+		target               common.AccountID
+		disc                 uint64
+		hits                 []rawdb.CallTraceHit
+		cursor               uint64
+		useCursor, exhausted bool
 	}
-	var allHits []targetHit
-	more := false
-	// Collect per-target hits (roleFilter requires ALL bits in roleFilter to match!).
-	for _, target := range targets {
-		perTargetCount := 0
-		err := ctBackend.IterateAddressCallTraces(ctx, target, fromBlock, toBlock, rawdb.CallTraceRolePrecompile, desc, cursorTxNum, useCursor, func(h rawdb.CallTraceHit) (bool, error) {
+	streams := make([]stream, len(targets))
+	for i, target := range targets {
+		disc, _ := common.IsKnownPrecompileAccountID(target)
+		st := &streams[i]
+		*st = stream{target: target, disc: disc, cursor: cursorTxNum, useCursor: useCursor}
+		// Targets sort ascending within each transaction in both directions.
+		// Reopen the boundary transaction only for siblings after the cursor.
+		if composite && disc > cursorTarget {
+			switch {
+			case desc && cursorTxNum < math.MaxUint64:
+				st.cursor++
+			case !desc && cursorTxNum > 0:
+				st.cursor--
+			default:
+				st.useCursor = false
+			}
+		}
+	}
+	window := min(limit+1, 64)
+	refill := func(st *stream) error {
+		err := ctBackend.IterateAddressCallTraces(ctx, st.target, fromBlock, toBlock, rawdb.CallTraceRolePrecompile, desc, st.cursor, st.useCursor, func(h rawdb.CallTraceHit) (bool, error) {
 			if h.Role&roleFilter != roleFilter {
 				return true, nil
 			}
-			if perTargetCount > limit {
-				more = true
-				return false, nil
+			if st.useCursor && (desc && h.TxNum >= st.cursor || !desc && h.TxNum <= st.cursor) {
+				return true, nil
 			}
-			allHits = append(allHits, targetHit{hit: h, target: target})
-			perTargetCount++
-			return true, nil
+			st.hits = append(st.hits, h)
+			return len(st.hits) < window, nil
 		})
-		if err != nil {
-			return nil, err
+		if len(st.hits) < window {
+			st.exhausted = true
+		} else {
+			st.cursor = st.hits[len(st.hits)-1].TxNum
+			st.useCursor = true
 		}
+		return err
 	}
-
-	// Sort combined multi-target hits by txNum (and target tie-breaker).
-	for i := 1; i < len(allHits); i++ {
-		for j := i; j > 0; j-- {
-			a, b := allHits[j-1], allHits[j]
-			swap := false
-			if desc {
-				swap = b.hit.TxNum > a.hit.TxNum
-			} else {
-				swap = b.hit.TxNum < a.hit.TxNum
-			}
-			if !swap {
-				break
-			}
-			allHits[j-1], allHits[j] = b, a
-		}
-	}
-
 	cov, err := ctBackend.CallTraceCoverage()
 	if err != nil {
 		return nil, err
 	}
 
-	blocks := make(map[uint64]*types.Block)
-	items := make([]PrecompileCallItem, 0, min(limit, len(allHits)))
+	items := make([]PrecompileCallItem, 0, limit+1)
 	traceAPI := NewTraceAPI(api.backend)
-	for idx, th := range allHits {
-		if len(items) >= limit {
-			more = true
+	var blk *types.Block
+	var frames []tracers.FlatCallFrame
+	var frameTx uint64
+	var haveFrames bool
+	for len(items) <= limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var next *stream
+		for i := range streams {
+			st := &streams[i]
+			if len(st.hits) == 0 && !st.exhausted {
+				if err := refill(st); err != nil {
+					return nil, err
+				}
+			}
+			if len(st.hits) == 0 {
+				continue
+			}
+			if next == nil {
+				next = st
+				continue
+			}
+			a, b := st.hits[0].TxNum, next.hits[0].TxNum
+			if (a == b && st.disc < next.disc) || (desc && a > b) || (!desc && a < b) {
+				next = st
+			}
+		}
+		if next == nil {
 			break
 		}
-		blk, ok := blocks[th.hit.BlockNum]
-		if !ok {
-			var berr error
-			blk, berr = api.backend.GetBlockByNumber(th.hit.BlockNum)
-			if berr != nil {
-				return nil, berr
+		hit := next.hits[0]
+		next.hits = next.hits[1:]
+		if blk == nil || blk.Number() != hit.BlockNum {
+			blk, err = api.backend.GetBlockByNumber(hit.BlockNum)
+			if err != nil {
+				return nil, err
 			}
-			blocks[th.hit.BlockNum] = blk
 		}
-		if blk == nil || int(th.hit.TxIndex) >= len(blk.Transactions()) {
+		if blk == nil || int(hit.TxIndex) >= len(blk.Transactions()) {
 			continue
 		}
-		tx := blk.Transactions()[th.hit.TxIndex]
+		tx := blk.Transactions()[hit.TxIndex]
 		if tx == nil {
 			continue
 		}
-		disc, _ := common.IsKnownPrecompileAccountID(th.target)
+		disc := next.disc
 		item := PrecompileCallItem{
-			BlockNumber:  th.hit.BlockNum,
-			BlockHash:    "0x" + blk.Hash().Hex(),
-			TxIndex:      th.hit.TxIndex,
-			TxHash:       "0x" + tx.Hash().Hex(),
-			TxNum:        th.hit.TxNum,
-			Target:       "0x" + th.target.Address(common.AddressPrefixMainnet).Hex(),
+			BlockNumber:  hit.BlockNum,
+			BlockHash:    hexHash(types.CanonicalJavaBlockHash(blk)),
+			TxIndex:      hit.TxIndex,
+			TxHash:       hexHash(types.CanonicalJavaTransactionHash(tx)),
+			TxNum:        hit.TxNum,
+			Target:       "0x" + next.target.Address(common.AddressPrefixMainnet).Hex(),
 			Discriminant: fmt.Sprintf("0x%x", disc),
-			AnySuccess:   th.hit.Role&rawdb.CallTraceRolePrecompileOk != 0,
-			AnyFailure:   th.hit.Role&rawdb.CallTraceRolePrecompileFail != 0,
-			Committed:    th.hit.Role&rawdb.CallTraceRolePrecompileCommit != 0,
+			AnySuccess:   hit.Role&rawdb.CallTraceRolePrecompileOk != 0,
+			AnyFailure:   hit.Role&rawdb.CallTraceRolePrecompileFail != 0,
+			Committed:    hit.Role&rawdb.CallTraceRolePrecompileCommit != 0,
 		}
 		if needHydrate {
-			frames, err := traceAPI.traceSingleTxFlat(ctx, blk, int(th.hit.TxIndex), true)
-			if err != nil {
-				return nil, err
+			if !haveFrames || frameTx != hit.TxNum {
+				frames, err = traceAPI.traceSingleTxFlat(ctx, blk, int(hit.TxIndex), true)
+				if err != nil {
+					return nil, err
+				}
+				frameTx, haveFrames = hit.TxNum, true
 			}
 			var matchedFrames []tracers.FlatCallFrame
 			for _, f := range frames {
 				toID, ok := accountIDFromHexAddress(f.Action.To)
-				if !ok || toID != th.target {
+				if !ok || toID != next.target {
 					continue
 				}
 				if opFilter != "" && !strings.EqualFold(f.Action.CallType, opFilter) {
@@ -328,9 +365,6 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 			}
 		}
 		items = append(items, item)
-		if idx < len(allHits)-1 && len(items) >= limit {
-			more = true
-		}
 	}
 
 	res := &PrecompileCallsResult{
@@ -340,8 +374,10 @@ func (api *GtronAPI) GetPrecompileCalls(ctx context.Context, filter PrecompileCa
 			ToBlock:   cov.ToBlock,
 		},
 	}
-	if more && len(items) > 0 {
-		res.NextCursor = hexUint64(items[len(items)-1].TxNum)
+	if len(items) > limit {
+		res.Items = items[:limit]
+		last := items[limit-1]
+		res.NextCursor = hexUint64(last.TxNum) + ":" + last.Discriminant
 	}
 	return res, nil
 }

@@ -84,7 +84,7 @@ func TestParseLogFilterJSONBlockHashOverridesRange(t *testing.T) {
 }
 
 func TestParseLogFilterObjectKeepsLatestOpenForSubscriptions(t *testing.T) {
-	filter, err := parseLogFilterObject(json.RawMessage(`{"fromBlock":"latest","toBlock":"pending"}`))
+	filter, err := parseLogFilterObject(json.RawMessage(`{"fromBlock":"latest","toBlock":"latest"}`))
 	if err != nil {
 		t.Fatalf("parseLogFilterObject: %v", err)
 	}
@@ -92,19 +92,14 @@ func TestParseLogFilterObjectKeepsLatestOpenForSubscriptions(t *testing.T) {
 		t.Fatalf("FromBlock = %v, want nil (open latest bound)", *filter.FromBlock)
 	}
 	if filter.ToBlock != nil {
-		t.Fatalf("ToBlock = %v, want nil (open pending/latest bound)", *filter.ToBlock)
+		t.Fatalf("ToBlock = %v, want nil (open latest bound)", *filter.ToBlock)
 	}
 
-	// Explicit 0xffffffffffffffff must NOT collide with "latest".
-	maxFilter, err := parseLogFilterObject(json.RawMessage(`{"fromBlock":"0xffffffffffffffff","toBlock":"0xffffffffffffffff"}`))
-	if err != nil {
-		t.Fatalf("parseLogFilterObject(max): %v", err)
-	}
-	if maxFilter.FromBlock == nil || *maxFilter.FromBlock != ^uint64(0) {
-		t.Fatalf("FromBlock = %v, want explicit 0xffffffffffffffff", maxFilter.FromBlock)
-	}
-	if maxFilter.ToBlock == nil || *maxFilter.ToBlock != ^uint64(0) {
-		t.Fatalf("ToBlock = %v, want explicit 0xffffffffffffffff", maxFilter.ToBlock)
+	for _, tag := range []string{"pending", "safe", "0xffffffffffffffff"} {
+		_, err := parseLogFilterObject(json.RawMessage(`{"toBlock":"` + tag + `"}`))
+		if err == nil || (tag != "0xffffffffffffffff" && err.Error() != "TAG "+tag+" not supported") {
+			t.Fatalf("tag %s: %v", tag, err)
+		}
 	}
 }
 

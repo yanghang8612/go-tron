@@ -1,9 +1,11 @@
 package jsonrpc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -44,6 +46,7 @@ type wsSub struct {
 	logFilter *LogFilter         // non-nil for "logs"
 	compiled  *compiledLogFilter // precompiled matcher for "logs"
 	outCh     chan<- []byte
+	overflow  func()
 
 	mu     sync.Mutex
 	closed bool
@@ -58,7 +61,12 @@ func (s *wsSub) trySend(frame []byte) bool {
 	select {
 	case s.outCh <- frame:
 		return true
-	default: // slow subscriber — drop
+	default:
+		// A gap cannot be repaired in-band. Disconnect so the client can resync.
+		s.closed = true
+		if s.overflow != nil {
+			s.overflow()
+		}
 		return false
 	}
 }
@@ -74,6 +82,8 @@ type SubscriptionManager struct {
 	mu             sync.RWMutex
 	subs           map[string]*wsSub
 	conns          map[*websocket.Conn]struct{}
+	upgrading      map[net.Conn]struct{}
+	queueSize      int
 	closed         bool
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -155,6 +165,8 @@ func newSubscriptionManagerWithConfig(opts subscriptionManagerOptions) *Subscrip
 	return &SubscriptionManager{
 		subs:           make(map[string]*wsSub),
 		conns:          make(map[*websocket.Conn]struct{}),
+		upgrading:      make(map[net.Conn]struct{}),
+		queueSize:      8192,
 		ctx:            ctx,
 		cancel:         cancel,
 		logLimits:      opts.LogLimits.normalized(),
@@ -183,37 +195,67 @@ func (sm *SubscriptionManager) Close(ctx context.Context) error {
 	if sm == nil {
 		return nil
 	}
-	sm.mu.Lock()
-	sm.closed = true
-	cancel := sm.cancel
-	active := make([]*websocket.Conn, 0, len(sm.conns))
-	for conn := range sm.conns {
-		active = append(active, conn)
+	sm.beginClose()
+	if ctx == nil {
+		sm.connWG.Wait()
+		return nil
 	}
-	sm.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	for _, conn := range active {
-		_ = conn.Close()
-	}
-
 	done := make(chan struct{})
 	go func() {
 		sm.connWG.Wait()
 		close(done)
 	}()
-	if ctx == nil {
-		<-done
-		return nil
-	}
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// beginClose prevents new admissions and interrupts both established sessions
+// and hijacked connections still writing the HTTP 101 response.
+func (sm *SubscriptionManager) beginClose() {
+	sm.mu.Lock()
+	sm.closed = true
+	active := make([]net.Conn, 0, len(sm.conns)+len(sm.upgrading))
+	for c := range sm.conns {
+		active = append(active, c.UnderlyingConn())
+	}
+	for c := range sm.upgrading {
+		active = append(active, c)
+	}
+	sm.mu.Unlock()
+	if sm.cancel != nil {
+		sm.cancel()
+	}
+	for _, c := range active {
+		_ = c.Close()
+	}
+}
+
+// net/http stops tracking connections as soon as Hijack returns, before
+// Gorilla writes the handshake and returns a *websocket.Conn.
+type upgradeWriter struct {
+	http.ResponseWriter
+	sm   *SubscriptionManager
+	conn net.Conn
+}
+
+func (w *upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	w.sm.mu.Lock()
+	defer w.sm.mu.Unlock()
+	if w.sm.closed {
+		_ = c.Close()
+		return nil, nil, net.ErrClosed
+	}
+	w.conn = c
+	w.sm.upgrading[c] = struct{}{}
+	return c, rw, nil
 }
 
 func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
@@ -301,7 +343,9 @@ func (sm *SubscriptionManager) notify(block *types.Block, logs []*RPCLog, remove
 					encodedLogs[i] = b
 				}
 				frame := buildSubscriptionPushFrame(sub.id, encodedLogs[i])
-				sub.trySend(frame)
+				if !sub.trySend(frame) {
+					break
+				}
 			}
 		}
 	}
@@ -372,19 +416,20 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	}
-	conn, err := upgrader.Upgrade(w, r, nil)
+	uw := &upgradeWriter{ResponseWriter: w, sm: sm}
+	conn, err := upgrader.Upgrade(uw, r, nil)
 	// Release handshake concurrency permit right after Upgrade completes so
 	// active handshakes are bounded without starving slots during idle WS lifetime.
 	releaseHandshake()
+	sm.mu.Lock()
+	delete(sm.upgrading, uw.conn)
 	if err != nil {
-		sm.mu.Lock()
 		sm.activeConns--
 		sm.mu.Unlock()
 		sm.connWG.Done()
 		return
 	}
 
-	sm.mu.Lock()
 	if sm.closed {
 		sm.activeConns--
 		sm.mu.Unlock()
@@ -432,13 +477,31 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 
-	outCh := make(chan []byte, 128)
+	outCh := make(chan []byte, sm.queueSize)
+	ctrlCh := make(chan []byte)
+	writerDone := make(chan struct{})
+	var msgRelease func()
+	releaseMessage := func() {
+		if msgRelease != nil {
+			msgRelease()
+			msgRelease = nil
+		}
+	}
+	reply := func(resp rpcResponse) {
+		// Never hold a concurrency permit while waiting for socket backpressure.
+		releaseMessage()
+		data, _ := json.Marshal(resp)
+		select {
+		case ctrlCh <- data:
+		case <-writerDone:
+		case <-wsCtx.Done():
+		}
+	}
+	closeConn := func() { _ = conn.Close() }
 	quit := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
-		writerLoop(conn, outCh, quit, pingInterval, writeTimeout)
+		defer close(writerDone)
+		writerLoop(conn, ctrlCh, outCh, quit, pingInterval, writeTimeout)
 	}()
 
 	connSubIDs := make(map[string]struct{})
@@ -456,7 +519,8 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			sub.markClosed()
 		}
 		close(quit)
-		wg.Wait()
+		closeConn()
+		<-writerDone
 	}()
 
 	for {
@@ -465,7 +529,8 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
-		var msgRelease func()
+		var req rpcRequest
+		parseErr := json.Unmarshal(msg, &req)
 		if sm.rateLimiter.Enabled() {
 			wsCtx := sm.lifecycleCtx()
 			rel, _, ok := sm.rateLimiter.AcquireJSONRPC(wsCtx, clientIP)
@@ -473,41 +538,62 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 				if wsCtx.Err() != nil {
 					return
 				}
-				var reqMeta struct {
-					ID json.RawMessage `json:"id"`
+				if req.ID != nil {
+					id := req.ID
+					if !rpc.ValidCallID(id) && !rpc.InvalidNumericCallID(id) {
+						id = nil
+					}
+					reply(errResp(id, codeRateLimited, ratelimit.RateLimitErrorMessage))
 				}
-				_ = json.Unmarshal(msg, &reqMeta)
-				sendWS(outCh, errResp(reqMeta.ID, codeRateLimited, ratelimit.RateLimitErrorMessage))
 				continue
 			}
 			msgRelease = rel
 		}
 		func() {
-			if msgRelease != nil {
-				defer msgRelease()
+			defer releaseMessage()
+			if parseErr != nil {
+				if !json.Valid(msg) {
+					reply(errResp(nil, codeParseError, "parse error"))
+				} else {
+					reply(errResp(nil, codeInvalidRequest, "Invalid Request"))
+				}
+				return
 			}
-			var req rpcRequest
-			if err := json.Unmarshal(msg, &req); err != nil {
-				sendWS(outCh, errResp(nil, codeParseError, "parse error"))
+			switch {
+			case req.JSONRPC != "2.0":
+				id := req.ID
+				if !rpc.ValidCallID(id) && !rpc.InvalidNumericCallID(id) {
+					id = nil
+				}
+				reply(errResp(id, codeInvalidRequest, `Invalid Request: jsonrpc must be "2.0"`))
+				return
+			case rpc.InvalidNumericCallID(req.ID):
+				reply(errResp(req.ID, codeInvalidRequest, "Invalid Request: numeric id must be an integer literal within the signed 64-bit range"))
+				return
+			case req.Method == "" || (req.ID != nil && !rpc.ValidCallID(req.ID)):
+				reply(errResp(nil, codeInvalidRequest, "Invalid Request"))
+				return
+			case req.ID == nil:
+				// Notifications must not create an unreachable subscription.
 				return
 			}
 			switch req.Method {
 			case "eth_subscribe":
 				if sm.maxSubsPerConn > 0 && len(connSubIDs) >= sm.maxSubsPerConn {
-					sendWS(outCh, errResp(req.ID, codeRateLimited, "too many subscriptions for connection"))
+					reply(errResp(req.ID, codeRateLimited, "too many subscriptions for connection"))
 					return
 				}
-				id, err := sm.handleSubscribe(req, outCh)
+				id, err := sm.handleSubscribe(req, outCh, closeConn)
 				if err != nil {
-					sendWS(outCh, errResp(req.ID, codeInvalidParams, err.Error()))
+					reply(errResp(req.ID, codeInvalidParams, err.Error()))
 					return
 				}
 				connSubIDs[id] = struct{}{}
-				sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: id, ID: req.ID})
+				reply(rpcResponse{JSONRPC: "2.0", Result: id, ID: req.ID})
 			case "eth_unsubscribe":
 				var p []string
 				if err := json.Unmarshal(req.Params, &p); err != nil || len(p) == 0 {
-					sendWS(outCh, errResp(req.ID, codeInvalidParams, "invalid params"))
+					reply(errResp(req.ID, codeInvalidParams, "invalid params"))
 					return
 				}
 				removed := false
@@ -515,15 +601,15 @@ func (sm *SubscriptionManager) ServeWS(w http.ResponseWriter, r *http.Request) {
 					delete(connSubIDs, p[0])
 					removed = sm.removeByID(p[0])
 				}
-				sendWS(outCh, rpcResponse{JSONRPC: "2.0", Result: removed, ID: req.ID})
+				reply(rpcResponse{JSONRPC: "2.0", Result: removed, ID: req.ID})
 			default:
-				sendWS(outCh, errResp(req.ID, codeMethodNotFound, "method not found"))
+				reply(errResp(req.ID, codeMethodNotFound, "method not found"))
 			}
 		}()
 	}
 }
 
-func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []byte) (string, error) {
+func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []byte, overflow func()) (string, error) {
 	var p []json.RawMessage
 	if err := json.Unmarshal(req.Params, &p); err != nil || len(p) == 0 {
 		return "", fmt.Errorf("invalid params")
@@ -538,7 +624,7 @@ func (sm *SubscriptionManager) handleSubscribe(req rpcRequest, outCh chan<- []by
 		return "", err
 	}
 
-	sub := &wsSub{id: id, kind: kind, outCh: outCh}
+	sub := &wsSub{id: id, kind: kind, outCh: outCh, overflow: overflow}
 	switch kind {
 	case "newHeads":
 		// no extra params
@@ -587,39 +673,32 @@ func (sm *SubscriptionManager) removeByID(id string) bool {
 
 // writerLoop is the single writer goroutine for a WebSocket connection.
 // It also drives periodic Ping frames so half-open idle connections are reaped.
-func writerLoop(conn *websocket.Conn, ch <-chan []byte, quit <-chan struct{}, pingInterval, writeTimeout time.Duration) {
+func writerLoop(conn *websocket.Conn, ctrl, pushes <-chan []byte, quit <-chan struct{}, pingInterval, writeTimeout time.Duration) {
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
+	defer conn.Close()
 	for {
+		var data []byte
+		kind := websocket.TextMessage
+		// Prioritize waiting control replies even during a sustained log burst.
 		select {
 		case <-quit:
 			return
-		case <-ticker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				_ = conn.Close()
+		case data = <-ctrl:
+		default:
+			select {
+			case <-quit:
 				return
-			}
-		case data, ok := <-ch:
-			if !ok {
-				return
-			}
-			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-				_ = conn.Close()
-				return
+			case data = <-ctrl:
+			case data = <-pushes:
+			case <-ticker.C:
+				kind = websocket.PingMessage
 			}
 		}
-	}
-}
-
-// sendWS routes a JSON-RPC response through the connection's outCh so the
-// single writerLoop goroutine handles the write.
-func sendWS(outCh chan<- []byte, resp rpcResponse) {
-	data, _ := json.Marshal(resp)
-	select {
-	case outCh <- data:
-	default:
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		if err := conn.WriteMessage(kind, data); err != nil {
+			return
+		}
 	}
 }
 

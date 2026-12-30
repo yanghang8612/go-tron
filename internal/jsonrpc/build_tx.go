@@ -2,9 +2,10 @@ package jsonrpc
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -230,7 +231,7 @@ func asLogsContextBackend(backend Backend) LogsContextBackend {
 // introduced in java-tron 4.7.7. It constructs an unsigned TRON transaction
 // (CreateSmartContract, TriggerSmartContract, TransferAssetContract, or
 // TransferContract) from Ethereum-style call parameters.
-func (api *TronTopLevelAPI) BuildTransaction(args *BuildArguments) (*TransactionJson, error) {
+func (api *TronTopLevelAPI) BuildTransaction(ctx context.Context, args *BuildArguments) (*TransactionJson, error) {
 	if args == nil {
 		return nil, &invalidParamsError{message: "invalid params"}
 	}
@@ -252,7 +253,7 @@ func (api *TronTopLevelAPI) BuildTransaction(args *BuildArguments) (*Transaction
 		return nil, err
 	}
 
-	contractType, toAddr, err := args.resolveContractType(builder, hasData)
+	contractType, toAddr, sc, err := args.resolveContractType(builder, hasData)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +262,7 @@ func (api *TronTopLevelAPI) BuildTransaction(args *BuildArguments) (*Transaction
 	case corepb.Transaction_Contract_CreateSmartContract:
 		return api.buildCreateSmartContract(builder, fromAddr, resolvedData, args)
 	case corepb.Transaction_Contract_TriggerSmartContract:
-		return api.buildTriggerSmartContract(builder, fromAddr, toAddr, resolvedData, args)
+		return api.buildTriggerSmartContract(ctx, builder, sc, fromAddr, toAddr, resolvedData, args)
 	case corepb.Transaction_Contract_TransferAssetContract:
 		return api.buildTransferAsset(builder, fromAddr, toAddr, args)
 	case corepb.Transaction_Contract_TransferContract:
@@ -281,13 +282,7 @@ func (a *BuildArguments) resolveDataBytes() ([]byte, bool, error) {
 	if a.Input != nil {
 		hasInput = true
 		if *a.Input != "" {
-			var hexStr string
-			var prefixed bool
-			if s, ok := strings.CutPrefix(*a.Input, "0x"); ok {
-				hexStr, prefixed = s, true
-			} else if s, ok := strings.CutPrefix(*a.Input, "0X"); ok {
-				hexStr, prefixed = s, true
-			}
+			hexStr, prefixed := strings.CutPrefix(*a.Input, "0x")
 			if !prefixed || len(hexStr)%2 != 0 {
 				return nil, false, &invalidParamsError{message: `invalid hex string for "input"`}
 			}
@@ -324,68 +319,53 @@ func (a *BuildArguments) resolveDataBytes() ([]byte, bool, error) {
 	return nil, false, nil
 }
 
-func (a *BuildArguments) resolveContractType(builder BuildTransactionBackend, hasData bool) (corepb.Transaction_Contract_ContractType, common.Address, error) {
-	if strings.TrimSpace(a.To) == "" {
+func (a *BuildArguments) resolveContractType(builder BuildTransactionBackend, hasData bool) (corepb.Transaction_Contract_ContractType, common.Address, *contractpb.SmartContract, error) {
+	if a.To == "" || a.To == "0x" {
 		if !hasData {
-			return 0, common.Address{}, &invalidRequestError{message: "invalid json request"}
+			return 0, common.Address{}, nil, &invalidRequestError{message: "invalid json request"}
 		}
-		return corepb.Transaction_Contract_CreateSmartContract, common.Address{}, nil
+		return corepb.Transaction_Contract_CreateSmartContract, common.Address{}, nil, nil
 	}
 
 	toAddr, err := parseCompatibleAddress(a.To)
 	if err != nil {
-		return 0, common.Address{}, err
+		return 0, common.Address{}, nil, err
 	}
 	sc, err := builder.GetContract(toAddr)
 	if err != nil && strings.TrimSpace(err.Error()) != "contract not found" {
-		return 0, common.Address{}, &internalRPCError{message: err.Error()}
+		return 0, common.Address{}, nil, buildError(err)
 	}
 	if sc != nil {
-		return corepb.Transaction_Contract_TriggerSmartContract, toAddr, nil
+		return corepb.Transaction_Contract_TriggerSmartContract, toAddr, sc, nil
 	}
 
-	if a.TokenID > 0 && a.TokenValue > 0 && isZeroOrEmptyQuantity(a.Value) {
-		return corepb.Transaction_Contract_TransferAssetContract, toAddr, nil
+	if a.TokenID > 0 && a.TokenValue > 0 && (a.Value == "" || a.Value == "0x0") {
+		return corepb.Transaction_Contract_TransferAssetContract, toAddr, nil, nil
 	}
-	if strings.TrimSpace(a.Value) != "" {
-		return corepb.Transaction_Contract_TransferContract, toAddr, nil
+	if a.Value != "" {
+		return corepb.Transaction_Contract_TransferContract, toAddr, nil, nil
 	}
-	return 0, common.Address{}, &invalidRequestError{message: "invalid json request"}
-}
-
-func isZeroOrEmptyQuantity(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "0" || s == "0x" || s == "0X" || s == "0x0" || s == "0X0" {
-		return true
-	}
-	v, err := parseBuildQuantity(s)
-	return err == nil && v == 0
+	return 0, common.Address{}, nil, &invalidRequestError{message: "invalid json request"}
 }
 
 func parseBuildQuantity(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "0x" || s == "0X" {
+	if s == "" {
 		return 0, nil
 	}
-	if strings.HasPrefix(s, "+") {
-		return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
+	body, ok := strings.CutPrefix(s, "0x")
+	v, err := strconv.ParseUint(body, 16, 63)
+	if !ok || err != nil {
+		return 0, &invalidParamsError{message: "invalid param value: invalid hex number"}
 	}
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		body := s[2:]
-		if strings.HasPrefix(body, "+") || strings.HasPrefix(body, "-") {
-			return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
-		}
-		v, err := strconv.ParseInt(body, 16, 64)
-		if err != nil || v < 0 {
-			return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
-		}
-		return v, nil
+	return int64(v), nil
+}
+
+func buildError(err error) error {
+	var validation *tronapi.ContractValidateError
+	if errors.As(err, &validation) {
+		return &invalidRequestError{message: validation.Error()}
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v < 0 {
-		return 0, &invalidParamsError{message: fmt.Sprintf("invalid quantity: %s", s)}
-	}
-	return v, nil
+	return &internalRPCError{message: err.Error()}
 }
 
 func calcBuildFeeLimit(gas, energyFee int64) (int64, error) {
@@ -409,7 +389,7 @@ func validateBuildCommonFields(args *BuildArguments, checkDeployParams bool) err
 	}
 	if checkDeployParams {
 		if args.ConsumeUserResourcePercent < 0 || args.ConsumeUserResourcePercent > 100 {
-			return &invalidParamsError{message: "consumeUserResourcePercent must be between 0 and 100"}
+			return &invalidRequestError{message: "percent must be >= 0 and <= 100"}
 		}
 		if args.OriginEnergyLimit < 0 {
 			return &invalidParamsError{message: "originEnergyLimit must be non-negative"}
@@ -466,16 +446,16 @@ func (api *TronTopLevelAPI) buildCreateSmartContract(builder BuildTransactionBac
 
 	tx, err := builder.BuildContractTransaction(corepb.Transaction_Contract_CreateSmartContract, csc, feeLimit)
 	if err != nil {
-		return nil, &internalRPCError{message: err.Error()}
+		return nil, buildError(err)
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
-	// Match java-tron TronJsonRpcImpl.java:1263: CreateSmartContract applies
-	// permissionId only and does NOT set extraData.
-	// java-tron buildCreateSmartContractTransaction calls Util.printCreateTransaction(tx, false)
-	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, false)}, nil
+	// Match java-tron TronJsonRpcImpl.java:1263-1271: CreateSmartContract
+	// applies permissionId only (no extraData) and always calls
+	// Util.printCreateTransaction(tx, false).
+	return &TransactionJson{Transaction: tronapi.MarshalCreateTransactionMap(tx, false)}, nil
 }
 
-func (api *TronTopLevelAPI) buildTriggerSmartContract(builder BuildTransactionBackend, owner, contractAddr common.Address, callData []byte, args *BuildArguments) (*TransactionJson, error) {
+func (api *TronTopLevelAPI) buildTriggerSmartContract(ctx context.Context, builder BuildTransactionBackend, sc *contractpb.SmartContract, owner, contractAddr common.Address, callData []byte, args *BuildArguments) (*TransactionJson, error) {
 	if err := validateBuildCommonFields(args, false); err != nil {
 		return nil, err
 	}
@@ -501,14 +481,61 @@ func (api *TronTopLevelAPI) buildTriggerSmartContract(builder BuildTransactionBa
 		TokenId:         args.TokenID,
 	}
 
-	tx, err := builder.BuildContractTransaction(corepb.Transaction_Contract_TriggerSmartContract, tsc, feeLimit)
-	if err != nil {
-		return nil, &internalRPCError{message: err.Error()}
+	// Delay permissionId until after simulation, including when the backend
+	// builds and executes a single pinned capsule.
+	opts := tronapi.ContractCallOptions{CallValue: val, TokenID: args.TokenID, CallTokenValue: args.TokenValue, FeeLimit: feeLimit}
+	var tx *corepb.Transaction
+	var result *tronapi.TriggerResult
+	if b, ok := builder.(ConstantTriggerBuildBackend); ok {
+		tx, result, err = b.BuildTriggerContractTransactionWithOptionsContext(ctx, owner, contractAddr, callData, feeLimit, opts)
+	} else {
+		tx, err = builder.BuildContractTransaction(corepb.Transaction_Contract_TriggerSmartContract, tsc, feeLimit)
+		if b, ok := builder.(ConstantCallEnergyBackend); err == nil && ok && constantSelector(sc.GetAbi(), callData) {
+			result, err = b.TriggerConstantContractWithOptionsContext(ctx, owner, contractAddr, callData, opts)
+			if err == nil && result == nil {
+				return nil, &internalRPCError{message: "missing constant call result"}
+			}
+		}
+	}
+	if result != nil {
+		if failure := simulationError(result, err); failure != nil {
+			return nil, failure
+		}
+		if tx != nil && len(tx.Ret) == 0 {
+			tx.Ret = []*corepb.Transaction_Result{{Ret: corepb.Transaction_Result_SUCESS}}
+		}
+	} else if err != nil {
+		return nil, buildError(err)
+	}
+	if tx == nil {
+		return nil, &internalRPCError{message: "missing trigger transaction"}
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
 	// Match java-tron TronJsonRpcImpl.java:1316: TriggerSmartContract applies
 	// permissionId only and does NOT set extraData.
-	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
+	return &TransactionJson{Transaction: tronapi.MarshalQueryTransactionMap(tx, args.Visible)}, nil
+}
+
+// constantSelector is used only by backends without the pinned trigger builder.
+func constantSelector(abi *contractpb.SmartContract_ABI, data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	for _, entry := range abi.GetEntrys() {
+		if entry.GetType() != contractpb.SmartContract_ABI_Entry_Function {
+			continue
+		}
+		var inputs []string
+		for _, p := range entry.Inputs {
+			inputs = append(inputs, p.GetType())
+		}
+		sig := entry.Name + "(" + strings.Join(inputs, ",") + ")"
+		hash := common.Keccak256([]byte(sig))
+		if bytes.Equal(hash[:4], data[:4]) {
+			return entry.Constant || entry.StateMutability == contractpb.SmartContract_ABI_Entry_View || entry.StateMutability == contractpb.SmartContract_ABI_Entry_Pure
+		}
+	}
+	return false
 }
 
 func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner, to common.Address, args *BuildArguments) (*TransactionJson, error) {
@@ -519,6 +546,9 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 	if err != nil {
 		return nil, err
 	}
+	if amount == 0 {
+		return nil, &invalidRequestError{message: "Amount must be greater than 0."}
+	}
 	tc := &contractpb.TransferContract{
 		OwnerAddress: owner[:],
 		ToAddress:    to[:],
@@ -526,7 +556,7 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 	}
 	tx, err := builder.BuildContractTransaction(corepb.Transaction_Contract_TransferContract, tc, 0)
 	if err != nil {
-		return nil, &internalRPCError{message: err.Error()}
+		return nil, buildError(err)
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
 	// Match java-tron TronJsonRpcImpl.java:1346-1347 (createTransactionJson):
@@ -534,7 +564,7 @@ func (api *TronTopLevelAPI) buildTransfer(builder BuildTransactionBackend, owner
 	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
 		return nil, err
 	}
-	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
+	return &TransactionJson{Transaction: tronapi.MarshalCreateTransactionMap(tx, args.Visible)}, nil
 }
 
 func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, owner, to common.Address, args *BuildArguments) (*TransactionJson, error) {
@@ -549,7 +579,7 @@ func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, 
 	}
 	tx, err := builder.BuildContractTransaction(corepb.Transaction_Contract_TransferAssetContract, tac, 0)
 	if err != nil {
-		return nil, &internalRPCError{message: err.Error()}
+		return nil, buildError(err)
 	}
 	applyBuildTxPermissionID(tx, args.PermissionID)
 	// Match java-tron TronJsonRpcImpl.java:1346-1347 (createTransactionJson):
@@ -557,7 +587,7 @@ func (api *TronTopLevelAPI) buildTransferAsset(builder BuildTransactionBackend, 
 	if err := applyBuildTxExtraData(tx, args.ExtraData, args.Visible); err != nil {
 		return nil, err
 	}
-	return &TransactionJson{Transaction: tronapi.MarshalTransactionMap(tx, args.Visible)}, nil
+	return &TransactionJson{Transaction: tronapi.MarshalCreateTransactionMap(tx, args.Visible)}, nil
 }
 
 func applyBuildTxPermissionID(tx *corepb.Transaction, permID int32) {
@@ -627,13 +657,21 @@ func parseContractABIJSON(raw string) (*contractpb.SmartContract_ABI, error) {
 
 	pbEntries := make([]*contractpb.SmartContract_ABI_Entry, 0, len(entries))
 	for _, e := range entries {
+		kind, err := parseABIEntryType(e.Type)
+		if err != nil {
+			return nil, err
+		}
+		mutability, err := parseABIStateMutability(e.StateMutability)
+		if err != nil {
+			return nil, err
+		}
 		pe := &contractpb.SmartContract_ABI_Entry{
 			Anonymous:       e.Anonymous,
 			Constant:        e.Constant,
 			Name:            e.Name,
 			Payable:         e.Payable,
-			Type:            parseABIEntryType(e.Type),
-			StateMutability: parseABIStateMutability(e.StateMutability),
+			Type:            kind,
+			StateMutability: mutability,
 		}
 		for _, in := range e.Inputs {
 			pe.Inputs = append(pe.Inputs, &contractpb.SmartContract_ABI_Entry_Param{
@@ -654,36 +692,40 @@ func parseContractABIJSON(raw string) (*contractpb.SmartContract_ABI, error) {
 	return &contractpb.SmartContract_ABI{Entrys: pbEntries}, nil
 }
 
-func parseABIEntryType(s string) contractpb.SmartContract_ABI_Entry_EntryType {
+func parseABIEntryType(s string) (contractpb.SmartContract_ABI_Entry_EntryType, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "constructor":
-		return contractpb.SmartContract_ABI_Entry_Constructor
+		return contractpb.SmartContract_ABI_Entry_Constructor, nil
 	case "function":
-		return contractpb.SmartContract_ABI_Entry_Function
+		return contractpb.SmartContract_ABI_Entry_Function, nil
 	case "event":
-		return contractpb.SmartContract_ABI_Entry_Event
+		return contractpb.SmartContract_ABI_Entry_Event, nil
 	case "fallback":
-		return contractpb.SmartContract_ABI_Entry_Fallback
+		return contractpb.SmartContract_ABI_Entry_Fallback, nil
 	case "receive":
-		return contractpb.SmartContract_ABI_Entry_Receive
+		return contractpb.SmartContract_ABI_Entry_Receive, nil
 	case "error":
-		return contractpb.SmartContract_ABI_Entry_Error
+		return contractpb.SmartContract_ABI_Entry_Error, nil
+	case "":
+		return contractpb.SmartContract_ABI_Entry_UnknownEntryType, nil
 	default:
-		return contractpb.SmartContract_ABI_Entry_UnknownEntryType
+		return 0, &invalidParamsError{message: "invalid abi"}
 	}
 }
 
-func parseABIStateMutability(s string) contractpb.SmartContract_ABI_Entry_StateMutabilityType {
+func parseABIStateMutability(s string) (contractpb.SmartContract_ABI_Entry_StateMutabilityType, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "pure":
-		return contractpb.SmartContract_ABI_Entry_Pure
+		return contractpb.SmartContract_ABI_Entry_Pure, nil
 	case "view":
-		return contractpb.SmartContract_ABI_Entry_View
+		return contractpb.SmartContract_ABI_Entry_View, nil
 	case "nonpayable":
-		return contractpb.SmartContract_ABI_Entry_Nonpayable
+		return contractpb.SmartContract_ABI_Entry_Nonpayable, nil
 	case "payable":
-		return contractpb.SmartContract_ABI_Entry_Payable
+		return contractpb.SmartContract_ABI_Entry_Payable, nil
+	case "":
+		return contractpb.SmartContract_ABI_Entry_UnknownMutabilityType, nil
 	default:
-		return contractpb.SmartContract_ABI_Entry_UnknownMutabilityType
+		return 0, &invalidParamsError{message: "invalid abi"}
 	}
 }

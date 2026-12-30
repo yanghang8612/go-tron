@@ -467,17 +467,17 @@ func TestEthGetStorageAt(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized slot (>32 bytes) does not panic", func(t *testing.T) {
+	t.Run("oversized slot (>32 bytes) is rejected", func(t *testing.T) {
 		srv := newTestServer(t, &stubBackend{})
 		defer srv.Close()
 		// 66 hex chars after 0x = 33 decoded bytes — triggers the length guard
-		resp := rpcCall(t, srv, "eth_getStorageAt", []interface{}{
+		resp := rpcCallRaw(t, srv, "eth_getStorageAt", []interface{}{
 			"0x4101020304050607080900010203040506070809",
 			"0x000000000000000000000000000000000000000000000000000000000000000001",
 			"latest",
 		})
-		if _, ok := resp["result"].(string); !ok {
-			t.Fatalf("oversized slot: result should be a hex string, got %v", resp["result"])
+		if e, ok := resp["error"].(map[string]any); !ok || e["code"] != float64(-32602) || e["message"] != "invalid storage key value" {
+			t.Fatalf("oversized slot: %v", resp)
 		}
 	})
 }
@@ -638,10 +638,10 @@ func TestEthAPI_GetBlockLookups_PropagateBackendError(t *testing.T) {
 	backendErr := errors.New("rawdb: block 1 decode: corrupt")
 	api := jsonrpc.NewEthAPI(&stubBackend{blockErr: backendErr}, nil)
 
-	if got, err := api.GetBlockByNumber("0x1", nil); err == nil || got != nil || err.Error() != backendErr.Error() {
+	if got, err := api.GetBlockByNumber("0x1", false); err == nil || got != nil || err.Error() != backendErr.Error() {
 		t.Fatalf("EthAPI.GetBlockByNumber = %v/%v, want backend error", got, err)
 	}
-	if got, err := api.GetBlockByHash("0x0000000000000000000000000000000000000000000000000000000000000000", nil); err == nil || got != nil || err.Error() != backendErr.Error() {
+	if got, err := api.GetBlockByHash("0x0000000000000000000000000000000000000000000000000000000000000000", false); err == nil || got != nil || err.Error() != backendErr.Error() {
 		t.Fatalf("EthAPI.GetBlockByHash = %v/%v, want backend error", got, err)
 	}
 }
@@ -1812,7 +1812,7 @@ func TestFinalizedBlockSelectors(t *testing.T) {
 		},
 	}
 	api := jsonrpc.NewEthAPI(stub, nil)
-	got, err := api.GetBlockByNumber("FINALIZED", nil)
+	got, err := api.GetBlockByNumber("FINALIZED", false)
 	if err != nil || got == nil {
 		t.Fatalf("finalized block = %v, %v", got, err)
 	}

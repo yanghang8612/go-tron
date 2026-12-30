@@ -36,13 +36,9 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *blockNumbe
 	if tx.To == "" {
 		return nil, fmt.Errorf("debug_traceCall: 'to' required")
 	}
-	var from *common.Address
-	if tx.From != "" {
-		a, err := parseCompatibleAddress(tx.From)
-		if err != nil {
-			return nil, err
-		}
-		from = &a
+	from, err := tx.sender()
+	if err != nil {
+		return nil, err
 	}
 	to, err := parseCompatibleAddress(tx.To)
 	if err != nil {
@@ -78,8 +74,10 @@ func (d *DebugAPI) TraceCall(ctx context.Context, tx callArgs, block *blockNumbe
 // TraceTransaction serves debug_traceTransaction: re-execute a historical
 // transaction from its parent state with the configured tracer.
 func (d *DebugAPI) TraceTransaction(ctx context.Context, hashHex string, config *tracers.TraceConfig) (interface{}, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	return d.backend.TraceTransactionContext(ctx, hash, config)
 }
 
@@ -99,8 +97,10 @@ func (d *DebugAPI) TraceBlockByNumber(ctx context.Context, blockParam string, co
 // TraceBlockByHash serves debug_traceBlockByHash by resolving the block through
 // the archive-aware hash lookup path and delegating whole-block replay.
 func (d *DebugAPI) TraceBlockByHash(ctx context.Context, hashHex string, config *tracers.TraceConfig) ([]BlockTraceResult, error) {
-	var hash common.Hash
-	copy(hash[:], common.FromHex(hashHex))
+	hash, err := parseHash32Param(hashHex)
+	if err != nil {
+		return nil, err
+	}
 	block, err := d.backend.GetBlockByHash(hash)
 	if err != nil {
 		if blockLookupNotFound(err) {
@@ -155,6 +155,10 @@ func verifyCanonicalBlockHashSelector(backend Backend, blockNum uint64, block *b
 	}
 	targetHash := *block.blockHash
 	canon, err := backend.GetBlockByNumber(blockNum)
+	return verifyCanonicalBlockLookup(targetHash, canon, err)
+}
+
+func verifyCanonicalBlockLookup(targetHash common.Hash, canon *types.Block, err error) error {
 	if err != nil {
 		if blockLookupNotFound(err) {
 			return fmt.Errorf("block %s is no longer canonical", hexHash(targetHash))
@@ -168,7 +172,7 @@ func verifyCanonicalBlockHashSelector(backend Backend, blockNum uint64, block *b
 }
 
 // resolveTraceBlock maps an EIP-1898 block selector to a *uint64 block number:
-// a nil/empty tag or "latest"/"pending" selects head (nil); "finalized"
+// a nil tag or "latest" selects head (nil); "finalized"
 // resolves to the latest solidified block; canonical block hashes and explicit
 // heights resolve to their concrete block number.
 func (d *DebugAPI) resolveTraceBlock(block *blockNumberOrHashArg) (*uint64, error) {
@@ -181,9 +185,6 @@ func (d *DebugAPI) resolveTraceBlock(block *blockNumberOrHashArg) (*uint64, erro
 			return nil, err
 		}
 		return &num, nil
-	}
-	if block.tag == "" {
-		return nil, nil
 	}
 	num, kind, err := parseBlockTag(block.tag)
 	if err != nil {
