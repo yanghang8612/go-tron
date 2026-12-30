@@ -1,9 +1,12 @@
 package downloader
 
+import "math"
+
 // PeerProgress is the per-peer queue state needed for sync-session progress
 // decisions. It deliberately carries counts, not references to peer objects.
 type PeerProgress struct {
 	FetchListLen   int
+	AllDeferred    bool
 	Inflight       int
 	RemainNum      int64
 	ChainRequested bool
@@ -19,6 +22,7 @@ type SessionProgress struct {
 	TargetHead     uint64
 	RetryListLen   int
 	BlockBufferLen int
+	DrainPending   bool
 	Peers          []PeerProgress
 }
 
@@ -1312,13 +1316,21 @@ func ApplyPostInventorySettlementAfterDispatchPlan(plan PostInventorySettlementP
 // import-summary logs.
 func (s SessionProgress) EstimatedRemaining() int64 {
 	if s.TargetHead > s.CurrentHead {
-		return int64(s.TargetHead - s.CurrentHead)
+		return int64(min(s.TargetHead-s.CurrentHead, math.MaxInt64))
 	}
-	remain := int64(s.RetryListLen + s.BlockBufferLen)
+	var remain int64
+	add := func(n int64) {
+		if n > 0 {
+			remain += min(n, math.MaxInt64-remain)
+		}
+	}
+	add(int64(s.RetryListLen))
+	add(int64(s.BlockBufferLen))
 	for _, peer := range s.Peers {
-		remain += int64(peer.FetchListLen + peer.Inflight)
-		if !peer.Done && peer.RemainNum > 0 {
-			remain += peer.RemainNum
+		add(int64(peer.FetchListLen))
+		add(int64(peer.Inflight))
+		if !peer.Done {
+			add(peer.RemainNum)
 		}
 	}
 	return remain
@@ -1330,7 +1342,7 @@ func (s SessionProgress) ShouldFinish() bool {
 	if !s.Syncing || s.Paused {
 		return false
 	}
-	if s.RetryListLen != 0 || s.BlockBufferLen != 0 {
+	if s.DrainPending || s.RetryListLen != 0 || s.BlockBufferLen != 0 {
 		return false
 	}
 	for _, peer := range s.Peers {
@@ -1350,13 +1362,15 @@ func (s SessionProgress) ShouldFinish() bool {
 // ShouldRestartForStalledRetries reports whether no peer has useful in-flight
 // work but retry candidates remain, so the service should restart the session.
 func (s SessionProgress) ShouldRestartForStalledRetries() bool {
-	if !s.Syncing || s.Paused || s.RetryListLen == 0 {
+	if !s.Syncing || s.Paused || s.BlockBufferLen > 0 || s.DrainPending {
 		return false
 	}
+	stalled := s.RetryListLen > 0
 	for _, peer := range s.Peers {
-		if peer.ChainRequested || peer.Inflight != 0 || peer.FetchListLen != 0 {
+		if peer.ChainRequested || peer.Inflight != 0 || (peer.FetchListLen != 0 && !peer.AllDeferred) {
 			return false
 		}
+		stalled = stalled || peer.FetchListLen > 0
 	}
-	return true
+	return stalled
 }

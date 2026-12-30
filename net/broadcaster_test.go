@@ -417,7 +417,6 @@ func TestBroadcastServiceBlockQueueUnstarvableAndStopJoinsFlush(t *testing.T) {
 	}()
 
 	bs := NewBroadcastService(func() []*p2p.Peer { return []*p2p.Peer{peer} })
-	bs.Start()
 	defer bs.Stop()
 
 	// Saturate toSpreadTxs completely.
@@ -445,6 +444,7 @@ func TestBroadcastServiceBlockQueueUnstarvableAndStopJoinsFlush(t *testing.T) {
 			RawData: &corepb.BlockHeaderRaw{Number: 12, Timestamp: 12000},
 		},
 	})
+	bs.Start()
 	bs.BroadcastBlock(block)
 
 	seenBlock := false

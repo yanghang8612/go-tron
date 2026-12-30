@@ -4,9 +4,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	stdnet "net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -572,6 +575,7 @@ func TestRelayHelloMultiSignCapEvictionAndNodeIDCheck(t *testing.T) {
 		Hash:   bc.GetBlockByNumber(0).Hash().Bytes(),
 		Number: 0,
 	}
+	badVerHello.HeadBlockId, badVerHello.SolidBlockId = badVerHello.GenesisBlockId, badVerHello.GenesisBlockId
 	badVerBytes, _ := proto.Marshal(badVerHello)
 	p.Start()
 	defer p.Stop()
@@ -599,6 +603,7 @@ func TestRelayHelloMultiSignCapEvictionAndNodeIDCheck(t *testing.T) {
 		},
 		From: &corepb.Endpoint{NodeId: make([]byte, 64)}, // zero NodeId mismatches spoofNodeID (0x22...)
 	}
+	wrongHello.HeadBlockId, wrongHello.SolidBlockId = wrongHello.GenesisBlockId, wrongHello.GenesisBlockId
 	wrongHello.From.NodeId[0] = 0x33
 	wrongPayload, _ := proto.Marshal(wrongHello)
 
@@ -612,6 +617,16 @@ func TestRelayHelloMultiSignCapEvictionAndNodeIDCheck(t *testing.T) {
 	}, recvH)
 	recvH.SetServer(recvSrv)
 	if err := recvSrv.Start(); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Log("TCP listener denied, checking HELLO against the transport identity in memory")
+			p, closePeer := testPeer(t, "identity")
+			defer closePeer()
+			recvH.handleHelloFrom(p, wrongPayload, hex.EncodeToString(spoofNodeID))
+			if !strings.Contains(p.DisconnectCause(), "UNEXPECTED_IDENTITY") {
+				t.Fatalf("unexpected cause %q", p.DisconnectCause())
+			}
+			return
+		}
 		t.Fatalf("recvSrv.Start: %v", err)
 	}
 	defer recvSrv.Stop()

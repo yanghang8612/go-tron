@@ -1704,8 +1704,8 @@ func TestSessionProgressShouldRestartForStalledRetries(t *testing.T) {
 		BlockBufferLen: 1,
 		Peers:          []PeerProgress{{Done: false}},
 	}
-	if !bufferedFrontierRetry.ShouldRestartForStalledRetries() {
-		t.Fatal("stalled frontier retries with higher buffered blocks should restart")
+	if bufferedFrontierRetry.ShouldRestartForStalledRetries() {
+		t.Fatal("retry reset would destroy buffered blocks")
 	}
 
 	for name, progress := range map[string]SessionProgress{

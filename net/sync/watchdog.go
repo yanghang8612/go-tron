@@ -122,11 +122,14 @@ func (w *Watchdog) Start() {
 		w.mu.Unlock()
 		return
 	}
-	prevDone := w.done
-	if prevDone != nil {
+	for w.done != nil {
+		prevDone := w.done
 		w.mu.Unlock()
 		<-prevDone
 		w.mu.Lock()
+		if w.done == prevDone && w.quit == nil {
+			w.done = nil
+		}
 		if w.quit != nil && !w.stopping {
 			w.mu.Unlock()
 			return
@@ -136,8 +139,12 @@ func (w *Watchdog) Start() {
 	w.done = make(chan struct{})
 	w.stopping = false
 	quit, done := w.quit, w.done
+	interval := w.Interval
+	if interval <= 0 {
+		interval = DefaultWatchdogInterval
+	}
 	w.mu.Unlock()
-	go w.loop(quit, done)
+	go w.loop(quit, done, interval)
 }
 
 // Stop signals the goroutine to exit and waits for it to acknowledge.
@@ -161,9 +168,9 @@ func (w *Watchdog) Stop() {
 	}
 }
 
-func (w *Watchdog) loop(quit, done chan struct{}) {
+func (w *Watchdog) loop(quit, done chan struct{}, interval time.Duration) {
 	defer close(done)
-	ticker := time.NewTicker(w.Interval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

@@ -41,22 +41,18 @@ func TestNewFetchRequestStateBuildsPendingMaps(t *testing.T) {
 	}
 }
 
-func TestNewFetchRequestStateKeepsInflightForDuplicateHashes(t *testing.T) {
+func TestNewFetchRequestStateDeduplicatesHashes(t *testing.T) {
 	first := types.BlockID{Hash: tcommon.Hash{0xaa}, Num: 1}
-	second := types.BlockID{Hash: first.Hash, Num: 2}
-
-	state := NewFetchRequestState([]types.BlockID{first, second})
-	if state.Inflight != 2 {
-		t.Fatalf("inflight = %d, want original batch length 2", state.Inflight)
+	batch := []types.BlockID{first, {Hash: first.Hash, Num: 2}, queueID(3)}
+	plan := PlanFetchSlot(FetchSlotInput{Batch: batch})
+	for _, state := range []FetchRequestState{NewFetchRequestState(batch), NewFetchRequestStateOwned(batch), plan.Request} {
+		if state.Inflight != 2 || len(state.Pending) != 2 || state.PendingIDs[first.Hash] != first {
+			t.Fatal(state)
+		}
 	}
-	if got, want := state.Pending[first.Hash], uint64(2); got != want {
-		t.Fatalf("duplicate pending num = %d, want last value %d", got, want)
-	}
-	if !reflect.DeepEqual(state.PendingIDs[first.Hash], second) {
-		t.Fatalf("duplicate pending id = %+v, want last value %+v", state.PendingIDs[first.Hash], second)
-	}
-	if got, want := len(state.RequestedHashes), 2; got != want {
-		t.Fatalf("requested hashes = %d, want %d duplicate marks", got, want)
+	got, rest := DrainNextFetchBatchPrefix(batch, 2, func(types.BlockID) FetchCandidateFacts { return FetchCandidateFacts{ReservedPath: true} })
+	if len(rest) != 0 || len(got) != 2 || !reflect.DeepEqual(plan.Batch, got) || len(plan.Request.RequestedHashes) != 2 {
+		t.Fatalf("plan=%v batch=%v rest=%v", plan, got, rest)
 	}
 }
 

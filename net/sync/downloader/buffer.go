@@ -20,10 +20,11 @@ import (
 // *types.Block: a decoded block pins its full proto tree and can balloon the
 // GC mark set when many blocks are waiting on a gap.
 type BufferedBlock struct {
-	Raw  []byte
-	Hash tcommon.Hash
-	Num  uint64
-	Peer *p2p.Peer
+	DeliveryElapsed time.Duration // primary wire time, credited only on successful import
+	Raw             []byte
+	Hash            tcommon.Hash
+	Num             uint64
+	Peer            *p2p.Peer
 }
 
 // NewBufferedBlock returns a buffered sync block that owns the supplied wire
@@ -1030,8 +1031,8 @@ func StagedBodyDrainLimit(next uint64, max int, readyLimit uint64, hasReadyLimit
 	if readyLimit < next {
 		return 0, false
 	}
-	if span := readyLimit - next + 1; span < uint64(max) {
-		return int(span), true
+	if diff := readyLimit - next; diff < uint64(max) {
+		return int(diff) + 1, true
 	}
 	return max, true
 }

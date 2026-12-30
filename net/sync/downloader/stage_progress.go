@@ -2649,22 +2649,14 @@ func RepairSyncPipelineProgressOrderFromDB(db ethdb.KeyValueStore, opts SyncPipe
 		deleted[stage] = struct{}{}
 		delete(rows, stage)
 	}
-	if len(result.Before.Issues) == 0 {
-		if len(result.Repairs) == 0 {
-			result.After = result.Before
-			result.Complete = true
-			return result
-		}
-		result.After = CheckSyncPipelineProgressOrderFromDB(db, opts)
-		if len(result.After.ReadErrors) > 0 {
-			result.Interrupted = true
-			result.ErrorStage = result.After.ReadErrors[0].Stage
-			return result
-		}
-		result.Complete = len(result.After.Issues) == 0 && !result.Interrupted
+	// Deleting an unbound upstream row can itself introduce a strict-order gap.
+	issues := CheckSyncPipelineProgressOrder(rows, opts)
+	if len(issues) == 0 && len(result.Repairs) == 0 {
+		result.After = result.Before
+		result.Complete = true
 		return result
 	}
-	for _, issue := range result.Before.Issues {
+	for _, issue := range issues {
 		if _, ok := deleted[issue.Downstream]; ok {
 			continue
 		}

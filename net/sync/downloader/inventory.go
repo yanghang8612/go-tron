@@ -3,6 +3,7 @@ package downloader
 import (
 	"github.com/tronprotocol/go-tron/core/rawdb"
 	"github.com/tronprotocol/go-tron/core/types"
+	"math"
 )
 
 // InventoryCandidate is one block ID from a peer CHAIN_INVENTORY response plus
@@ -30,6 +31,7 @@ type ChainInventoryInput struct {
 	CurrentTarget  uint64
 	MaxTarget      uint64
 	RequestHead    uint64
+	HasRequestHead bool
 	ExistingQueued int
 	RemainNum      int64
 	InventoryLimit int
@@ -254,17 +256,15 @@ func PlanChainInventory(in ChainInventoryInput) ChainInventoryPlan {
 		// If we queued nothing and the peer's entire response stays at or below
 		// the local head advertised when SYNC_BLOCK_CHAIN was sent, re-polling
 		// the same lagging peer would receive an overlapping historical window.
-		if plan.QueuedAfter == 0 && in.RequestHead > 0 && last.Num <= in.RequestHead {
+		if plan.QueuedAfter == 0 && (in.HasRequestHead || in.RequestHead != 0) && last.Num <= in.RequestHead {
 			staleNonAdvancing = true
 		}
-		if last.Num > 0 && !staleNonAdvancing {
+		if !staleNonAdvancing {
 			plan.Target = ObserveInventoryTarget(in.CurrentTarget, last.Num, in.RemainNum, in.InventoryLimit, in.MaxTarget)
 			plan.RemainNum = BoundInventoryRemain(in.RemainNum, plan.Target.Window.Max, plan.Target.Observed)
 			plan.HasTarget = true
-			if plan.Target.StageTarget > 0 {
-				plan.StageTarget = plan.Target.StageTarget
-				plan.HasStageTarget = true
-			}
+			plan.StageTarget = plan.Target.StageTarget
+			plan.HasStageTarget = true
 		}
 	}
 	plan.Done = staleNonAdvancing || ShouldMarkInventoryDone(len(in.Candidates), plan.QueuedAfter, plan.RemainNum)
@@ -292,13 +292,13 @@ func PlanChainInventoryResponse(in ChainInventoryResponseInput) ChainInventoryRe
 		plan.MissingBlock = true
 		plan.MissingAt = anchor
 		if in.HeadBlock > anchor {
-			plan.RemainNum = int64(in.HeadBlock - anchor)
+			plan.RemainNum = int64(min(in.HeadBlock-anchor, math.MaxInt64))
 		}
 		return plan
 	}
 	if in.InventoryLimit < 0 {
 		if in.HeadBlock > anchor {
-			plan.RemainNum = int64(in.HeadBlock - anchor)
+			plan.RemainNum = int64(min(in.HeadBlock-anchor, math.MaxInt64))
 		}
 		return plan
 	}
@@ -315,19 +315,20 @@ func PlanChainInventoryResponse(in ChainInventoryResponseInput) ChainInventoryRe
 			break
 		}
 		plan.IDs = append(plan.IDs, bid)
-		plan.NextBlock = num + 1
-		if num == ^uint64(0) {
+		plan.NextBlock = num
+		if num == math.MaxUint64 {
 			break
 		}
+		plan.NextBlock++
 	}
 	if len(plan.IDs) == 0 {
 		if in.HeadBlock > anchor {
-			plan.RemainNum = int64(in.HeadBlock - anchor)
+			plan.RemainNum = int64(min(in.HeadBlock-anchor, math.MaxInt64))
 		}
 	} else {
 		lastNum := plan.IDs[len(plan.IDs)-1].Num
 		if in.HeadBlock > lastNum {
-			plan.RemainNum = int64(in.HeadBlock - lastNum)
+			plan.RemainNum = int64(min(in.HeadBlock-lastNum, math.MaxInt64))
 		}
 	}
 	return plan

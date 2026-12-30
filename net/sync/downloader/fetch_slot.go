@@ -151,6 +151,7 @@ func PlanFetchSlotRefill(in FetchSlotRefillInput) FetchSlotRefillPlan {
 // PlanFetchSlot combines the peer-local fetch action and outbound request
 // bookkeeping for one peer that is otherwise eligible to fetch.
 func PlanFetchSlot(in FetchSlotInput) FetchSlotPlan {
+	in.Batch = uniqueFetchIDs(append([]types.BlockID(nil), in.Batch...))
 	action := PlanReadyPeerFetch(ReadyPeerFetchInput{
 		BatchLen:     len(in.Batch),
 		FetchWait:    in.FetchWait,
@@ -160,7 +161,7 @@ func PlanFetchSlot(in FetchSlotInput) FetchSlotPlan {
 	})
 	plan := FetchSlotPlan{
 		Action: action.Action,
-		Batch:  append([]types.BlockID(nil), in.Batch...),
+		Batch:  in.Batch,
 		Wait:   action.Wait,
 	}
 	if action.Action != PeerFetchSend {
@@ -176,8 +177,7 @@ func PlanFetchSlot(in FetchSlotInput) FetchSlotPlan {
 // PlanFetchSlotOwned is the ownership-transferring production form of
 // PlanFetchSlot. Callers transfer ownership of in.Batch instead of cloning it
 // and omit the unused RequestedHashes and diagnostic Steps slices.
-func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
-	batch := in.Batch
+func uniqueFetchIDs(batch []types.BlockID) []types.BlockID {
 	if len(batch) > 1 {
 		seen := make(map[tcommon.Hash]struct{}, len(batch))
 		dedup := batch[:0]
@@ -190,6 +190,11 @@ func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
 		}
 		batch = dedup
 	}
+	return batch
+}
+
+func PlanFetchSlotOwned(in FetchSlotInput) FetchSlotPlan {
+	batch := uniqueFetchIDs(in.Batch)
 	action := PlanReadyPeerFetch(ReadyPeerFetchInput{
 		BatchLen:     len(batch),
 		FetchWait:    in.FetchWait,

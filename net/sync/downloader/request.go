@@ -17,7 +17,7 @@ type FetchRequestState struct {
 // NewFetchRequestState builds the peer-local pending maps and requested-hash
 // marks for an outbound block batch.
 func NewFetchRequestState(batch []types.BlockID) FetchRequestState {
-	state := FetchRequestState{Inflight: len(batch)}
+	var state FetchRequestState
 	if len(batch) == 0 {
 		return state
 	}
@@ -25,6 +25,10 @@ func NewFetchRequestState(batch []types.BlockID) FetchRequestState {
 	state.PendingIDs = make(map[tcommon.Hash]types.BlockID, len(batch))
 	state.RequestedHashes = make([]tcommon.Hash, 0, len(batch))
 	for _, bid := range batch {
+		if _, dup := state.Pending[bid.Hash]; dup {
+			continue
+		}
+		state.Inflight++
 		state.Pending[bid.Hash] = bid.Num
 		state.PendingIDs[bid.Hash] = bid
 		state.RequestedHashes = append(state.RequestedHashes, bid.Hash)
@@ -35,13 +39,17 @@ func NewFetchRequestState(batch []types.BlockID) FetchRequestState {
 // NewFetchRequestStateOwned builds the peer-local pending maps for an outbound
 // block batch without materializing the unused RequestedHashes slice.
 func NewFetchRequestStateOwned(batch []types.BlockID) FetchRequestState {
-	state := FetchRequestState{Inflight: len(batch)}
+	var state FetchRequestState
 	if len(batch) == 0 {
 		return state
 	}
 	state.Pending = make(map[tcommon.Hash]uint64, len(batch))
 	state.PendingIDs = make(map[tcommon.Hash]types.BlockID, len(batch))
 	for _, bid := range batch {
+		if _, dup := state.Pending[bid.Hash]; dup {
+			continue
+		}
+		state.Inflight++
 		state.Pending[bid.Hash] = bid.Num
 		state.PendingIDs[bid.Hash] = bid
 	}

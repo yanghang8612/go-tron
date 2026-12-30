@@ -815,8 +815,12 @@ func (r *RelayService) countPeersByWitness(addr tcommon.Address) int {
 	}
 	r.handler.mu.RLock()
 	defer r.handler.mu.RUnlock()
+	return r.handler.countPeersByWitnessLocked(addr)
+}
+
+func (h *TronHandler) countPeersByWitnessLocked(addr tcommon.Address) int {
 	cnt := 0
-	for _, ps := range r.handler.peers {
+	for _, ps := range h.peers {
 		if ps != nil && ps.connState == peerStateHandshaked && ps.witnessAddr == addr {
 			cnt++
 		}

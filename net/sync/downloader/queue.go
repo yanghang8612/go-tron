@@ -185,6 +185,7 @@ func DrainNextFetchBatchPrefix(fetchList []types.BlockID, max int, classify Fetc
 		capHint = len(fetchList)
 	}
 	batch = make([]types.BlockID, 0, capHint)
+	seen := make(map[tcommon.Hash]struct{}, capHint)
 	deferred := 0
 	i := 0
 	for ; i < len(fetchList) && len(batch) < max; i++ {
@@ -198,6 +199,10 @@ func DrainNextFetchBatchPrefix(fetchList []types.BlockID, max int, classify Fetc
 			fetchList[deferred] = bid
 			deferred++
 		case FetchCandidateAccepted:
+			if _, dup := seen[bid.Hash]; dup {
+				continue
+			}
+			seen[bid.Hash] = struct{}{}
 			batch = append(batch, bid)
 		default:
 			// Drop rejected/known/requested/conflict entries.
@@ -300,6 +305,7 @@ func PlanRetryAssignment(retries []types.BlockID, classify RetryCandidateClassif
 	if len(retries) == 0 {
 		return plan
 	}
+	retries = uniqueFetchIDs(retries)
 	plan.Keep = retries[:0]
 	for _, bid := range retries {
 		var facts RetryCandidateFacts

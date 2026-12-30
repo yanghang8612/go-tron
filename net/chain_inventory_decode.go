@@ -1,12 +1,19 @@
 package net
 
 import (
+	"encoding/binary"
 	tcommon "github.com/tronprotocol/go-tron/common"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+// BlockCapsule.BlockId(hash, number) replaces the wire hash prefix.
+func wireBlockHash(hash tcommon.Hash, number int64) tcommon.Hash {
+	binary.BigEndian.PutUint64(hash[:8], uint64(number))
+	return hash
+}
 
 type decodedChainInventoryID struct {
 	hash    tcommon.Hash
@@ -70,6 +77,7 @@ func decodeChainInventoryID(data []byte) (decodedChainInventoryID, bool, bool) {
 		}
 		data = data[fieldSize:]
 	}
+	id.hash = wireBlockHash(id.hash, id.number)
 	return id, true, false
 }
 
@@ -166,7 +174,7 @@ func decodeChainInventoryGenerated(payload []byte, maxIDs int) ([]decodedChainIn
 	for index, id := range inventory.Ids {
 		rawHash := id.GetHash()
 		ids[index] = decodedChainInventoryID{
-			hash:    tcommon.BytesToHash(rawHash),
+			hash:    wireBlockHash(tcommon.BytesToHash(rawHash), id.GetNumber()),
 			hashLen: len(rawHash),
 			number:  id.GetNumber(),
 		}

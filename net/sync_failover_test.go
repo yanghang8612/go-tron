@@ -172,17 +172,7 @@ func TestSyncPeerDisconnectFailover(t *testing.T) {
 	bcastB.SetPeersFunc(hB.HandshakedPeers)
 	bcastC.SetPeersFunc(hC.HandshakedPeers)
 
-	srvA.Start()
-	srvB.Start()
-	defer srvB.Stop()
-	srvC.Start()
-	defer srvC.Stop()
-
-	// B connects to A and C
-	srvB.AddPeer(srvA.ListenAddr())
-	srvB.AddPeer(srvC.ListenAddr())
-
-	// Wait for both handshakes
+	stopA := connectHandlerTests(t, hB, hA, hC)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if hB.HandshakedPeerCount() >= 2 {
@@ -199,7 +189,7 @@ func TestSyncPeerDisconnectFailover(t *testing.T) {
 
 	// Kill A — simulates the active sync peer disconnecting mid-sync.
 	// No defer here: we stop A exactly once explicitly.
-	srvA.Stop()
+	stopA()
 
 	// B should failover to C and complete sync within 5 seconds
 	deadline = time.Now().Add(5 * time.Second)
@@ -258,18 +248,7 @@ func TestSyncFetchTimeoutFailover(t *testing.T) {
 	bcastB.SetPeersFunc(hB.HandshakedPeers)
 	bcastC.SetPeersFunc(hC.HandshakedPeers)
 
-	srvA.Start()
-	defer srvA.Stop()
-	srvB.Start()
-	defer srvB.Stop()
-	srvC.Start()
-	defer srvC.Stop()
-
-	srvB.AddPeer(srvA.ListenAddr())
-	srvB.AddPeer(srvC.ListenAddr())
-
-	// B should complete sync (either from A or C, with at most one timeout cycle)
-	// within 5 seconds even if one peer is slow at any point.
+	connectHandlerTests(t, hB, hA, hC)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if bcB.CurrentBlock().Number() >= 20 {

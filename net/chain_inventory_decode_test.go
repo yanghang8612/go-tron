@@ -42,7 +42,7 @@ func generatedChainInventoryValues(payload []byte) ([]decodedChainInventoryID, i
 	for index, id := range inventory.Ids {
 		rawHash := id.GetHash()
 		ids[index] = decodedChainInventoryID{
-			hash:    tcommon.BytesToHash(rawHash),
+			hash:    wireBlockHash(tcommon.BytesToHash(rawHash), id.GetNumber()),
 			hashLen: len(rawHash),
 			number:  id.GetNumber(),
 		}

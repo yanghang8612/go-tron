@@ -57,7 +57,7 @@ type PeerFailoverPlanApplier interface {
 // current sync session, mirror surviving peer state, and/or ask the handler for
 // a fresh sync peer.
 func PlanPeerFailover(in PeerFailoverInput) PeerFailoverPlan {
-	if len(in.Progress.Peers) == 0 {
+	if len(in.Progress.Peers) == 0 && in.Progress.BlockBufferLen == 0 && !in.Progress.DrainPending {
 		return PeerFailoverPlan{Reset: true, TryFindPeer: true}.withSteps()
 	}
 	if in.OutboundRequests == 0 && in.Progress.ShouldRestartForStalledRetries() {

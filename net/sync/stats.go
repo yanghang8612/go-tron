@@ -526,8 +526,9 @@ func (s *Stats) RecordBlocks(blocks, txs int, exec time.Duration, now time.Time,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.cur.StartTime.IsZero() {
+		batchStart := now.Add(-exec)
 		staleGap := max(2*interval, time.Minute)
-		if s.cur.Blocks > 0 && !s.lastBlockAt.IsZero() && now.Sub(s.lastBlockAt) > staleGap {
+		if s.cur.Blocks > 0 && !s.lastBlockAt.IsZero() && batchStart.Sub(s.lastBlockAt) > staleGap {
 			end := s.partialWindowEndLocked(now)
 			if end.After(s.cur.StartTime) {
 				s.speedSamples = append(s.speedSamples, speedSample{
@@ -538,7 +539,7 @@ func (s *Stats) RecordBlocks(blocks, txs int, exec time.Duration, now time.Time,
 				s.pruneSpeedSamplesLocked(now)
 			}
 			s.snapshotAndResetLocked(now)
-		} else if s.cur.Blocks == 0 && now.Sub(s.cur.StartTime) > staleGap {
+		} else if s.cur.Blocks == 0 && batchStart.Sub(s.cur.StartTime) > staleGap {
 			s.cur.StartTime = now
 		}
 	}

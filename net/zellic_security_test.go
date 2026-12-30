@@ -95,8 +95,12 @@ func TestPreHelloAndObsoleteMessageCodesRejectedWithBadProtocol(t *testing.T) {
 		h.peers[p.ID()] = &peerState{peer: p, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
 		h.mu.Unlock()
 		h.OnMessage(p, code, nil)
-		if got := readDisconnectReason(t, a2); got != corepb.ReasonCode_BAD_PROTOCOL {
-			t.Fatalf("code %#x reason = %v, want BAD_PROTOCOL", code, got)
+		want := corepb.ReasonCode_BAD_PROTOCOL
+		if code < 0x7f {
+			want = corepb.ReasonCode_NO_SUCH_MESSAGE
+		}
+		if got := readDisconnectReason(t, a2); got != want {
+			t.Fatalf("code %#x reason = %v, want %v", code, got, want)
 		}
 		p.Stop()
 		_ = a2.Close()
@@ -195,8 +199,8 @@ func TestHandleTrxsRejectsPaddedSignatureAndReleasesAdvFetching(t *testing.T) {
 	rawBatch, _ := proto.Marshal(&corepb.Transactions{Transactions: []*corepb.Transaction{paddedPB}})
 	h.handleTrxs(peer, rawBatch)
 
-	if got := readDisconnectReason(t, c2); got != corepb.ReasonCode_BAD_PROTOCOL {
-		t.Fatalf("padded signature disconnect reason = %v, want BAD_PROTOCOL", got)
+	if got := readDisconnectReason(t, c2); got != corepb.ReasonCode_BAD_TX {
+		t.Fatalf("padded signature disconnect reason = %v, want BAD_TX", got)
 	}
 	// Another peer must immediately be able to reserve advFetching for txID.
 	if !h.reserveAdvFetchForPeer(txID, "honest-peer:2", now) {
@@ -351,7 +355,7 @@ func TestHandleChainInventoryOverflowAndSummaryTailReject(t *testing.T) {
 	ss.syncPeer = pLoop
 	ps, _ := ss.addPeerStateLocked(pLoop)
 	ps.chainRequested = true
-	ps.chainRequestSummary = map[tcommon.Hash]struct{}{b3.Hash: {}}
+	ps.chainRequestSummary = map[tcommon.Hash]struct{}{b2.Hash: {}, b3.Hash: {}}
 	ss.mu.Unlock()
 
 	tailPayload, _ := proto.Marshal(&corepb.ChainInventory{
@@ -482,8 +486,8 @@ func TestSyncBlockChainRateLimitAlwaysEnforcedAndCanonicalFetchGuard(t *testing.
 		Ids:  [][]byte{spoofHash[:]},
 	})
 	h.handleFetchInvData(peer, ps, fetchPayload)
-	if got := readDisconnectReason(t, c2); got != corepb.ReasonCode_SYNC_FAIL {
-		t.Fatalf("non-canonical sync fetch reason = %v, want SYNC_FAIL", got)
+	if got := readDisconnectReason(t, c2); got != corepb.ReasonCode_FETCH_FAIL {
+		t.Fatalf("non-canonical sync fetch reason = %v, want FETCH_FAIL", got)
 	}
 	ps.syncCacheMu.Lock()
 	_, polluted := ps.syncBlockCacheA[spoofHash]

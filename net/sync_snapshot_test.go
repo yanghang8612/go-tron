@@ -79,12 +79,8 @@ func TestTwoNodeSyncFromSnapshotFreezerBoundary(t *testing.T) {
 	handlerB.SetServer(srvB)
 	broadcasterA.SetPeersFunc(handlerA.HandshakedPeers)
 	broadcasterB.SetPeersFunc(handlerB.HandshakedPeers)
-	srvA.Start()
-	defer srvA.Stop()
-	srvB.Start()
-	defer srvB.Stop()
-
-	srvB.AddPeer(srvA.ListenAddr())
+	stopSource := connectHandlerTests(t, handlerB, handlerA)
+	defer stopSource()
 	want := bcA.CurrentBlock()
 	// Full-repository tests run many CPU- and disk-heavy packages concurrently;
 	// leave enough wall time for the two loopback servers to handshake under

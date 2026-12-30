@@ -46,7 +46,7 @@ func TestHelloAndSyncRespectBlockExpiryLowestBlockNum(t *testing.T) {
 
 	handler := NewTronHandler(bc, nil, nil)
 	hello := handler.buildHello()
-	if hello.LowestBlockNum != 3 {
+	if hello.NodeType != 1 || hello.LowestBlockNum != 3 {
 		t.Fatalf("buildHello().LowestBlockNum = %d, want 3", hello.LowestBlockNum)
 	}
 

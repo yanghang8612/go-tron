@@ -377,6 +377,17 @@ func RefreshStagedBodyReadyProgressAfterStage(db ethdb.KeyValueStore, start, tar
 	} else {
 		result.Refresh = RefreshStagedBodyReadyProgress(db, start, targetHead)
 	}
+	// A leftover beyond a gap is unrelated to the peer filling that gap.
+	// Both refresh paths have already persisted the good prefix. Retain
+	// NextMissing so the caller can schedule the missing advertised ID.
+	f := &result.Refresh.Frontier
+	if f.ErrorAt > stagedNum && IsCorruptStagedBlockRowError(f.Error) && result.Refresh.WriteError == nil {
+		if err := rawdb.DeleteSyncStagedBlock(db, f.ErrorAt); err != nil {
+			result.Refresh.DeleteError = err
+		} else {
+			f.Error = nil
+		}
+	}
 	return result
 }
 

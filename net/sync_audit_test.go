@@ -1939,6 +1939,9 @@ func TestNET17_HandleChainInventoryStopHeightDoesNotBanHonestPeer(t *testing.T) 
 	if !ss.syncing.Load() || ss.peers[peer.ID()] == nil {
 		t.Fatal("honest peer was unexpectedly dropped from sync session")
 	}
+	if ps.lastInventoryNum != 110 || ps.minFetchNum != 0 {
+		t.Fatalf("truncated remote fetch window %d..%d", ps.minFetchNum, ps.lastInventoryNum)
+	}
 	totalScheduled := len(ps.fetchList) + len(ps.pendingIDs)
 	if totalScheduled != 5 {
 		t.Fatalf("scheduled blocks = %d (fetchList=%d pending=%d), want 5 (101..105)", totalScheduled, len(ps.fetchList), len(ps.pendingIDs))
@@ -9367,16 +9370,14 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 				}
 				parent2hc = blk.Hash()
 			}
-			var blk106c *types.Block
+			anchor2hc := parent2hc // Echo the transmitted locator, before the old import advances the head.
 			for n := int64(5); n <= 106; n++ {
 				blk := stubBlock(n, parent2hc)
 				if res := rawdb.WriteSyncStagedBlockRawAndProgress(baseDB2hc, blk, rawOf(t, blk)); res.StageError != nil {
 					t.Fatalf("P2-1(2h-c): stage #%d: %v", n, res.StageError)
 				}
 				parent2hc = blk.Hash()
-				if n == 106 {
-					blk106c = blk
-				}
+
 			}
 
 			h2hc := NewTronHandler(bc2hc, txpool.New(), nil)
@@ -9445,7 +9446,7 @@ func TestNET20_LockFreeIsSyncingAndOffLockStagingGenerationRace(t *testing.T) {
 			offLockTermInv := func() {
 				if termInvRan.CompareAndSwap(false, true) {
 					ciBytes, _ := proto.Marshal(&corepb.ChainInventory{
-						Ids:       []*corepb.ChainInventory_BlockId{{Hash: blk106c.Hash().Bytes(), Number: 106}},
+						Ids:       []*corepb.ChainInventory_BlockId{{Hash: anchor2hc.Bytes(), Number: 4}},
 						RemainNum: 0,
 					})
 					ss2hc.HandleChainInventory(p2hcNew, ciBytes)

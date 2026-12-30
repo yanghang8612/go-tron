@@ -142,7 +142,7 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 	if !consumeBuffered() || iterate == nil {
 		return result
 	}
-	err := iterate(start, func(row rawdb.SyncStagedBlockRow) (bool, error) {
+	err := iterate(expected, func(row rawdb.SyncStagedBlockRow) (bool, error) {
 		for row.Number > expected {
 			if !consumeBuffered() {
 				return false, nil
@@ -151,6 +151,9 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 				requestPrune(expected)
 				return false, nil
 			}
+		}
+		if _, exists := buffer[row.Number]; exists && row.Number == expected {
+			return consumeBuffered(), nil
 		}
 		if row.Number < expected {
 			return true, nil
@@ -176,12 +179,6 @@ func RestoreStagedBodies(start uint64, limit int, targetHead uint64, buffer map[
 				return false, nil
 			}
 			*path = nextPath
-		}
-		if existing, exists := buffer[row.Number]; exists {
-			result.RestoredBytes -= int64(len(existing.Raw))
-			if bufferedHashes != nil && existing.Hash != bid.Hash {
-				delete(bufferedHashes, existing.Hash)
-			}
 		}
 		buffer[row.Number] = BufferedBlock{
 			Raw:  row.Raw,

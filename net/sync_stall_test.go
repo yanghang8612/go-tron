@@ -125,8 +125,8 @@ func TestUnrequestedSyncPeerBlockDoesNotPauseOrDrainBatch(t *testing.T) {
 	ss.mu.Unlock()
 
 	consumed := ss.HandleBlock(peer, unrequested, nil)
-	if !consumed {
-		t.Fatal("unexpected block from sync peer should be consumed and dropped")
+	if consumed {
+		t.Fatal("unexpected block must reach ADV request validation")
 	}
 	if ss.IsPaused() {
 		t.Fatal("unrequested block should not trigger sticky pause")
@@ -156,7 +156,7 @@ func TestChainInventorySkipsKhaosDBOrphans(t *testing.T) {
 	// side-chain branch (heights 1..11) into KhaosDB so HasBlockInKhaosDB is
 	// true for those non-canonical hashes while GetBlockByHash is nil.
 	for i := int64(1); i <= 20; i++ {
-		if err := bc.InsertBlockWithoutVerify(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
+		if err := bc.InsertBlock(stubBlock(i, bc.CurrentBlock().Hash())); err != nil {
 			t.Fatalf("insert canonical %d: %v", i, err)
 		}
 	}
@@ -462,12 +462,16 @@ func TestUnsolicitedAndMalformedChainInventoryRejectedAndTipRecorded(t *testing.
 	ss.mu.Lock()
 	inflight := ps.inflight
 	ss.mu.Unlock()
-	if inflight != 0 || peer.DisconnectCause() != "" {
-		t.Fatalf("expected unsolicited ChainInventory ignored cleanly, inflight=%d cause=%q", inflight, peer.DisconnectCause())
+	if inflight != 0 || !strings.Contains(peer.DisconnectCause(), "BAD_PROTOCOL") {
+		t.Fatalf("expected unsolicited ChainInventory rejected, inflight=%d cause=%q", inflight, peer.DisconnectCause())
 	}
 
 	// 2) Solicited valid inventory records remote sync tip.
+	peer, closeSolicited := testPeer(t, "solicited")
+	defer closeSolicited()
+	h.OnPeerConnected(peer)
 	ss.mu.Lock()
+	ps, _ = ss.addPeerStateLocked(peer)
 	ps.chainRequested = true
 	ss.mu.Unlock()
 	ss.HandleChainInventory(peer, validInv)

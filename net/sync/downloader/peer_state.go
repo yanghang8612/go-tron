@@ -97,7 +97,7 @@ func NewFetchWindow(inventoryTip uint64, inventoryLimit int) FetchWindow {
 // from one CHAIN_INVENTORY tail. remainNum follows java-tron's payload:
 // positive values extend the advertised target beyond the last returned ID.
 func ObserveInventoryTarget(currentTarget, inventoryTip uint64, remainNum int64, inventoryLimit int, maxTarget ...uint64) InventoryTargetUpdate {
-	if inventoryTip == 0 {
+	if inventoryTip == 0 && remainNum <= 0 {
 		return InventoryTargetUpdate{Target: currentTarget}
 	}
 	effectiveTip := inventoryTip

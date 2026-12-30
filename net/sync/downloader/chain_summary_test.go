@@ -85,28 +85,10 @@ func TestBuildChainSummaryAscendingOrder(t *testing.T) {
 func TestBuildChainSummaryExponentialSpacing(t *testing.T) {
 	bc := newTestChain(t, 32)
 	summary := BuildChainSummary(bc)
-	// After reversal the gap between consecutive entries (starting from the
-	// head) doubles: head, head-1, head-2, head-4, head-8, ..., 0.
-	// Walking back-to-front, gaps must form 1,2,4,8,...
-	n := len(summary)
-	if n < 3 {
-		t.Fatalf("expected at least 3 entries with 32 blocks, got %d", n)
-	}
-	step := uint64(1)
-	for i := n - 2; i >= 0; i-- {
-		gap := summary[i+1].Number() - summary[i].Number()
-		// The final hop to genesis can be shorter than `step` because the
-		// loop in BuildChainSummary clamps `num` to 0 when num < step.
-		if i == 0 {
-			if gap > step {
-				t.Fatalf("genesis hop too large: gap=%d step=%d", gap, step)
-			}
-			break
+	for i, want := range []uint64{0, 17, 25, 29, 31, 32} {
+		if len(summary) != 6 || summary[i].Number() != want {
+			t.Fatalf("java-tron locator mismatch at %d: %v", i, summary)
 		}
-		if gap != step {
-			t.Fatalf("gap[%d]=%d, want %d (step)", i, gap, step)
-		}
-		step *= 2
 	}
 }
 

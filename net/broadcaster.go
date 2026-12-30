@@ -64,6 +64,7 @@ type BroadcastService struct {
 	nowFunc           func() time.Time
 
 	dispatchMu sync.RWMutex
+	spreadPeer func(*p2p.Peer) *peerState
 	flushMu    sync.Mutex
 	stopped    atomic.Bool
 	wg         sync.WaitGroup
@@ -94,13 +95,14 @@ func (bs *BroadcastService) SetPeersFunc(fn func() []*p2p.Peer) {
 	bs.mu.Unlock()
 }
 
-// SetOnSpreadFunc registers a callback invoked immediately before an inventory
-// batch is queued for a peer, allowing handlers to record advertised hashes.
+// SetOnSpreadFunc records an inventory batch after successful enqueue.
+// A paired rollback hook switches this to the provisional mode described below.
 func (bs *BroadcastService) SetOnSpreadFunc(fn func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash)) {
 	if bs == nil {
 		return
 	}
 	bs.mu.Lock()
+	bs.spreadPeer = nil
 	bs.onSpread = fn
 	bs.onSpreadRollback = nil
 	bs.mu.Unlock()
@@ -153,17 +155,23 @@ func (bs *BroadcastService) now() time.Time {
 }
 
 // Start launches the spread goroutine.
+func (bs *BroadcastService) beginDispatch() bool {
+	bs.dispatchMu.RLock()
+	defer bs.dispatchMu.RUnlock()
+	if bs.stopped.Load() {
+		return false
+	}
+	bs.wg.Add(1)
+	return true
+}
+
 func (bs *BroadcastService) Start() {
 	if bs == nil {
 		return
 	}
-	bs.dispatchMu.RLock()
-	if bs.stopped.Load() {
-		bs.dispatchMu.RUnlock()
+	if !bs.beginDispatch() {
 		return
 	}
-	bs.wg.Add(1)
-	bs.dispatchMu.RUnlock()
 	go bs.spreadLoop()
 }
 
@@ -180,13 +188,9 @@ func (bs *BroadcastService) Stop() {
 }
 
 func (bs *BroadcastService) triggerFlush() {
-	bs.dispatchMu.RLock()
-	if bs.stopped.Load() {
-		bs.dispatchMu.RUnlock()
+	if !bs.beginDispatch() {
 		return
 	}
-	bs.wg.Add(1)
-	bs.dispatchMu.RUnlock()
 	go func() {
 		defer bs.wg.Done()
 		bs.flush()
@@ -212,6 +216,10 @@ func (bs *BroadcastService) BroadcastBlockImmediate(block *types.Block) {
 	if bs == nil || block == nil {
 		return
 	}
+	if !bs.beginDispatch() {
+		return
+	}
+	defer bs.wg.Done()
 	bs.cacheBlock(block)
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), nil) {
 		bs.flush()
@@ -224,6 +232,10 @@ func (bs *BroadcastService) BroadcastBlockFromImmediate(block *types.Block, orig
 	if bs == nil || block == nil {
 		return
 	}
+	if !bs.beginDispatch() {
+		return
+	}
+	defer bs.wg.Done()
 	bs.cacheBlock(block)
 	if bs.enqueue(corepb.Inventory_BLOCK, block.Hash(), origin) {
 		bs.flush()
@@ -448,8 +460,13 @@ func (bs *BroadcastService) GetCachedTx(hash tcommon.Hash) *types.Transaction {
 }
 
 func (bs *BroadcastService) enqueue(invType corepb.Inventory_InventoryType, hash tcommon.Hash, origin *p2p.Peer) bool {
+	bs.dispatchMu.RLock()
+	defer bs.dispatchMu.RUnlock()
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
+	if bs.stopped.Load() {
+		return false
+	}
 	target := &bs.toSpreadTxs
 	if invType == corepb.Inventory_BLOCK {
 		target = &bs.toSpreadBlocks
@@ -555,47 +572,37 @@ func (bs *BroadcastService) flush() {
 	}
 }
 
-func sendInvWithSpread(
-	peer *p2p.Peer,
-	invType corepb.Inventory_InventoryType,
-	payload []byte,
-	hashes []tcommon.Hash,
-	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
-	onSpreadRollback func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
-) {
-	if onSpread != nil && onSpreadRollback != nil {
+// Queue and publish the advertisement as one operation for that connection.
+// Rejected frames never rotate the peer's spread caches. Standalone broadcast
+// callbacks run without the handler's lock, including legacy rollback hooks.
+func (bs *BroadcastService) sendInventory(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash,
+	onSpread, rollback func(*p2p.Peer, corepb.Inventory_InventoryType, []tcommon.Hash), send func() bool) {
+	if onSpread != nil && rollback != nil {
 		onSpread(peer, invType, hashes)
-		if !peerTrySend(peer, p2p.MsgInventory, payload) {
-			onSpreadRollback(peer, invType, hashes)
+		if !send() {
+			rollback(peer, invType, hashes)
 		}
 		return
 	}
-	if peerTrySend(peer, p2p.MsgInventory, payload) {
-		if onSpread != nil {
-			onSpread(peer, invType, hashes)
+	if onSpread == nil {
+		bs.mu.Lock()
+		lookup := bs.spreadPeer
+		bs.mu.Unlock()
+		if lookup != nil {
+			ps := lookup(peer)
+			if ps == nil {
+				return
+			}
+			ps.spreadCommitMu.Lock()
+			defer ps.spreadCommitMu.Unlock()
+			if send() {
+				ps.recordAdvSpread(invType, hashes)
+			}
+			return
 		}
 	}
-}
-
-func sendPreparedInvWithSpread(
-	peer *p2p.Peer,
-	invType corepb.Inventory_InventoryType,
-	prepared *p2p.PreparedMsg,
-	hashes []tcommon.Hash,
-	onSpread func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
-	onSpreadRollback func(peer *p2p.Peer, invType corepb.Inventory_InventoryType, hashes []tcommon.Hash),
-) {
-	if onSpread != nil && onSpreadRollback != nil {
+	if send() && onSpread != nil {
 		onSpread(peer, invType, hashes)
-		if !peerTrySendPrepared(peer, prepared) {
-			onSpreadRollback(peer, invType, hashes)
-		}
-		return
-	}
-	if peerTrySendPrepared(peer, prepared) {
-		if onSpread != nil {
-			onSpread(peer, invType, hashes)
-		}
 	}
 }
 
@@ -666,7 +673,7 @@ func (bs *BroadcastService) flushType(
 			if !fullMarshalOK {
 				continue
 			}
-			sendPreparedInvWithSpread(peer, invType, fullPrepared, allHashes, onSpread, onSpreadRollback)
+			bs.sendInventory(peer, invType, allHashes, onSpread, onSpreadRollback, func() bool { return peerTrySendPrepared(peer, fullPrepared) })
 			continue
 		}
 
@@ -708,7 +715,7 @@ func (bs *BroadcastService) flushType(
 				}
 				minusOnePrepared[missingIdx] = prepared
 			}
-			sendPreparedInvWithSpread(peer, invType, prepared, peerHashes, onSpread, onSpreadRollback)
+			bs.sendInventory(peer, invType, peerHashes, onSpread, onSpreadRollback, func() bool { return peerTrySendPrepared(peer, prepared) })
 			continue
 		}
 
@@ -717,7 +724,7 @@ func (bs *BroadcastService) flushType(
 		if err != nil {
 			continue
 		}
-		sendInvWithSpread(peer, invType, data, peerHashes, onSpread, onSpreadRollback)
+		bs.sendInventory(peer, invType, peerHashes, onSpread, onSpreadRollback, func() bool { return peerTrySend(peer, p2p.MsgInventory, data) })
 	}
 }
 

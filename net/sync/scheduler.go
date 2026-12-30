@@ -37,6 +37,7 @@ type peerScheduleEntry struct {
 	verifiedBlocks  uint64
 	verifiedBytes   uint64
 	inFlightBatches int
+	residualUntil   time.Time
 	timeoutStreak   int
 	stragglerStreak int
 	invalidBlocks   int
@@ -79,6 +80,13 @@ func absDuration(d time.Duration) time.Duration {
 	return d
 }
 
+func (e *peerScheduleEntry) batchesAt(now time.Time) int {
+	if !e.residualUntil.IsZero() && !now.Before(e.residualUntil) {
+		return 0
+	}
+	return e.inFlightBatches
+}
+
 func (s *PeerScheduler) getOrCreateLocked(peerID string, now time.Time) *peerScheduleEntry {
 	if s.peers == nil {
 		s.peers = make(map[string]*peerScheduleEntry)
@@ -91,7 +99,7 @@ func (s *PeerScheduler) getOrCreateLocked(peerID string, now time.Time) *peerSch
 		var victimAt time.Time
 		first := true
 		for id, e := range s.peers {
-			if e.inFlightBatches > 0 {
+			if e.batchesAt(now) > 0 {
 				continue
 			}
 			if first || e.lastUpdated.Before(victimAt) {
@@ -168,6 +176,12 @@ func (s *PeerScheduler) RecordVerifiedDelivery(peerID string, verifiedBytes int6
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.getOrCreateLocked(peerID, now)
+	if verifiedBlocks <= 0 || verifiedBytes <= 0 {
+		return
+	}
+	if e.invalidBlocks > 0 {
+		e.invalidBlocks--
+	}
 	e.timeoutStreak = 0
 	e.stragglerStreak = 0
 	e.cooldownUntil = time.Time{}
@@ -264,6 +278,12 @@ func (s *PeerScheduler) RecordInvalidBlock(peerID string, now time.Time) {
 
 // SetInFlightBatches sets the tracked remote-queue batch count for peerID.
 func (s *PeerScheduler) SetInFlightBatches(peerID string, batches int) {
+	s.SetInFlightUntil(peerID, batches, time.Time{})
+}
+
+// SetInFlightUntil expires residual remote work without a per-peer timer.
+// A zero deadline represents active work with explicit receipt settlement.
+func (s *PeerScheduler) SetInFlightUntil(peerID string, batches int, until time.Time) {
 	if s == nil || peerID == "" {
 		return
 	}
@@ -277,8 +297,9 @@ func (s *PeerScheduler) SetInFlightBatches(peerID string, batches int) {
 		if batches == 0 {
 			return
 		}
-		e = s.getOrCreateLocked(peerID, time.Time{})
+		e = s.getOrCreateLocked(peerID, time.Now())
 	}
+	e.residualUntil = until
 	e.inFlightBatches = batches
 }
 
@@ -303,7 +324,7 @@ func (s *PeerScheduler) InFlightBatches(peerID string) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if e, ok := s.peers[peerID]; ok {
-		return e.inFlightBatches
+		return e.batchesAt(time.Now())
 	}
 	return 0
 }
@@ -363,14 +384,14 @@ func computePenalty(e *peerScheduleEntry, now time.Time) time.Duration {
 		penalty += streakPen
 	}
 	if e.stragglerStreak > 0 {
-		stragPen := min(time.Duration(e.stragglerStreak)*SchedulerStragglerPenaltyStep, SchedulerTimeoutPenaltyMax/2)
+		stragPen := min(min(time.Duration(e.stragglerStreak), SchedulerTimeoutPenaltyMax/SchedulerStragglerPenaltyStep+1)*SchedulerStragglerPenaltyStep, SchedulerTimeoutPenaltyMax/2)
 		penalty += stragPen
 	}
 	if e.invalidBlocks > 0 {
 		penalty += SchedulerTimeoutPenaltyMax
 	}
 	if !now.IsZero() && !e.cooldownUntil.IsZero() && now.Before(e.cooldownUntil) {
-		penalty += e.cooldownUntil.Sub(now)
+		penalty += min(e.cooldownUntil.Sub(now), math.MaxInt64-penalty)
 	}
 	return penalty
 }
@@ -446,7 +467,7 @@ func (s *PeerScheduler) ExpectedCompletionAt(peerID string, targetBytes int64, i
 		_, _, p95, bw = resolveRTTAndBW(e, seedRTT)
 		if inFlightBatches < 0 {
 			if e != nil {
-				inFlight = max(e.inFlightBatches, 0)
+				inFlight = max(e.batchesAt(now), 0)
 			}
 		} else {
 			inFlight = inFlightBatches
@@ -455,10 +476,15 @@ func (s *PeerScheduler) ExpectedCompletionAt(peerID string, targetBytes int64, i
 		s.mu.RUnlock()
 	}
 
-	transfer := time.Duration(float64(targetBytes) / bw * float64(time.Second))
-	halfRTT := p95 / 2
-	perBatch := max(halfRTT, transfer)
-	return p95 + time.Duration(1+inFlight)*perBatch + penalty
+	ns := float64(targetBytes) / bw * float64(time.Second)
+	if ns >= math.MaxInt64 || penalty >= math.MaxInt64-p95 {
+		return math.MaxInt64
+	}
+	perBatch := max(p95/2, time.Duration(ns))
+	if uint64(inFlight) >= uint64((math.MaxInt64-penalty-p95)/perBatch) {
+		return math.MaxInt64
+	}
+	return p95 + (1+time.Duration(inFlight))*perBatch + penalty
 }
 
 // Snapshot returns a copy of peerID's current scheduler metrics (or cold-start
@@ -488,7 +514,7 @@ func (s *PeerScheduler) Snapshot(peerID string) PeerMetricsSnapshot {
 		snap.BWSamples = e.bwSamples
 		snap.VerifiedBlocks = e.verifiedBlocks
 		snap.VerifiedBytes = e.verifiedBytes
-		snap.InFlightBatches = e.inFlightBatches
+		snap.InFlightBatches = e.batchesAt(time.Now())
 		snap.TimeoutStreak = e.timeoutStreak
 		snap.StragglerStreak = e.stragglerStreak
 		snap.InvalidBlocks = e.invalidBlocks

@@ -141,7 +141,7 @@ func TestSyncServiceFinishSyncSkipsCompleteHookWhenPaused(t *testing.T) {
 	if completeFired {
 		t.Fatal("finishSyncInternal fired sync-complete hook while paused")
 	}
-	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 1 || row.BlockHash != b1.Hash() {
 		t.Fatalf("paused finishSyncInternal advanced StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
 	}
 	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
@@ -193,10 +193,10 @@ func TestSyncServiceBulkSyncRetiresDerivedStageLoops(t *testing.T) {
 		t.Fatal("finishSyncInternal did not fire sync-complete hook when unpaused")
 	}
 
-	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 0 {
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageStateHistoryIndex); err != nil || !ok || row.BlockNum != 1 || row.BlockHash != b1.Hash() {
 		t.Fatalf("SyncService unexpectedly ran retired StageStateHistoryIndex: row=%+v ok=%v err=%v", row, ok, err)
 	}
-	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 0 {
+	if row, ok, err := rawdb.ReadStageProgressRow(bc.DB(), rawdb.StageTxLookup); err != nil || !ok || row.BlockNum != 1 || row.BlockHash != b1.Hash() {
 		t.Fatalf("SyncService unexpectedly ran retired StageTxLookup: row=%+v ok=%v err=%v", row, ok, err)
 	}
 }

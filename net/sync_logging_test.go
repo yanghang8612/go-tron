@@ -843,13 +843,7 @@ func TestActiveSyncPeerDisconnectLogsCause(t *testing.T) {
 	ss := NewSyncService(bc, handler)
 	handler.SetSyncService(ss)
 
-	ln, err := gnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	peerAddr := ln.Addr().String()
-	_ = ln.Close()
-
+	peerAddr := "127.0.0.1:18089"
 	c1, c2 := gnet.Pipe()
 	defer c1.Close()
 	defer c2.Close()

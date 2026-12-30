@@ -77,15 +77,8 @@ func TestTwoNodeSync(t *testing.T) {
 	broadcasterA.SetPeersFunc(handlerA.HandshakedPeers)
 	broadcasterB.SetPeersFunc(handlerB.HandshakedPeers)
 
-	srvA.Start()
-	defer srvA.Stop()
-	srvB.Start()
-	defer srvB.Stop()
-
-	// B connects to A — should trigger sync because A has block #20
-	srvB.AddPeer(srvA.ListenAddr())
-
-	// Wait for sync to complete (up to 5 seconds)
+	stopSource := connectHandlerTests(t, handlerB, handlerA)
+	defer stopSource()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if bcB.CurrentBlock().Number() >= 20 {

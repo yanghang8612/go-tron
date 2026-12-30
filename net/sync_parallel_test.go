@@ -593,8 +593,8 @@ func TestMultiPeerSyncRejectsConflictingSameHeightInventories(t *testing.T) {
 	if psA.inflight != 2 {
 		t.Fatalf("peer A inflight=%d, want 2", psA.inflight)
 	}
-	if psB.inflight != 0 || len(psB.fetchList) != 0 {
-		t.Fatalf("peer B conflicting fork was not filtered: inflight=%d fetchList=%d", psB.inflight, len(psB.fetchList))
+	if psB.inflight != 0 || len(psB.fetchList) != 2 {
+		t.Fatalf("peer B alternatives must stay queued until failover: inflight=%d fetchList=%d", psB.inflight, len(psB.fetchList))
 	}
 	if len(ss.requested) != 2 {
 		t.Fatalf("requested=%d, want only peer A's two blocks", len(ss.requested))

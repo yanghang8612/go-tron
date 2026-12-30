@@ -99,21 +99,21 @@ func TestCrossDomainP2PPeerAndPbftRateLimiterIntegration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ps := &peerState{rl: p2p.NewRateLimiter()}
 		now := time.Now()
-		for i := 0; i < 500; i++ {
+		for i := 0; i < 501; i++ {
 			if !ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
-				t.Fatalf("0x34 denied early at permit %d/500", i+1)
+				t.Fatalf("0x34 denied early at permit %d/501", i+1)
 			}
 		}
 		if ps.allowPbftMessage(p2p.MsgPbftMsg, now) {
-			t.Fatal("0x34 permit 501 unexpectedly allowed beyond p2p.RateLimiter 500 burst")
+			t.Fatal("0x34 permit 502 unexpectedly allowed beyond p2p.RateLimiter 501 burst")
 		}
-		for i := 0; i < 1000; i++ {
+		for i := 0; i < 1001; i++ {
 			if !ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
-				t.Fatalf("0x14 denied early at permit %d/1000", i+1)
+				t.Fatalf("0x14 denied early at permit %d/1001", i+1)
 			}
 		}
 		if ps.allowPbftMessage(p2p.MsgPbftCommitMsg, now) {
-			t.Fatal("0x14 permit 1001 unexpectedly allowed beyond p2p.RateLimiter 1000 burst")
+			t.Fatal("0x14 permit 1002 unexpectedly allowed beyond p2p.RateLimiter 1001 burst")
 		}
 		if ps.pbftRL.inited {
 			t.Fatal("fallback net pbftRL was initialized despite p2p.RateLimiter owning 0x34 & 0x14 (double-throttling risk)")

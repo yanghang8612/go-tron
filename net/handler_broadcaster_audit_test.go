@@ -1739,6 +1739,9 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 		} {
 			pCap, closeCap := testPeer(t, "cap-mix-"+tc.name+":18888")
 			psCap := &peerState{peer: pCap, connState: peerStateHandshaked, rl: p2p.NewRateLimiter()}
+			h.mu.Lock()
+			h.peers[pCap.ID()] = psCap
+			h.mu.Unlock()
 			capNow := time.Now()
 			txCapX := tcommon.BytesToHash([]byte("r307-cap-x-" + tc.name))
 			txCapY := tcommon.BytesToHash([]byte("r307-cap-y-" + tc.name))
@@ -4697,8 +4700,7 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	}
 	testPeerTrySendHook.Store(&dropAll)
 
-	// 2a) Default TronHandler wiring records advSpread before queueing (preventing
-	// instant FETCH_INV_DATA races) and rolls it back when TrySend rejects the frame.
+	// Default handler publishes only after successful enqueue.
 	bs.SetPeersFunc(func() []*p2p.Peer { return []*p2p.Peer{peer} })
 	blk1 := stubBlock(1, bc.CurrentBlock().Hash())
 	var sawSpreadDuringSend atomic.Bool
@@ -4712,8 +4714,8 @@ func TestNET14_TrySendDropRollbacks(t *testing.T) {
 	bs.BroadcastBlock(blk1)
 	bs.wg.Wait()
 	bs.flush()
-	if !sawSpreadDuringSend.Load() {
-		t.Fatal("default handler wiring did not record advSpread before TrySend")
+	if sawSpreadDuringSend.Load() {
+		t.Fatal("rejected enqueue rotated the live spread cache")
 	}
 	if ps.hasAdvSpread(corepb.Inventory_BLOCK, blk1.Hash()) {
 		t.Fatal("dropped INV left peer advSpread polluted after rollback")

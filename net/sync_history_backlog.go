@@ -33,7 +33,8 @@ type HistoryBacklogAdmissionStatus struct {
 }
 
 type syncBackpressure struct {
-	ctrl *maintenance.BackpressureController
+	ctrl          *maintenance.BackpressureController
+	releaseTarget *atomic.Pointer[SyncService]
 
 	// Lifecycle for the background release waiter (started in Start, joined in Stop).
 	mu         sync.Mutex
@@ -57,8 +58,14 @@ func (ss *SyncService) ConfigureBackpressure(ctrl *maintenance.BackpressureContr
 	if ss == nil {
 		return errors.New("sync backpressure: nil sync service")
 	}
+	ss.lifecycleMu.Lock()
+	defer ss.lifecycleMu.Unlock()
 	if ss.backpressureStarted.Load() {
 		return errors.New("sync backpressure: configure before Start")
+	}
+	if prev := ss.backpressure.Load(); prev != nil {
+		prev.releaseTarget.Store(nil)
+		prev.cancelWait()
 	}
 	if ctrl == nil || !ctrl.Snapshot().Enabled {
 		ss.backpressure.Store(nil)
@@ -71,15 +78,19 @@ func (ss *SyncService) ConfigureBackpressure(ctrl *maintenance.BackpressureContr
 		stopCancel: stopCancel,
 		waitCh:     make(chan struct{}, 1),
 	}
+	// The controller only supports append. Capture a detachable slot, never
+	// the service or its wait-loop state, in the permanent callback.
+	target := new(atomic.Pointer[SyncService])
+	target.Store(ss)
+	bp.releaseTarget = target
 	ss.backpressure.Store(bp)
-	// Register a non-blocking release hook once per configured controller so
-	// Tier-0 NotifyProgress() wakes the foreground drain in <1ms.
 	ctrl.OnRelease(func() {
-		if ss.backpressure.Load() != bp {
-			return
+		if service := target.Load(); service != nil {
+			if current := service.backpressure.Load(); current != nil && current.releaseTarget == target {
+				current.logTransition(current.ctrl.Snapshot())
+				service.wakeDrainFromBackpressure()
+			}
 		}
-		bp.logTransition(ctrl.Snapshot())
-		ss.wakeDrainFromBackpressure()
 	})
 	return nil
 }
@@ -233,6 +244,7 @@ func (ss *SyncService) backpressureStatus() (HistoryBacklogAdmissionStatus, bool
 }
 
 func (bp *syncBackpressure) start(ss *SyncService) {
+	bp.releaseTarget.Store(ss)
 	bp.mu.Lock()
 	if bp.done != nil {
 		bp.mu.Unlock()
@@ -284,7 +296,7 @@ func (bp *syncBackpressure) stopContext(ss *SyncService) context.Context {
 	if ss.stopping.Load() {
 		return nil
 	}
-	if bp.stopCtx == nil {
+	if bp.stopCtx == nil || bp.stopCtx.Err() != nil {
 		bp.stopCtx, bp.stopCancel = context.WithCancel(context.Background())
 	}
 	return bp.stopCtx

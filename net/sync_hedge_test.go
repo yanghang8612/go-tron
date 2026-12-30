@@ -754,6 +754,8 @@ func TestGlobalConcurrentSyncHedgesCappedAtMax(t *testing.T) {
 		h.mu.Unlock()
 		psCand, _ := ss.addPeerStateLocked(cand)
 		psCand.lastInventoryNum = 500
+		psCand.inventoryResponses = 1
+		psCand.advertisedHashes = map[tcommon.Hash]struct{}{bid1.Hash: {}}
 	}
 
 	// Advance virtual clock past MinSyncHedgeDelay (600ms -> 700ms).

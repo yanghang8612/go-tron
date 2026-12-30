@@ -3,12 +3,14 @@ package net
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	stdnet "net"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/tronprotocol/go-tron/p2p"
 	"github.com/tronprotocol/go-tron/params"
 	corepb "github.com/tronprotocol/go-tron/proto/core"
+	"github.com/tronprotocol/go-tron/version"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -84,6 +87,43 @@ func TestHandleBlockDropsBroadcastWhileSyncPaused(t *testing.T) {
 	}
 }
 
+// connectHandlerTests keeps TCP coverage on hosts that permit listening.
+// In restricted environments run the same handlers and framing over net.Pipe.
+func connectHandlerTests(t *testing.T, dialer *TronHandler, remotes ...*TronHandler) func() {
+	t.Helper()
+	if err := dialer.server.Start(); err == nil {
+		t.Cleanup(func() { dialer.server.Stop() })
+		for _, remote := range remotes {
+			if err := remote.server.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { remote.server.Stop() })
+			if err := dialer.server.AddPeer(remote.server.ListenAddr()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return func() { remotes[0].server.Stop() }
+	} else if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EACCES) {
+		t.Fatal(err)
+	}
+	t.Log("TCP listener unavailable, exercising the peer protocol over net.Pipe")
+	var first *p2p.Peer
+	for i, remote := range remotes {
+		a, b := stdnet.Pipe()
+		client := p2p.NewPeer(a, fmt.Sprintf("pipe-%d", i), false, dialer)
+		server := p2p.NewPeer(b, "pipe-client", true, remote)
+		if first == nil {
+			first = server
+		}
+		t.Cleanup(func() { client.Stop(); server.Stop() })
+		dialer.OnPeerConnected(client)
+		remote.OnPeerConnected(server)
+		client.Start()
+		server.Start()
+	}
+	return first.Stop
+}
+
 func TestHandshakeSuccess(t *testing.T) {
 	bc := makeTestChain(t)
 	pool := txpool.New()
@@ -96,19 +136,7 @@ func TestHandshakeSuccess(t *testing.T) {
 	h1.SetServer(srv1)
 	h2.SetServer(srv2)
 
-	if err := srv1.Start(); err != nil {
-		t.Fatalf("start srv1: %v", err)
-	}
-	defer srv1.Stop()
-	if err := srv2.Start(); err != nil {
-		t.Fatalf("start srv2: %v", err)
-	}
-	defer srv2.Stop()
-
-	if err := srv2.AddPeer(srv1.ListenAddr()); err != nil {
-		t.Fatalf("add peer: %v", err)
-	}
-
+	defer connectHandlerTests(t, h2, h1)()
 	if !waitUntil(3*time.Second, func() bool {
 		return h1.HandshakedPeerCount() == 1 && h2.HandshakedPeerCount() == 1
 	}) {
@@ -160,13 +188,7 @@ func TestPbftMsgDispatch(t *testing.T) {
 	h1.SetServer(srv1)
 	h2.SetServer(srv2)
 
-	srv1.Start()
-	defer srv1.Stop()
-	srv2.Start()
-	defer srv2.Stop()
-
-	srv2.AddPeer(srv1.ListenAddr())
-
+	defer connectHandlerTests(t, h2, h1)()
 	if !waitUntil(3*time.Second, func() bool {
 		return h1.HandshakedPeerCount() == 1 && h2.HandshakedPeerCount() == 1
 	}) {
@@ -211,12 +233,7 @@ func TestHandshakeRejectsWrongGenesis(t *testing.T) {
 	h1.SetServer(srv1)
 	h2.SetServer(srv2)
 
-	srv1.Start()
-	defer srv1.Stop()
-	srv2.Start()
-	defer srv2.Stop()
-
-	srv2.AddPeer(srv1.ListenAddr())
+	defer connectHandlerTests(t, h2, h1)()
 	time.Sleep(200 * time.Millisecond)
 
 	// Handshake should fail — different genesis
@@ -243,8 +260,8 @@ func TestBuildHelloIncludesCodeVersion(t *testing.T) {
 	bc := makeTestChain(t)
 	h := NewTronHandler(bc, txpool.New(), nil)
 	hello := h.buildHello()
-	if string(hello.CodeVersion) != tronCodeVersion {
-		t.Fatalf("CodeVersion = %q, want %q", hello.CodeVersion, tronCodeVersion)
+	if string(hello.CodeVersion) != version.NetworkProtocolVersion(false) {
+		t.Fatalf("CodeVersion = %q, want %q", hello.CodeVersion, version.NetworkProtocolVersion(false))
 	}
 }
 
@@ -297,6 +314,8 @@ func TestHandleHelloValidationsAndSyncedPeers(t *testing.T) {
 	pVer, cVer := newPipePeer("peer-ver")
 	badVer, _ := proto.Marshal(&corepb.HelloMessage{
 		Version:        p2p.ProtocolVersion + 1,
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: headID.Hash[:], Number: int64(headID.Num)},
+		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:]},
 		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
 	})
 	h.handleHello(pVer, badVer)
@@ -307,6 +326,8 @@ func TestHandleHelloValidationsAndSyncedPeers(t *testing.T) {
 	badLow, _ := proto.Marshal(&corepb.HelloMessage{
 		Version:        p2p.ProtocolVersion,
 		LowestBlockNum: int64(headID.Num) + 10,
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: headID.Hash[:], Number: int64(headID.Num) + 10},
+		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:]},
 		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
 	})
 	h.handleHello(pLow, badLow)
@@ -321,6 +342,7 @@ func TestHandleHelloValidationsAndSyncedPeers(t *testing.T) {
 	forkHash := tcommon.Hash{0xFA, 0xCE}
 	badFork, _ := proto.Marshal(&corepb.HelloMessage{
 		Version:        p2p.ProtocolVersion,
+		HeadBlockId:    &corepb.HelloMessage_BlockId{Hash: headID.Hash[:], Number: int64(headID.Num)},
 		GenesisBlockId: &corepb.HelloMessage_BlockId{Hash: genesisID.Hash[:], Number: 0},
 		SolidBlockId:   &corepb.HelloMessage_BlockId{Hash: forkHash[:], Number: 1},
 	})
@@ -845,8 +867,8 @@ func TestUnsolicitedAdvBlockAndTrxsRejected(t *testing.T) {
 		t.Fatalf("contractless trxs: expected MsgDisconnect, ok=%v code=%#x", ok3, code3)
 	}
 	var dm3 corepb.DisconnectMessage
-	if err := proto.Unmarshal(payload3, &dm3); err != nil || dm3.Reason != corepb.ReasonCode_BAD_PROTOCOL {
-		t.Fatalf("contractless trxs reason = %v err = %v, want BAD_PROTOCOL", dm3.Reason, err)
+	if err := proto.Unmarshal(payload3, &dm3); err != nil || dm3.Reason != corepb.ReasonCode_BAD_TX {
+		t.Fatalf("contractless trxs reason = %v err = %v, want BAD_TX", dm3.Reason, err)
 	}
 
 	// 5) advInvReceive recorded in handleInventory suppresses BroadcastService echo.
@@ -1069,8 +1091,8 @@ func TestBlockStallEvictsStaleNonTrustedPeers(t *testing.T) {
 			t.Fatalf("%s: expected MsgDisconnect on block stall, ok=%v code=%#x", item.name, ok, code)
 		}
 		var dm corepb.DisconnectMessage
-		if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
-			t.Fatalf("%s: disconnect reason = %v err = %v, want BAD_PROTOCOL", item.name, dm.Reason, err)
+		if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_TIME_OUT {
+			t.Fatalf("%s: disconnect reason = %v err = %v, want TIME_OUT", item.name, dm.Reason, err)
 		}
 	}
 
@@ -1496,7 +1518,7 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 
 	bc := makeTestChain(t)
 	var blockIDs [][]byte
-	for i := int64(1); i <= 4; i++ {
+	for i := int64(1); i <= 5; i++ {
 		blk := stubBlock(i, bc.CurrentBlock().Hash())
 		if err := bc.InsertBlockWithoutVerify(blk); err != nil {
 			t.Fatalf("insert block %d: %v", i, err)
@@ -1522,7 +1544,7 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 		rl:               p2p.NewRateLimiter(),
 		needSyncFromUs:   true,
 		hasLastSync:      true,
-		lastSyncBlockNum: 4,
+		lastSyncBlockNum: 5,
 	}
 	h.mu.Lock()
 	h.peers[p.ID()] = ps
@@ -1601,7 +1623,7 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 	// Sync (!isAdv) block fetches on the same peer must still have the full 3/s
 	// bucket intact: first 3 succeed, 4th is rate-limited and logged.
 	buf.Reset()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		payload, _ := proto.Marshal(&corepb.Inventory{
 			Type: corepb.Inventory_BLOCK,
 			Ids:  [][]byte{blockIDs[i]},
@@ -1612,21 +1634,21 @@ func TestHandleFetchInvDataTrxBypassesRateLimiterAndSyncBlockEnforcesIt(t *testi
 			t.Fatalf("sync block fetch %d: expected MsgBlock, ok=%v code=%#x", i, ok, code)
 		}
 	}
-	fourthPayload, _ := proto.Marshal(&corepb.Inventory{
+	fifthPayload, _ := proto.Marshal(&corepb.Inventory{
 		Type: corepb.Inventory_BLOCK,
-		Ids:  [][]byte{blockIDs[3]},
+		Ids:  [][]byte{blockIDs[4]},
 	})
-	h.handleFetchInvData(p, ps, fourthPayload)
+	h.handleFetchInvData(p, ps, fifthPayload)
 	if code, payload, ok := readAppFrameFromPipe(t, c2); !ok || code != p2p.MsgDisconnect {
-		t.Fatalf("4th rapid sync block fetch should disconnect BAD_PROTOCOL (java-tron parity), ok=%v code=%#x", ok, code)
+		t.Fatalf("5th rapid sync block fetch should disconnect BAD_PROTOCOL (java-tron parity), ok=%v code=%#x", ok, code)
 	} else {
 		var dm corepb.DisconnectMessage
 		if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
-			t.Fatalf("4th rapid sync block fetch disconnect reason = %v (err=%v), want BAD_PROTOCOL", dm.Reason, err)
+			t.Fatalf("5th rapid sync block fetch disconnect reason = %v (err=%v), want BAD_PROTOCOL", dm.Reason, err)
 		}
 	}
 	if !strings.Contains(buf.String(), `msg="Peer message rate-limit drops"`) {
-		t.Fatalf("expected rate-limit warning for 4th rapid sync block fetch, got:\n%s", buf.String())
+		t.Fatalf("expected rate-limit warning for 5th rapid sync block fetch, got:\n%s", buf.String())
 	}
 }
 
@@ -1702,8 +1724,8 @@ func TestCheckBlockStallBreaksSyncingLaggingFullOutboundDeadlock(t *testing.T) {
 		t.Fatalf("expected oldest lagging outbound peer to be evicted during stalled syncing, ok=%v code=%#x", ok, code)
 	}
 	var dm corepb.DisconnectMessage
-	if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_BAD_PROTOCOL {
-		t.Fatalf("eviction disconnect reason = %v err=%v, want BAD_PROTOCOL", dm.Reason, err)
+	if err := proto.Unmarshal(payload, &dm); err != nil || dm.Reason != corepb.ReasonCode_TIME_OUT {
+		t.Fatalf("eviction disconnect reason = %v err=%v, want TIME_OUT", dm.Reason, err)
 	}
 	if err := srv.AddPeer(peers[0].ID()); err == nil || !strings.Contains(err.Error(), "quarantined") {
 		t.Fatalf("expected evicted lagging outbound peer to be quarantined, got err=%v", err)

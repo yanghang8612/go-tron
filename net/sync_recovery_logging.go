@@ -63,7 +63,7 @@ func (ss *SyncService) logStalledFetchRecovery(before, after uint64, stillSyncin
 	stalledFetchRecoveryAttemptCounter.Inc(1)
 	if after > before || !stillSyncing {
 		ss.stalledFetchLogMu.Lock()
-		attempts := ss.stalledFetchLog.attempts + 1
+		attempts := ss.stalledFetchLog.observe(before, now).attempts
 		ss.stalledFetchLog = stalledFetchRecoveryLogState{}
 		ss.stalledFetchLogMu.Unlock()
 		stalledFetchRecoveryCounter.Inc(1)

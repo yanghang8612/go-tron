@@ -29,28 +29,19 @@ func BuildChainSummaryFrom(chain *core.BlockChain, low uint64) []types.BlockID {
 	}
 
 	summary := make([]types.BlockID, 0, MaxSyncChainIDs)
-	step := uint64(1)
-	num := headNum
-
-	for {
+	// java-tron advances from the low anchor by (high-low+2)/2.
+	for num := low; ; {
 		if bid, ok := chain.BlockIDByNumber(num); ok {
 			summary = append(summary, bid)
 		}
-		if num <= low {
+		if num == headNum {
 			break
 		}
-		if num-low <= step || len(summary) == MaxSyncChainIDs-1 {
-			num = low
+		if len(summary) == MaxSyncChainIDs-1 {
+			num = headNum
 		} else {
-			num -= step
+			num += (headNum-num)/2 + 1
 		}
-		// Double step each time for exponential backoff
-		step *= 2
-	}
-
-	// Reverse to ascending order: java-tron expects oldest first.
-	for i, j := 0, len(summary)-1; i < j; i, j = i+1, j-1 {
-		summary[i], summary[j] = summary[j], summary[i]
 	}
 	return summary
 }
