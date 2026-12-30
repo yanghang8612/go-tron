@@ -40,6 +40,7 @@ func (d *Database) MaintenancePressure() maintenance.StoragePressure {
 		WriteStalled:                stalledBefore || d.writeStalled.Load(),
 		StallCount:                  uint64(d.writeDelayCount.Load()),
 		StallDuration:               time.Duration(d.writeDelayTime.Load()),
+		L0ReadAmp:                   int(stats.L0ReadAmp),
 		L0Sublevels:                 int(stats.L0Sublevels),
 		L0CompactionThreshold:       d.pressureThresholds.l0Compaction,
 		L0StopWritesThreshold:       d.pressureThresholds.l0StopWrites,

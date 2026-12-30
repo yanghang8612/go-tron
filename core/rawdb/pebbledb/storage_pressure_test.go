@@ -55,7 +55,7 @@ func TestMaintenancePressureReflectsEngineAndOptions(t *testing.T) {
 				t.Fatalf("wrong opened thresholds: %+v", got)
 			}
 			engine := db.db.Metrics()
-			if got.L0Sublevels < 2 || got.L0Sublevels != int(engine.Levels[0].Sublevels) || got.MemTableCount != engine.MemTable.Count || got.MemTableBytes != engine.MemTable.Size || got.MemTableSizeBytes == 0 || got.CompactionDebt != engine.Compact.EstimatedDebt {
+			if got.L0ReadAmp != int(db.db.MaintenanceMetrics().L0ReadAmp) || got.L0ReadAmp < 1 || got.L0Sublevels < 2 || got.L0Sublevels != int(engine.Levels[0].Sublevels) || got.MemTableCount != engine.MemTable.Count || got.MemTableBytes != engine.MemTable.Size || got.MemTableSizeBytes == 0 || got.CompactionDebt != engine.Compact.EstimatedDebt {
 				t.Fatalf("pressure differs from engine: %+v; L0=%d memtables=%d memBytes=%d debt=%d", got, engine.Levels[0].Sublevels, engine.MemTable.Count, engine.MemTable.Size, engine.Compact.EstimatedDebt)
 			}
 			if got.WriteStalled || got.StallCount != 0 || got.StallDuration != 0 {

@@ -57,6 +57,9 @@ type journalFS interface {
 // reopened on ReadAt / StatSize / PinReadFD.
 type sealedFDCache struct {
 	mu        sync.Mutex
+	available *sync.Cond
+	protected map[string]bool
+	pinned    int
 	maxOpen   int
 	openCount int
 	lru       *list.List // front = MRU, back = LRU (contains only idle sealed *diskExtentFile with rf != nil)
@@ -66,10 +69,12 @@ func newSealedFDCache(maxOpen int) *sealedFDCache {
 	if maxOpen <= 0 {
 		maxOpen = DefaultMaxOpenSealedFDs
 	}
-	return &sealedFDCache{
+	c := &sealedFDCache{
 		maxOpen: maxOpen,
 		lru:     list.New(),
 	}
+	c.available = sync.NewCond(&c.mu)
+	return c
 }
 
 func (c *sealedFDCache) count() int {
@@ -215,73 +220,48 @@ func (f *diskExtentFile) acquireReadFD(pin bool) (*os.File, error) {
 	}
 	c := f.cache
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Serialize lazy opens with eviction and retirement renames. Wait for
+	// short reads, but never wait on an explicit pin owned by the caller.
+	for !f.closed && f.rf == nil && f.sealed && c.openCount >= c.maxOpen {
+		if c.lru.Len() > 0 {
+			for _, fd := range c.evictLocked(c.maxOpen - 1) {
+				_ = fd.Close()
+			}
+			break
+		}
+		if c.pinned >= c.maxOpen {
+			return nil, errors.New("archivejournal: sealed descriptor budget fully pinned")
+		}
+		c.available.Wait()
+	}
 	if f.closed {
-		c.mu.Unlock()
 		return nil, os.ErrClosed
 	}
-	if f.rf != nil {
-		if pin {
-			f.pinnedFD++
-		} else {
-			f.activeReads++
+	if f.rf == nil {
+		opened, err := os.Open(f.path)
+		if err != nil {
+			return nil, err
 		}
-		if f.lruElem != nil {
-			c.lru.Remove(f.lruElem)
-			f.lruElem = nil
+		f.rf = opened
+		if f.sealed {
+			c.openCount++
 		}
-		rf := f.rf
-		c.mu.Unlock()
-		return rf, nil
-	}
-	// Make room in the sealed FD cache before opening a new FD.
-	var toClose []*os.File
-	if f.sealed && c.openCount >= c.maxOpen {
-		toClose = c.evictLocked(c.maxOpen - 1)
-	}
-	path := f.path
-	c.mu.Unlock()
-
-	for _, old := range toClose {
-		_ = old.Close()
-	}
-
-	opened, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	if f.closed {
-		c.mu.Unlock()
-		_ = opened.Close()
-		return nil, os.ErrClosed
-	}
-	if f.rf != nil {
-		if pin {
-			f.pinnedFD++
-		} else {
-			f.activeReads++
-		}
-		if f.lruElem != nil {
-			c.lru.Remove(f.lruElem)
-			f.lruElem = nil
-		}
-		rf := f.rf
-		c.mu.Unlock()
-		_ = opened.Close()
-		return rf, nil
-	}
-	f.rf = opened
-	if f.sealed {
-		c.openCount++
 	}
 	if pin {
+		if f.pinnedFD == 0 && f.sealed {
+			c.pinned++
+			c.available.Broadcast()
+		}
 		f.pinnedFD++
 	} else {
 		f.activeReads++
 	}
-	c.mu.Unlock()
-	return opened, nil
+	if f.lruElem != nil {
+		c.lru.Remove(f.lruElem)
+		f.lruElem = nil
+	}
+	return f.rf, nil
 }
 
 func (f *diskExtentFile) releaseReadFD(pin bool) {
@@ -293,6 +273,9 @@ func (f *diskExtentFile) releaseReadFD(pin bool) {
 	if pin {
 		if f.pinnedFD > 0 {
 			f.pinnedFD--
+			if f.sealed && f.pinnedFD == 0 {
+				c.pinned--
+			}
 		}
 	} else {
 		if f.activeReads > 0 {
@@ -320,6 +303,7 @@ func (f *diskExtentFile) releaseReadFD(pin bool) {
 		}
 		toClose = c.evictLocked(c.maxOpen)
 	}
+	c.available.Broadcast()
 	c.mu.Unlock()
 	for _, old := range toClose {
 		_ = old.Close()
@@ -385,15 +369,32 @@ func (f *diskExtentFile) MarkSealed() error {
 	c.mu.Lock()
 	var toClose []*os.File
 	if !f.sealed && !f.closed {
+		if f.rf != nil && c.openCount >= c.maxOpen {
+			toClose = c.evictLocked(c.maxOpen - 1)
+			if c.openCount >= c.maxOpen {
+				if f.pinnedFD > 0 {
+					c.mu.Unlock()
+					return errors.New("archivejournal: sealed descriptor budget fully pinned")
+				}
+				for f.activeReads > 0 {
+					c.available.Wait()
+				}
+				toClose = append(toClose, f.rf)
+				f.rf = nil
+			}
+		}
 		f.sealed = true
+		if f.pinnedFD > 0 {
+			c.pinned++
+		}
 		if f.rf != nil {
 			c.openCount++
 			if f.activeReads == 0 && f.pinnedFD == 0 {
 				f.lruElem = c.lru.PushFront(f)
-				toClose = c.evictLocked(c.maxOpen)
 			}
 		}
 	}
+	c.available.Broadcast()
 	c.mu.Unlock()
 	var err error
 	for _, old := range toClose {
@@ -409,7 +410,11 @@ func (f *diskExtentFile) MarkUnsealed() error {
 	c := f.cache
 	c.mu.Lock()
 	if f.sealed {
+		if f.pinnedFD > 0 {
+			c.pinned--
+		}
 		f.sealed = false
+		c.available.Broadcast()
 		if f.lruElem != nil {
 			c.lru.Remove(f.lruElem)
 			f.lruElem = nil
@@ -437,6 +442,8 @@ func (f *diskExtentFile) Close() error {
 		c := f.cache
 		c.mu.Lock()
 		f.closed = true
+		delete(c.protected, f.path)
+		c.available.Broadcast()
 		var toClose *os.File
 		if f.activeReads == 0 && f.pinnedFD == 0 && f.rf != nil {
 			if f.lruElem != nil {
@@ -663,3 +670,45 @@ func (f *memExtentFile) MarkSealed() error            { return nil }
 func (f *memExtentFile) MarkUnsealed() error          { return nil }
 func (f *memExtentFile) PinReadFD() (*os.File, error) { return nil, nil }
 func (f *memExtentFile) UnpinReadFD()                 {}
+
+// renameExtent moves a file out of recovery's namespace while keeping
+// lazy opens for pinned readers bound to the same inode.
+func renameExtent(fs journalFS, file extentFile, oldPath, newPath string) error {
+	d, _ := file.(*diskExtentFile)
+	if d != nil {
+		d.wmu.Lock()
+		defer d.wmu.Unlock()
+		d.cache.mu.Lock()
+		defer d.cache.mu.Unlock()
+	}
+	if err := fs.renameFile(oldPath, newPath); err != nil {
+		return err
+	}
+	if d != nil {
+		d.path = newPath
+	}
+	return nil
+}
+
+// Already detached files are absent from the streams' extent lists. Keep
+// directory sweeps from unlinking them while a view can still reopen them.
+func protectDetached(file extentFile) {
+	if d, ok := file.(*diskExtentFile); ok {
+		c := d.cache
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.protected == nil {
+			c.protected = make(map[string]bool)
+		}
+		c.protected[d.path] = true
+	}
+}
+func protectedPath(fs journalFS, path string) bool {
+	if d, ok := fs.(*diskFS); ok {
+		c := d.fdCache
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.protected[path]
+	}
+	return false
+}

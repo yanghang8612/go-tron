@@ -217,9 +217,11 @@ type BackpressureController struct {
 	// WaitUntilReady, or Snapshot, and concurrent callers never pile up behind a
 	// stalled FS/Pebble probe.
 	slowProbeInFlight atomic.Bool
+	slowSequence      atomic.Uint64
 
 	mu                   sync.Mutex
 	reasons              BackpressureReason
+	publishedSequence    uint64
 	holdTransitions      uint64
 	holdAccum            time.Duration
 	holdSince            time.Time
@@ -356,7 +358,9 @@ func (c *BackpressureController) AdmissionReady() bool {
 	if c == nil || !c.cfg.Enabled {
 		return true
 	}
-	return !c.Evaluate().Holding
+	c.refreshForAdmission(context.Background())
+	snap, _ := c.evaluate(false, nil)
+	return !snap.Holding
 }
 
 // OnRelease registers a non-blocking callback invoked whenever Holding
@@ -376,7 +380,12 @@ func (c *BackpressureController) OnRelease(fn func()) {
 // wakes blocked WaitUntilReady callers and invokes OnRelease callbacks if
 // Holding transitions true -> false.
 func (c *BackpressureController) Evaluate() BackpressureSnapshot {
-	snap, _ := c.evaluate(false, true)
+	var sample *slowSample
+	if seq := c.reserveSample(); seq != 0 {
+		defer c.slowProbeInFlight.Store(false)
+		sample = c.sample(seq)
+	}
+	snap, _ := c.evaluate(false, sample)
 	return snap
 }
 
@@ -391,53 +400,82 @@ func (c *BackpressureController) NotifyProgress() {
 	c.mu.Lock()
 	needSlow := c.reasons&(BackpressureDiskSpace|BackpressureChainDataPebble) != 0
 	c.mu.Unlock()
-	c.evaluate(false, needSlow)
+	if needSlow {
+		c.refreshAsync()
+	}
+	c.evaluate(false, nil)
 }
 
-func (c *BackpressureController) sampleSlowProbesNonBlocking() (
-	pressure StoragePressure, gotPressure bool,
-	diskAvail, diskTotal uint64, diskOK, gotDisk bool,
-) {
-	if (c.cfg.Probes.ChainDataPressure == nil && c.cfg.Probes.DiskAvailBytes == nil) ||
-		!c.slowProbeInFlight.CompareAndSwap(false, true) {
-		return StoragePressure{}, false, 0, 0, false, false
-	}
-	defer c.slowProbeInFlight.Store(false)
-	if c.cfg.Probes.ChainDataPressure != nil {
-		pressure = c.cfg.Probes.ChainDataPressure()
-		gotPressure = true
-	}
-	if c.cfg.Probes.DiskAvailBytes != nil {
-		diskAvail, diskTotal, diskOK = c.cfg.Probes.DiskAvailBytes()
-		gotDisk = true
-	}
-	return pressure, gotPressure, diskAvail, diskTotal, diskOK, gotDisk
+type slowSample struct {
+	sequence     uint64
+	pressure     StoragePressure
+	avail, total uint64
+	diskOK       bool
 }
 
-func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool) (BackpressureSnapshot, chan struct{}) {
+func (c *BackpressureController) reserveSample() uint64 {
+	if c == nil || !c.cfg.Enabled || (c.cfg.Probes.ChainDataPressure == nil && c.cfg.Probes.DiskAvailBytes == nil) || !c.slowProbeInFlight.CompareAndSwap(false, true) {
+		return 0
+	}
+	return c.slowSequence.Add(1)
+}
+
+func (c *BackpressureController) sample(seq uint64) *slowSample {
+	sample := &slowSample{sequence: seq}
+	if probe := c.cfg.Probes.ChainDataPressure; probe != nil {
+		sample.pressure = probe()
+	}
+	if probe := c.cfg.Probes.DiskAvailBytes; probe != nil {
+		sample.avail, sample.total, sample.diskOK = probe()
+	}
+	return sample
+}
+
+// At most one goroutine can be stuck in Statfs or the Pebble mutex. Keep
+// ownership through publication, including when the initiating caller leaves.
+func (c *BackpressureController) refreshAsync() <-chan struct{} {
+	seq := c.reserveSample()
+	if seq == 0 {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c.slowProbeInFlight.Store(false)
+		c.evaluate(false, c.sample(seq))
+	}()
+	return done
+}
+
+// Use fresh results for normally fast probes, but bound latency on the sync
+// path. Concurrent callers use the cache immediately.
+func (c *BackpressureController) refreshForAdmission(ctx context.Context) {
+	if done := c.refreshAsync(); done != nil {
+		timer := time.NewTimer(5 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *BackpressureController) evaluate(needWaitCh bool, sample *slowSample) (BackpressureSnapshot, chan struct{}) {
 	if c == nil {
 		return BackpressureSnapshot{}, nil
 	}
 	if !c.cfg.Enabled {
-		return BackpressureSnapshot{Enabled: false, EvaluatedAt: c.cfg.Now()}, nil
+		return BackpressureSnapshot{EvaluatedAt: c.cfg.Now()}, nil
 	}
-
-	// Sample potentially blocking FS/Pebble probes strictly OUTSIDE c.mu so
-	// NotifyProgress, WaitUntilReady, and Snapshot are never stalled by slow
-	// statfs / Pebble Metrics() calls.
-	var (
-		sampledPressure  StoragePressure
-		gotPressure      bool
-		sampledDiskAvail uint64
-		sampledDiskTotal uint64
-		sampledDiskOK    bool
-		gotDisk          bool
-	)
-	if allowSlowProbes {
-		sampledPressure, gotPressure, sampledDiskAvail, sampledDiskTotal, sampledDiskOK, gotDisk = c.sampleSlowProbesNonBlocking()
-	}
-
 	c.mu.Lock()
+	if sample != nil && sample.sequence > c.publishedSequence {
+		c.publishedSequence = sample.sequence
+		c.lastChainPressure = sample.pressure
+		c.hasLastChainPressure = c.cfg.Probes.ChainDataPressure != nil
+		c.lastDiskAvail, c.lastDiskTotal, c.lastDiskOK = sample.avail, sample.total, sample.diskOK
+		c.hasLastDisk = c.cfg.Probes.DiskAvailBytes != nil
+	}
 	now := c.cfg.Now()
 
 	// Sample O(1) lock-free atomic probes under c.mu so concurrent Evaluate and
@@ -463,19 +501,9 @@ func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool)
 	if c.cfg.Probes.ChainEpochBacklog != nil {
 		chainEpochs, chainBytes = c.cfg.Probes.ChainEpochBacklog()
 	}
-	if gotPressure {
-		c.lastChainPressure = sampledPressure
-		c.hasLastChainPressure = true
-	}
 	if c.hasLastChainPressure {
 		chainPressure = c.lastChainPressure
 		hasChainPressure = true
-	}
-	if gotDisk {
-		c.lastDiskAvail = sampledDiskAvail
-		c.lastDiskTotal = sampledDiskTotal
-		c.lastDiskOK = sampledDiskOK
-		c.hasLastDisk = true
 	}
 	if c.hasLastDisk {
 		diskAvail = c.lastDiskAvail
@@ -529,11 +557,14 @@ func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool)
 		if hitHigh || (was && !belowLow) {
 			nextReasons |= BackpressureChainDataPebble
 		}
+	} else {
+		// A delayed or unavailable observation is not evidence of recovery.
+		nextReasons |= prevReasons & BackpressureChainDataPebble
 	}
 
 	// 5. Output volume free-space floor.
-	// Fail closed on transient !diskOK when already latched so a temporary
-	// statfs/vfs.GetDiskUsage failure cannot release disk-space backpressure.
+	// A partial sample (nonzero total but !diskOK) cannot establish
+	// available space on every volume. A total outage preserves the latch.
 	if c.cfg.Probes.DiskAvailBytes != nil && hasDiskSample {
 		if diskOK {
 			minHigh, minLow := c.effectiveDiskThresholds(diskTotal)
@@ -545,7 +576,7 @@ func (c *BackpressureController) evaluate(needWaitCh bool, allowSlowProbes bool)
 					nextReasons |= BackpressureDiskSpace
 				}
 			}
-		} else if prevReasons&BackpressureDiskSpace != 0 {
+		} else if diskTotal > 0 || prevReasons&BackpressureDiskSpace != 0 {
 			nextReasons |= BackpressureDiskSpace
 		}
 	}
@@ -635,7 +666,11 @@ func (c *BackpressureController) WaitUntilReady(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		snap, ch := c.evaluate(true, true)
+		c.refreshForAdmission(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		snap, ch := c.evaluate(true, nil)
 		if !snap.Holding {
 			return nil
 		}
@@ -674,6 +709,10 @@ func (c *BackpressureController) effectiveDiskThresholds(total uint64) (high, lo
 	if c.cfg.MinFreeHighBytes > 0 {
 		return c.cfg.MinFreeHighBytes, c.cfg.MinFreeLowBytes
 	}
+	return defaultDiskThresholds(total)
+}
+
+func defaultDiskThresholds(total uint64) (high, low uint64) {
 	if total < 3 {
 		return 0, 0
 	}
@@ -711,20 +750,16 @@ func isChainDataPressureLow(p StoragePressure) bool {
 		return false
 	}
 	if p.MemTableStopWritesThreshold > 0 {
-		lowMultiplier := uint64(p.MemTableStopWritesThreshold / 2)
+		lowMultiplier := uint64(max(1, p.MemTableStopWritesThreshold/2))
 		if p.MemTableSizeBytes > 0 {
-			if lowMultiplier == 0 {
-				if p.MemTableBytes > 0 {
-					return false
-				}
-			} else if q, rem := p.MemTableBytes/p.MemTableSizeBytes, p.MemTableBytes%p.MemTableSizeBytes; q > lowMultiplier || (q == lowMultiplier && rem > 0) {
+			if q, rem := p.MemTableBytes/p.MemTableSizeBytes, p.MemTableBytes%p.MemTableSizeBytes; q > lowMultiplier || (q == lowMultiplier && rem > 0) {
 				return false
 			}
 		} else if p.MemTableCount > int64(lowMultiplier) {
 			return false
 		}
 	}
-	if p.L0StopWritesThreshold > 0 && p.L0Sublevels > p.L0StopWritesThreshold/2 {
+	if p.L0StopWritesThreshold > 0 && p.l0Overlap() > p.L0StopWritesThreshold/2 {
 		return false
 	}
 	return true
@@ -751,4 +786,48 @@ func (c *BackpressureController) publishMetrics(s BackpressureSnapshot) {
 	c.metrics.chainDataStalled.Update(boolGauge(s.ChainDataStalled))
 	c.metrics.chainDataL0.Update(int64(s.ChainDataL0Sublevels))
 	c.metrics.diskAvailBytes.Update(saturatingInt64(s.DiskAvailBytes))
+}
+
+// NewCachedDiskAvailProbe aggregates output volumes for DiskAvailBytes.
+// A partial observation must never release a hold on a missing volume.
+// The per-path probe reports available bytes, total bytes and success.
+func NewCachedDiskAvailProbe(paths []string, ttl time.Duration, probe func(string) (uint64, uint64, bool)) func() (uint64, uint64, bool) {
+	if len(paths) == 0 || probe == nil {
+		return nil
+	}
+	paths = append([]string(nil), paths...)
+	var mu sync.Mutex
+	var expires time.Time
+	var avail, total uint64
+	var ok bool
+	return func() (uint64, uint64, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Now().Before(expires) {
+			return avail, total, ok
+		}
+		expires = time.Now().Add(ttl)
+		complete := true
+		var worstAvail, worstTotal uint64
+		worst := -1
+		for _, path := range paths {
+			a, t, valid := probe(path)
+			if !valid || t == 0 {
+				complete = false
+				continue
+			}
+			high, low := defaultDiskThresholds(t)
+			tier := 0
+			if a < high {
+				tier = 2
+			} else if a < low {
+				tier = 1
+			}
+			if tier > worst || (tier == worst && a < worstAvail) {
+				worstAvail, worstTotal, worst = a, t, tier
+			}
+		}
+		avail, total, ok = worstAvail, worstTotal, complete
+		return avail, total, ok
+	}
 }

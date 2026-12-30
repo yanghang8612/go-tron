@@ -85,7 +85,6 @@ type stateExtent struct {
 	publishedFileBytes int64
 	blockDir           []BlockMeta // append-only under mu.Lock(); readers slice [:publishedBlocks:publishedBlocks]
 	detached           bool
-	truncating         bool
 	countedInBacklog   bool
 
 	// Active & lazy sealed offset indexes (atomic for race-free concurrent RPC reads):
@@ -794,7 +793,7 @@ func (s *stateStream) AppendFrames(frames [][]byte) error {
 
 func (s *stateStream) wouldExceedSealLimits(ext *stateExtent, nextHdr StateFrameHeader, nextPrevBytes, nextFrameLen uint64, lim StateSealLimits) bool {
 	nextBlocks := uint64(len(ext.writtenBlockDir)) + 1
-	if lim.MaxBlocks > 0 && nextBlocks > lim.MaxBlocks {
+	if nextBlocks > MaxBlockDirCount || lim.MaxBlocks > 0 && nextBlocks > lim.MaxBlocks {
 		return true
 	}
 	nextTxSpan := nextHdr.EndTxNum - ext.fromTxNum + 1
@@ -817,7 +816,7 @@ func (s *stateStream) reachedSealLimits(ext *stateExtent, lim StateSealLimits) b
 	if len(ext.writtenBlockDir) == 0 {
 		return false
 	}
-	if lim.MaxBlocks > 0 && uint64(len(ext.writtenBlockDir)) >= lim.MaxBlocks {
+	if len(ext.writtenBlockDir) >= MaxBlockDirCount || lim.MaxBlocks > 0 && uint64(len(ext.writtenBlockDir)) >= lim.MaxBlocks {
 		return true
 	}
 	if lim.MaxTxNums > 0 && ext.writtenToTxNum-ext.fromTxNum+1 >= lim.MaxTxNums {
@@ -943,17 +942,7 @@ func (s *stateStream) PublishAppended() error {
 				aIdx.MarkOverflowed()
 				ext.activeIdxPtr.Store(nil)
 			} else if ext.writtenSealed {
-				if s.maxSealedIdxB > 0 {
-					if promoted := aIdx.PromoteToSealed(); promoted != nil {
-						if s.cacheTracker != nil {
-							if !s.cacheTracker.register(ext, promoted) {
-								ext.sealedIdxTooLg.Store(true)
-							}
-						} else {
-							ext.sealedIdxPtr.Store(promoted)
-						}
-					}
-				}
+				s.promoteIndex(ext, aIdx)
 				ext.activeIdxPtr.Store(nil)
 			}
 		}
@@ -1029,17 +1018,7 @@ func (s *stateStream) SealActiveIfNonEmpty() (*ExtentHandle, bool, error) {
 	s.pendingSync = false
 
 	if aIdx := ext.activeIdxPtr.Load(); aIdx != nil && !aIdx.isOverflowed() {
-		if s.maxSealedIdxB > 0 {
-			if promoted := aIdx.PromoteToSealed(); promoted != nil {
-				if s.cacheTracker != nil {
-					if !s.cacheTracker.register(ext, promoted) {
-						ext.sealedIdxTooLg.Store(true)
-					}
-				} else {
-					ext.sealedIdxPtr.Store(promoted)
-				}
-			}
-		}
+		s.promoteIndex(ext, aIdx)
 		ext.activeIdxPtr.Store(nil)
 	}
 
@@ -1108,10 +1087,13 @@ func (s *stateStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed uint6
 	var detached []*stateExtent
 	kept := s.extents[:0]
 	for _, ext := range s.extents {
-		if ext.publishedSealed && !ext.truncating && ext.publishedToBlock <= toBlock {
+		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
 			s.removeExtentFromBacklogLocked(ext)
+			if ext.refCount.Load() > 1 {
+				protectDetached(ext.file)
+			}
 			detached = append(detached, ext)
 			removed++
 			bytesFreed += uint64(ext.publishedFileBytes)
@@ -1633,3 +1615,18 @@ func (v *StateView) IterateChangesByPrefix(
 // Ensure ExtentHandle helper types compile cleanly with state_stream.go.
 var _ io.ReaderAt = (*diskExtentFile)(nil)
 var _ *os.File = (*ExtentHandle)(nil).File()
+
+func (s *stateStream) promoteIndex(ext *stateExtent, active *activeStateIndex) {
+	if s.maxSealedIdxB <= 0 {
+		return
+	}
+	idx := active.PromoteToSealed()
+	if idx == nil {
+		return
+	}
+	if idx.approxBytes() > s.maxSealedIdxB || (s.cacheTracker != nil && !s.cacheTracker.register(ext, idx)) {
+		ext.sealedIdxTooLg.Store(true)
+	} else if s.cacheTracker == nil {
+		ext.sealedIdxPtr.Store(idx)
+	}
+}

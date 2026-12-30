@@ -8,6 +8,7 @@ package pebble
 // maintenance. It excludes cache, table, WAL and object-provider statistics.
 type MaintenanceMetrics struct {
 	L0Sublevels    int32
+	L0ReadAmp      int32 // Peak interval overlap, used by the write stall gate.
 	MemTableCount  int64
 	MemTableBytes  uint64
 	CompactionDebt uint64
@@ -25,7 +26,12 @@ func (d *DB) MaintenanceMetrics() MaintenanceMetrics {
 			memBytes += m.totalBytes()
 		}
 	}
+	var amp int32
+	if curr := d.mu.versions.currentVersion(); curr != nil && curr.L0Sublevels != nil {
+		amp = int32(curr.L0Sublevels.ReadAmplification())
+	}
 	return MaintenanceMetrics{
+		L0ReadAmp:      amp,
 		L0Sublevels:    d.mu.versions.metrics.Levels[0].Sublevels,
 		MemTableCount:  int64(len(d.mu.mem.queue)),
 		MemTableBytes:  memBytes,

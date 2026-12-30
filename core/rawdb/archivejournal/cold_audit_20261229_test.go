@@ -60,8 +60,8 @@ func TestPublishAppendedDegradesCleanlyOnTipChunkWriteFailure(t *testing.T) {
 			t.Fatalf("PublishAppended(%d) must not fail on .ctip fault: %v", blk, err)
 		}
 	}
-	if j.TipIndexWriteErrors() == 0 {
-		t.Fatal("expected TipIndexWriteErrors > 0 when .ctip writes fail")
+	if j.TipIndexWriteErrors() != 2 {
+		t.Fatalf("expected one error per failed chunk, got %d", j.TipIndexWriteErrors())
 	}
 
 	// Both StateView and CallTraceView must expose all 4 committed blocks!

@@ -293,19 +293,20 @@ type EpochRunner struct {
 	epochWake     chan struct{}
 	txCompactWake chan struct{}
 
-	startOnce sync.Once
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
+	lifecycleMu      sync.Mutex
+	started, stopped bool
+	pauseMu          sync.RWMutex
+	wg               sync.WaitGroup
 
 	// epochExecMu serializes explicit FinalizeNextEpochOnce callers with
 	// epochLoop ONLY; txCompactLoop NEVER touches epochExecMu.
 	epochExecMu sync.Mutex
 
 	// Lock-free O(1) watermarks backing ChainEpochBacklog().
-	v2CoverageAtomic    atomic.Uint64
-	cleanHotPruneCov    atomic.Uint64
-	solidifiedAtomic    atomic.Uint64
-	finishNotified      atomic.Bool
+	v2CoverageAtomic atomic.Uint64
+	cleanHotPruneCov atomic.Uint64
+	solidifiedAtomic atomic.Uint64
+
 	finishValidAtomic   atomic.Bool
 	finishBlockAtomic   atomic.Uint64
 	restoreBridgeTarget atomic.Uint64 // non-zero when an authorized bridge target is active
@@ -369,7 +370,10 @@ func (r *EpochRunner) Start() error {
 		r.cancel()
 		return nil
 	}
-	r.startOnce.Do(func() {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if !r.started && !r.stopped {
+		r.started = true
 		r.wg.Add(2)
 		go r.epochLoop()
 		go r.txCompactLoop()
@@ -380,7 +384,7 @@ func (r *EpochRunner) Start() error {
 			"buildEventLogs", r.cfg.BuildEventLogs,
 			"externalizeLogs", r.cfg.ExternalizeV2ReceiptLogs,
 			"blockExpiryWindow", r.cfg.BlockExpiryWindow)
-	})
+	}
 	return nil
 }
 
@@ -389,9 +393,10 @@ func (r *EpochRunner) BeginStop() {
 	if r == nil {
 		return
 	}
-	r.stopOnce.Do(func() {
-		r.cancel()
-	})
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.stopped = true
+	r.cancel()
 }
 
 // Stop implements node.Lifecycle. Cancels both loops and waits until both
@@ -409,6 +414,25 @@ func (r *EpochRunner) Stop() error {
 	return nil
 }
 
+// Pause drains both writer lanes and excludes new steps until resume.
+// Refresh the cached admission watermarks before unblocking either lane.
+func (r *EpochRunner) Pause() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.pauseMu.Lock()
+	return sync.OnceFunc(func() {
+		defer r.pauseMu.Unlock()
+		r.cleanHotPruneCov.Store(0)
+		if err := r.RefreshWatermarks(); err != nil {
+			r.solidifiedAtomic.Store(0)
+			log.Warn("Cannot refresh epoch watermarks after rewind", "err", err)
+		}
+		r.wakeEpochLoop()
+		r.wakeTxCompactLoop()
+	})
+}
+
 // NotifySolidified records the latest solidified block height lock-free and
 // wakes epochLoop immediately whenever a complete epoch or rolling expiry step
 // becomes ready.
@@ -416,14 +440,8 @@ func (r *EpochRunner) NotifySolidified(solidified uint64) {
 	if r == nil {
 		return
 	}
-	for {
-		prev := r.solidifiedAtomic.Load()
-		if solidified <= prev {
-			break
-		}
-		if r.solidifiedAtomic.CompareAndSwap(prev, solidified) {
-			break
-		}
+	if r.solidifiedAtomic.Swap(solidified) > solidified && r.finishBlockAtomic.Load() > solidified {
+		r.finishValidAtomic.Store(false)
 	}
 	if !r.cfg.Enabled {
 		return
@@ -443,17 +461,8 @@ func (r *EpochRunner) NotifyStageFinish(blockNum uint64) {
 	if r == nil {
 		return
 	}
-	r.finishNotified.Store(true)
+	r.finishBlockAtomic.Store(blockNum)
 	r.finishValidAtomic.Store(true)
-	for {
-		prev := r.finishBlockAtomic.Load()
-		if blockNum <= prev {
-			break
-		}
-		if r.finishBlockAtomic.CompareAndSwap(prev, blockNum) {
-			break
-		}
-	}
 	if r.cfg.Enabled {
 		if readyEpochs, _ := r.ChainEpochBacklog(); readyEpochs > 0 {
 			r.wakeEpochLoop()
@@ -463,24 +472,21 @@ func (r *EpochRunner) NotifyStageFinish(blockNum uint64) {
 
 // freezeCeilingFrom computes the inclusive freeze/expiry ceiling for a given
 // solidified height using lock-free watermarks (solid - MarginBlocks clamped by
-// VerifiedFinish when configured, or finishBlockAtomic). When clampBoth is true
-// (used after RefreshWatermarks in FinalizeNextEpochOnce), both the refreshed
-// DB StageFinish watermark and VerifiedFinish are enforced.
-func (r *EpochRunner) freezeCeilingFrom(solid uint64, clampBoth bool) (freezeTo uint64, hasFreezeCeiling bool) {
+// the verified and persisted finish heights, when available).
+func (r *EpochRunner) freezeCeilingFrom(solid uint64) (freezeTo uint64, hasFreezeCeiling bool) {
 	if solid < r.cfg.MarginBlocks {
 		return 0, false
 	}
 	freezeTo = solid - r.cfg.MarginBlocks
-	usedVerifiedFinish := false
+
 	if r.cfg.VerifiedFinish != nil {
 		if fin, ok := r.cfg.VerifiedFinish(); ok {
-			usedVerifiedFinish = true
 			if fin < freezeTo {
 				freezeTo = fin
 			}
 		}
 	}
-	if (clampBoth || !usedVerifiedFinish) && r.finishValidAtomic.Load() {
+	if r.finishValidAtomic.Load() {
 		if fin := r.finishBlockAtomic.Load(); fin < freezeTo {
 			freezeTo = fin
 		}
@@ -568,7 +574,7 @@ func (r *EpochRunner) ChainEpochBacklog() (readyEpochs, unfrozenBytes uint64) {
 		return 0, unfrozenBytes
 	}
 	solid := r.solidifiedAtomic.Load()
-	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid, false)
+	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid)
 	if !hasFreezeCeiling {
 		return 0, unfrozenBytes
 	}
@@ -587,19 +593,15 @@ func (r *EpochRunner) RefreshWatermarks() error {
 	if r.freezer != nil {
 		v2Cov = r.freezer.V2Coverage()
 		r.v2CoverageAtomic.Store(v2Cov)
-		if tail := r.freezer.V2Tail(); tail > r.blockExpiryTail.Load() {
-			r.blockExpiryTail.Store(tail)
+		r.blockExpiryTail.Store(r.freezer.V2Tail())
+		if r.cleanHotPruneCov.Load() > v2Cov {
+			r.cleanHotPruneCov.Store(0)
 		}
 	}
 	if r.source != nil {
-		if s := r.source.LatestSolidifiedBlockNum(); s > 0 {
-			for {
-				prev := r.solidifiedAtomic.Load()
-				if uint64(s) <= prev || r.solidifiedAtomic.CompareAndSwap(prev, uint64(s)) {
-					break
-				}
-			}
-		}
+		// Both admission and execution use this same snapshot. Refresh from
+		// the authoritative chain on every step, including regressions to zero.
+		r.solidifiedAtomic.Store(uint64(max(0, r.source.LatestSolidifiedBlockNum())))
 		if r.source.DB() != nil {
 			fin, hasFin, err := rawdb.ReadVerifiedStageProgressBlockWithHashLookup(
 				r.source.DB(),
@@ -612,7 +614,8 @@ func (r *EpochRunner) RefreshWatermarks() error {
 			if hasFin {
 				r.finishBlockAtomic.Store(fin)
 				r.finishValidAtomic.Store(true)
-			} else if !r.finishNotified.Load() {
+			} else {
+				r.finishBlockAtomic.Store(0)
 				r.finishValidAtomic.Store(false)
 			}
 			if r.cfg.SegmentBlocks > 0 && v2Cov > 0 && v2Cov%r.cfg.SegmentBlocks != 0 {
@@ -775,6 +778,8 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 		return zero, false, err
 	}
 
+	r.pauseMu.RLock()
+	defer r.pauseMu.RUnlock()
 	r.epochExecMu.Lock()
 	defer r.epochExecMu.Unlock()
 
@@ -791,8 +796,10 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 		if err != nil {
 			return zero, false, err
 		}
-		reconciled, recErr := r.freezer.ReconcileUnresolvedV2Publication(ctx)
-		lease.Release()
+		reconciled, recErr := func() (bool, error) {
+			defer lease.Release()
+			return r.freezer.ReconcileUnresolvedV2Publication(ctx)
+		}()
 		if recErr != nil {
 			return zero, false, fmt.Errorf("freezer: reconcile unresolved V2 publication: %w", recErr)
 		}
@@ -809,13 +816,25 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 
 	// Step 1: Crash recovery for prior V2 commit or V2 tail expiry that crashed
 	// before tx-index manifest publication/tail advance.
+	if pending, ok := r.freezer.(interface{ HasPendingV2ExpiryCleanup() bool }); ok && pending.HasPendingV2ExpiryCleanup() {
+		if _, _, _, err := r.freezer.ExpireV2Tail(r.freezer.V2Tail()); err != nil {
+			return zero, false, err
+		}
+	}
+	if r.cfg.BlockExpiryWindow > 0 {
+		if err := r.reconcileExpiryStage(); err != nil {
+			return zero, false, err
+		}
+	}
 	if txCov := r.freezer.TransactionIndexCoverage(); txCov < v2Cov {
 		lease, err := r.acquireEpochLease(ctx)
 		if err != nil {
 			return zero, false, err
 		}
-		recErr := reconcileFusedTxIndexCoverage(ctx, r.freezer, v2Cov, r.cfg.SegmentBlocks, r.cfg.TransactionIndexPrefixBits)
-		lease.Release()
+		recErr := func() error {
+			defer lease.Release()
+			return reconcileFusedTxIndexCoverage(ctx, r.freezer, v2Cov, r.cfg.SegmentBlocks, r.cfg.TransactionIndexPrefixBits)
+		}()
 		if recErr != nil {
 			return zero, false, fmt.Errorf("freezer: recover lagging tx-index [%d,%d): %w", txCov, v2Cov, recErr)
 		}
@@ -841,6 +860,12 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 				fullyCovered = false
 			}
 		}
+		if r.cfg.VerifiedFinish != nil {
+			if fin, ok := r.cfg.VerifiedFinish(); ok && fin < hi {
+				hi = fin
+				fullyCovered = false
+			}
+		}
 		if hi >= 1 {
 			handled, res, err := r.maybeFinishLaggingHotPrune(ctx, v2Cov, hi)
 			if err != nil {
@@ -856,18 +881,18 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 		}
 	}
 
-	solidSigned := r.source.LatestSolidifiedBlockNum()
-	if solidSigned < 0 {
-		return zero, false, nil
-	}
-	solid := uint64(solidSigned)
-	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid, true)
+	solid := r.solidifiedAtomic.Load()
+	freezeTo, hasFreezeCeiling := r.freezeCeilingFrom(solid)
 
 	// Step 3: Rolling expiry of already-retained Ancient V2 segments when
 	// BlockExpiryWindow > 0 (ZERO StageTxLookup / StageStateHistoryIndex guards).
 	expireTarget := r.computeEpochBlockExpiryTarget(solid, freezeTo, hasFreezeCeiling)
 	if r.cfg.BlockExpiryWindow > 0 && expireTarget > 0 {
-		if expirable := r.freezer.ExpirableV2Tail(expireTarget); expirable > r.freezer.V2Tail() {
+		expiryLimit, err := r.snapshotExpiryLimit(expireTarget)
+		if err != nil {
+			return zero, false, err
+		}
+		if expirable := r.freezer.ExpirableV2Tail(expiryLimit); expirable > r.freezer.V2Tail() {
 			expiredBlocks, removedSegs, err := r.expireRetainedV2Tail(ctx, expirable)
 			if err != nil {
 				r.blockExpiryErrors.Add(1)
@@ -917,6 +942,14 @@ func (r *EpochRunner) FinalizeNextEpochOnce(ctx context.Context) (ChainEpochFina
 	// Step 4: O(1) direct hot block expiry when BlockExpiryWindow > 0 and the
 	// entire next epoch [nextStart, nextEnd) (including exclusive boundary
 	// block nextEnd) is eligible for direct expiry.
+	if directExpiry {
+		limit, err := r.snapshotExpiryLimit(nextEnd)
+		if err != nil {
+			return zero, false, err
+		}
+		// Keep freezing normally while a snapshot pins an older epoch.
+		directExpiry = limit >= nextEnd && r.freezer.V2Tail() == nextStart
+	}
 	if directExpiry {
 		res, didWork, err := r.expireDirectHotEpochO1(ctx, nextStart, nextEnd)
 		if err != nil {
@@ -1068,7 +1101,7 @@ func (r *EpochRunner) maybeFinishLaggingHotPrune(ctx context.Context, v2Cov, hi 
 	}
 	defer lease.Release()
 
-	r.source.OnEpochFrozen(v2Cov)
+	notifyEpochFrozen(r.source, v2Cov, 0)
 	r.v2CoverageAtomic.Store(v2Cov)
 	pruned, usedO1, allCanon, err := finishLaggingEpochHotPrune(ctx, r.source, r.freezer, pruneStart, hi, deleteRestoreBridge)
 	if err != nil {
@@ -1142,11 +1175,11 @@ func firstHotStateRootBlockInRange(db ethdb.Iteratee, lo, hi uint64) (uint64, bo
 // StageChainBlockExpiry only ever targets a StageFinish-verified canonical
 // block <= freezeTo. ZERO StageTxLookup or StageStateHistoryIndex guards!
 func (r *EpochRunner) computeEpochBlockExpiryTarget(solid, freezeTo uint64, hasFreezeCeiling bool) uint64 {
-	if r.cfg.BlockExpiryWindow == 0 || solid <= r.cfg.BlockExpiryWindow {
+	if !hasFreezeCeiling || r.cfg.BlockExpiryWindow == 0 || solid <= r.cfg.BlockExpiryWindow {
 		return 0
 	}
 	target := solid - r.cfg.BlockExpiryWindow
-	if hasFreezeCeiling && freezeTo < target {
+	if freezeTo < target {
 		target = freezeTo
 	}
 	return target
@@ -1156,6 +1189,18 @@ func isNotInAncientErr(err error) bool {
 	return errors.Is(err, rawdb.ErrNotInAncient) || errors.Is(err, rawdbfreezer.ErrOutOfBounds)
 }
 
+func pinGenesisTransactions(batch ethdb.KeyValueWriter, block *coretypes.Block) error {
+	for _, tx := range block.Transactions() {
+		hashes, n := rawdb.TransactionIndexHashes(tx)
+		for _, h := range hashes[:n] {
+			if err := rawdb.WriteTransactionIndex(batch, h[:], 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (r *EpochRunner) ensureGenesisHotBeforeExpiry() error {
 	db := r.source.DB()
 	if existingHash, ok, err := rawdb.ReadHotGenesisBlockHash(db); err != nil {
@@ -1163,6 +1208,20 @@ func (r *EpochRunner) ensureGenesisHotBeforeExpiry() error {
 	} else if ok {
 		batch := db.NewBatch()
 		defer batch.Close()
+		raw, found, err := rawdb.ReadBlockRawStrict(db, 0)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return errMissingBlock(0)
+		}
+		block, err := decodeDirectV2BlockBorrowed(0, raw)
+		if err != nil {
+			return err
+		}
+		if err := pinGenesisTransactions(batch, block); err != nil {
+			return err
+		}
 		if err := rawdb.WriteBlockNumber(batch, existingHash, 0); err != nil {
 			return fmt.Errorf("freezer: pin genesis block number: %w", err)
 		}
@@ -1210,6 +1269,9 @@ func (r *EpochRunner) ensureGenesisHotBeforeExpiry() error {
 	genesisHash := genesisBlock.Hash()
 	batch := db.NewBatch()
 	defer batch.Close()
+	if err := pinGenesisTransactions(batch, genesisBlock); err != nil {
+		return err
+	}
 	if err := rawdb.WriteBlock(batch, genesisBlock); err != nil {
 		return fmt.Errorf("freezer: pin genesis block hot: %w", err)
 	}
@@ -1233,6 +1295,64 @@ func (r *EpochRunner) ensureGenesisHotBeforeExpiry() error {
 	return syncKVStore(db)
 }
 
+// Stage hashes must remain verifiable at restart. A positive unexpired
+// snapshot watermark pins the segment containing its canonical block.
+func (r *EpochRunner) snapshotExpiryLimit(target uint64) (uint64, error) {
+	for _, stage := range []rawdb.StageID{rawdb.StageSnapshotBuild, rawdb.StageSnapshotCallTraceBuild} {
+		row, ok, err := rawdb.ReadStageProgressRow(r.source.DB(), stage)
+		if err != nil {
+			return 0, err
+		}
+		if ok && row.BlockNum > 0 && row.BlockNum >= r.freezer.V2Tail() {
+			target = min(target, row.BlockNum)
+		}
+	}
+	return target, nil
+}
+
+// The durable tail is the commit record. The stage is a completion cursor
+// written only after idempotent derived cleanup is synced. A crash anywhere
+// between the two resumes from the old stage, even without a new expiry.
+func (r *EpochRunner) reconcileExpiryStage() error {
+	tail := r.freezer.V2Tail()
+	if tail == 0 {
+		return nil
+	}
+	db := r.source.DB()
+	old, _, err := rawdb.ReadStageProgress(db, rawdb.StageChainBlockExpiry)
+	if err != nil || old >= tail {
+		return err
+	}
+	h, ok, err := r.source.ReadBlockHashByNumberStrict(tail)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errMissingBlock(tail)
+	}
+	return r.finishExpiry(old, tail, h)
+}
+
+func (r *EpochRunner) finishExpiry(old, tail uint64, h tcommon.Hash) error {
+	if tail <= old {
+		return nil
+	}
+	if binary.BigEndian.Uint64(h[:8]) != tail {
+		return fmt.Errorf("freezer: invalid expiry boundary hash for %d", tail)
+	}
+	db := r.source.DB()
+	if err := deleteBlockScopedDerivedHotRows(db, max(old, 1), tail-1); err != nil {
+		return err
+	}
+	if _, err := rawdb.DeleteHotSectionBloomsBefore(db, tail); err != nil {
+		return err
+	}
+	if err := syncKVStore(db); err != nil {
+		return err
+	}
+	return advanceEpochExpiryStage(db, tail, h, r.source.ReadBlockHashByNumberStrict)
+}
+
 func (r *EpochRunner) expireRetainedV2Tail(ctx context.Context, targetTail uint64) (uint64, int, error) {
 	lease, err := r.acquireEpochLease(ctx)
 	if err != nil {
@@ -1246,7 +1366,17 @@ func (r *EpochRunner) expireRetainedV2Tail(ctx context.Context, targetTail uint6
 	}
 	defer releaseExpiry()
 
-	db := r.source.DB()
+	limit, err := r.snapshotExpiryLimit(targetTail)
+	if err != nil || limit < targetTail {
+		return 0, 0, err
+	}
+	preflight, ok := r.freezer.(interface{ CanExpireV2Tail(uint64) error })
+	if !ok {
+		return 0, 0, errors.New("freezer: retained expiry requires V2 preflight")
+	}
+	if err := preflight.CanExpireV2Tail(targetTail); err != nil {
+		return 0, 0, err
+	}
 	boundaryHash, ok, err := r.source.ReadBlockHashByNumberStrict(targetTail)
 	if err != nil {
 		return 0, 0, fmt.Errorf("freezer: read canonical boundary hash %d before retained expiry: %w", targetTail, err)
@@ -1254,16 +1384,22 @@ func (r *EpochRunner) expireRetainedV2Tail(ctx context.Context, targetTail uint6
 	if !ok || boundaryHash == (tcommon.Hash{}) {
 		return 0, 0, nil
 	}
+	if binary.BigEndian.Uint64(boundaryHash[:8]) != targetTail {
+		return 0, 0, fmt.Errorf("freezer: invalid expiry boundary hash for %d", targetTail)
+	}
 	if r.freezer.V2Tail() == 0 {
 		if err := r.ensureGenesisHotBeforeExpiry(); err != nil {
 			return 0, 0, err
 		}
 	}
-	if err := advanceEpochExpiryStage(db, targetTail, boundaryHash, r.source.ReadBlockHashByNumberStrict); err != nil {
-		return 0, 0, err
+	oldTail, newTail, removedSegs, expireErr := r.freezer.ExpireV2Tail(targetTail)
+	// Cleanup errors may follow the irreversible tail commit.
+	if newTail > oldTail && newTail == targetTail && r.freezer.V2Tail() == newTail {
+		err = r.finishExpiry(oldTail, newTail, boundaryHash)
+	} else if newTail > oldTail {
+		err = r.reconcileExpiryStage()
 	}
-	oldTail, newTail, removedSegs, err := r.freezer.ExpireV2Tail(targetTail)
-	if err != nil {
+	if err := errors.Join(expireErr, err); err != nil {
 		return 0, 0, fmt.Errorf("freezer: expire retained V2 tail to %d: %w", targetTail, err)
 	}
 	expiredBlocks := uint64(0)
@@ -1312,109 +1448,73 @@ func (r *EpochRunner) expireDirectHotEpochO1(ctx context.Context, start, end uin
 	if !ok || boundaryHash == (tcommon.Hash{}) {
 		return res, false, nil
 	}
+	if binary.BigEndian.Uint64(boundaryHash[:8]) != end {
+		return res, false, fmt.Errorf("freezer: invalid expiry boundary hash for %d", end)
+	}
 	hi := end - 1
-	lastExpiredHash, ok, err := r.source.ReadBlockHashByNumberStrict(hi)
-	if err != nil {
-		return res, false, fmt.Errorf("freezer: read last expiring block %d hash before O(1) direct expiry: %w", hi, err)
-	}
-	if !ok || lastExpiredHash == (tcommon.Hash{}) {
-		rawLast, rawOK, rawErr := r.source.ReadBlockRawStrict(hi)
-		if rawErr != nil {
-			return res, false, fmt.Errorf("freezer: read last expiring block %d body: %w", hi, rawErr)
-		}
-		if !rawOK || len(rawLast) == 0 {
-			return res, false, errMissingBlock(hi)
-		}
-		lastExpiredHash, err = extractBlockHeaderHashStrict(ctx, hi, rawLast)
-		if err != nil {
-			return res, false, err
-		}
-	}
-
 	if start == 0 {
 		if err := r.ensureGenesisHotBeforeExpiry(); err != nil {
 			return res, false, err
 		}
 	}
-
 	deleteLo := max(start, uint64(1))
-	allCanonical := binary.BigEndian.Uint64(lastExpiredHash[:8]) == hi
-	var fallbackHashes []tcommon.Hash
-	var fallbackSRMask []bool
-	if deleteLo <= hi && allCanonical {
-		// Validate boundary block deleteLo is also canonical height-prefixed;
-		// scan only if non-canonical synthetic hashes are encountered.
-		loHash, loOK, loErr := r.source.ReadBlockHashByNumberStrict(deleteLo)
-		if loErr != nil {
-			return res, false, loErr
-		}
-		if !loOK || binary.BigEndian.Uint64(loHash[:8]) != deleteLo {
-			allCanonical = false
-		}
-	}
-	if deleteLo <= hi && !allCanonical {
-		fallbackHashes = make([]tcommon.Hash, hi-deleteLo+1)
-		fallbackSRMask = make([]bool, hi-deleteLo+1)
-		for n := deleteLo; n <= hi; n++ {
-			if err := ctx.Err(); err != nil {
-				return res, false, err
-			}
-			h, hOK, hErr := r.source.ReadBlockHashByNumberStrict(n)
-			if hErr != nil {
-				return res, false, hErr
-			}
-			if !hOK || h == (tcommon.Hash{}) {
-				rawBody, bOK, bErr := r.source.ReadBlockRawStrict(n)
-				if bErr != nil {
-					return res, false, bErr
-				}
-				if !bOK || len(rawBody) == 0 {
-					return res, false, errMissingBlock(n)
-				}
-				h, hErr = extractBlockHeaderHashStrict(ctx, n, rawBody)
-				if hErr != nil {
-					return res, false, hErr
-				}
-			}
-			idx := n - deleteLo
-			fallbackHashes[idx] = h
-			if okSR, srErr := rawdb.HasHotBlockStateRoot(db, h); srErr != nil {
-				return res, false, srErr
-			} else {
-				fallbackSRMask[idx] = okSR
-			}
-		}
-	}
-
-	// 1. Durably persist StageChainBlockExpiry = (end, boundaryHash) BEFORE any
-	// destructive hot deletion so readers/P2P fail closed immediately on crash.
-	if err := advanceEpochExpiryStage(db, end, boundaryHash, r.source.ReadBlockHashByNumberStrict); err != nil {
+	// Scan once for measured bytes and validate every height before deleting
+	// the hash-keyed ranges, including interior blocks.
+	var lastExpiredHash tcommon.Hash
+	view, err := openEpochSnapshotView(db)
+	if err != nil {
 		return res, false, err
 	}
-
-	// 2. Delete optional block-scoped derived hot rows (at-*, btrace-*, psd-*,
-	// tbi-*, mti-*, sb-*). ZERO hot tx-* scanning — hot tx-* is retired.
-	if deleteLo <= hi {
-		if err := deleteBlockScopedDerivedHotRows(db, deleteLo, hi); err != nil {
-			return res, false, fmt.Errorf("freezer: delete block-scoped derived rows [%d,%d]: %w", deleteLo, hi, err)
+	defer view.close()
+	bodies := newNumberedPrefixCursor(view.iteratee, epochBlockPrefix, start)
+	defer bodies.release()
+	infos := newNumberedPrefixCursor(view.iteratee, epochTxInfoPrefix, start)
+	defer infos.release()
+	for n := start; n < end; n++ {
+		if err := ctx.Err(); err != nil {
+			return res, false, err
 		}
-		if _, err := rawdb.DeleteHotSectionBloomsBefore(db, end); err != nil {
-			return res, false, fmt.Errorf("freezer: delete hot section blooms before %d: %w", end, err)
+		body, ok, err := bodies.readExact(n)
+		if err != nil {
+			return res, false, err
 		}
+		if !ok {
+			return res, false, errMissingBlock(n)
+		}
+		h, err := extractBlockHeaderHashStrict(ctx, n, body)
+		if err != nil {
+			return res, false, err
+		}
+		if binary.BigEndian.Uint64(h[:8]) != n {
+			return res, false, fmt.Errorf("freezer: invalid height prefix for %d", n)
+		}
+		lastExpiredHash = h
+		info, _, err := infos.readExact(n)
+		if err != nil {
+			return res, false, err
+		}
+		res.ReclaimedHotBytes += uint64(len(body)) + uint64(len(info)) + epochBlockMetadataOverheadB
+	}
+	// Drop the snapshot before publishing the tail or freeing hot data.
+	infos.release()
+	bodies.release()
+	if err := view.close(); err != nil {
+		return res, false, err
 	}
 	if err := syncKVStore(db); err != nil {
-		return res, false, fmt.Errorf("freezer: sync derived deletions [%d,%d] before V2 tail advance: %w", deleteLo, hi, err)
+		return res, false, err
 	}
-
-	// 3. Durably advance Ancient V2 + tx-index virtual tail/coverage to end.
 	if err := r.freezer.AdvanceExpiredV2Range(start, end); err != nil {
 		return res, false, fmt.Errorf("freezer: advance expired V2 range [%d,%d): %w", start, end, err)
 	}
 	r.v2CoverageAtomic.Store(end)
-	r.source.OnEpochFrozen(end)
+	if err := r.finishExpiry(start, end, boundaryHash); err != nil {
+		return res, false, err
+	}
+	notifyEpochFrozen(r.source, end, res.ReclaimedHotBytes)
 
 	// 4. Reclaim hot b-, tib-, bh-, bsr- via 4x O(1) DeleteRange (preserving #0).
-	usedO1, pruned, err := pruneFrozenEpochHotRows(db, deleteLo, hi, lastExpiredHash, allCanonical, fallbackHashes, fallbackSRMask, nil, false)
+	usedO1, pruned, err := pruneFrozenEpochHotRows(db, deleteLo, hi, lastExpiredHash, true, nil, nil, nil, false)
 	if err != nil {
 		return res, false, err
 	}
@@ -1433,7 +1533,7 @@ func (r *EpochRunner) expireDirectHotEpochO1(ctx context.Context, start, end uin
 
 	res.HotPruned = pruned
 	res.UsedO1RangeDelete = usedO1
-	res.AllCanonicalHashes = allCanonical
+	res.AllCanonicalHashes = true
 	res.Elapsed = time.Since(started)
 	return res, true, nil
 }
@@ -1483,19 +1583,26 @@ func (r *EpochRunner) authorizedRestoreBridge(start uint64) (bridgeEnd uint64, f
 	if err != nil || !ok || boundaryHead != start {
 		return 0, 0, false, err
 	}
+	if anchorBlock != start && anchorBlock != start-1 {
+		return 0, 0, false, nil
+	}
 	gotHash, hasHash, err := r.source.ReadBlockHashByNumberStrict(anchorBlock)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("freezer: verify restore alignment anchor %d: %w", anchorBlock, err)
 	}
-	if !hasHash && anchorBlock+1 == boundaryHead {
-		if rawHead, headOK, headErr := r.source.ReadBlockRawStrict(boundaryHead); headErr != nil {
-			return 0, 0, false, headErr
-		} else if headOK {
-			if hdr, decErr := coretypes.UnmarshalBlockHeader(rawHead); decErr == nil && hdr.Number() == boundaryHead && hdr.ParentHash() != (tcommon.Hash{}) {
-				gotHash = hdr.ParentHash()
-				hasHash = true
-			}
+	if anchorBlock == start-1 {
+		if hasHash && gotHash != anchorHash {
+			return 0, 0, false, nil
 		}
+		raw, ok, err := r.source.ReadBlockRawStrict(start)
+		if err != nil || !ok {
+			return 0, 0, false, err
+		}
+		hdr, err := coretypes.UnmarshalBlockHeader(raw)
+		if err != nil || hdr.Number() != start || hdr.ParentHash() != anchorHash {
+			return 0, 0, false, err
+		}
+		gotHash, hasHash = hdr.ParentHash(), true
 	}
 	if !hasHash || gotHash != anchorHash {
 		return 0, 0, false, nil
@@ -1565,6 +1672,8 @@ func (r *EpochRunner) txCompactPolicy() (needCompact bool, maxRows uint64) {
 }
 
 func (r *EpochRunner) drainTxCompactions(ctx context.Context) {
+	r.pauseMu.RLock()
+	defer r.pauseMu.RUnlock()
 	if need, _ := r.txCompactPolicy(); !need {
 		return
 	}
@@ -1627,6 +1736,8 @@ func (r *EpochRunner) CompactTxIndexOnce(ctx context.Context) (rawdbfreezer.Tran
 	if err := ctx.Err(); err != nil {
 		return zero, false, err
 	}
+	r.pauseMu.RLock()
+	defer r.pauseMu.RUnlock()
 	need, maxRows := r.txCompactPolicy()
 	if !need {
 		return zero, false, nil

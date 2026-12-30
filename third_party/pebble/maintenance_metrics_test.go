@@ -23,7 +23,7 @@ func (maintenanceMetricsPicker) estimatedCompactionDebt(extra uint64) uint64 {
 func TestMaintenanceMetricsDoesNotRequireCacheOrOtherMetricsSources(t *testing.T) {
 	// This intentionally unopened receiver has no options/cache, table cache,
 	// manifest, object provider, WAL metrics, or memtable objects. It provides
-	// only the three real fields read by the API; no live mutex is manipulated.
+	// only the minimal fields read by the API; no live mutex is manipulated.
 	d := &DB{}
 	d.mu.versions = &versionSet{picker: maintenanceMetricsPicker{}}
 	d.mu.versions.metrics.Levels[0].Sublevels = 19
@@ -55,7 +55,11 @@ func TestMaintenanceMetricsMatchesEngineTransitions(t *testing.T) {
 		t.Helper()
 		got := d.MaintenanceMetrics()
 		full := d.Metrics()
+		d.mu.Lock()
+		amp := int32(d.mu.versions.currentVersion().L0Sublevels.ReadAmplification())
+		d.mu.Unlock()
 		want := MaintenanceMetrics{
+			L0ReadAmp:      amp,
 			L0Sublevels:    full.Levels[0].Sublevels,
 			MemTableCount:  full.MemTable.Count,
 			MemTableBytes:  full.MemTable.Size,
@@ -142,5 +146,26 @@ func TestMaintenanceMetricsConcurrentWritesAndFlush(t *testing.T) {
 		if err := d.Flush(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMaintenanceMetricsStaircase(t *testing.T) {
+	d, err := Open("stairs", &Options{FS: vfs.NewMem(), DisableAutomaticCompactions: true, L0StopWritesThreshold: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for i := 0; i < 48; i++ {
+		for _, k := range []byte{byte(2 * i), byte(2*i + 3)} {
+			if err := d.Set([]byte{k}, []byte{1}, NoSync); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m := d.MaintenanceMetrics(); m.L0Sublevels != 48 || m.L0ReadAmp != 2 {
+		t.Fatalf("staircase: %+v", m)
 	}
 }

@@ -84,7 +84,7 @@ type preparedTransactionIndexMerge struct {
 // recovers) and verifies the merged V4 run, and syncs the runs directory
 // completely off-lock. Callers subsequently invoke
 // publishPreparedTransactionIndexMergeContext under v2Migrate.
-func prepareTransactionIndexMergeContext(ctx context.Context, ancientDir string, maxRows uint64) (preparedTransactionIndexMerge, bool, error) {
+func prepareTransactionIndexMergeContext(ctx context.Context, ancientDir string, maxRows uint64, pin ...func(string)) (preparedTransactionIndexMerge, bool, error) {
 	var zero preparedTransactionIndexMerge
 	if ctx == nil {
 		ctx = context.Background()
@@ -130,6 +130,9 @@ func prepareTransactionIndexMergeContext(ctx context.Context, ancientDir string,
 	}
 
 	mergedPath := TransactionIndexRunPath(ancientDir, left.StartBlock(), right.EndBlock())
+	if len(pin) > 0 {
+		pin[0](mergedPath)
+	}
 	result, err := buildOrRecoverMergedTransactionIndexContext(ctx, mergedPath, left, right)
 	if err != nil {
 		return zero, false, err
@@ -228,6 +231,13 @@ func publishPreparedTransactionIndexMergeContext(ctx context.Context, ancientDir
 	manifest.Runs = runs
 	if err := ctx.Err(); err != nil {
 		return zero, -1, err
+	}
+	st, exists, err := lstatRegularFile(prepared.result.Path)
+	if err != nil {
+		return zero, -1, err
+	}
+	if !exists || uint64(st.Size()) != prepared.result.FileBytes {
+		return zero, -1, fmt.Errorf("transaction index merge: prepared output missing or changed: %s", prepared.result.Path)
 	}
 	if err := writeTransactionIndexManifest(base, manifest); err != nil {
 		return zero, -1, err

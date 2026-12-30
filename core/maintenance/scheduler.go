@@ -67,7 +67,7 @@ const (
 	LaneCallTraces                   // Tier 0: Archive Journal -> CallTraces .cti
 	LaneChainEpoch                   // Tier 0: chaindata -> EventLog V8 + Ancient V2 + tx-index V4
 	LaneColdCompaction               // Tier 1: V7/V13, .cti, tx-index merges & CompactRouting
-	LaneMaintenanceAux               // Tier 1: retired GC, aux cleanup, latest/catalog builds
+	LaneMaintenanceAux               // Tier 1: retired-file GC and metadata trim only
 	laneCount
 )
 
@@ -139,9 +139,8 @@ type SchedulerConfig struct {
 	HasTier0Backlog func() bool
 
 	// BackpressureActive optionally reports (O(1), lock-free) whether foreground
-	// backpressure is currently holding. When true, Tier-1 admissions are denied
-	// and active Tier-1 leases observe ShouldYield()=true so 100% of background
-	// resources drain Tier-0.
+	// backpressure is currently holding. It blocks write-amplifying Tier-1
+	// work. Retired-file reclamation must still be able to free disk space.
 	BackpressureActive func() bool
 
 	// TipFence optionally attaches a foreground priority fence consulted ONLY
@@ -235,6 +234,7 @@ func newSchedulerMetrics(namespace string) schedulerMetrics {
 }
 
 type tier0Waiter struct {
+	ctx       context.Context
 	req       ResourceRequest
 	waitStart time.Time
 	wakeCh    chan struct{}
@@ -315,7 +315,7 @@ func NewResourceScheduler(cfg SchedulerConfig) *ResourceScheduler {
 	if cfg.SyncActive != nil {
 		s.syncActive.Store(cfg.SyncActive())
 	}
-	s.publishMetricsLocked()
+	s.publishMetricsLocked(s.effectiveMaxCPU())
 	return s
 }
 
@@ -327,10 +327,10 @@ func (s *ResourceScheduler) UpdateSyncActive(active bool) {
 	}
 	s.syncActive.Store(active)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.dispatchTier0WaitersLocked()
 	s.broadcastLocked()
-	s.publishMetricsLocked()
-	s.mu.Unlock()
+	s.publishMetricsLocked(s.effectiveMaxCPU())
 }
 
 // IsSyncActive reports whether the scheduler currently treats bulk sync as active.
@@ -351,9 +351,9 @@ func (s *ResourceScheduler) NotifyBudgetChanged() {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.dispatchTier0WaitersLocked()
 	s.broadcastLocked()
-	s.mu.Unlock()
 }
 
 // Close shuts down the scheduler and unblocks any pending Acquire calls with
@@ -404,10 +404,16 @@ func (s *ResourceScheduler) dispatchTier0WaitersLocked() {
 		return
 	}
 	now := time.Now()
+	syncing := s.IsSyncActive()
 	kept := s.tier0Queue[:0]
 	blockedBudget := false
 	removed := 0
 	for _, w := range s.tier0Queue {
+		if w.ctx.Err() != nil {
+			removed++
+			close(w.wakeCh)
+			continue
+		}
 		if s.laneActive[w.req.Lane] {
 			// Waiting on its own lane's concurrency=1 slot rather than shared budget.
 			kept = append(kept, w)
@@ -417,7 +423,7 @@ func (s *ResourceScheduler) dispatchTier0WaitersLocked() {
 			kept = append(kept, w)
 			continue
 		}
-		if lease, ok := s.tryGrantDirectLocked(w.req, now.Sub(w.waitStart)); ok {
+		if lease, ok := s.tryGrantDirectLocked(w.req, now.Sub(w.waitStart), syncing); ok {
 			w.lease = lease
 			close(w.wakeCh)
 			removed++
@@ -445,12 +451,16 @@ func (s *ResourceScheduler) effectiveMaxCPU() int {
 	return s.cfg.IdleMaxCPUWorkers
 }
 
-func (s *ResourceScheduler) tier1BlockedByDemand() bool {
+func (s *ResourceScheduler) tier1BlockedByDemand(lane LaneID) bool {
 	if s.tier0Waiters.Load() > 0 {
 		return true
 	}
+	// The existing predicate exposes only a bool. Reserve the auxiliary
+	// lane for deletion-only GC so the hold cannot block its own relief.
 	if s.cfg.BackpressureActive != nil && s.cfg.BackpressureActive() {
-		return true
+		// A queued Tier-0 waiter still has priority. A backlog alone
+		// may be unable to drain until retired files are removed.
+		return lane != LaneMaintenanceAux
 	}
 	if s.cfg.HasTier0Backlog != nil && s.cfg.HasTier0Backlog() {
 		return true
@@ -521,193 +531,82 @@ func (s *ResourceScheduler) Acquire(ctx context.Context, req ResourceRequest) (*
 
 	waitStart := time.Now()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return nil, ErrSchedulerClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if lease, ok := s.tryGrantLocked(norm, 0); ok {
-		s.mu.Unlock()
-		return lease, nil
+		return s.checkGrantLocked(ctx, lease)
 	}
 
+	var w *tier0Waiter
+	poll := s.cfg.SyncActive != nil
 	if norm.Lane.Tier() == 0 {
-		w := &tier0Waiter{
-			req:       norm,
-			waitStart: waitStart,
-			wakeCh:    make(chan struct{}),
-		}
+		w = &tier0Waiter{ctx: ctx, req: norm, waitStart: waitStart, wakeCh: make(chan struct{})}
 		s.tier0Queue = append(s.tier0Queue, w)
-		curWaiters := s.tier0Waiters.Add(1)
-		s.metrics.tier0Waiters.Update(curWaiters)
-
-		needsExternalPoll := s.cfg.SyncActive != nil
-		var pollTimer *time.Timer
-		defer func() {
-			if pollTimer != nil {
-				pollTimer.Stop()
-			}
-		}()
-
-		for {
-			s.mu.Unlock()
-			if needsExternalPoll {
-				if pollTimer == nil {
-					pollTimer = time.NewTimer(s.cfg.PollInterval)
-				} else {
-					pollTimer.Reset(s.cfg.PollInterval)
-				}
-				select {
-				case <-w.wakeCh:
-					if !pollTimer.Stop() {
-						select {
-						case <-pollTimer.C:
-						default:
-						}
-					}
-					s.mu.Lock()
-					if w.lease != nil {
-						lease := w.lease
-						s.mu.Unlock()
-						return lease, nil
-					}
-					if w.closed || s.closed {
-						s.mu.Unlock()
-						return nil, ErrSchedulerClosed
-					}
-				case <-ctx.Done():
-					s.mu.Lock()
-					if w.lease != nil {
-						lease := w.lease
-						s.mu.Unlock()
-						lease.Release()
-						return nil, ctx.Err()
-					}
-					s.removeTier0WaiterLocked(w)
-					s.dispatchTier0WaitersLocked()
-					if len(s.tier0Queue) == 0 {
-						s.broadcastLocked()
-					}
-					s.mu.Unlock()
-					return nil, ctx.Err()
-				case <-pollTimer.C:
-					s.mu.Lock()
-					if w.lease != nil {
-						lease := w.lease
-						s.mu.Unlock()
-						return lease, nil
-					}
-					if w.closed || s.closed {
-						s.mu.Unlock()
-						return nil, ErrSchedulerClosed
-					}
-					s.dispatchTier0WaitersLocked()
-					if w.lease != nil {
-						if len(s.tier0Queue) == 0 {
-							s.broadcastLocked()
-						}
-						lease := w.lease
-						s.mu.Unlock()
-						return lease, nil
-					}
-				}
-			} else {
-				select {
-				case <-w.wakeCh:
-					s.mu.Lock()
-					if w.lease != nil {
-						lease := w.lease
-						s.mu.Unlock()
-						return lease, nil
-					}
-					if w.closed || s.closed {
-						s.mu.Unlock()
-						return nil, ErrSchedulerClosed
-					}
-				case <-ctx.Done():
-					s.mu.Lock()
-					if w.lease != nil {
-						lease := w.lease
-						s.mu.Unlock()
-						lease.Release()
-						return nil, ctx.Err()
-					}
-					s.removeTier0WaiterLocked(w)
-					s.dispatchTier0WaitersLocked()
-					if len(s.tier0Queue) == 0 {
-						s.broadcastLocked()
-					}
-					s.mu.Unlock()
-					return nil, ctx.Err()
-				}
-			}
-		}
+		s.metrics.tier0Waiters.Update(s.tier0Waiters.Add(1))
+		defer s.removeTier0WaiterLocked(w)
+	} else {
+		s.tier1Waiters++
+		defer func() { s.tier1Waiters-- }()
+		poll = poll || s.cfg.TipFence != nil || s.cfg.HasTier0Backlog != nil || s.cfg.BackpressureActive != nil
 	}
-
-	// Tier-1 opportunistic waiter path.
-	s.tier1Waiters++
-	defer func() {
-		s.mu.Lock()
-		s.tier1Waiters--
-		s.mu.Unlock()
-	}()
-
-	// External lock-free predicates (TipFence, external SyncActive,
-	// HasTier0Backlog, BackpressureActive) can flip without calling
-	// UpdateSyncActive/NotifyBudgetChanged. Arm a bounded fallback timer
-	// whenever one of those predicates can affect this request's admission.
-	needsExternalPoll := s.cfg.TipFence != nil || s.cfg.HasTier0Backlog != nil || s.cfg.BackpressureActive != nil || s.cfg.SyncActive != nil
-
-	var pollTimer *time.Timer
-	defer func() {
-		if pollTimer != nil {
-			pollTimer.Stop()
-		}
-	}()
-
+	var tick <-chan time.Time
+	if poll {
+		ticker := time.NewTicker(s.cfg.PollInterval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 	for {
-		ch := s.waitCh
-		s.mu.Unlock()
-
-		if needsExternalPoll {
-			if pollTimer == nil {
-				pollTimer = time.NewTimer(s.cfg.PollInterval)
-			} else {
-				pollTimer.Reset(s.cfg.PollInterval)
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-ch:
-				if !pollTimer.Stop() {
-					select {
-					case <-pollTimer.C:
-					default:
-					}
-				}
-			case <-pollTimer.C:
-			}
-		} else {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-ch:
-			}
+		wake := s.waitCh
+		if w != nil {
+			wake = w.wakeCh
 		}
-
+		s.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+		case <-tick:
+		}
+		s.mu.Lock()
+		if w != nil && w.lease != nil {
+			return s.checkGrantLocked(ctx, w.lease)
+		}
 		if err := ctx.Err(); err != nil {
+			if w != nil {
+				s.removeTier0WaiterLocked(w)
+				s.dispatchTier0WaitersLocked()
+				s.broadcastLocked()
+			}
 			return nil, err
 		}
-
-		s.mu.Lock()
 		if s.closed {
-			s.mu.Unlock()
 			return nil, ErrSchedulerClosed
 		}
-		if lease, ok := s.tryGrantLocked(norm, time.Since(waitStart)); ok {
-			s.mu.Unlock()
-			return lease, nil
+		if w != nil {
+			s.dispatchTier0WaitersLocked()
+			if w.lease != nil {
+				s.broadcastLocked()
+				return s.checkGrantLocked(ctx, w.lease)
+			}
+		} else if lease, ok := s.tryGrantLocked(norm, time.Since(waitStart)); ok {
+			return s.checkGrantLocked(ctx, lease)
 		}
 	}
+}
+
+// Cancellation can win even after dispatch closed the waiter's wake channel.
+func (s *ResourceScheduler) checkGrantLocked(ctx context.Context, lease *ResourceLease) (*ResourceLease, error) {
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		lease.Release()
+		return nil, err
+	}
+	return lease, nil
 }
 
 func (s *ResourceScheduler) removeTier0WaiterLocked(target *tier0Waiter) {
@@ -727,16 +626,15 @@ func (s *ResourceScheduler) tryGrantLocked(req ResourceRequest, waited time.Dura
 	if req.Lane.Tier() == 0 && s.hasBudgetContendedTier0WaiterLocked() {
 		return nil, false
 	}
-	return s.tryGrantDirectLocked(req, waited)
+	return s.tryGrantDirectLocked(req, waited, s.IsSyncActive())
 }
 
-func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited time.Duration) (*ResourceLease, bool) {
+func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited time.Duration, syncing bool) (*ResourceLease, bool) {
 	if s.laneActive[req.Lane] {
 		return nil, false
 	}
-	syncing := s.IsSyncActive()
 	if req.Lane.Tier() > 0 {
-		if s.tier1BlockedByDemand() {
+		if s.tier1BlockedByDemand(req.Lane) {
 			return nil, false
 		}
 		if syncing {
@@ -756,7 +654,10 @@ func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited tim
 	if req.MemoryBytes > s.cfg.MaxMemoryBytes-s.usedMem {
 		return nil, false
 	}
-	maxCPU := s.effectiveMaxCPU()
+	maxCPU := s.cfg.IdleMaxCPUWorkers
+	if syncing {
+		maxCPU = s.cfg.SyncMaxCPUWorkers
+	}
 	availCPU := 0
 	if maxCPU > s.usedCPU {
 		availCPU = maxCPU - s.usedCPU
@@ -778,7 +679,7 @@ func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited tim
 	}
 	s.usedMem += req.MemoryBytes
 	s.usedCPU += grantCPU
-	s.publishMetricsLocked()
+	s.publishMetricsLocked(maxCPU)
 
 	return &ResourceLease{
 		sched:      s,
@@ -792,6 +693,7 @@ func (s *ResourceScheduler) tryGrantDirectLocked(req ResourceRequest, waited tim
 func (s *ResourceScheduler) releaseLease(l *ResourceLease) {
 	held := max(time.Duration(0), time.Since(l.acquiredAt))
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.laneActive[l.lane] {
 		s.laneActive[l.lane] = false
 		s.laneMem[l.lane] = 0
@@ -809,16 +711,15 @@ func (s *ResourceScheduler) releaseLease(l *ResourceLease) {
 		}
 		s.dispatchTier0WaitersLocked()
 		s.broadcastLocked()
-		s.publishMetricsLocked()
+		s.publishMetricsLocked(s.effectiveMaxCPU())
 	}
-	s.mu.Unlock()
 }
 
-func (s *ResourceScheduler) publishMetricsLocked() {
+func (s *ResourceScheduler) publishMetricsLocked(maxCPU int) {
 	s.metrics.memUsed.Update(saturatingInt64(s.usedMem))
 	s.metrics.memLimit.Update(saturatingInt64(s.cfg.MaxMemoryBytes))
 	s.metrics.cpuUsed.Update(int64(s.usedCPU))
-	s.metrics.cpuLimit.Update(int64(s.effectiveMaxCPU()))
+	s.metrics.cpuLimit.Update(int64(maxCPU))
 	s.metrics.tier0Waiters.Update(s.tier0Waiters.Load())
 	s.metrics.tier1Yields.Update(saturatingInt64(s.tier1Yields.Load()))
 	for id := LaneID(0); id < laneCount; id++ {
@@ -914,21 +815,27 @@ func (l *ResourceLease) CPUWorkers() int {
 	return l.cpuWorkers
 }
 
+func (l *ResourceLease) preempted() bool {
+	s := l.sched
+	return s.tier1BlockedByDemand(l.lane) || (s.IsSyncActive() &&
+		(l.memBytes > s.cfg.Tier1SyncMaxMemoryBytes || l.cpuWorkers > s.cfg.Tier1SyncMaxCPUWorkers))
+}
+
 // ShouldYield reports whether the holder should cooperatively pause or release
 // its lease between work chunks.
 //
 // Tier-0 lanes ALWAYS return false (100% duty drain, zero starvation).
 // Tier-1 lanes return true when:
-//   - any Tier-0 waiter is blocked on budget, OR
-//   - BackpressureActive() is true, OR
-//   - HasTier0Backlog() is true, OR
+//   - any Tier-0 waiter is queued, OR
+//   - backpressure or backlog blocks this lane, OR
+//   - sync has started and this lease exceeds its sync budget, OR
 //   - !SyncActive() && TipFence != nil && TipFence.ShouldYield().
 func (l *ResourceLease) ShouldYield() bool {
 	if l == nil || l.sched == nil || l.lane.Tier() == 0 || l.released.Load() {
 		return false
 	}
 	s := l.sched
-	if s.tier1BlockedByDemand() {
+	if l.preempted() {
 		l.recordTier1Yield()
 		return true
 	}
@@ -956,7 +863,7 @@ func (l *ResourceLease) YieldIfNeeded(ctx context.Context) error {
 		return nil
 	}
 	s := l.sched
-	if s.tier1BlockedByDemand() {
+	if l.preempted() {
 		l.recordTier1Yield()
 		return ErrTier1Preempted
 	}
@@ -965,7 +872,7 @@ func (l *ResourceLease) YieldIfNeeded(ctx context.Context) error {
 		if err := s.cfg.TipFence.YieldForForeground(ctx); err != nil {
 			return err
 		}
-		if s.tier1BlockedByDemand() {
+		if l.preempted() {
 			l.recordTier1Yield()
 			return ErrTier1Preempted
 		}

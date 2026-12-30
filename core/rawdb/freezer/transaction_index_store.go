@@ -50,6 +50,7 @@ type transactionIndexManifestRun struct {
 // currently cover disjoint contiguous block ranges. Lookup probes every run;
 // later geometric merging keeps that fan-out logarithmically bounded.
 type TransactionIndexStore struct {
+	closed       bool
 	mu           sync.RWMutex
 	base         string
 	runs         []*TransactionIndexRun
@@ -151,7 +152,7 @@ func cleanupUnreferencedTransactionIndexRunsWithSyncContext(ctx context.Context,
 // Any unreferenced run extending beyond selected.Coverage() or overlapping an
 // unauthorized tail gap (selected.Tail() > maxExpiredEnd) is preserved
 // (R25-P1-5, R27-P2-1, R28-P2-1).
-func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancientDir string, selected *TransactionIndexStore, maxExpiredEnd uint64, forceSyncDir bool) (transactionIndexOrphanCleanupResult, error) {
+func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancientDir string, selected *TransactionIndexStore, maxExpiredEnd uint64, forceSyncDir bool, pinned ...string) (transactionIndexOrphanCleanupResult, error) {
 	var result transactionIndexOrphanCleanupResult
 	if ctx == nil {
 		ctx = context.Background()
@@ -175,6 +176,11 @@ func cleanupUnreferencedTransactionIndexRunsWithFloor(ctx context.Context, ancie
 	}
 	defer dir.Close()
 	active := make(map[string]struct{}, len(selected.runs))
+	for _, p := range pinned {
+		if p != "" {
+			active[filepath.Base(p)] = struct{}{}
+		}
+	}
 	for _, run := range selected.runs {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -626,6 +632,7 @@ func (s *TransactionIndexStore) Close() error {
 	var errs []error
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	for _, run := range s.runs {
 		if err := run.Close(); err != nil {
 			errs = append(errs, err)
@@ -745,6 +752,9 @@ func (s *TransactionIndexStore) CandidatesSince(hash [32]byte, minBlock uint64) 
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, errClosed
+	}
 	var candidates []uint64
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		if s.runs[i].EndBlock() <= minBlock {

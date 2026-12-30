@@ -138,6 +138,13 @@ func newV2StreamingTableWriter(destPath, kind string, start, count uint64, frame
 		if len(dict) > v2BodiesDictMaxBytes {
 			return nil, fmt.Errorf("ancient V2 epoch writer: bodies dictionary %d exceeds max %d", len(dict), v2BodiesDictMaxBytes)
 		}
+		inspected, err := zstd.InspectDictionary(dict)
+		if err != nil {
+			return nil, fmt.Errorf("ancient V2: invalid bodies dictionary: %w", err)
+		}
+		if inspected.ID() != v2DictionaryID(start) {
+			return nil, fmt.Errorf("ancient V2: dictionary id %08x, want %08x", inspected.ID(), v2DictionaryID(start))
+		}
 		codec = v2CodecBodiesTrainedDict
 		dictCopy = bytes.Clone(dict)
 		dictCRC = crc32.Checksum(dictCopy, v2CRC)
@@ -225,13 +232,16 @@ func newV2StreamingTableWriter(destPath, kind string, start, count uint64, frame
 						return
 					default:
 					}
+					v2Work.startJob(job)
 					encoded := encodeV2FrameInto(enc, job.raw, job.dst)
+					v2Work.ready(job, encoded)
 					job.done <- encoded
 				}
 			}(w.encoders[i])
 		}
 	}
 
+	v2Work.add(v2SegmentsStarted, 1)
 	return w, nil
 }
 
@@ -245,8 +255,10 @@ func (w *v2StreamingTableWriter) appendRecord(record []byte) error {
 	if w.curRecords == 0 {
 		w.curFirst = w.written
 	}
+	span := v2Work.begin(v2StageRead)
 	w.curBuf = binary.AppendUvarint(w.curBuf, uint64(len(record)))
 	w.curBuf = append(w.curBuf, record...)
+	span.end()
 	if uint64(len(w.curBuf)) > v2MaxFrameBytes {
 		return fmt.Errorf("ancient V2 frame exceeds %d bytes at record %d", v2MaxFrameBytes, w.start+w.written)
 	}
@@ -259,13 +271,20 @@ func (w *v2StreamingTableWriter) appendRecord(record []byte) error {
 }
 
 func (w *v2StreamingTableWriter) writeEncodedFrame(frame v2EncodedFrame) error {
+	span := v2Work.begin(v2StageWrite)
+	defer span.end()
 	pos, err := w.file.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
-	if _, err := w.file.Write(frame.compressed); err != nil {
+	n, err := w.file.Write(frame.compressed)
+	v2Work.add(v2WriteReturned, int64(n))
+	if err != nil {
 		return err
 	}
+	v2Work.add(v2WriteFrames, 1)
+	v2Work.add(v2WriteRaw, int64(frame.rawBytes))
+	v2Work.add(v2WriteCompressed, int64(len(frame.compressed)))
 	w.frames = append(w.frames, v2FrameEntry{
 		firstRecord:     frame.first,
 		records:         frame.records,
@@ -283,16 +302,21 @@ func (w *v2StreamingTableWriter) drainOne() error {
 	w.pending[0] = nil
 	w.pending = w.pending[1:]
 	w.inputBytes -= job.footprint
+	v2Work.writing(job)
 	err := w.writeEncodedFrame(encoded)
+	v2Work.release(job, err != nil)
 	if err != nil {
 		return err
 	}
 	job.dst = nil
+	before := w.reusableOutput.bytes
 	w.reusableOutput.put(encoded.compressed)
+	v2Work.add(v2IdleOutputCap, int64(w.reusableOutput.bytes-before))
 	encoded.compressed = nil
 	if job.footprint <= v2CompressionInputBytes-w.reusableBytes {
 		w.reusableInput = append(w.reusableInput, job.raw.data[:0])
 		w.reusableBytes += job.footprint
+		v2Work.add(v2IdleInputCap, int64(job.footprint))
 	}
 	job.raw.data = nil
 	return nil
@@ -314,6 +338,8 @@ func (w *v2StreamingTableWriter) flushCurrentFrame() error {
 		data:    w.curBuf,
 	}
 	w.curRecords = 0
+	v2Work.add(v2ReadFrames, 1)
+	v2Work.add(v2ReadRaw, int64(len(raw.data)))
 
 	if w.workers <= 1 {
 		encoded := encodeV2Frame(w.primaryEncoder, raw)
@@ -340,12 +366,14 @@ func (w *v2StreamingTableWriter) flushCurrentFrame() error {
 	}
 
 	dst := w.reusableOutput.take()
+	v2Work.add(v2IdleOutputCap, -int64(cap(dst)))
 	job := &v2FrameEncodeJob{
 		raw:       raw,
 		dst:       dst,
 		footprint: footprint,
 		done:      make(chan v2EncodedFrame, 1),
 	}
+	v2Work.admit(job)
 	w.pending = append(w.pending, job)
 	w.inputBytes += footprint
 	w.jobs <- job
@@ -356,6 +384,7 @@ func (w *v2StreamingTableWriter) flushCurrentFrame() error {
 		w.reusableInput[n-1] = nil
 		w.reusableInput = w.reusableInput[:n-1]
 		w.reusableBytes -= uint64(cap(w.curBuf))
+		v2Work.add(v2IdleInputCap, -int64(cap(w.curBuf)))
 	} else {
 		w.curBuf = make([]byte, 0, 64<<10)
 	}
@@ -380,6 +409,12 @@ func (w *v2StreamingTableWriter) stopPipeline() {
 		w.primaryEncoder.Close()
 		w.primaryEncoder = nil
 	}
+	for _, job := range w.pending {
+		v2Work.release(job, true)
+	}
+	v2Work.add(v2IdleInputCap, -int64(w.reusableBytes))
+	v2Work.add(v2IdleOutputCap, -int64(w.reusableOutput.bytes))
+	w.reusableOutput = v2FrameOutputPool{}
 	w.pending = nil
 	w.reusableInput = nil
 }
@@ -395,7 +430,8 @@ func (w *v2StreamingTableWriter) finish() error {
 		return err
 	}
 	w.stopPipeline()
-
+	span := v2Work.begin(v2StageFinalize)
+	defer span.end()
 	if uint64(len(w.frames)) != w.frameCount {
 		return fmt.Errorf("ancient V2 epoch writer: %s frame count %d, want %d", w.kind, len(w.frames), w.frameCount)
 	}
@@ -441,15 +477,9 @@ func (w *v2StreamingTableWriter) finish() error {
 		return err
 	}
 	w.file = nil
-	if err := os.Rename(w.tempName, w.destPath); err != nil {
-		_ = os.Remove(w.tempName)
-		w.tempName = ""
-		return err
-	}
-	w.tempName = ""
-	if err := v2SegmentSyncDir(filepath.Dir(w.destPath)); err != nil {
-		return err
-	}
+	// Leave the verified file private until the generation check under
+	// the freezer writer lock. abort owns the temporary name until then.
+	v2Work.add(v2SegmentsCompleted, 1)
 	w.finalized = true
 	return nil
 }
@@ -459,6 +489,9 @@ func (w *v2StreamingTableWriter) abort() {
 		return
 	}
 	w.aborted = true
+	if !w.finalized {
+		v2Work.add(v2SegmentsFailed, 1)
+	}
 	w.stopPipeline()
 	if w.file != nil {
 		_ = w.file.Close()
@@ -755,7 +788,6 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 	defer func() {
 		if retErr != nil {
 			w.f.v2OrphanTempsDirty.Store(true)
-			w.cleanupUnpublished()
 		}
 		w.closeResources()
 	}()
@@ -785,11 +817,10 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 		if err := tw.finish(); err != nil {
 			return result, fmt.Errorf("finalize ancient V2 %s segment %d: %w", tw.kind, start, err)
 		}
-		w.unpublished = append(w.unpublished, tw.destPath)
 
 		// Verify header, frame table, dictionary, every compressed frame CRC &
 		// Zstd decode, plus 3 boundary payload equality checks — OFF-LOCK.
-		if err := verifyV2SegmentWithBoundarySpotChecks(ctx, tw.destPath, tw.kind, start, count, w.opts.FrameBlocks, w.checkIdx, checkSnapshots[idx]); err != nil {
+		if err := verifyV2SegmentWithBoundarySpotChecks(ctx, tw.tempName, tw.kind, start, count, w.opts.FrameBlocks, w.checkIdx, checkSnapshots[idx]); err != nil {
 			return result, err
 		}
 	}
@@ -803,6 +834,8 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 	txPublished := false
 	defer func() {
 		if retErr != nil && !txPublished {
+			w.f.v2Migrate.Lock()
+			defer w.f.v2Migrate.Unlock()
 			if !transactionIndexManifestReferencesPath(w.f.datadir, txPath) {
 				_ = removeUnpublishedTransactionIndexRun(txPath)
 			}
@@ -858,6 +891,7 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 		w.f.writeLock.Lock()
 		defer w.f.writeLock.Unlock()
 
+		defer w.cleanupUnpublished()
 		bytesBefore = w.f.selectedPhysicalBytes(tables, true)
 		endMigratePub, pubGateErr := w.f.beginV2MigratePublication()
 		if pubGateErr != nil {
@@ -865,7 +899,6 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 		}
 		defer endMigratePub()
 
-		manifestRenamed := false
 		if err := w.f.withRecoveryCheckReadLock(true, func() error {
 			if w.f.hasUnresolvedV2Publication() {
 				return errV2LayoutChanged
@@ -882,10 +915,23 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 			if err != nil {
 				return err
 			}
+			for _, tw := range tableWriters {
+				if err := os.Rename(tw.tempName, tw.destPath); err != nil {
+					return err
+				}
+				tw.tempName = ""
+				w.unpublished = append(w.unpublished, tw.destPath)
+				if err := v2SegmentSyncDir(filepath.Dir(tw.destPath)); err != nil {
+					return err
+				}
+			}
 			wasPending := w.f.hasUnresolvedV2Publication()
 			w.f.v2PublishPending.Store(true)
 			renamed, pubErr := publishV2ManifestWithRenamed(w.base, manifest)
-			manifestRenamed = renamed
+			if renamed {
+				w.unpublished = nil
+				w.f.recordDurableV2Coverage(end)
+			}
 			if pubErr != nil {
 				w.f.v2OrphanTempsDirty.Store(true)
 				if !renamed && !wasPending && w.f.v2DurableCoverage.Load() <= w.f.V2Coverage() {
@@ -897,17 +943,14 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 			}
 			return nil
 		}); err != nil {
-			if !manifestRenamed {
-				w.cleanupUnpublished()
-			}
+
 			if errors.Is(err, errV2LayoutChanged) {
 				return err
 			}
 			return fmt.Errorf("publish ancient V2 epoch %d: %w", start, err)
 		}
 		// Manifest is now durable on disk; never unlink its segment files on a later error.
-		w.unpublished = nil
-		w.f.recordDurableV2Coverage(end)
+
 		installedTailBefore := w.f.V2Tail()
 
 		txBase := filepath.Join(w.f.datadir, transactionIndexDirectoryName)
@@ -983,10 +1026,9 @@ func (w *V2EpochWriter) CommitAndInstall(ctx context.Context) (result V2Migratio
 		}
 		w.f.recordDurableTxIndexCoverage(end)
 
-		// Step 1 already ran full off-lock Zstd decompression + frame CRC +
-		// boundary verification on all 3 immutable segment files, so keep the
-		// critical section under tailMutation/v2Migrate/writeLock metadata-only.
-		if err := verifyV2PublishedManifestAndPayloads(w.base, manifest, installedTailBefore, start, false); err != nil {
+		// Step 1 verified private files. Recheck the compressed payloads at
+		// their published paths before installing readers and allowing hot prune.
+		if err := verifyV2PublishedManifestAndPayloads(w.base, manifest, installedTailBefore, start, true); err != nil {
 			return fmt.Errorf("verify published ancient V2 after epoch %d: %w", start, err)
 		}
 
@@ -1055,7 +1097,6 @@ func (w *V2EpochWriter) Abort() {
 	if w == nil {
 		return
 	}
-	w.cleanupUnpublished()
 	w.closeResources()
 }
 

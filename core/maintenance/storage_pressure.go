@@ -17,6 +17,7 @@ type StoragePressure struct {
 	StallDuration time.Duration
 
 	L0Sublevels                 int
+	L0ReadAmp                   int
 	L0CompactionThreshold       int
 	L0StopWritesThreshold       int
 	MemTableCount               int64
@@ -32,6 +33,15 @@ type StoragePressure struct {
 	DeviceBusyPPM    uint64
 	DeviceQueueMilli uint64
 	DeviceAwait      time.Duration
+}
+
+func (p StoragePressure) l0Overlap() int {
+	// Legacy samples only reported the sublevel count. A non-empty L0
+	// always has positive overlap on a live Pebble version.
+	if p.L0ReadAmp == 0 && p.L0Sublevels > 0 {
+		return p.L0Sublevels
+	}
+	return p.L0ReadAmp
 }
 
 // HardLimitReached rejects new optional heavy work when a fresh engine sample
@@ -51,7 +61,8 @@ func (p StoragePressure) HardLimitReached(now time.Time) bool {
 		return true
 	}
 	if p.MemTableStopWritesThreshold > 0 {
-		limitMultiplier := max(1, p.MemTableStopWritesThreshold-1)
+		// One mutable arena remains allocated even after a complete drain.
+		limitMultiplier := max(2, p.MemTableStopWritesThreshold-1)
 		// Pebble's makeRoomForWrite enforces memtable stop-writes on total
 		// queued bytes (MemTableStopWritesThreshold * MemTableSize), NOT raw
 		// queue length: during initial startup ramp (256 KiB -> 512 KiB -> ...
@@ -72,7 +83,7 @@ func (p StoragePressure) HardLimitReached(now time.Time) bool {
 		// Compute floor(3*stop/4) without overflowing an otherwise valid int.
 		stop := p.L0StopWritesThreshold
 		limit := max(1, (stop/4)*3+(stop%4)*3/4)
-		return p.L0Sublevels >= limit
+		return p.l0Overlap() >= limit
 	}
 	return false
 }

@@ -40,7 +40,7 @@ func makeCallTraceFrame(t *testing.T, blockNum, beginTx uint64, txCount uint32, 
 		PrecompilePresenceMask: mask,
 		Entries:                entries,
 	}
-	raw, err := EncodeCallTraceBlockFrame(rec, testHash(byte(blockNum^0x33)), beginTx)
+	raw, err := EncodeCallTraceBlockFrame(rec, testHash(byte(blockNum)), beginTx)
 	if err != nil {
 		t.Fatalf("EncodeCallTraceBlockFrame(%d): %v", blockNum, err)
 	}

@@ -523,6 +523,7 @@ type ChainEpochFinalizeOptions struct {
 
 // ChainEpochFinalizeResult summarizes a single FinalizeChainEpoch execution.
 type ChainEpochFinalizeResult struct {
+	ReclaimedHotBytes      uint64
 	StartBlock             uint64
 	EndBlock               uint64
 	EventLogPublished      bool
@@ -622,7 +623,7 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		// Ancient V2 already covers [start, end) (prior crash between V2 commit
 		// and tx-index publish or hot prune). Finish any lagging tx-index
 		// recovery and O(1) hot cleanup idempotently.
-		if opts.ExternalizeV2ReceiptLogs && opts.EventLogPublisher != nil && hasEventLogSpan {
+		if (opts.BuildEventLogs || opts.ExternalizeV2ReceiptLogs) && opts.EventLogPublisher != nil && hasEventLogSpan {
 			covered, covErr := opts.EventLogPublisher.ReceiptLogRangeCovered(eventLogFrom, eventLogTo)
 			if covErr != nil {
 				return result, fmt.Errorf("freezer: verify event-log coverage [%d,%d] before lagging hot prune: %w", eventLogFrom, eventLogTo, covErr)
@@ -632,6 +633,13 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 			}
 			if err := ensureEventLogPublisherDirSynced(opts.EventLogPublisher); err != nil {
 				return result, fmt.Errorf("freezer: ensure event-log manifest dir synced [%d,%d] before lagging hot prune: %w", eventLogFrom, eventLogTo, err)
+			}
+			h, err := resolveCommittedBlockHash(ctx, opts.Source, opts.Freezer, hi)
+			if err != nil {
+				return result, err
+			}
+			if err := advanceEventLogBuildStageMonotonic(opts.Source.DB(), hi, h); err != nil {
+				return result, err
 			}
 			result.EventLogSkippedCovered = true
 		}
@@ -643,7 +651,7 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		}
 		result.V2SkippedCovered = true
 		if opts.Source != nil {
-			opts.Source.OnEpochFrozen(end)
+			notifyEpochFrozen(opts.Source, end, result.ReclaimedHotBytes)
 		}
 		if opts.OnCoverageAdvanced != nil {
 			opts.OnCoverageAdvanced(opts.Freezer.V2Coverage())
@@ -785,6 +793,7 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		externalize:  opts.ExternalizeV2ReceiptLogs,
 		evStream:     evStream,
 		v2Writer:     v2Writer,
+		reclaimed:    &result.ReclaimedHotBytes,
 		onBlock: func(num uint64, blockHash, extraSRHash tcommon.Hash, hasStateRoot bool) error {
 			if num == hi && blockHash != terminalHash {
 				return fmt.Errorf("freezer: scanned terminal block %d hash %s does not match snapshot header %s",
@@ -868,6 +877,11 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 			return result, fmt.Errorf("freezer: ensure event-log manifest dir synced [%d,%d] before V2 commit: %w", eventLogFrom, eventLogTo, err)
 		}
 	}
+	if result.EventLogSkippedCovered {
+		if err := advanceEventLogBuildStageMonotonic(opts.Source.DB(), hi, terminalHash); err != nil {
+			return result, err
+		}
+	}
 	v2Res, err := v2Writer.CommitAndInstall(ctx)
 	if err != nil {
 		return result, fmt.Errorf("freezer: commit and install V2 epoch [%d,%d): %w", start, end, err)
@@ -880,9 +894,13 @@ func FinalizeChainEpoch(ctx context.Context, opts ChainEpochFinalizeOptions) (re
 		}
 	}
 
+	if err := verifyInstalledEpoch(opts.Freezer, start, hi); err != nil {
+		return result, err
+	}
+
 	// Phase 4a (Durability Step 3): Advance UnfrozenTxIndex coverage strictly
 	// AFTER f.v2 and f.txIndex are both installed (zero visibility gap).
-	opts.Source.OnEpochFrozen(end)
+	notifyEpochFrozen(opts.Source, end, result.ReclaimedHotBytes)
 	if opts.OnCoverageAdvanced != nil {
 		opts.OnCoverageAdvanced(end)
 	}
@@ -1160,6 +1178,7 @@ func (v *epochSnapshotView) resolveStateRootRaw(num uint64, canonHash, rawBlockH
 }
 
 type epochScanParams struct {
+	reclaimed    *uint64
 	start        uint64
 	end          uint64
 	frameBlocks  uint32
@@ -1345,6 +1364,9 @@ func scanAndFanoutEpoch(ctx context.Context, view *epochSnapshotView, p epochSca
 				bodyRaw:   bodyRaw,
 				txInfoRaw: txInfoRaw,
 			})
+			if p.reclaimed != nil {
+				*p.reclaimed += uint64(len(bodyRaw)) + uint64(len(txInfoRaw)) + epochBlockMetadataOverheadB
+			}
 			chunkBytes += len(bodyRaw) + len(txInfoRaw)
 			cur++
 			if chunkBytes >= maxEpochChunkBytes {
@@ -1441,7 +1463,7 @@ func extractBlockHeaderHashStrict(ctx context.Context, num uint64, rawBody []byt
 	if decErr != nil {
 		return tcommon.Hash{}, decErr
 	}
-	return blk.Hash(), nil
+	return coretypes.CanonicalJavaBlockHash(blk), nil
 }
 
 func isKnownBlockHeaderRawField(field protowire.Number, wireType protowire.Type) bool {
@@ -1582,6 +1604,40 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		}
 	}
 
+	// Stay on the wire fast path unless a receipt may use the alternate
+	// transaction identity. The block validator checks both index hashes.
+	var txs []*coretypes.Transaction
+	decodeTxs := func() error {
+		if txs == nil {
+			block, err := decodeDirectV2BlockBorrowed(raw.num, raw.bodyRaw)
+			if err != nil {
+				return err
+			}
+			txs = block.Transactions()
+		}
+		return nil
+	}
+	prepare := func(external bool) ([]byte, error) {
+		if txs == nil {
+			data, err := rawdb.PrepareAncientV2TransactionInfosForHashes(raw.num, txHashes, raw.txInfoRaw, raw.bodyRaw, external)
+			if err == nil {
+				return data, nil
+			}
+			if err := decodeTxs(); err != nil {
+				return nil, err
+			}
+		}
+		return rawdb.PrepareAncientV2TransactionInfos(raw.num, txs, raw.txInfoRaw, raw.bodyRaw, external)
+	}
+	prepareDecoded := func(ret *corepb.TransactionRet, external bool) ([]byte, error) {
+		if txs == nil {
+			data, err := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, ret, txHashes, raw.txInfoRaw, raw.bodyRaw, external)
+			if err == nil {
+				return data, nil
+			}
+		}
+		return prepare(external)
+	}
 	if wantEvents && len(raw.txInfoRaw) > 0 {
 		// Wire-only fast path for logless blocks: validates block numbers,
 		// tx hashes, and proto3 wire framing without allocating a TransactionRet
@@ -1610,8 +1666,17 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 			return out, txHashes
 		}
 		if err := rawdb.ValidateTransactionInfosForHashes(raw.num, txHashes, ret.Transactioninfo, "chain epoch finalizer"); err != nil {
-			out.err = err
-			return out, txHashes
+			if out.err = decodeTxs(); out.err != nil {
+				return out, txHashes
+			}
+			if out.err = rawdb.ValidateTransactionInfosForBlock(raw.num, txs, ret.Transactioninfo, "chain epoch finalizer"); out.err != nil {
+				return out, txHashes
+			}
+			for i, info := range ret.Transactioninfo {
+				if len(info.Id) > 0 {
+					info.Id = txHashes[i].Bytes()
+				}
+			}
 		}
 		hasLogs := false
 		for _, info := range ret.Transactioninfo {
@@ -1627,7 +1692,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		}
 		if hasLogs {
 			out.eventInfos = ret.Transactioninfo
-			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, &ret, txHashes, raw.txInfoRaw, raw.bodyRaw, externalize)
+			prepared, prepErr := prepareDecoded(&ret, externalize)
 			if prepErr != nil {
 				out.err = prepErr
 				return out, txHashes
@@ -1636,7 +1701,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		} else {
 			// Zero logs: EventLogV8StreamWriter omits empty blocks, and
 			// log externalization is an exact no-op returning ID-compacted wire bytes.
-			prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosDecoded(raw.num, &ret, txHashes, raw.txInfoRaw, raw.bodyRaw, false)
+			prepared, prepErr := prepareDecoded(&ret, false)
 			if prepErr != nil {
 				out.err = prepErr
 				return out, txHashes
@@ -1646,7 +1711,7 @@ func prepareEpochBlock(ctx context.Context, raw epochRawBlockItem, wantEvents, e
 		return out, txHashes
 	}
 
-	prepared, prepErr := rawdb.PrepareAncientV2TransactionInfosForHashes(raw.num, txHashes, raw.txInfoRaw, raw.bodyRaw, externalize)
+	prepared, prepErr := prepare(externalize)
 	if prepErr != nil {
 		out.err = prepErr
 		return out, txHashes
@@ -1729,6 +1794,24 @@ func writeFrozenEpochStagesBatch(db ethdb.KeyValueStore, target uint64, hash tco
 // finishLaggingEpochHotPrune idempotently completes O(1) hot cleanup and
 // stage updates for an already-committed Ancient V2 epoch [start, hi] after a
 // crash between V2 commit and hot deletion.
+func verifyInstalledEpoch(fz EpochFreezerStore, lo, hi uint64) error {
+	if fz.V2Coverage() <= hi || fz.TransactionIndexCoverage() <= hi {
+		return fmt.Errorf("freezer: incomplete coverage through %d", hi)
+	}
+	for _, table := range []string{rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots} {
+		for _, n := range []uint64{lo, hi} {
+			ok, err := fz.HasAncient(table, n)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("freezer: missing installed %s segment at %d", table, n)
+			}
+		}
+	}
+	return nil
+}
+
 func finishLaggingEpochHotPrune(ctx context.Context, source ChainEpochSource, fz EpochFreezerStore, start, hi uint64, deleteRestoreBridge bool) (pruned bool, usedO1 bool, allCanonical bool, err error) {
 	db := source.DB()
 	deleteLo := max(start, uint64(1))
@@ -1768,38 +1851,28 @@ func finishLaggingEpochHotPrune(ctx context.Context, source ChainEpochSource, fz
 	allCanonical = binary.BigEndian.Uint64(terminalHash[:8]) == hi
 	var fallbackHashes []tcommon.Hash
 	var fallbackSRMask []bool
-	if deleteLo <= hi && allCanonical {
-		// Verify canonical height-prefix across [deleteLo, hi] (bounded to
-		// at most 2 epochs so crash recovery at high heights stays O(epoch),
-		// falling back to endpoint + sample checks on multi-million-block gaps).
-		v2Tail := fz.V2Tail()
-		if deleteLo >= v2Tail {
-			span := hi - deleteLo + 1
-			if span <= 2*defaultV2SegmentBlocks {
-				for n := deleteLo; n <= hi; n++ {
-					if err := ctx.Err(); err != nil {
-						return false, false, false, err
-					}
-					h, hErr := resolveCommittedBlockHash(ctx, source, fz, n)
-					if hErr != nil {
-						return false, false, false, hErr
-					}
-					if binary.BigEndian.Uint64(h[:8]) != n {
-						allCanonical = false
-						break
-					}
-				}
-			} else {
-				for _, n := range []uint64{deleteLo, deleteLo + span/2, hi} {
-					h, hErr := resolveCommittedBlockHash(ctx, source, fz, n)
-					if hErr != nil {
-						return false, false, false, hErr
-					}
-					if binary.BigEndian.Uint64(h[:8]) != n {
-						allCanonical = false
-						break
-					}
-				}
+	if lo := max(deleteLo, fz.V2Tail()); lo <= hi && hasHot {
+		if err := verifyInstalledEpoch(fz, lo, hi); err != nil {
+			return false, false, false, err
+		}
+		if verifier, ok := fz.(interface {
+			VerifyPersistentRangeContext(context.Context, uint64, uint64, ...string) error
+		}); ok {
+			if err := verifier.VerifyPersistentRangeContext(ctx, lo, hi+1, rawdbAncientBlocks, rawdbAncientTxInfos, rawdbAncientStateRoots); err != nil {
+				return false, false, false, err
+			}
+		}
+		for n := lo; n <= hi; n++ {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, err
+			}
+			h, err := resolveCommittedBlockHash(ctx, source, fz, n)
+			if err != nil {
+				return false, false, false, err
+			}
+			if binary.BigEndian.Uint64(h[:8]) != n {
+				allCanonical = false
+				break
 			}
 		}
 	}

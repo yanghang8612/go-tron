@@ -542,7 +542,6 @@ func (idx *callTraceTipIndex) flushActiveLocked() error {
 	// activeHits never grows past maxBytes; CallTraceView falls back to raw .cjrn.
 	idx.dropActiveLocked()
 	if err != nil {
-		idx.writeErrors.Add(1)
 		return err
 	}
 	idx.chunks = append(idx.chunks, chunk)
@@ -559,12 +558,16 @@ func (idx *callTraceTipIndex) ReclaimUpTo(toBlock uint64) error {
 	kept := idx.chunks[:0]
 	for _, c := range idx.chunks {
 		if c.toBlock <= toBlock {
+			if c.refCount.Load() > 1 {
+				protectDetached(c.file)
+			}
 			c.unlinkOnRelease.Store(true)
 			detached = append(detached, c)
 		} else {
 			kept = append(kept, c)
 		}
 	}
+	clear(idx.chunks[len(kept):])
 	idx.chunks = kept
 	if idx.hasActive && idx.activeTo <= toBlock {
 		idx.dropActiveLocked()
@@ -588,12 +591,16 @@ func (idx *callTraceTipIndex) TruncateAbove(height uint64) (bool, error) {
 	kept := idx.chunks[:0]
 	for _, c := range idx.chunks {
 		if c.toBlock > height {
+			if c.refCount.Load() > 1 {
+				protectDetached(c.file)
+			}
 			c.unlinkOnRelease.Store(true)
 			detached = append(detached, c)
 		} else {
 			kept = append(kept, c)
 		}
 	}
+	clear(idx.chunks[len(kept):])
 	idx.chunks = kept
 	idx.dropActiveLocked()
 	idx.mu.Unlock()
@@ -618,6 +625,9 @@ func (idx *callTraceTipIndex) Reset() (map[string]struct{}, error) {
 	idx.dropActiveLocked()
 	var maxSeq uint64
 	for _, c := range detached {
+		if c.refCount.Load() > 1 {
+			protectDetached(c.file)
+		}
 		c.unlinkOnRelease.Store(true)
 		if c.seq > maxSeq {
 			maxSeq = c.seq

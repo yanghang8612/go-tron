@@ -255,3 +255,19 @@ func deleteBlockScopedDerivedHotRows(db ethdb.KeyValueStore, lo, hi uint64) erro
 	}
 	return nil
 }
+
+// ChainEpochFrozenBytesObserver optionally receives the measured hot rows
+// instead of OnEpochFrozen. A replay without a new scan reports zero bytes.
+type ChainEpochFrozenBytesObserver interface {
+	OnEpochFrozenWithBytes(epochEnd, reclaimedHotBytes uint64)
+}
+
+const epochBlockMetadataOverheadB = 128
+
+func notifyEpochFrozen(source ChainEpochSource, end, reclaimed uint64) {
+	if observer, ok := source.(ChainEpochFrozenBytesObserver); ok {
+		observer.OnEpochFrozenWithBytes(end, reclaimed)
+	} else {
+		source.OnEpochFrozen(end)
+	}
+}

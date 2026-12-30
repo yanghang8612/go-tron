@@ -95,6 +95,7 @@ type Freezer struct {
 	// serializes logical head/layout mutations and readers inspecting layout.
 	v2BuildMu          sync.Mutex
 	txCompactMu        sync.Mutex
+	preparedMergePath  string // guarded by v2Migrate, one writer under txCompactMu
 	tailMutation       sync.Mutex
 	v2Migrate          sync.Mutex
 	writeLock          sync.RWMutex
@@ -183,7 +184,19 @@ func (f *Freezer) HasPendingV2ExpiryCleanup() bool {
 	if f == nil {
 		return false
 	}
-	return f.v2ExpiredSyncPending.Load() || f.txIndexCleanupPending.Load()
+	if f.v2ExpiredSyncPending.Load() || f.txIndexCleanupPending.Load() {
+		return true
+	}
+	f.txIndexMu.RLock()
+	defer f.txIndexMu.RUnlock()
+	return f.hasExpirableTxRunsLocked()
+}
+
+// A retained run may straddle the tail. Only whole runs can be retired.
+func (f *Freezer) hasExpirableTxRunsLocked() bool {
+	tail := f.V2Tail()
+	s := f.txIndex
+	return s != nil && s.tail < tail && (len(s.manifestRuns) == 0 || s.manifestRuns[0].EndBlock <= tail)
 }
 
 func (f *Freezer) configuredTableSet() map[string]struct{} {
@@ -1339,43 +1352,9 @@ func NewFreezer(datadir string, namespace string, readonly bool, _ uint32, table
 				}
 			}
 			if freezer.txIndex != nil && freezer.txIndex.Tail() < freezer.v2.tail {
-				liveTxTail := freezer.txIndex.Tail()
-				liveTxCov := freezer.txIndex.Coverage()
-				authorizedTail, effectiveTarget, needsWrite, authErr := planTransactionIndexTailExpiry(cleanDir, liveTxTail, liveTxCov, freezer.v2.tail, freezer.v2.coverage)
-				if authErr != nil {
-					freezerLog.Warn("Reconcile expired tx-index tail rejected", "db", cleanDir, "tail", freezer.v2.tail, "err", authErr)
-				} else {
-					var (
-						newTxTail = authorizedTail
-						changed   bool
-						expErr    error
-					)
-					if needsWrite {
-						newTxTail, _, changed, expErr = expireTransactionIndexTail(cleanDir, effectiveTarget)
-					}
-					if expErr != nil {
-						freezerLog.Warn("Reconcile expired tx-index tail failed", "db", cleanDir, "tail", freezer.v2.tail, "err", expErr)
-					} else if newTxTail != authorizedTail {
-						freezerLog.Warn("Reconciled tx-index tail diverged from authorized tail", "db", cleanDir, "got", newTxTail, "want", authorizedTail)
-					} else if changed || authorizedTail != liveTxTail {
-						if refreshed, openErr := OpenTransactionIndexStore(cleanDir); openErr == nil {
-							minCov := liveTxCov
-							if authorizedTail > minCov {
-								minCov = authorizedTail
-							}
-							if valErr := validateReplacementTxIndex("reconcile startup expired transaction index", refreshed, authorizedTail, minCov, freezer.v2.coverage); valErr != nil {
-								_ = refreshed.Close()
-								freezerLog.Warn("Reconciled tx-index rejected", "db", cleanDir, "tail", freezer.v2.tail, "err", valErr)
-							} else if syncErr := syncPublishedTransactionIndexDirs(cleanDir, refreshed); syncErr != nil {
-								_ = refreshed.Close()
-								freezerLog.Warn("Sync reconciled tx-index dirs failed", "db", cleanDir, "tail", freezer.v2.tail, "err", syncErr)
-							} else {
-								_ = freezer.txIndex.Close()
-								freezer.txIndex = refreshed
-								freezer.recordDurableTxIndexCoverage(refreshed.Coverage())
-							}
-						}
-					}
+				if _, err := freezer.expireTransactionIndexTailLocked(freezer.v2.tail); err != nil {
+					closeOnErr()
+					return nil, fmt.Errorf("reconcile startup expired transaction index: %w", err)
 				}
 			}
 		}
@@ -1473,6 +1452,9 @@ func (f *Freezer) TransactionIndexCandidates(hash [32]byte) ([]uint64, error) {
 	}
 	f.txIndexMu.RLock()
 	defer f.txIndexMu.RUnlock()
+	if f.closed.Load() {
+		return nil, errClosed
+	}
 	if f.txIndex == nil {
 		return nil, nil
 	}
@@ -1490,6 +1472,9 @@ func (f *Freezer) TransactionIndexCandidatesSince(hash [32]byte, minBlock uint64
 	}
 	f.txIndexMu.RLock()
 	defer f.txIndexMu.RUnlock()
+	if f.closed.Load() {
+		return nil, errClosed
+	}
 	if f.txIndex == nil {
 		return nil, nil
 	}
@@ -1688,6 +1673,11 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 		f.v2Migrate.Lock()
 		defer f.v2Migrate.Unlock()
 		return f.withRecoveryCheckReadLock(false, func() error {
+			if f.hasExpirableTxRunsLocked() {
+				if _, err := f.expireTransactionIndexTailLocked(f.V2Tail()); err != nil {
+					return err
+				}
+			}
 			current := f.txIndex
 			var reloadedFloor uint64
 			reloadedAuthorized := false
@@ -1762,7 +1752,18 @@ func (f *Freezer) compactTransactionIndexWithStatsContext(ctx context.Context, m
 	}
 
 	// Phase 2: build + verify merged .gtxi COMPLETELY OFF v2Migrate & writeLock.
-	prepared, ok, err := prepareTransactionIndexMergeContext(ctx, f.datadir, maxRows)
+	// Reserve the output before the off-lock build creates a canonical run.
+	// Every live orphan sweep takes v2Migrate and sees this reservation.
+	defer func() {
+		f.v2Migrate.Lock()
+		f.preparedMergePath = ""
+		f.v2Migrate.Unlock()
+	}()
+	prepared, ok, err := prepareTransactionIndexMergeContext(ctx, f.datadir, maxRows, func(path string) {
+		f.v2Migrate.Lock()
+		f.preparedMergePath = path
+		f.v2Migrate.Unlock()
+	})
 	if err != nil {
 		f.txIndexCleanupPending.Store(true)
 		return stats, err
@@ -2840,7 +2841,7 @@ func (f *Freezer) cleanupTxIndexOrphansWithPending(ctx context.Context, selected
 			}
 		}
 	}
-	cleanup, err := cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, f.datadir, selected, floor, forceSync || hasPendingMarker)
+	cleanup, err := cleanupUnreferencedTransactionIndexRunsWithFloor(ctx, f.datadir, selected, floor, forceSync || hasPendingMarker, f.preparedMergePath)
 	if err != nil {
 		return cleanup, err
 	}
@@ -2896,7 +2897,9 @@ func (f *Freezer) expireTransactionIndexTailLocked(targetTail uint64) (uint64, e
 		}
 		newTail, _, changed, err = expireTransactionIndexTail(f.datadir, effectiveTarget)
 		if err != nil {
-			return 0, err
+			f.txIndexCleanupPending.Store(true)
+			// Adoption requires a fresh manifest read and directory sync on retry.
+			return liveTxTail, err
 		}
 	}
 	if newTail != authorizedTail {

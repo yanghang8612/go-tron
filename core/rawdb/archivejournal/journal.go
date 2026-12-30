@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/tronprotocol/go-tron/common"
 	"github.com/tronprotocol/go-tron/core/rawdb"
 )
 
@@ -62,20 +63,20 @@ func DefaultLiveTipStateSealLimits() StateSealLimits {
 
 // Config configures a dual-stream Archive Journal.
 type Config struct {
-	Dir                     string
-	StateEnabled            bool
-	CallTracesEnabled       bool
-	BulkStateLimits         StateSealLimits
-	LiveTipStateLimits      StateSealLimits
+	Dir                      string
+	StateEnabled             bool
+	CallTracesEnabled        bool
+	BulkStateLimits          StateSealLimits
+	LiveTipStateLimits       StateSealLimits
 	LiveTipActiveIndexMax    int64
 	MaxSealedIndexBytes      int64
 	MaxTotalSealedIndexBytes int64
 	MaxOpenSealedFDs         int
-	CallTraceEpochBlocks    uint64
-	CallTraceTipChunkBlocks uint64
-	CallTraceTipIndexMax    int64
-	CallTraceMaxExtentBytes int64
-	SyncActive              func() bool
+	CallTraceEpochBlocks     uint64
+	CallTraceTipChunkBlocks  uint64
+	CallTraceTipIndexMax     int64
+	CallTraceMaxExtentBytes  int64
+	SyncActive               func() bool
 }
 
 func (c Config) withDefaults() Config {
@@ -229,6 +230,7 @@ type FlushedBlockFrames struct {
 
 // Journal coordinates the StateHistory and CallTraces append-only journal streams.
 type Journal struct {
+	recoveryErr   atomic.Pointer[error]
 	cfg           Config
 	fs            journalFS
 	state         *stateStream
@@ -279,7 +281,17 @@ func Open(cfg Config) (*Journal, error) {
 		return nil, errors.New("archivejournal: Dir is required")
 	}
 	cfg = cfg.withDefaults()
-	return openWithFS(cfg, newDiskFS(cfg.MaxOpenSealedFDs))
+	j, err := openWithFS(cfg, newDiskFS(cfg.MaxOpenSealedFDs))
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{cfg.Dir, filepath.Dir(filepath.Clean(cfg.Dir))} {
+		if err := j.fs.syncDir(dir); err != nil {
+			_ = j.Close()
+			return nil, err
+		}
+	}
+	return j, nil
 }
 
 // OpenSealedFDCount returns the number of currently open read-only FDs held by
@@ -342,10 +354,15 @@ func openWithFS(cfg Config, fs journalFS) (*Journal, error) {
 
 // Recover reconciles on-disk journal extents with durable chaindata/ StageFinish
 // and cold manifest coverage on startup.
-func (j *Journal) Recover(durableHeadNum, coldStateCovered, coldCallTraceCovered uint64) error {
+func (j *Journal) Recover(durableHeadNum, coldStateCovered, coldCallTraceCovered uint64) (err error) {
 	if j == nil {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			j.latchRecovery(err)
+		}
+	}()
 	if j.state != nil {
 		if err := j.state.Recover(durableHeadNum, coldStateCovered); err != nil {
 			return err
@@ -355,7 +372,23 @@ func (j *Journal) Recover(durableHeadNum, coldStateCovered, coldCallTraceCovered
 		if err := j.callTrace.Recover(durableHeadNum, coldCallTraceCovered); err != nil {
 			return err
 		}
+		if j.state != nil && durableHeadNum > max(coldStateCovered, coldCallTraceCovered) {
+			hash, ok, err := j.CallTraceTerminalBlockHash(durableHeadNum)
+			if err != nil {
+				return err
+			}
+			v, release := j.PinStateView(durableHeadNum)
+			defer release()
+			tr, found, err := v.ReadStateTxRange(durableHeadNum)
+			if err != nil {
+				return err
+			}
+			if !ok || !found || hash != tr.BlockHash {
+				return fmt.Errorf("%w: terminal block hash disagreement at %d", ErrCorruptFrame, durableHeadNum)
+			}
+		}
 	}
+	j.recoveryErr.Store(nil)
 	return nil
 }
 
@@ -405,6 +438,9 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 		defer j.callTrace.writeMu.Unlock()
 	}
 
+	if err := j.recoveryErr.Load(); err != nil {
+		return *err
+	}
 	var (
 		parsedState []parsedStateFrame
 		parsedCT    []parsedCallTraceFrame
@@ -434,8 +470,40 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 			}
 		}
 	}
-	// Reject partial cross-stream replay mismatch (one stream replaying tail
-	// while the sibling stream is advancing or vice versa).
+	// Both parsed lists are ordered, but either stream can omit blocks.
+	for i, k := 0, 0; i < len(parsedState) && k < len(parsedCT); {
+		a, b := parsedState[i].hdr, parsedCT[k].hdr
+		switch {
+		case a.BlockNum < b.BlockNum:
+			i++
+		case b.BlockNum < a.BlockNum:
+			k++
+		case a.BlockHash != b.BlockHash:
+			return fmt.Errorf("%w: state/calltrace block hash mismatch at %d", ErrCorruptFrame, a.BlockNum)
+		default:
+			i++
+			k++
+		}
+	}
+	// If one stream is disabled its frames bypass the normal parser.
+	if j.state == nil || j.callTrace == nil {
+		for _, b := range blocks {
+			if len(b.StateFrame) == 0 || len(b.CallTraceFrame) == 0 {
+				continue
+			}
+			sh, err := DecodeStateFrameHeader(b.StateFrame)
+			if err != nil {
+				return err
+			}
+			ch, err := DecodeCallTraceFrameHeader(b.CallTraceFrame)
+			if err != nil {
+				return err
+			}
+			if sh.BlockHash != ch.BlockHash {
+				return fmt.Errorf("%w: state/calltrace block hash mismatch at %d", ErrCorruptFrame, b.BlockNum)
+			}
+		}
+	}
 	if len(stateFrames) > 0 && len(ctFrames) > 0 && stateReplay != ctReplay {
 		return fmt.Errorf("%w: asymmetric tail replay across state (%v) and calltrace (%v) streams", ErrNonMonotonicBlock, stateReplay, ctReplay)
 	}
@@ -460,17 +528,16 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 
 	if hasStateCP {
 		if err := j.state.writeValidatedFramesLocked(parsedState); err != nil {
-			_ = j.state.rollbackToCheckpointLocked(stateCP)
-			return err
+			return errors.Join(err, j.latchRecovery(j.state.rollbackToCheckpointLocked(stateCP)))
 		}
 	}
 	if hasCTCP {
 		if err := j.callTrace.writeValidatedFramesLocked(parsedCT); err != nil {
-			_ = j.callTrace.rollbackToCheckpointLocked(ctCP)
+			rb := j.callTrace.rollbackToCheckpointLocked(ctCP)
 			if hasStateCP {
-				_ = j.state.rollbackToCheckpointLocked(stateCP)
+				rb = errors.Join(rb, j.state.rollbackToCheckpointLocked(stateCP))
 			}
-			return err
+			return errors.Join(err, j.latchRecovery(rb))
 		}
 	}
 	return nil
@@ -483,6 +550,9 @@ func (j *Journal) AppendBlockFrames(blocks []FlushedBlockFrames) error {
 func (j *Journal) RollbackUnpublished() error {
 	if j == nil {
 		return nil
+	}
+	if err := j.recoveryErr.Load(); err != nil {
+		return *err
 	}
 	if j.state != nil {
 		j.state.writeMu.Lock()
@@ -499,7 +569,7 @@ func (j *Journal) RollbackUnpublished() error {
 	if j.callTrace != nil {
 		err = errors.Join(err, j.callTrace.rollbackUnpublishedLocked())
 	}
-	return err
+	return j.latchRecovery(err)
 }
 
 // Sync durably fdatasyncs all dirty extents and fsyncs journal directories on
@@ -507,6 +577,9 @@ func (j *Journal) RollbackUnpublished() error {
 func (j *Journal) Sync() error {
 	if j == nil {
 		return nil
+	}
+	if err := j.recoveryErr.Load(); err != nil {
+		return *err
 	}
 	if j.state != nil {
 		if err := j.state.Sync(); err != nil {
@@ -526,6 +599,9 @@ func (j *Journal) Sync() error {
 func (j *Journal) PublishAppended() error {
 	if j == nil {
 		return nil
+	}
+	if err := j.recoveryErr.Load(); err != nil {
+		return *err
 	}
 	if j.state != nil {
 		if err := j.state.PublishAppended(); err != nil {
@@ -554,14 +630,7 @@ func (j *Journal) TruncateTo(height uint64) error {
 	if j == nil {
 		return nil
 	}
-	var err error
-	if j.state != nil {
-		err = errors.Join(err, j.state.TruncateTo(height))
-	}
-	if j.callTrace != nil {
-		err = errors.Join(err, j.callTrace.TruncateTo(height))
-	}
-	return err
+	return j.truncateStreams(height)
 }
 
 // Reset removes all journal extents and tip chunks for full genesis replay.
@@ -575,8 +644,13 @@ func (j *Journal) Reset() error {
 	}
 	if j.callTrace != nil {
 		err = errors.Join(err, j.callTrace.Reset())
+	} else {
+		err = errors.Join(err, trimDormantCallTraces(j.fs, j.cfg.Dir, 0, true))
 	}
-	return err
+	if err == nil {
+		j.recoveryErr.Store(nil)
+	}
+	return j.latchRecovery(err)
 }
 
 func (j *Journal) Close() error {
@@ -668,4 +742,24 @@ func (j *Journal) PinCallTraceView(maxBlock uint64) (*CallTraceView, func()) {
 		return &CallTraceView{}, func() {}
 	}
 	return j.callTrace.PinView(maxBlock)
+}
+
+func (j *Journal) latchRecovery(err error) error {
+	if err != nil {
+		err = fmt.Errorf("archivejournal: recovery required: %w", err)
+		j.recoveryErr.CompareAndSwap(nil, &err)
+	}
+	return err
+}
+
+// CallTraceTerminalBlockHash reads and verifies the published frame at
+// blockNum so callers can authenticate the journal against canonical HEAD.
+func (j *Journal) CallTraceTerminalBlockHash(blockNum uint64) (common.Hash, bool, error) {
+	if j == nil || j.callTrace == nil {
+		return common.Hash{}, false, nil
+	}
+	view, release := j.PinCallTraceView(blockNum)
+	defer release()
+	hdr, _, ok, err := view.ReadBlock(blockNum)
+	return hdr.BlockHash, ok, err
 }

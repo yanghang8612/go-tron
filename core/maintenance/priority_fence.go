@@ -313,6 +313,10 @@ func (f *BlockInsertPriorityFence) Reset() {
 }
 
 func (f *BlockInsertPriorityFence) evaluateAt(now int64) (shouldYield bool, inGrant bool, waitBound time.Duration) {
+	return f.evaluateBurst(now, true)
+}
+
+func (f *BlockInsertPriorityFence) evaluateBurst(now int64, grant bool) (shouldYield bool, inGrant bool, waitBound time.Duration) {
 	if f == nil {
 		return false, false, 0
 	}
@@ -338,29 +342,28 @@ func (f *BlockInsertPriorityFence) evaluateAt(now int64) (shouldYield bool, inGr
 		if entered <= 0 {
 			return true, false, time.Duration(f.maxHoldNano)
 		}
-		if entered < yieldEnd {
-			if !f.enteredAtNano.CompareAndSwap(entered, yieldEnd) {
-				continue
+		// A grant's end is itself the next burst anchor. Publish it with a
+		// single CAS so no reader can observe half of a grant.
+		entered = max(entered, yieldEnd)
+		if now < entered {
+			// now may have been sampled before a fresh foreground entry.
+			now = max(now, f.currentNano())
+			if now < entered {
+				return false, true, 0
 			}
-			entered = yieldEnd
 		}
 		held := now - entered
 		if held < f.maxHoldNano {
 			return true, false, time.Duration(f.maxHoldNano - held)
 		}
-		// Continuous foreground hold reached maxHold: re-verify burst generation
-		// and CAS enteredAtNano before opening the mandatory background grant.
-		newYieldEnd := now + f.minBackgroundGrantNano
+		if !grant {
+			return false, false, 0
+		}
 		if gen3, count3, ready3 := unpackPriorityFenceState(f.state.Load()); gen3 != gen || count3 == 0 || !ready3 {
 			continue
 		}
-		if !f.enteredAtNano.CompareAndSwap(entered, newYieldEnd) {
+		if !f.lastYieldEndNano.CompareAndSwap(yieldEnd, now+f.minBackgroundGrantNano) {
 			continue
-		}
-		for curYield := f.lastYieldEndNano.Load(); curYield < newYieldEnd; curYield = f.lastYieldEndNano.Load() {
-			if f.lastYieldEndNano.CompareAndSwap(curYield, newYieldEnd) {
-				break
-			}
 		}
 		f.antiStarvationGrants.Add(1)
 		return false, true, 0
@@ -394,7 +397,7 @@ func (f *BlockInsertPriorityFence) Stats() PriorityFenceStats {
 		return PriorityFenceStats{}
 	}
 	now := f.currentNano()
-	shouldYield, inGrant, _ := f.evaluateAt(now)
+	shouldYield, inGrant, _ := f.evaluateBurst(now, false)
 	return PriorityFenceStats{
 		ActiveCount:          f.ActiveCount(),
 		ForegroundPreempting: shouldYield,

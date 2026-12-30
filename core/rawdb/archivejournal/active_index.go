@@ -848,6 +848,9 @@ func queryExtentFirstByKeys(
 	}
 	firstBlk := ext.blocks[0]
 	lastBlk := ext.blocks[len(ext.blocks)-1]
+	// The shared index may already include blocks published after PinView.
+	minBlock, maxBlock = max(minBlock, firstBlk.BlockNum), min(maxBlock, lastBlk.BlockNum)
+	headTx = min(headTx, lastBlk.EndTxNum)
 	if lastBlk.BlockNum < minBlock || firstBlk.BlockNum > maxBlock || lastBlk.EndTxNum <= targetTx || firstBlk.BeginTxNum > headTx {
 		return remaining, nil
 	}
@@ -1142,6 +1145,9 @@ func queryExtentKeyRows(
 	}
 	firstBlk := ext.blocks[0]
 	lastBlk := ext.blocks[len(ext.blocks)-1]
+	// The shared index may already include blocks published after PinView.
+	minBlock, maxBlock = max(minBlock, firstBlk.BlockNum), min(maxBlock, lastBlk.BlockNum)
+	headTx = min(headTx, lastBlk.EndTxNum)
 	if lastBlk.BlockNum < minBlock || firstBlk.BlockNum > maxBlock || lastBlk.EndTxNum <= targetTx || firstBlk.BeginTxNum > headTx {
 		return nil
 	}
@@ -1317,6 +1323,9 @@ func queryExtentOwnerRows(
 	}
 	firstBlk := ext.blocks[0]
 	lastBlk := ext.blocks[len(ext.blocks)-1]
+	// The shared index may already include blocks published after PinView.
+	minBlock, maxBlock = max(minBlock, firstBlk.BlockNum), min(maxBlock, lastBlk.BlockNum)
+	headTx = min(headTx, lastBlk.EndTxNum)
 	if lastBlk.BlockNum < minBlock || firstBlk.BlockNum > maxBlock || lastBlk.EndTxNum <= targetTx || firstBlk.BeginTxNum > headTx {
 		return nil
 	}

@@ -79,7 +79,6 @@ type callTraceExtent struct {
 	publishedFileBytes     int64
 	blockDir               []BlockMeta
 	detached               bool
-	truncating             bool
 	countedInBacklog       bool
 
 	refCount        atomic.Int64
@@ -141,14 +140,14 @@ type callTraceStream struct {
 	tipIdx         *callTraceTipIndex
 	truncateSeq    atomic.Uint64
 
-	writeMu              sync.Mutex
-	closed               bool
-	nextSeq              uint64
-	active               *callTraceExtent
-	dirtyExtents         []*callTraceExtent
-	pendingSync          bool
-	dirSyncNeeded        bool
-	validateScratch      rawdb.CallTraceDecodeScratch // guarded strictly by writeMu
+	writeMu                 sync.Mutex
+	closed                  bool
+	nextSeq                 uint64
+	active                  *callTraceExtent
+	dirtyExtents            []*callTraceExtent
+	pendingSync             bool
+	dirSyncNeeded           bool
+	validateScratch         rawdb.CallTraceDecodeScratch // guarded strictly by writeMu
 	hasWritten              bool
 	lastBlock               uint64
 	lastEndTx               uint64
@@ -976,10 +975,13 @@ func (s *callTraceStream) ReclaimUpTo(toBlock uint64) (removed int, bytesFreed u
 	var detached []*callTraceExtent
 	kept := s.extents[:0]
 	for _, ext := range s.extents {
-		if ext.publishedSealed && !ext.truncating && ext.publishedToBlock <= toBlock {
+		if ext.publishedSealed && ext.publishedToBlock <= toBlock {
 			ext.detached = true
 			ext.unlinkOnRelease.Store(true)
 			s.removeExtentFromBacklogLocked(ext)
+			if ext.refCount.Load() > 1 {
+				protectDetached(ext.file)
+			}
 			detached = append(detached, ext)
 			removed++
 			bytesFreed += uint64(ext.publishedFileBytes)

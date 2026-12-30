@@ -1195,71 +1195,80 @@ func (f *Freezer) recoverPublishedDirectV2(options V2MigrationOptions, start uin
 	if durableCoverage != expectedEnd {
 		return start, false, fmt.Errorf("ancient V2: %w coverage %d conflicts with requested direct segment [%d,%d)", ErrUnresolvedV2Publication, durableCoverage, start, expectedEnd)
 	}
-	if _, statErr := os.Stat(filepath.Join(f.datadir, "v2", "manifests", v2ManifestName(start, options.SegmentBlocks))); statErr != nil {
-		return start, false, fmt.Errorf("recover published ancient V2 manifest [%d,%d): %w", start, expectedEnd, statErr)
-	}
-	newStore, err := openV2Store(f.datadir)
+	// Verify the selected family without reopening its thousands of live
+	// readers. Only the new manifest needs new segment descriptors.
+	tail, cov, manifests, _, err := loadV2ManifestIndexOnDisk(context.Background(), f.datadir)
 	if err != nil {
-		return start, false, fmt.Errorf("recover published ancient V2 segment %d: %w", start, err)
-	}
-	if err := validateV2StoreTableSet(newStore, f.configuredTableSet()); err != nil {
-		_ = newStore.Close()
 		return start, false, err
 	}
-	if newStore.tail != installedTail {
-		gotTail := newStore.tail
-		_ = newStore.Close()
-		return start, false, fmt.Errorf("ancient V2: %w tail %d conflicts with installed tail %d", ErrUnresolvedV2Publication, gotTail, installedTail)
+	if tail != installedTail || cov != expectedEnd || len(manifests) == 0 {
+		return start, false, fmt.Errorf("recover ancient V2: unexpected selected range [%d,%d)", tail, cov)
 	}
-	if newStore.coverage != expectedEnd {
-		gotCov := newStore.coverage
-		_ = newStore.Close()
-		return start, false, fmt.Errorf("recover published ancient V2 coverage %d, want %d", gotCov, expectedEnd)
+	m := manifests[len(manifests)-1]
+	if m.Start != start || m.Count != options.SegmentBlocks || len(m.Tables) != len(f.tables) {
+		return start, false, errV2LayoutChanged
 	}
-	if err := verifyV2StoreRangeIntegrity(newStore, f.configuredTableSet(), start, expectedEnd); err != nil {
-		_ = newStore.Close()
-		return start, false, fmt.Errorf("verify recovered ancient V2 segment [%d,%d): %w", start, expectedEnd, err)
+	for kind := range f.tables {
+		if _, ok := m.Tables[kind]; !ok {
+			return start, false, errV2LayoutChanged
+		}
 	}
-	liveTxTail := f.TransactionIndexTail()
-	liveTxCov := f.TransactionIndexCoverage()
-	if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveTxCov {
-		liveTxCov = durTx
+	// A failed first installation may have had no live store at all.
+	if f.v2 == nil {
+		if start != 0 {
+			return start, false, errV2LayoutChanged
+		}
+		empty := newV2Store(filepath.Join(f.datadir, "v2"))
+		empty.decoder, err = newV2Decoder()
+		if err != nil {
+			return start, false, err
+		}
+		f.v2Mu.Lock()
+		f.v2 = empty
+		f.v2Mu.Unlock()
 	}
-	newIndex, err := openTransactionIndexStoreForReload(f.datadir)
-	if err != nil {
-		_ = newStore.Close()
-		return start, false, fmt.Errorf("recover published transaction index: %w", err)
-	}
-	if err := validateReplacementTxIndex("recover direct transaction index", newIndex, liveTxTail, liveTxCov, expectedEnd); err != nil {
-		_ = newIndex.Close()
-		_ = newStore.Close()
+	if err := verifyV2PublishedManifestAndPayloads(f.v2.base, m, tail, start, true); err != nil {
 		return start, false, err
 	}
-	if err := syncPublishedV2Dirs(f.datadir, options.Tables, newStore, newIndex); err != nil {
-		_ = newIndex.Close()
-		_ = newStore.Close()
+	// Include newly created table directories even on the first install.
+	for kind := range m.Tables {
+		if err := v2ReconcileSyncDir(filepath.Join(f.v2.base, kind)); err != nil {
+			return start, false, err
+		}
+	}
+	live := f.txIndex
+	var replacement *TransactionIndexStore
+	selected := live
+	if live == nil || validateSelectedTransactionIndexStore(f.datadir, live) != nil {
+		replacement, err = openTransactionIndexStoreForReload(f.datadir)
+		if err != nil {
+			return start, false, fmt.Errorf("recover published transaction index: %w", err)
+		}
+		defer func() {
+			if replacement != nil {
+				_ = replacement.Close()
+			}
+		}()
+		selected = replacement
+	}
+	expectedTail := f.TransactionIndexTail()
+	if selected.Tail() > expectedTail && selected.Tail() <= installedTail {
+		expectedTail = selected.Tail()
+	}
+	minCov := max(f.TransactionIndexCoverage(), f.v2DurableTxIndexCoverage.Load(), expectedTail)
+	if err := validateReplacementTxIndex("recover direct transaction index", selected, expectedTail, minCov, expectedEnd); err != nil {
 		return start, false, err
 	}
-
+	if err := syncPublishedV2Dirs(f.datadir, options.Tables, f.v2, selected); err != nil {
+		return start, false, err
+	}
+	if err := f.installV2ManifestStateIncremental(m, replacement, nil, nil, transactionIndexManifestRun{}, expectedEnd, true); err != nil {
+		return start, false, err
+	}
+	replacement = nil
+	f.recordDurableTxIndexCoverage(selected.Coverage())
 	f.recordDurableV2Coverage(expectedEnd)
-	f.v2Mu.Lock()
-	f.txIndexMu.Lock()
-	oldStore, oldIndex := f.v2, f.txIndex
-	f.v2, f.txIndex = newStore, newIndex
-	f.txIndexMu.Unlock()
-	f.head.Store(expectedEnd)
-	f.v2Tail.Store(newStore.tail)
-	f.v2PendingTailAdvance = false
-	f.v2PendingTailAdvanceFrom = 0
-	f.v2PendingTailAdvanceTo = 0
-	f.v2PublishPending.Store(false)
-	f.v2Mu.Unlock()
-	if oldIndex != nil {
-		_ = oldIndex.Close()
-	}
-	if oldStore != nil {
-		_ = oldStore.Close()
-	}
+	f.clearPendingV2Publication()
 	return expectedEnd, true, nil
 }
 
@@ -1412,6 +1421,12 @@ func (f *Freezer) installV2ManifestStateIncremental(
 			}
 			if durTx := f.v2DurableTxIndexCoverage.Load(); durTx > liveCov {
 				liveCov = durTx
+			}
+			// A previously renamed transaction-index expiry can be ahead of
+			// the live index only up to the already installed V2 tail.
+			if t := replaceIndex.Tail(); t > liveTail && t <= store.tail {
+				liveTail = t
+				liveCov = max(liveCov, t)
 			}
 			err = validateReplacementTxIndex("install manifest transaction index", replaceIndex, liveTail, liveCov, manifest.Start+manifest.Count)
 		}

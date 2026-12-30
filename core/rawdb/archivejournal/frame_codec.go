@@ -207,7 +207,10 @@ func DecodeBlockDir(raw []byte, count uint32, wantCRC uint32) ([]BlockMeta, erro
 		if out[i].EndTxNum < out[i].BeginTxNum {
 			return nil, fmt.Errorf("%w: inverted tx range at block %d", ErrCorruptBlockDir, out[i].BlockNum)
 		}
-		if i > 0 && out[i].BlockNum != out[i-1].BlockNum+1 {
+		if out[i].FrameLen > MaxFramePayloadBytes+StateFrameHeaderSize || out[i].FrameOff > math.MaxInt64-uint64(out[i].FrameLen) {
+			return nil, fmt.Errorf("%w: invalid frame bounds for block %d", ErrCorruptBlockDir, out[i].BlockNum)
+		}
+		if i > 0 && (out[i-1].BlockNum == math.MaxUint64 || out[i].BlockNum != out[i-1].BlockNum+1) {
 			return nil, fmt.Errorf("%w: non-contiguous block %d after %d", ErrCorruptBlockDir, out[i].BlockNum, out[i-1].BlockNum)
 		}
 	}
@@ -640,6 +643,9 @@ func IterateStateFrameRows(
 		return StateFrameHeader{}, err
 	}
 	totalLen := StateFrameHeaderSize + int(hdr.PayloadLen)
+	if frameOff > math.MaxInt64-uint64(totalLen) {
+		return hdr, fmt.Errorf("%w: state frame offset out of range", ErrCorruptFrame)
+	}
 	if len(frame) != totalLen {
 		return StateFrameHeader{}, fmt.Errorf("%w: state frame length %d != %d", ErrCorruptFrame, len(frame), totalLen)
 	}
@@ -799,7 +805,7 @@ func ScanStateExtentFrames(
 	onBlock func(hdr StateFrameHeader, frameOff uint64) error,
 	onRow func(hdr StateFrameHeader, txNum, seq uint64, logicalKey []byte, prevExists bool, prevFileOff uint64, prevLen uint32, prevReader io.Reader) error,
 ) error {
-	if endOff < startOff {
+	if endOff > math.MaxInt64 || endOff < startOff {
 		return fmt.Errorf("%w: inverted scan range [%d,%d)", ErrCorruptFrame, startOff, endOff)
 	}
 	br, ok := r.(*bufio.Reader)
@@ -963,7 +969,7 @@ func matchesCallTraceBlockMeta(hdr CallTraceFrameHeader, bm BlockMeta) bool {
 // and verifies both HeaderCRC32C and PayloadCRC32C, returning ErrCorruptFrame
 // on any mismatch.
 func VerifyAndReadStateFrame(r io.ReaderAt, bm BlockMeta) ([]byte, StateFrameHeader, error) {
-	if bm.FrameLen < StateFrameHeaderSize {
+	if bm.FrameOff > math.MaxInt64-uint64(bm.FrameLen) || bm.FrameLen < StateFrameHeaderSize {
 		return nil, StateFrameHeader{}, fmt.Errorf("%w: invalid state frame length %d at block %d", ErrCorruptFrame, bm.FrameLen, bm.BlockNum)
 	}
 	frame := make([]byte, int(bm.FrameLen))
@@ -993,7 +999,7 @@ func VerifyStateFrameAndExtract(
 	keyOff uint64, keyLen uint16,
 	wantPrev bool, prevOff uint64, prevLen uint32,
 ) (hdr StateFrameHeader, keyBytes []byte, prevBytes []byte, err error) {
-	if bm.FrameLen < StateFrameHeaderSize {
+	if bm.FrameOff > math.MaxInt64-uint64(bm.FrameLen) || bm.FrameLen < StateFrameHeaderSize {
 		return StateFrameHeader{}, nil, nil, fmt.Errorf("%w: invalid state frame length %d at block %d", ErrCorruptFrame, bm.FrameLen, bm.BlockNum)
 	}
 	var hdrRaw [StateFrameHeaderSize]byte
@@ -1131,12 +1137,16 @@ func DecodeCallTraceFrameHeader(raw []byte) (CallTraceFrameHeader, error) {
 	}
 	var h common.Hash
 	copy(h[:], raw[16:48])
+	begin, count := binary.BigEndian.Uint64(raw[48:56]), binary.BigEndian.Uint32(raw[56:60])
+	if count > 0 && begin > math.MaxUint64-uint64(count-1) {
+		return CallTraceFrameHeader{}, fmt.Errorf("%w: calltrace transaction range overflow", ErrCorruptFrame)
+	}
 	return CallTraceFrameHeader{
 		Flags:                  flags,
 		BlockNum:               binary.BigEndian.Uint64(raw[8:16]),
 		BlockHash:              h,
-		BeginTxNum:             binary.BigEndian.Uint64(raw[48:56]),
-		TxCount:                binary.BigEndian.Uint32(raw[56:60]),
+		BeginTxNum:             begin,
+		TxCount:                count,
 		PayloadLen:             payloadLen,
 		PrecompilePresenceMask: binary.BigEndian.Uint64(raw[64:72]),
 		PayloadCRC32C:          binary.BigEndian.Uint32(raw[72:76]),
