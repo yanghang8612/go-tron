@@ -520,7 +520,11 @@ func TestR2Batch2Broadcast(t *testing.T) {
 		tx   *types.Transaction
 	}{
 		{ErrTxTooLarge, mutate(func(pb *corepb.Transaction) { pb.RawData.Data = make([]byte, transactionMaxByteSize) })},
-		{ErrTaposInvalid, mutate(func(pb *corepb.Transaction) { pb.RawData.RefBlockBytes = nil; pb.RawData.Expiration = 0 })},
+		{ErrTaposInvalid, mutate(func(pb *corepb.Transaction) { pb.RawData.RefBlockBytes = nil })},
+		{ErrTxExpired, mutate(func(pb *corepb.Transaction) {
+			pb.RawData.RefBlockBytes = nil
+			pb.RawData.Expiration = head.Timestamp() + 1
+		})},
 		{ErrTxExpired, mutate(func(pb *corepb.Transaction) { pb.RawData.Expiration = 0 })},
 		{ErrTxExpired, mutate(func(pb *corepb.Transaction) { pb.RawData.Expiration = 0; pb.Signature = [][]byte{{1}} })},
 		{ErrNoSignature, mutate(func(pb *corepb.Transaction) { pb.Signature = nil })},

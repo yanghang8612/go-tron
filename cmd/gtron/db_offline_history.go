@@ -169,7 +169,7 @@ func dbOfflineHistoryCmd(ctx *cli.Context) (retErr error) {
 	if !ok {
 		return fmt.Errorf("offline history requires persisted prune mode")
 	}
-	opts := statepruning.OfflineHistoryOptions{SnapshotDir: dir, ExpectedChain: identity, LegacyManifestSHA256: ctx.String("legacy-manifest-sha256"), Policy: statepruning.Policy{Mode: statepruning.Mode(mode), HistoryWindow: window, ReorgWindow: window}, SolidifiedBlock: boundary.SolidifiedBlock, MaxBlocks: ctx.Uint64("max-blocks"), MaxTxNums: ctx.Uint64("max-txnums"), MaxInputBytes: inputMiB << 20, ETL: etl.Options{TempDir: tmp, BufferLimit: 32 << 20, BatchSize: 4 << 20}}
+	opts := statepruning.OfflineHistoryOptions{SnapshotDir: dir, JournalDir: journalDataDir(ctx.String("datadir")), ExpectedChain: identity, LegacyManifestSHA256: ctx.String("legacy-manifest-sha256"), Policy: statepruning.Policy{Mode: statepruning.Mode(mode), HistoryWindow: window, ReorgWindow: window}, SolidifiedBlock: boundary.SolidifiedBlock, MaxBlocks: ctx.Uint64("max-blocks"), MaxTxNums: ctx.Uint64("max-txnums"), MaxInputBytes: inputMiB << 20, ETL: etl.Options{TempDir: tmp, BufferLimit: 32 << 20, BatchSize: 4 << 20}}
 	ancient, closeAncient, err := openSnapshotPruneAncientReader(ctx.String("datadir"))
 	if err != nil {
 		return err

@@ -136,14 +136,7 @@ func (a *ProposalCreateActuator) Execute(ctx *Context) (*Result, error) {
 	if interval <= 0 {
 		return nil, errors.New("maintenance interval must be positive")
 	}
-	expiry := ctx.DynProps.ProposalExpireTime()
-	if expiry <= proposalMinExpireTime || expiry >= proposalMaxExpireTime {
-		// DynamicPropertiesStore falls back to the network configuration.
-		expiry = 259_200_000
-		if ctx.isNile() {
-			expiry = 600_000
-		}
-	}
+	expiry := ctx.DynProps.ProposalExpireTimeForNetwork(ctx.isNile())
 	now := ctx.HeadBlockTimestamp()
 	nextMaintenance := ctx.DynProps.NextMaintenanceTime()
 	round := (now + expiry - nextMaintenance) / interval

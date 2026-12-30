@@ -613,6 +613,9 @@ service WalletSolidity {
   }
 };
 
+// Retained intentionally for legacy client stub and descriptor compatibility
+// (see proto/api/compatibility_test.go), even though upstream java-tron removed
+// the server-side WalletExtension implementation.
 service WalletExtension {
   option deprecated = true;
   //Please use GetTransactionsFromThis2 instead of this function.

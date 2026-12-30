@@ -3,7 +3,6 @@ package blockbuffer
 import (
 	"fmt"
 	"testing"
-
 )
 
 // Identical cache policy stays active in both variants. These measure observer

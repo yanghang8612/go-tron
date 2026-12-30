@@ -24,15 +24,15 @@ func seedCompactRoutingTestSegments(t *testing.T, dir string, numSegs, keysPerSe
 	}
 
 	var (
-		allRefs      []SegmentRef
-		acctOwners   []common.Address
-		storageKeys  [][]byte
-		auxKeys      [][]byte
-		hotOwner     common.Address
-		hotSlot      [32]byte
-		hotAuxAsset  = []byte("1002000")
-		blk          = uint64(1)
-		tx           = uint64(1)
+		allRefs     []SegmentRef
+		acctOwners  []common.Address
+		storageKeys [][]byte
+		auxKeys     [][]byte
+		hotOwner    common.Address
+		hotSlot     [32]byte
+		hotAuxAsset = []byte("1002000")
+		blk         = uint64(1)
+		tx          = uint64(1)
 	)
 	hotOwner[0] = common.AddressPrefixMainnet
 	hotOwner[20] = 0xfe
@@ -504,15 +504,15 @@ func TestCompactRoutingV2_CollisionMergeTamperFailClosedAndOvershootGuard(t *tes
 		t.Fatal(err)
 	}
 	targetRef := SegmentRef{
-		Dataset:      SegmentDatasetStateDomainChange,
-		Kind:         SegmentStorageHistoryRouting,
-		FromTxNum:    1,
-		ToTxNum:      100,
-		Path:         targetRel,
-		Size:         uint64(len(targetBytes)),
-		Checksum:     targetSum,
+		Dataset:    SegmentDatasetStateDomainChange,
+		Kind:       SegmentStorageHistoryRouting,
+		FromTxNum:  1,
+		ToTxNum:    100,
+		Path:       targetRel,
+		Size:       uint64(len(targetBytes)),
+		Checksum:   targetSum,
 		LookupRoot: targetSum,
-		Rows:         1,
+		Rows:       1,
 	}
 	retManifest := NewManifest(1, 100, nil)
 	for i := 0; i < historyRoutingRetiredScanLimit+16; i++ {

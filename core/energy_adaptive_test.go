@@ -119,7 +119,7 @@ func TestUpdateAdaptiveTotalEnergyLimit_ClampsToFloor(t *testing.T) {
 func TestUpdateAdaptiveTotalEnergyLimit_ClampsToCeiling(t *testing.T) {
 	dp := state.NewDynamicProperties()
 	dp.SetTotalEnergyLimit(50_000_000_000)
-	ceiling := int64(50_000_000_000) * 50 // multiplier = 50
+	ceiling := int64(50_000_000_000) * 50  // multiplier = 50
 	dp.SetTotalEnergyCurrentLimit(ceiling) // already at ceiling
 	dp.SetTotalEnergyTargetLimit(3_472_222)
 	dp.SetTotalEnergyAverageUsage(0) // under target → expand

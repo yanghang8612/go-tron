@@ -64,6 +64,7 @@ func makeNodeConfigFlagSet(t *testing.T, argv []string) *cli.Context {
 		p2pFastForwardNodesFlag,
 		p2pMaxFastForwardNumFlag,
 		pbftAgreeNodeCountFlag,
+		pbftExpireNumFlag,
 		syncImportBatchFlag,
 		syncAsyncCommitFlag,
 		vmConstantCallTimeoutFlag,
@@ -379,6 +380,7 @@ func TestMakeConfigPhase2To5FlagsAndHelpers(t *testing.T) {
 		"--p2p.random-evict",
 		"--p2p.node-detect",
 		"--pbft.agree-node-count", "7",
+		"--pbft.expire-num", "35",
 	})
 	cfg := makeConfig(ctx)
 	if cfg.ExternalIP != "198.51.100.1" || cfg.ExternalIPv6 != "2001:db8::1" || !cfg.EnableIPv6 {
@@ -396,7 +398,7 @@ func TestMakeConfigPhase2To5FlagsAndHelpers(t *testing.T) {
 	if len(cfg.ActiveNodes) != 1 || len(cfg.PassiveNodes) != 1 || len(cfg.TrustIPs) != 1 {
 		t.Fatalf("peer list config mismatch: %+v", cfg)
 	}
-	if cfg.MinActiveConnections != 4 || cfg.InboundBanDuration != 15*time.Second || !cfg.DisconnectionPolicy || !cfg.NodeDetectEnable || cfg.PbftAgreeNodeCount != 7 {
+	if cfg.MinActiveConnections != 4 || cfg.InboundBanDuration != 15*time.Second || !cfg.DisconnectionPolicy || !cfg.NodeDetectEnable || cfg.PbftAgreeNodeCount != 7 || cfg.PbftExpireNum != 35 {
 		t.Fatalf("p2p/pbft config mismatch: %+v", cfg)
 	}
 

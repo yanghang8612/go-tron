@@ -183,14 +183,14 @@ func TestIntegrationGlue_PriorityFenceAndPersistentSidecarsOnBlockChain(t *testi
 			otherWitness := testInsertAddr(0x55)
 
 			dp := map[string]int64{
-				"allow_creation_of_contracts":    1,
-				"allow_tvm_transfer_trc10":       1,
-				"allow_tvm_constantinople":       1,
-				"allow_tvm_solidity059":          1,
-				"allow_tvm_compatible_evm":       1,
-				"allow_multi_sign":               1,
-				"allow_adaptive_energy":          0,
-				"next_maintenance_time":          1<<62 - 1,
+				"allow_creation_of_contracts": 1,
+				"allow_tvm_transfer_trc10":    1,
+				"allow_tvm_constantinople":    1,
+				"allow_tvm_solidity059":       1,
+				"allow_tvm_compatible_evm":    1,
+				"allow_multi_sign":            1,
+				"allow_adaptive_energy":       0,
+				"next_maintenance_time":       1<<62 - 1,
 			}
 			if tc.proposal102 {
 				dp["allow_optimize_tvm_storage_key"] = 1
@@ -238,7 +238,7 @@ func TestIntegrationGlue_PriorityFenceAndPersistentSidecarsOnBlockChain(t *testi
 				byte(vm.PUSH2), 0xca, 0xfe, // 6..8
 				byte(vm.PUSH1), 0x07, // 9..10
 				byte(vm.SSTORE), // 11
-				byte(vm.STOP), // 12
+				byte(vm.STOP),   // 12
 				// offset 0x0d (13):
 				byte(vm.JUMPDEST),
 				byte(vm.PUSH1), 0x07, byte(vm.SLOAD),

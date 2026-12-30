@@ -574,6 +574,13 @@ type BroadcastPreflightBackend interface {
 	CheckBroadcastPreconditions(tx *types.Transaction) error
 }
 
+// AuthoritativeBroadcastBackend executes full broadcast preflight, envelope
+// validation, actuator Validate(), TxPool admission, and P2P gossip against one
+// coherent committed state view, preserving typed *ContractValidateError.
+type AuthoritativeBroadcastBackend interface {
+	BroadcastTransactionAuthoritative(tx *types.Transaction) error
+}
+
 // SolidityTransactionLookupBackend reads the index and record in one view.
 type SolidityTransactionLookupBackend interface {
 	GetSolidifiedTransactionByID(hash common.Hash, maxBlock uint64) (*corepb.Transaction, error)

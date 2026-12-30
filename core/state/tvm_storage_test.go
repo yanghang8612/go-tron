@@ -548,7 +548,7 @@ func TestWriteLegacyTVMStorageRowOCCReadSetAndOverrideParity(t *testing.T) {
 
 	// Verify write and delete paths succeed cleanly over warmed caches.
 	for name, fn := range map[string]func() error{
-		"write-absent-before-nil":  func() error { return s.WriteLegacyTVMStorageRow(addr, keyB, valB, nil) },
+		"write-absent-before-nil":   func() error { return s.WriteLegacyTVMStorageRow(addr, keyB, valB, nil) },
 		"write-present-with-before": func() error { return s.WriteLegacyTVMStorageRow(addr, keyA, valB, valA[:]) },
 		"delete-present-before-nil": func() error { return s.WriteLegacyTVMStorageRow(addr, keyA, tcommon.Hash{}, nil) },
 		"delete-absent-before-nil":  func() error { return s.WriteLegacyTVMStorageRow(addr, keyB, tcommon.Hash{}, nil) },

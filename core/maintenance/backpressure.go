@@ -233,7 +233,13 @@ type BackpressureController struct {
 	lastDiskTotal        uint64
 	lastDiskOK           bool
 	wakeCh               chan struct{}
-	onRelease            []func()
+	nextOnReleaseID      uint64
+	onRelease            []onReleaseHookEntry
+}
+
+type onReleaseHookEntry struct {
+	id uint64
+	fn func()
 }
 
 func resolveThresholdPair(name string, high, low, defHigh, defLow uint64) (uint64, uint64, error) {
@@ -367,12 +373,36 @@ func (c *BackpressureController) AdmissionReady() bool {
 // transitions from true to false (e.g. SyncService.drainBufferedBlocks or
 // ResourceScheduler.NotifyBudgetChanged). Callbacks always run outside c.mu.
 func (c *BackpressureController) OnRelease(fn func()) {
+	_ = c.OnReleaseWithCancel(fn)
+}
+
+// OnReleaseWithCancel registers an OnRelease callback and returns an idempotent
+// unsubscribe closure so stopped services do not accumulate stale hooks.
+func (c *BackpressureController) OnReleaseWithCancel(fn func()) func() {
 	if c == nil || fn == nil {
-		return
+		return func() {}
 	}
 	c.mu.Lock()
-	c.onRelease = append(c.onRelease, fn)
+	c.nextOnReleaseID++
+	id := c.nextOnReleaseID
+	c.onRelease = append(c.onRelease, onReleaseHookEntry{id: id, fn: fn})
 	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			for i, entry := range c.onRelease {
+				if entry.id == id {
+					next := make([]onReleaseHookEntry, 0, len(c.onRelease)-1)
+					next = append(next, c.onRelease[:i]...)
+					next = append(next, c.onRelease[i+1:]...)
+					c.onRelease = next
+					break
+				}
+			}
+			c.mu.Unlock()
+		})
+	}
 }
 
 // Evaluate reads all configured probes (sampling blocking FS/Pebble probes
@@ -598,7 +628,10 @@ func (c *BackpressureController) evaluate(needWaitCh bool, sample *slowSample) (
 		close(c.wakeCh)
 		c.wakeCh = make(chan struct{})
 		if len(c.onRelease) > 0 {
-			releaseHooks = append([]func(){}, c.onRelease...)
+			releaseHooks = make([]func(), len(c.onRelease))
+			for i, entry := range c.onRelease {
+				releaseHooks[i] = entry.fn
+			}
 		}
 	}
 

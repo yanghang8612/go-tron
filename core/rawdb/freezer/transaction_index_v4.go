@@ -496,4 +496,3 @@ func (r *TransactionIndexRun) readEncodedV4BucketBounds(start, end uint64) ([]ui
 	}
 	return suffixes, locData, blockBits, ordBits, nil
 }
-

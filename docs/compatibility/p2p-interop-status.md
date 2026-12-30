@@ -31,10 +31,12 @@ JAVA_TRON_ADDR=127.0.0.1:18888 JAVA_TRON_NETWORK=0 \
 ### Fix 1: NewServer overrode NetworkID=0 to 1
 The first attempt failed with DIFFERENT_VERSION because our `NewServer`
 treated `NetworkID==0` as "unset" and substituted the default value 1.
-Java-tron's libp2p `Parameter.nodeP2pVersion` legitimately defaults to 0
-when the HOCON config omits `p2p.version`. Many local and custom deployments
-run with networkId=0. Fix: removed the default; callers must set NetworkID
-explicitly. (Commit c089a4f.)
+Java's standalone `io.github.tronprotocol/libp2p` `Libp2pConfig.networkId`
+defaults to 0 unless set by the host application (`java-tron`'s
+`NodeConfig.java` defaults `p2p.version` to Mainnet `11111`, while local/dev
+configs frequently set `p2p.version = 0`). Fix: removed the implicit `1`
+fallback in `p2p.NewServer` so callers set `NetworkID` explicitly (`0` for
+private/dev chains, `11111` for Mainnet, `201910292` for Nile). (Commit c089a4f.)
 
 ### Discovery: TRON network IDs
 From java-tron `config.conf` line 197:

@@ -1618,8 +1618,18 @@ func (dp *DynamicProperties) TotalSignNum() int64 {
 
 // ProposalExpireTime returns the proposal expiration window in milliseconds (default 3 days).
 func (dp *DynamicProperties) ProposalExpireTime() int64 {
+	return dp.ProposalExpireTimeForNetwork(false)
+}
+
+// ProposalExpireTimeForNetwork returns the proposal expiration window in
+// milliseconds, falling back to Nile's 600,000 ms (10 min) or Mainnet's
+// 259,200,000 ms (3 days) when the stored slot is outside (0, 31_536_003_000).
+func (dp *DynamicProperties) ProposalExpireTimeForNetwork(isNile bool) int64 {
 	v := dp.readIntSlot(dpSlotProposalExpireTime, "proposal_expire_time")
 	if v <= 0 || v >= 31_536_003_000 {
+		if isNile {
+			return 600_000
+		}
 		return defaultProps["proposal_expire_time"]
 	}
 	return v

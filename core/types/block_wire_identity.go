@@ -567,6 +567,20 @@ func ProtoHasUnknownFields(m protoreflect.Message) bool {
 	return protoHasUnknownFields(m)
 }
 
+// CanonicalJavaProtoBytes serializes m matching protobuf-java's deterministic
+// serialization, including UnknownFieldSet canonicalization when present.
+func CanonicalJavaProtoBytes(m proto.Message) ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	target := m
+	if protoHasUnknownFields(m.ProtoReflect()) {
+		target = proto.Clone(m)
+		canonicalizeProtoUnknownFields(target.ProtoReflect())
+	}
+	return (proto.MarshalOptions{Deterministic: true}).Marshal(target)
+}
+
 // CanonicalJavaBlockHeaderRawBytes serializes BlockHeaderRaw matching protobuf-java's
 // deterministic serialization (including UnknownFieldSet canonicalization).
 func CanonicalJavaBlockHeaderRawBytes(raw *corepb.BlockHeaderRaw) ([]byte, error) {

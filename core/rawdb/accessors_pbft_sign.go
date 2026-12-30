@@ -71,6 +71,10 @@ func ClampLatestPbftBlockNum(r ethdb.KeyValueReader, w ethdb.KeyValueWriter, max
 }
 
 func survivingBlockSignData(r ethdb.KeyValueReader, num int64) (bool, error) {
+	histOnly, err := readKeyPresence(r, pbftHistoricalBlockSignKey(num), fmt.Sprintf("pbft historical block sign marker %d", num))
+	if err != nil || histOnly {
+		return false, err
+	}
 	result, ok, err := ReadBlockSignDataStrict(r, num)
 	if err != nil || !ok {
 		return false, err
@@ -145,6 +149,14 @@ func maxSurvivingBlockSignDataAtOrBelow(itdb ethdb.Iteratee, maxBlockNum int64) 
 		if num <= best || !bytes.Equal(it.Key(), pbftBlockSignKey(num)) {
 			continue
 		}
+		histOnly, err := readKeyPresence(r, pbftHistoricalBlockSignKey(num), fmt.Sprintf("pbft historical block sign marker %d", num))
+		if err != nil {
+			it.Release()
+			return -1, false, err
+		}
+		if histOnly {
+			continue
+		}
 		var result corepb.PBFTCommitResult
 		if err := proto.Unmarshal(it.Value(), &result); err != nil {
 			it.Release()
@@ -204,9 +216,10 @@ func ReadLatestPbftBlockNumStrict(db ethdb.KeyValueReader) (int64, bool, error) 
 	return int64(binary.BigEndian.Uint64(val)), true, nil
 }
 
-// WriteBlockSignData stores a per-block PBFT commit result — the quorum
-// signatures collected for blockNum. Mirrors java-tron
-// PbftSignDataStore.putBlockSignData.
+// WriteBlockSignData stores a per-block live PBFT commit result — the quorum
+// signatures collected for blockNum — and clears any historical-only provenance
+// marker so live confirmation supersedes historical sync evidence. Mirrors
+// java-tron PbftSignDataStore.putBlockSignData.
 func WriteBlockSignData(db ethdb.KeyValueWriter, blockNum int64, r *corepb.PBFTCommitResult) error {
 	if r == nil {
 		return fmt.Errorf("pbft sign data: nil PBFTCommitResult")
@@ -214,6 +227,38 @@ func WriteBlockSignData(db ethdb.KeyValueWriter, blockNum int64, r *corepb.PBFTC
 	data, err := proto.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("pbft sign data: marshal: %w", err)
+	}
+	if err := db.Put(pbftBlockSignKey(blockNum), data); err != nil {
+		return err
+	}
+	return db.Delete(pbftHistoricalBlockSignKey(blockNum))
+}
+
+// WriteHistoricalBlockSignData stores a per-block PBFT commit result received
+// via historical 0x14 PBFT_COMMIT_MSG sync. Unless blockNum was already
+// confirmed by a live PBFT quorum, it records a historical provenance marker
+// so ClampLatestPbftBlockNum does not treat it as live finality on rewind.
+func WriteHistoricalBlockSignData(db ethdb.KeyValueStore, blockNum int64, r *corepb.PBFTCommitResult) error {
+	if r == nil {
+		return fmt.Errorf("pbft sign data: nil PBFTCommitResult")
+	}
+	hasBlock, err := readKeyPresence(db, pbftBlockSignKey(blockNum), fmt.Sprintf("pbft block sign data %d", blockNum))
+	if err != nil {
+		return err
+	}
+	hasHist, err := readKeyPresence(db, pbftHistoricalBlockSignKey(blockNum), fmt.Sprintf("pbft historical block sign marker %d", blockNum))
+	if err != nil {
+		return err
+	}
+	liveConfirmed := hasBlock && !hasHist
+	data, err := proto.Marshal(r)
+	if err != nil {
+		return fmt.Errorf("pbft sign data: marshal: %w", err)
+	}
+	if !liveConfirmed {
+		if err := db.Put(pbftHistoricalBlockSignKey(blockNum), []byte{1}); err != nil {
+			return err
+		}
 	}
 	return db.Put(pbftBlockSignKey(blockNum), data)
 }
@@ -279,9 +324,12 @@ func HasAnyBlockSignData(db ethdb.Iteratee) (bool, error) {
 	return has, it.Error()
 }
 
-// DeleteBlockSignData removes the per-block entry.
+// DeleteBlockSignData removes the per-block entry and any historical marker.
 func DeleteBlockSignData(db ethdb.KeyValueWriter, blockNum int64) error {
-	return db.Delete(pbftBlockSignKey(blockNum))
+	if err := db.Delete(pbftBlockSignKey(blockNum)); err != nil {
+		return err
+	}
+	return db.Delete(pbftHistoricalBlockSignKey(blockNum))
 }
 
 // WriteSrSignData stores the per-epoch SR-list commit result. Mirrors
@@ -331,8 +379,9 @@ func DeleteSrSignData(db ethdb.KeyValueWriter, epoch int64) error {
 	return db.Delete(pbftSrSignKey(epoch))
 }
 
-// DeleteBlockSignDataAbove removes all persisted psd-BLOCK<num> rows whose
-// decimal block number strictly exceeds maxBlockNum.
+// DeleteBlockSignDataAbove removes all persisted psd-BLOCK<num> rows (and any
+// associated psd-HIST<num> provenance markers) whose decimal block number
+// strictly exceeds maxBlockNum.
 func DeleteBlockSignDataAbove(itdb ethdb.Iteratee, w ethdb.KeyValueWriter, maxBlockNum int64) (int, error) {
 	if itdb == nil || w == nil {
 		return 0, nil
@@ -341,7 +390,6 @@ func DeleteBlockSignDataAbove(itdb ethdb.Iteratee, w ethdb.KeyValueWriter, maxBl
 	copy(prefix, pbftSignDataPrefix)
 	copy(prefix[len(pbftSignDataPrefix):], "BLOCK")
 	it := itdb.NewIterator(prefix, nil)
-	defer it.Release()
 	deleted := 0
 	for it.Next() {
 		num, ok := parseDecimalInt64Suffix(it.Key()[len(prefix):])
@@ -349,11 +397,31 @@ func DeleteBlockSignDataAbove(itdb ethdb.Iteratee, w ethdb.KeyValueWriter, maxBl
 			continue
 		}
 		if err := w.Delete(it.Key()); err != nil {
+			it.Release()
 			return deleted, err
 		}
 		deleted++
 	}
-	return deleted, it.Error()
+	err := it.Error()
+	it.Release()
+	if err != nil {
+		return deleted, err
+	}
+	histPrefix := make([]byte, len(pbftSignDataPrefix)+len("HIST"))
+	copy(histPrefix, pbftSignDataPrefix)
+	copy(histPrefix[len(pbftSignDataPrefix):], "HIST")
+	histIt := itdb.NewIterator(histPrefix, nil)
+	defer histIt.Release()
+	for histIt.Next() {
+		num, ok := parseDecimalInt64Suffix(histIt.Key()[len(histPrefix):])
+		if !ok || num <= maxBlockNum {
+			continue
+		}
+		if err := w.Delete(histIt.Key()); err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, histIt.Error()
 }
 
 // DeleteSrSignDataAbove removes all persisted psd-SRL<epoch> rows whose

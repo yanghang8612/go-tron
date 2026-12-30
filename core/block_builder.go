@@ -364,6 +364,12 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 			if _, blocked := multiSignOwners[ownerAddr]; blocked {
 				continue
 			}
+			// Mirror java-tron Manager.generateBlock (Manager.java:1767-1775):
+			// reserve multiSignOwners BEFORE processTransaction so even a failed
+			// permission-mutating candidate defers later same-owner txs in this block.
+			if isPermUpdate {
+				multiSignOwners[ownerAddr] = struct{}{}
+			}
 		}
 		if tx.ContractType() == corepb.Transaction_Contract_ExchangeTransactionContract &&
 			!dynProps.AllowHardenExchangeCalculation() {
@@ -442,9 +448,6 @@ func buildBlockLocked(bc *BlockChain, pool *txpool.TxPool, witnessAddr tcommon.A
 		}
 		if isShielded {
 			shieldedTxCount++
-		}
-		if hasOwner && isPermUpdate {
-			multiSignOwners[ownerAddr] = struct{}{}
 		}
 		statedb.FinalizeTransaction()
 		accumulateBlockEnergyUsage(dynProps, statedb, prevBlockTime, result, forkPassCache)

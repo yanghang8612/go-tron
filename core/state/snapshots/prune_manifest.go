@@ -166,6 +166,19 @@ func (d *hotPruneWriter) Delete(key []byte) error {
 	return d.writer.Delete(key)
 }
 
+// VerifyRetainedHotRows checks that every row in seg at or below maxBlock
+// remains present in hot storage db (bypassing ChainDB cold fallbacks).
+func (m *Manager) VerifyRetainedHotRows(db ethdb.KeyValueReader, seg SegmentRef, maxBlock uint64) error {
+	if m == nil || m.dir == "" {
+		return nil
+	}
+	manifest, err := m.currentManifest()
+	if err != nil || manifest == nil {
+		return err
+	}
+	return verifyRetainedHotRows(db, m.dir, manifest, seg, maxBlock)
+}
+
 // A missing progress row is not proof of hot coverage. A crash can leave
 // any prefix deleted before the progress write. Reuse rawdb's delete key
 // encoders with a read-only probe, bypassing ChainDB cold fallbacks.

@@ -67,10 +67,10 @@ func BenchmarkReadDelegatedResourceV2(b *testing.B) {
 	from := testAddr(0x91)
 	to := testAddr(0x92)
 	if err := s.WriteDelegatedResourceV2(from, to, true, &rawdb.DelegatedResource{
-		From:                    from,
-		To:                      to,
-		FrozenBalanceForEnergy:  1_000_000,
-		ExpireTimeForEnergy:     123456,
+		From:                   from,
+		To:                     to,
+		FrozenBalanceForEnergy: 1_000_000,
+		ExpireTimeForEnergy:    123456,
 	}); err != nil {
 		b.Fatal(err)
 	}

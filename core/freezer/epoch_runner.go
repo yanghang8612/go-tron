@@ -1101,7 +1101,9 @@ func (r *EpochRunner) maybeFinishLaggingHotPrune(ctx context.Context, v2Cov, hi 
 	}
 	defer lease.Release()
 
-	notifyEpochFrozen(r.source, v2Cov, 0)
+	if r.source != nil {
+		r.source.OnEpochFrozen(v2Cov)
+	}
 	r.v2CoverageAtomic.Store(v2Cov)
 	pruned, usedO1, allCanon, err := finishLaggingEpochHotPrune(ctx, r.source, r.freezer, pruneStart, hi, deleteRestoreBridge)
 	if err != nil {

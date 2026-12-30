@@ -54,6 +54,10 @@ type IngestRestoreOptions struct {
 	// ShardCount overrides the power-of-two parallel shard count (1, 2, 4, or 8).
 	// Zero auto-selects from GOMAXPROCS.
 	ShardCount int
+	// SkipSourceRootReconcile preserves the verified external source directory
+	// untouched during RestoreSnapshotWithSSTIngestFromPinnedCatalog when the
+	// caller already reconciles local destination state-snapshots separately.
+	SkipSourceRootReconcile bool
 }
 
 // AcquireSnapshotMigrationLock takes the same nonblocking directory lock as
@@ -138,6 +142,9 @@ func RestoreSnapshotWithSSTIngestFromPinnedCatalog(db ethdb.KeyValueWriter, v *V
 		defer manifestPublicationMu.Unlock()
 		if err := v.binding.verify("restore publication"); err != nil {
 			return err
+		}
+		if opts.SkipSourceRootReconcile {
+			return nil
 		}
 		dir := v.binding.canonRoot
 		if v.profile == FetchProfileMinimal || v.profile == FetchProfileFull {

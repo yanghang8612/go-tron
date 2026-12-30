@@ -569,6 +569,9 @@ func (tvm *TVM) blackholeAddress() tcommon.Address {
 	if tvm != nil && !tvm.BlackholeAddress.IsEmpty() {
 		return tvm.BlackholeAddress
 	}
+	if tvm != nil && tvm.GenesisHash != (tcommon.Hash{}) {
+		return params.BlackholeAddressForGenesisHash(tvm.GenesisHash)
+	}
 	return params.BlackholeAddress
 }
 

@@ -870,6 +870,29 @@ func (h *PbftHandler) recordSelfDedup(dk string, now time.Time) {
 
 type pbftWindow struct{ past, future uint64 }
 
+const maxPbftUnknownBytes = 1024
+
+func pbftCommitCacheKey(dk string, raw *corepb.PBFTMessage_Raw) string {
+	if raw != nil {
+		if uk := raw.ProtoReflect().GetUnknown(); len(uk) > 0 {
+			return fmt.Sprintf("%s:uk=%x", dk, sha256.Sum256(uk))
+		}
+	}
+	return dk
+}
+
+// SetExpireNum configures Java's pBFTExpireNum block past window (0 -> default 20).
+func (h *PbftHandler) SetExpireNum(n int) {
+	if h == nil {
+		return
+	}
+	past := uint64(pbftBlockExpiry)
+	if n > 0 {
+		past = uint64(n)
+	}
+	h.SetBlockWindow(past, pbftBlockFutureWindow)
+}
+
 // SetBlockWindow sets Java's PBFTExpireNum and the local lookahead limit.
 func (h *PbftHandler) SetBlockWindow(past, future uint64) { h.window.Store(&pbftWindow{past, future}) }
 
@@ -880,6 +903,23 @@ func pbftInEpochWindow(next, epoch, span int64) bool {
 func canonicalPbftRaw(raw *corepb.PBFTMessage_Raw) ([]byte, error) {
 	raw.ProtoReflect().SetUnknown(nil)
 	return proto.Marshal(raw)
+}
+
+func canonicalPbftRawWithBoundedUnknown(raw *corepb.PBFTMessage_Raw, origUnknown []byte) (*corepb.PBFTMessage_Raw, []byte, bool) {
+	if raw == nil || len(origUnknown) == 0 || len(origUnknown) > maxPbftUnknownBytes {
+		return nil, nil, false
+	}
+	ext := proto.Clone(raw).(*corepb.PBFTMessage_Raw)
+	ext.ProtoReflect().SetUnknown(slices.Clone(origUnknown))
+	extBytes, err := types.CanonicalJavaProtoBytes(ext)
+	if err != nil {
+		return nil, nil, false
+	}
+	normalized := new(corepb.PBFTMessage_Raw)
+	if err := proto.Unmarshal(extBytes, normalized); err != nil {
+		return nil, nil, false
+	}
+	return normalized, extBytes, true
 }
 
 // HandlePbftMsg returns an error only for illegal messages. TronHandler's
@@ -950,6 +990,7 @@ func (h *PbftHandler) handleWire(payload []byte, peer *p2p.Peer) error {
 	if len(msg.Signature) < 65 {
 		return fmt.Errorf("short PBFT signature")
 	}
+	origUnknown := slices.Clone(raw.ProtoReflect().GetUnknown())
 	rawBytes, err := canonicalPbftRaw(raw)
 	if err != nil {
 		return err
@@ -957,13 +998,22 @@ func (h *PbftHandler) handleWire(payload []byte, peer *p2p.Peer) error {
 	sig := msg.Signature[:65]
 	h.sigRecoverCalls.Add(1)
 	signer, err := pbftSigToAddress(rawBytes, sig)
+	witnesses := s.witnesses(epoch)
+	if (err != nil || !slices.Contains(witnesses, signer)) && !s.filter {
+		if extRaw, extBytes, ok := canonicalPbftRawWithBoundedUnknown(raw, origUnknown); ok {
+			h.sigRecoverCalls.Add(1)
+			if extSigner, extErr := pbftSigToAddress(extBytes, sig); extErr == nil && slices.Contains(witnesses, extSigner) {
+				raw, rawBytes, signer, err = extRaw, extBytes, extSigner, nil
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("invalid PBFT signature: %w", err)
 	}
 	if h.chain.HeadStateSeq() != s.seq {
 		return nil
 	}
-	if !slices.Contains(s.witnesses(epoch), signer) {
+	if !slices.Contains(witnesses, signer) {
 		h.recordRawDedup(hash, now)
 		if epoch > s.next {
 			return nil
@@ -1348,7 +1398,9 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 	dt := raw.GetDataType()
 	no := pbftNo(viewN, dt)
 	dk := pbftVoteDataKey(viewN, epoch, dt, raw.GetData())
-	sk := pbftSignerKey(dk, srAddr)
+	pareSk := pbftSignerKey(dk, srAddr)
+	ck := pbftCommitCacheKey(dk, raw)
+	sk := pbftSignerKey(ck, srAddr)
 	if epoch <= 0 || h.stopped.Load() {
 		return
 	}
@@ -1364,7 +1416,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 		h.smMu.Unlock()
 		return
 	}
-	if _, ok := h.pareVoteMap[sk]; !ok {
+	if _, ok := h.pareVoteMap[pareSk]; !ok {
 		// Drop late 20th..27th SR COMMITs for an already committed proposal in O(1)
 		// without polluting commitMsgCache.
 		if h.isSlotCompletedNoLock(no, dt, raw.GetData(), epoch, now) {
@@ -1372,7 +1424,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 			return
 		}
 		// PREPARE from this SR hasn't arrived yet; cache this COMMIT (smKey LRU: bounded proposal variants per signer).
-		h.commitMsgCache.put(pbftCachedMsg{no: no, smKey: sk, raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
+		h.commitMsgCache.put(pbftCachedMsg{no: no, smKey: pareSk, raw: raw, rawBytes: rawBytes, sig: sig, srAddr: srAddr, added: now})
 		h.recordSelfDedup(selfDedupKey, now)
 		h.smMu.Unlock()
 		return
@@ -1393,15 +1445,15 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 	h.recordSlotSMKeyLocked(no, sk)
 	h.recordSelfDedup(selfDedupKey, now)
 
-	if h.agreeCommit[dk] == 0 {
-		h.recordSlotDataKeyLocked(no, dk)
+	if h.agreeCommit[ck] == 0 {
+		h.recordSlotDataKeyLocked(no, ck)
 	}
-	h.agreeCommit[dk]++
-	h.dataSignCache[dk] = append(h.dataSignCache[dk], sig)
+	h.agreeCommit[ck]++
+	h.dataSignCache[ck] = append(h.dataSignCache[ck], sig)
 
 	curGen := h.slotGen[no]
 	shouldPersist := false
-	if h.agreeCommit[dk] >= h.agreeNodeCount() {
+	if h.agreeCommit[ck] >= h.agreeNodeCount() {
 		if h.persistingSlots == nil {
 			h.persistingSlots = make(map[string]uint64)
 		}
@@ -1427,7 +1479,7 @@ func (h *PbftHandler) onCommitForSlotWithDedup(raw *corepb.PBFTMessage_Raw, rawB
 // No state-machine mutex is held during database I/O.
 func (h *PbftHandler) persistQuorum(raw *corepb.PBFTMessage_Raw, gen uint64, attempt int) {
 	no := pbftNo(raw.ViewN, raw.DataType)
-	dk := pbftVoteDataKey(raw.ViewN, raw.Epoch, raw.DataType, raw.Data)
+	dk := pbftCommitCacheKey(pbftVoteDataKey(raw.ViewN, raw.Epoch, raw.DataType, raw.Data), raw)
 	stripe := h.slotPersistLock(no)
 	for {
 		h.smMu.Lock()

@@ -41,11 +41,11 @@ type errOnlyIterator struct {
 	err error
 }
 
-func (e *errOnlyIterator) Next() bool     { return false }
-func (e *errOnlyIterator) Error() error   { return e.err }
-func (e *errOnlyIterator) Key() []byte    { return nil }
-func (e *errOnlyIterator) Value() []byte  { return nil }
-func (e *errOnlyIterator) Release()       {}
+func (e *errOnlyIterator) Next() bool    { return false }
+func (e *errOnlyIterator) Error() error  { return e.err }
+func (e *errOnlyIterator) Key() []byte   { return nil }
+func (e *errOnlyIterator) Value() []byte { return nil }
+func (e *errOnlyIterator) Release()      {}
 
 func TestPersistentHistoryReaderColdFrontierClampAndFastAccountAuxParity(t *testing.T) {
 	f := newHistoryFixture(t)

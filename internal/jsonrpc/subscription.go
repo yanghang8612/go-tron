@@ -275,6 +275,33 @@ func (sm *SubscriptionManager) eventDemand() (block, logs bool) {
 	return block, logs
 }
 
+// closeOnUpstreamOverflow disconnects active newHeads/logs WebSocket
+// subscribers when the upstream block/log event stream dropped events, so
+// clients reconnect and resync rather than silently missing blocks/logs.
+func (sm *SubscriptionManager) closeOnUpstreamOverflow() {
+	if sm == nil {
+		return
+	}
+	sm.mu.RLock()
+	subs := make([]*wsSub, 0, len(sm.subs))
+	for _, sub := range sm.subs {
+		if sub.kind == "newHeads" || sub.kind == "logs" {
+			subs = append(subs, sub)
+		}
+	}
+	sm.mu.RUnlock()
+	for _, sub := range subs {
+		sub.mu.Lock()
+		already := sub.closed
+		sub.closed = true
+		overflow := sub.overflow
+		sub.mu.Unlock()
+		if !already && overflow != nil {
+			overflow()
+		}
+	}
+}
+
 // notify is called by FilterManager.publish (after releasing fm.mu) for each new block.
 // It snapshots matching subscribers under a brief read lock, releases sm.mu,
 // then computes blockToRPC and marshals each shared block/log payload at most once.

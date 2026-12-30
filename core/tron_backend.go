@@ -973,6 +973,13 @@ func (b *TronBackend) CheckBroadcastPreconditions(tx *types.Transaction) error {
 	return err
 }
 
+// BroadcastTransactionAuthoritative satisfies tronapi.AuthoritativeBroadcastBackend
+// so HTTP and gRPC broadcast routes execute preflight, envelope validation,
+// actuator Validate(), pool insertion, and P2P relay in one coherent state view.
+func (b *TronBackend) BroadcastTransactionAuthoritative(tx *types.Transaction) error {
+	return b.BroadcastTransaction(tx)
+}
+
 // BroadcastTransaction performs provisional, stateless admission against
 // one committed head. Queued transactions do not spend balances or change
 // permissions here. Block construction and import execute them in order.
@@ -1052,20 +1059,30 @@ func (b *TronBackend) validateBroadcastWithMode(tx *types.Transaction, runActuat
 	} else if exists {
 		return ErrDuplicateTransaction
 	}
-	if err := validateBroadcastTAPOS(tx, reader); err != nil {
+	dp, err := loadDynamicPropertiesChecked(reader, statedb)
+	if err != nil {
+		return wrapContractInfraError(err)
+	}
+	// Mirrors java-tron Wallet.broadcastTransaction (Wallet.java:589) &
+	// TransactionsMsgHandler.handleTransaction: check expiration against
+	// getNextBlockSlotTime() before pushTransaction / validateTapos.
+	nextSlotCount := int64(1)
+	if dp.StateFlag() == 1 {
+		if skip := dp.MaintenanceSkipSlots(); skip > 0 {
+			nextSlotCount += skip
+		}
+	}
+	nextSlotTime := head.Timestamp() + nextSlotCount*3000
+	if err := ValidateTxCommon(tx, nextSlotTime); err != nil {
 		return err
 	}
-	if err := ValidateTxCommon(tx, head.Timestamp()); err != nil {
+	if err := validateBroadcastTAPOS(tx, reader); err != nil {
 		return err
 	}
 	for _, sig := range tx.Signatures() {
 		if !ValidateTxSignatureLength(sig) {
 			return ErrInvalidTxSignatureLength
 		}
-	}
-	dp, err := loadDynamicPropertiesChecked(reader, statedb)
-	if err != nil {
-		return wrapContractInfraError(err)
 	}
 	if dp.AllowProtoFilterNum() == 1 {
 		if err := checkAdmissionProto(tx); err != nil {
@@ -1136,8 +1153,14 @@ func (b *TronBackend) isNileNetwork() bool {
 	if b == nil || b.chain == nil {
 		return false
 	}
+	switch b.chain.effectiveGenesisHash() {
+	case params.NileGenesisHash:
+		return true
+	case params.MainnetGenesisHash:
+		return false
+	}
 	cfg := b.chain.Config()
-	return b.chain.effectiveGenesisHash() == params.NileGenesisHash || cfg != nil && (cfg.ChainID == params.NileChainConfig.ChainID || cfg.ChainID == 0x2b6653dc)
+	return cfg != nil && (cfg.ChainID == params.NileChainConfig.ChainID || cfg.ChainID == 0xcd8690dc)
 }
 
 func (b *TronBackend) GetNodeInfo() *tronapi.NodeInfo {

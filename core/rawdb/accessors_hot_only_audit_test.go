@@ -94,11 +94,19 @@ func TestNoUnexpectedProductionRawFreezerReadReferences(t *testing.T) {
 		"core/blockchain.go": {
 			"ReadBlockRawStrict": {},
 		},
-		// Greenfield ancient V2 epoch finalizer reads raw blocks and state roots
-		// from its pinned MVCC hot Pebble snapshot during epoch sealing.
+		// Greenfield ancient V2 epoch finalizer and runner read raw blocks and
+		// state roots from hot Pebble during epoch sealing / genesis tx pinning.
 		"core/freezer/epoch_finalizer.go": {
 			"ReadBlockRawStrict":          {},
 			"ReadBlockStateRootRawStrict": {},
+		},
+		"core/freezer/epoch_runner.go": {
+			"ReadBlockRawStrict": {},
+		},
+		// Unpublished snapshot restore reads the restored cut block directly from
+		// staged storage before ChainDB publication to seed the cut StateTxRange.
+		"core/state/snapshots/execution_checkpoint.go": {
+			"ReadBlockRawStrict": {},
 		},
 		// Offline db-compare reads canonical block bodies strictly through *ChainDB
 		// to hash target/genesis block identities for checkpoint invalidation.
@@ -253,6 +261,7 @@ func TestProductionHotOnlyChainDBConstructorsStayOnAuditedBoundaries(t *testing.
 	offenders := auditHotOnlyChainDBConstructors(t, root, map[string]map[string]struct{}{
 		"cmd/gtron/db_cmd.go": {
 			"dbSeedBalanceTraceReplayFromSnapshot": {},
+			"dbStageStatusIssueDetails":            {},
 		},
 		"cmd/gtron/replay_stored.go": {
 			// Offline replay must audit newly executed hot receipts; falling
@@ -266,6 +275,11 @@ func TestProductionHotOnlyChainDBConstructorsStayOnAuditedBoundaries(t *testing.
 		"core/blockchain.go": {
 			"NewBlockChainWithAncient": {},
 			"NewBlockChainWithConfig":  {},
+		},
+		"core/blockchain_rewind.go": {
+			// Cold rewind preflight intentionally checks hot-only retention in bc.db
+			// when cold snapshot segments above target height will be cut.
+			"preflightColdRewind": {},
 		},
 		"core/genesis.go": {
 			"SetupGenesisBlockWithAncient": {},
@@ -444,6 +458,9 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 			"ReadBlockHashByNumber":       {},
 			"ReadBlockHashByNumberStrict": {},
 		},
+		"cmd/gtron/freezer_adapter.go": {
+			"ReadBlockHashByNumberStrict": {},
+		},
 		// Offline maintenance deliberately requires canonical head/solid hashes
 		// in hot metadata before opening mutation handles. It does not serve an
 		// archive query or start a cold-reader/node lifecycle.
@@ -458,6 +475,9 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 		},
 		"core/blockbuffer/buffer.go": {
 			"ReadBlockHashByNumber": {},
+		},
+		"core/conformance/fixture_state.go": {
+			"ReadBlockHashByNumberStrict": {},
 		},
 		// Orphan hot-block cleanup strictly above canonical head must inspect
 		// hot btrace- rows directly to remove stale per-account trace rows.
@@ -485,8 +505,13 @@ func TestProductionColdArchiveReadersUseChainDBBoundary(t *testing.T) {
 func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) {
 	root := findRepoRoot(t)
 	offenders := auditForbiddenRawDBReferencesOutsideAllowedFuncs(t, root, derivedHotRowIteratorReferences(), map[string]map[string]struct{}{
+		"cmd/gtron/unwind_cleanup.go": {
+			"cleanupOrphanRows": {},
+		},
 		"core/balance_trace_backfill.go": {
 			"collectReplayedBalanceTraceRows": {},
+			"collectReplayedAccounts":         {},
+			"deleteStaleAccountTraces":        {},
 		},
 		// Orphan rollback, crash-recovery cleanup, and incremental rewind walk
 		// hot atrace- rows directly to remove accounts touched without a
@@ -496,7 +521,8 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 			"cleanupOrphanedMetadataAboveHead":      {},
 		},
 		"core/blockchain_rewind.go": {
-			"incrementalUnwindTo": {},
+			"incrementalUnwindTo":   {},
+			"completeUnwindCleanup": {},
 		},
 		// Direct block-expiry hot cleanup iterates only existing hot btrace-
 		// rows in the expiring block range to delete their per-account at- rows
@@ -529,8 +555,17 @@ func TestProductionDerivedHotRowIteratorsStayOnSnapshotBoundaries(t *testing.T) 
 func TestProductionDerivedIndexWritesStayOnAuditedBoundaries(t *testing.T) {
 	root := findRepoRoot(t)
 	offenders := auditForbiddenRawDBReferencesOutsideAllowedFuncs(t, root, derivedIndexWriteRawDBReferences(), map[string]map[string]struct{}{
+		"core/balance_trace_backfill.go": {
+			"BackfillBalanceTracesByReplay": {},
+		},
 		"core/blockchain.go": {
 			"writeBlockMetadataBatch": {},
+		},
+		"core/freezer/epoch_runner.go": {
+			"pinGenesisTransactions": {},
+		},
+		"core/stage_watermarks.go": {
+			"backfillLookupLocked": {},
 		},
 		"core/state/snapshots/chain_freezer_segment.go": {
 			"restoreChainFreezerIndexesForRow": {},
@@ -1379,7 +1414,8 @@ func TestProductionEventLogIndexedCoverageChecksStayOnAuditedBoundaries(t *testi
 	root := findRepoRoot(t)
 	offenders := auditEventLogIndexedCoverageCalls(t, root, map[string]map[string]struct{}{
 		"cmd/gtron/db_cmd.go": {
-			"dbStageStatusSnapshotCoverageIssues": {},
+			"dbStageStatusSnapshotCoverageIssues":  {},
+			"dbStageStatusSnapshotCoverageForNode": {},
 		},
 		"core/state/snapshots/chain_tail_prune.go": {
 			"verifyColdEventLogTailCoverage": {},

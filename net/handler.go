@@ -1695,6 +1695,15 @@ func (h *TronHandler) SetPbftAgreeNodeCount(n int) {
 	h.pbftDataSync.SetAgreeNodeCount(n)
 }
 
+// SetPbftExpireNum configures the PBFT past-block admission window (0 → default 20,
+// matching java-tron node.pBFTExpireNum).
+func (h *TronHandler) SetPbftExpireNum(n int) {
+	if h == nil {
+		return
+	}
+	h.pbftHandler.SetExpireNum(n)
+}
+
 // HandshakedPeerCount returns the number of handshaked peers.
 func (h *TronHandler) HandshakedPeerCount() int {
 	h.mu.RLock()

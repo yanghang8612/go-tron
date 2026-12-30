@@ -16,9 +16,9 @@ func TestWave2_ContractRuntimeStateSurvivesSelfDestructCreate2(t *testing.T) {
 	addr := tcommon.Address{0x41, 0xaa, 0xbb}
 	sdb.CreateAccount(addr, corepb.AccountType_Contract)
 	cs := types.NewContractStateFromPB(&contractpb.ContractState{
-		EnergyUsage: 500_000,
+		EnergyUsage:  500_000,
 		EnergyFactor: 4_000,
-		UpdateCycle: 12,
+		UpdateCycle:  12,
 	})
 	if err := sdb.WriteContractState(addr, cs); err != nil {
 		t.Fatalf("WriteContractState: %v", err)

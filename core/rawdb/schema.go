@@ -991,6 +991,14 @@ func pbftBlockSignKey(blockNum int64) []byte {
 	return append(append([]byte{}, pbftSignDataPrefix...), []byte("BLOCK"+strconv.FormatInt(blockNum, 10))...)
 }
 
+// pbftHistoricalBlockSignKey marks a psd-BLOCK<num> row populated strictly
+// via historical 0x14 PBFT_COMMIT_MSG sync rather than live PBFT quorum
+// confirmation, preventing ClampLatestPbftBlockNum from promoting unconfirmed
+// historical certificates to live finality cursors on rewind.
+func pbftHistoricalBlockSignKey(blockNum int64) []byte {
+	return append(append([]byte{}, pbftSignDataPrefix...), []byte("HIST"+strconv.FormatInt(blockNum, 10))...)
+}
+
 // pbftSrSignKey builds the per-epoch SR list PBFT sign-data key, matching
 // java-tron: "SRL" + Long.toString(epoch).
 func pbftSrSignKey(epoch int64) []byte {

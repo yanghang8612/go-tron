@@ -58,50 +58,50 @@ func TestUnboundedGetReadFailureRetryAndClose(t *testing.T) {
 	for _, next := range []string{"close", "miss", "old-value"} {
 		t.Run("get/"+next, func(t *testing.T) {
 			_, p, _, c, fs := unboundedFaultFixture(t)
-				fs.fail.Store(true)
-				called := false
-				found, err := c.View([]byte("a"), func([]byte) error { called = true; return nil })
-				if found || called || !errors.Is(err, errPointGetIO) || !errors.Is(err, pebble.ErrNotFound) {
-					t.Fatalf("failed read: %t/%t/%v", found, called, err)
+			fs.fail.Store(true)
+			called := false
+			found, err := c.View([]byte("a"), func([]byte) error { called = true; return nil })
+			if found || called || !errors.Is(err, errPointGetIO) || !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatalf("failed read: %t/%t/%v", found, called, err)
+			}
+			fs.fail.Store(false)
+			if next == "close" {
+				if err := c.Close(); !errors.Is(err, errPointGetIO) {
+					t.Fatalf("Close lost last error: %v", err)
 				}
-				fs.fail.Store(false)
-				if next == "close" {
-					if err := c.Close(); !errors.Is(err, errPointGetIO) {
-						t.Fatalf("Close lost last error: %v", err)
+			} else {
+				if next == "miss" {
+					if found, err := c.View([]byte("absent"), func([]byte) error { t.Fatal("miss callback"); return nil }); found || err != nil {
+						t.Fatalf("miss retry: %t/%v", found, err)
 					}
 				} else {
-					if next == "miss" {
-						if found, err := c.View([]byte("absent"), func([]byte) error { t.Fatal("miss callback"); return nil }); found || err != nil {
-							t.Fatalf("miss retry: %t/%v", found, err)
-						}
-					} else {
-						if err := p.Set([]byte("a"), []byte("future"), pebble.NoSync); err != nil {
-							t.Fatal(err)
-						}
-						if err := p.Flush(); err != nil {
-							t.Fatal(err)
-						}
-						if err := p.Compact([]byte("a"), []byte("z"), false); err != nil {
-							t.Fatal(err)
-						}
-						found, err := c.View([]byte("a"), func(value []byte) error {
-							if !bytes.Equal(value, bytes.Repeat([]byte("a"), 8192)) {
-								t.Fatal("retry changed snapshot cut")
-							}
-							return nil
-						})
-						if !found || err != nil {
-							t.Fatalf("old snapshot retry: %t/%v", found, err)
-						}
+					if err := p.Set([]byte("a"), []byte("future"), pebble.NoSync); err != nil {
+						t.Fatal(err)
 					}
-					if err := c.Close(); err != nil {
-						t.Fatalf("retry did not clear last error: %v", err)
+					if err := p.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					if err := p.Compact([]byte("a"), []byte("z"), false); err != nil {
+						t.Fatal(err)
+					}
+					found, err := c.View([]byte("a"), func(value []byte) error {
+						if !bytes.Equal(value, bytes.Repeat([]byte("a"), 8192)) {
+							t.Fatal("retry changed snapshot cut")
+						}
+						return nil
+					})
+					if !found || err != nil {
+						t.Fatalf("old snapshot retry: %t/%v", found, err)
 					}
 				}
 				if err := c.Close(); err != nil {
-					t.Fatalf("double Close repeated error: %v", err)
+					t.Fatalf("retry did not clear last error: %v", err)
 				}
-			})
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("double Close repeated error: %v", err)
+			}
+		})
 	}
 }
 

@@ -29,11 +29,11 @@ const (
 )
 
 var (
-	chainFreezerVerificationCacheByteLimit    int64 = maxChainFreezerVerificationCacheBytes
-	chainFreezerEventPersistDeferThreshold          = 1024
-	chainFreezerEventPersistInterval                = 5 * time.Minute
-	errEventLogPrewarmSkipped                       = errors.New("snapshots: event-log prewarm skipped")
-	testBeforeVerificationCachePersistWriteHook     func()
+	chainFreezerVerificationCacheByteLimit      int64 = maxChainFreezerVerificationCacheBytes
+	chainFreezerEventPersistDeferThreshold            = 1024
+	chainFreezerEventPersistInterval                  = 5 * time.Minute
+	errEventLogPrewarmSkipped                         = errors.New("snapshots: event-log prewarm skipped")
+	testBeforeVerificationCachePersistWriteHook func()
 )
 
 type chainFreezerFileIdentity struct {

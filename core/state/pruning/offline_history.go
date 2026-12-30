@@ -25,6 +25,7 @@ import (
 // call, including the snapshot directory. No node or sync service is started.
 type OfflineHistoryOptions struct {
 	SnapshotDir     string
+	JournalDir      string
 	ExpectedChain   snapshots.ChainIdentity
 	Policy          Policy
 	SolidifiedBlock uint64
@@ -182,7 +183,10 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 	if plan.PreviousPruneBlock == 0 && plan.PreviousPruneTxNum != 0 {
 		return plan, nil, errors.New("pruning: offline history cursor has a transaction without a block")
 	}
-	journalDir := filepath.Join(filepath.Dir(filepath.Clean(opts.SnapshotDir)), "journal")
+	journalDir := opts.JournalDir
+	if journalDir == "" {
+		journalDir = filepath.Join(filepath.Dir(filepath.Clean(opts.SnapshotDir)), "journal")
+	}
 	idx, err := archivejournal.OpenReadOnlyStateJournalIndex(journalDir)
 	if err != nil {
 		return plan, nil, err
@@ -224,6 +228,8 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 			return plan, nil, fmt.Errorf("pruning: offline history %s stage %d exceeds manifest boundary %d", stage, row.BlockNum, limit)
 		}
 	}
+	var verifiedBuildBlock, verifiedBuildTx uint64
+	var verifiedBuildHash common.Hash
 	if row, ok, err := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotBuild); err != nil {
 		return plan, nil, err
 	} else if ok && row.BlockNum != 0 {
@@ -237,6 +243,53 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		if err != nil || !exists || source.EndTxNum > plan.HistoryFrontierTxNum {
 			return plan, nil, fmt.Errorf("pruning: SnapshotBuild exceeds authenticated cold frontier: %w", offlineHistoryCause(err))
 		}
+		verifiedBuildBlock, verifiedBuildTx, verifiedBuildHash = row.BlockNum, source.EndTxNum, row.BlockHash
+	}
+	cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
+	// When online HistoryColdWorker has already coldified [1..verifiedBuildBlock]
+	// and reclaimed the first journal extent(s) without updating manifest.Progress.HotPrune*,
+	// advance the effective offline baseline across the reclaimed, cold-covered prefix.
+	if verifiedBuildBlock > plan.PreviousPruneBlock && len(histories) > 0 && histories[0].FromTxNum == 1 && offlineHistoryCovered(histories, 1, verifiedBuildTx) {
+		probeBlock := plan.PreviousPruneBlock + 1
+		hasHotAtProbe := idx.HasBlock(probeBlock)
+		if !hasHotAtProbe && cfg.IterateHotHistoryTxRangeBorrowed != nil {
+			_ = cfg.IterateHotHistoryTxRangeBorrowed(db, probeBlock, probeBlock, func(row *rawdb.StateTxRange) (bool, error) {
+				if row != nil && row.BlockNum == probeBlock {
+					hasHotAtProbe = true
+				}
+				return false, nil
+			})
+		}
+		if !hasHotAtProbe {
+			reclaimedEndBlock := verifiedBuildBlock
+			reclaimedEndTx := verifiedBuildTx
+			reclaimedHash := verifiedBuildHash
+			// If a partial tail of [1..verifiedBuildBlock] still resides in the
+			// retained journal (e.g. online reclaim lagged behind cold publish),
+			// step back to the block immediately preceding the earliest retained
+			// journal block <= verifiedBuildBlock+1 so no retained hot blocks are skipped.
+			for b := probeBlock + 1; b <= verifiedBuildBlock; b++ {
+				if idx.HasBlock(b) {
+					prevRow, ok, readErr := offlineHistoryStateTxRange(ctx, db, idx, opts.SnapshotDir, manifest, b-1)
+					if readErr != nil || !ok {
+						return plan, nil, fmt.Errorf("pruning: offline history reclaimed journal boundary %d missing cold tx range: %w", b-1, offlineHistoryCause(readErr))
+					}
+					if err := offlineHistoryCheckHash(opts, prevRow.BlockNum, prevRow.BlockHash); err != nil {
+						return plan, nil, err
+					}
+					reclaimedEndBlock, reclaimedEndTx, reclaimedHash = prevRow.BlockNum, prevRow.EndTxNum, prevRow.BlockHash
+					break
+				}
+			}
+			plan.PreviousPruneBlock = reclaimedEndBlock
+			plan.PreviousPruneTxNum = reclaimedEndTx
+			plan.previousHash = reclaimedHash
+			if hpRow, hpOK, hpErr := rawdb.ReadStageProgressRow(db, rawdb.StageSnapshotHotPrune); hpErr != nil {
+				return plan, nil, hpErr
+			} else if reclaimedEndTx > 0 && (!hpOK || hpRow.BlockNum < reclaimedEndTx) {
+				plan.StageRepairNeeded = true
+			}
+		}
 	}
 	if plan.PruneHead < opts.Policy.HistoryWindow {
 		return plan, manifest, nil
@@ -246,7 +299,6 @@ func planOfflineHistory(ctx context.Context, db ethdb.KeyValueStore, opts Offlin
 		return plan, manifest, nil
 	}
 	start := plan.PreviousPruneBlock + 1
-	cfg, _ := snapshots.DefaultDomainRegistry().Dataset(snapshots.SegmentDatasetStateDomainChange)
 	visitRange := func(row *rawdb.StateTxRange) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err

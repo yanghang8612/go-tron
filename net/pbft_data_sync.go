@@ -33,6 +33,7 @@ const (
 type commitCacheEntry struct {
 	result      *corepb.PBFTCommitResult
 	raw         *corepb.PBFTMessage_Raw
+	extData     []byte
 	added       time.Time
 	verified    bool
 	futureEpoch bool
@@ -268,10 +269,15 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(_ *p2p.Peer, payload []byte) {
 	if err := proto.Unmarshal(result.Data, raw); err != nil || !plausibleProof(s, raw) {
 		return
 	}
+	origUnknown := slices.Clone(raw.ProtoReflect().GetUnknown())
 	var err error
 	result.Data, err = canonicalPbftRaw(raw)
 	if err != nil {
 		return
+	}
+	var extData []byte
+	if !s.filter {
+		_, extData, _ = canonicalPbftRawWithBoundedUnknown(raw, origUnknown)
 	}
 	for i, sig := range result.Signature {
 		if len(sig) < 65 {
@@ -283,7 +289,17 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(_ *p2p.Peer, payload []byte) {
 	syncing := h.isSyncing()
 	// Java historical verification always uses the post-application
 	// active list. Ingress verification is provisional across maintenance.
-	verified := !(future && syncing) && h.validPbftSign(result.Data, result.Signature, s.current)
+	verified := false
+	if !(future && syncing) {
+		if h.validPbftSign(result.Data, result.Signature, s.current) {
+			verified = true
+			extData = nil
+		} else if len(extData) > 0 && h.validPbftSign(extData, result.Signature, s.current) {
+			result.Data = extData
+			extData = nil
+			verified = true
+		}
+	}
 	if !future && !verified {
 		// At a maintenance BLOCK, Java checks the post-application
 		// committee. An early certificate may still become valid.
@@ -293,7 +309,7 @@ func (h *PbftDataSyncHandler) HandleCommitMsg(_ *p2p.Peer, payload []byte) {
 		}
 	}
 	key := raw.ViewN
-	entry := &commitCacheEntry{result: result, raw: raw, added: now, verified: verified, futureEpoch: future, hash: hash}
+	entry := &commitCacheEntry{result: result, raw: raw, extData: extData, added: now, verified: verified, futureEpoch: future, hash: hash}
 	h.mu.Lock()
 	if h.shared.generation.Load() != s.generation || h.chain.HeadStateSeq() != s.seq {
 		h.mu.Unlock()
@@ -471,7 +487,10 @@ func (h *PbftDataSyncHandler) consume(m map[int64]*commitCacheEntry, key int64, 
 			}
 		}
 		if !h.validPbftSign(e.result.Data, e.result.Signature, s.current) {
-			continue
+			if len(e.extData) == 0 || !h.validPbftSign(e.extData, e.result.Signature, s.current) {
+				continue
+			}
+			e.result.Data = e.extData
 		}
 		epoch = raw.Epoch
 		if err := h.storeHistorical(e, s); err != nil {
@@ -514,7 +533,7 @@ func (h *PbftDataSyncHandler) storeHistorical(e *commitCacheEntry, s pbftSnapsho
 		return nil
 	}
 	if raw.DataType == corepb.PBFTMessage_BLOCK {
-		return rawdb.WriteBlockSignData(h.db, raw.ViewN, e.result)
+		return rawdb.WriteHistoricalBlockSignData(h.db, raw.ViewN, e.result)
 	}
 	return rawdb.WriteSrSignData(h.db, raw.Epoch, e.result)
 }
@@ -533,9 +552,17 @@ func (h *PbftDataSyncHandler) keepExisting(old *corepb.PBFTCommitResult, incomin
 			return false
 		}
 	}
+	priorUnknown := slices.Clone(prior.ProtoReflect().GetUnknown())
 	canonical, err := canonicalPbftRaw(&prior)
-	if err != nil || !bytes.Equal(canonical, old.Data) || len(old.ProtoReflect().GetUnknown()) != 0 {
+	if err != nil || len(old.ProtoReflect().GetUnknown()) != 0 {
 		return false
+	}
+	if !bytes.Equal(canonical, old.Data) {
+		_, extCanonical, ok := canonicalPbftRawWithBoundedUnknown(&prior, priorUnknown)
+		if !ok || !bytes.Equal(extCanonical, old.Data) {
+			return false
+		}
+		canonical = extCanonical
 	}
 	// A live maintenance BLOCK can carry the outgoing committee's votes.
 	return h.validPbftSign(canonical, old.Signature, s.current) ||

@@ -473,8 +473,14 @@ type BlockChain struct {
 
 	witnessSetObserver func(previous, current []tcommon.Address)
 
-	applyStatsHookMu sync.Mutex
-	applyStatsHooks  []func(*types.Block, ApplyStats) // fired after each successful applyBlock with per-block execution telemetry
+	applyStatsHookMu     sync.Mutex
+	nextApplyStatsHookID uint64
+	applyStatsHooks      []applyStatsHookEntry // fired after each successful applyBlock with per-block execution telemetry
+}
+
+type applyStatsHookEntry struct {
+	id uint64
+	fn func(*types.Block, ApplyStats)
 }
 
 // SetEngine wires the consensus engine used for header verification in
@@ -565,9 +571,37 @@ func (bc *BlockChain) SetStateCodeColdHistory(source state.StateCodeColdHistoryA
 // the foreground or commit worker completes second, after both timing halves
 // have been joined. Used by the sync summary line and metrics surface.
 func (bc *BlockChain) AddApplyStatsHook(fn func(*types.Block, ApplyStats)) {
+	_ = bc.AddApplyStatsHookWithCancel(fn)
+}
+
+// AddApplyStatsHookWithCancel registers a per-block execution telemetry hook
+// and returns an idempotent unsubscribe closure so stopped services (e.g.
+// SyncService) remove their entry instead of growing applyStatsHooks unboundedly.
+func (bc *BlockChain) AddApplyStatsHookWithCancel(fn func(*types.Block, ApplyStats)) func() {
+	if bc == nil || fn == nil {
+		return func() {}
+	}
 	bc.applyStatsHookMu.Lock()
-	bc.applyStatsHooks = append(bc.applyStatsHooks, fn)
+	bc.nextApplyStatsHookID++
+	id := bc.nextApplyStatsHookID
+	bc.applyStatsHooks = append(bc.applyStatsHooks, applyStatsHookEntry{id: id, fn: fn})
 	bc.applyStatsHookMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			bc.applyStatsHookMu.Lock()
+			for i, entry := range bc.applyStatsHooks {
+				if entry.id == id {
+					next := make([]applyStatsHookEntry, 0, len(bc.applyStatsHooks)-1)
+					next = append(next, bc.applyStatsHooks[:i]...)
+					next = append(next, bc.applyStatsHooks[i+1:]...)
+					bc.applyStatsHooks = next
+					break
+				}
+			}
+			bc.applyStatsHookMu.Unlock()
+		})
+	}
 }
 
 func (bc *BlockChain) publishApplyStats(block *types.Block, stats ApplyStats) {
@@ -575,7 +609,7 @@ func (bc *BlockChain) publishApplyStats(block *types.Block, stats ApplyStats) {
 	hooks := bc.applyStatsHooks
 	bc.applyStatsHookMu.Unlock()
 	for _, h := range hooks {
-		h(block, stats)
+		h.fn(block, stats)
 	}
 }
 
@@ -3621,6 +3655,13 @@ func (u *pbftUndo) Delete(k []byte) error {
 		}
 		u.epochs = append(u.epochs, epoch)
 	}
+	present, err := u.db.Has(k)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return u.Batch.Delete(bytes.Clone(k))
+	}
 	data, err := u.db.Get(k)
 	if err != nil {
 		return err
@@ -5561,6 +5602,11 @@ func genesisBlackhole(db ethdb.KeyValueReader, block *types.Block) (tcommon.Addr
 	case params.NileGenesisHash:
 		return tcommon.BytesToAddress(tcommon.FromHex("412576ed42ef309f840211bae07c859ef1f2c2dabd")), nil
 	}
+	if addr, ok, err := rawdb.ReadGenesisBlackholeAddressStrict(db); err != nil {
+		return tcommon.Address{}, err
+	} else if ok {
+		return addr, nil
+	}
 	hash, payload, ok, err := rawdb.ReadStateGenesisRecipe(db)
 	if err != nil {
 		return tcommon.Address{}, err
@@ -5570,11 +5616,7 @@ func genesisBlackhole(db ethdb.KeyValueReader, block *types.Block) (tcommon.Addr
 		if err := json.Unmarshal(payload, &gen); err != nil {
 			return tcommon.Address{}, err
 		}
-		for _, a := range gen.Accounts {
-			if a.AccountName == "Blackhole" {
-				return a.Address, nil
-			}
-		}
+		return gen.BlackholeAddress(), nil
 	}
 	for _, tx := range block.Transactions() {
 		if tx == nil || tx.ContractType() != corepb.Transaction_Contract_TransferContract {

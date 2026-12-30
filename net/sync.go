@@ -208,6 +208,7 @@ type retiredIndeterminateHedge struct {
 // SyncService handles the block sync protocol.
 type SyncService struct {
 	applyTarget *atomic.Pointer[SyncService]
+	applyCancel func()
 	chain       *core.BlockChain
 	handler     *TronHandler
 
@@ -574,11 +575,13 @@ func NewSyncService(chain *core.BlockChain, handler *TronHandler) *SyncService {
 	target := new(atomic.Pointer[SyncService])
 	ss.applyTarget = target
 	target.Store(ss)
-	chain.AddApplyStatsHook(func(block *types.Block, stats core.ApplyStats) {
-		if service := target.Load(); service != nil {
-			service.onApplyStats(block, stats)
-		}
-	})
+	if chain != nil {
+		ss.applyCancel = chain.AddApplyStatsHookWithCancel(func(block *types.Block, stats core.ApplyStats) {
+			if service := target.Load(); service != nil {
+				service.onApplyStats(block, stats)
+			}
+		})
+	}
 	return ss
 }
 
@@ -689,6 +692,14 @@ func (ss *SyncService) Start() {
 	if ss.applyTarget != nil {
 		ss.applyTarget.Store(ss)
 	}
+	if ss.applyCancel == nil && ss.chain != nil && ss.applyTarget != nil {
+		target := ss.applyTarget
+		ss.applyCancel = ss.chain.AddApplyStatsHookWithCancel(func(block *types.Block, stats core.ApplyStats) {
+			if service := target.Load(); service != nil {
+				service.onApplyStats(block, stats)
+			}
+		})
+	}
 	ss.stageDiskMu.Unlock()
 	ss.drainStopMu.Lock()
 	if ss.drainStopCh == nil {
@@ -719,11 +730,16 @@ func (ss *SyncService) Stop() {
 	if ss.applyTarget != nil {
 		ss.applyTarget.Store(nil)
 	}
+	applyCancel := ss.applyCancel
+	ss.applyCancel = nil
 	ss.stageDiskMu.Unlock()
+	if applyCancel != nil {
+		applyCancel()
+	}
 	if bp := ss.backpressure.Load(); bp != nil {
 		// Unblock any active waitForBackpressureRelease immediately so Stop()
 		// never waits for a backpressure release or fallback poll timer.
-		bp.releaseTarget.Store(nil)
+		bp.detachReleaseHook()
 		bp.cancelWait()
 	}
 	ss.stopDelayedDrainRetry()

@@ -1733,18 +1733,8 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 			} else if ok && n >= from {
 				return gap()
 			}
-			rowErr := mgr.IterateSectionBloomRows(from/rawdb.SectionBloomBlockPerSection, height/rawdb.SectionBloomBlockPerSection, func(section, bit uint64, _ []byte) error {
-				_, found, err := rawdb.ReadSectionBloomStrict(bc.db, section, bit)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return gap()
-				}
-				return nil
-			})
-			if rowErr != nil {
-				return rowErr
+			if err := mgr.VerifyRetainedHotRows(bc.db, seg, height); err != nil {
+				return gap()
 			}
 		case snapshots.SegmentBalanceTrace, snapshots.SegmentChainFreezer, snapshots.SegmentChainIndex:
 			if from > height || to <= height {
@@ -1763,22 +1753,16 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 				return gap()
 			}
 			// A progress row can be absent after a restore. Check hot-only
-			// readers, otherwise the retiring segment could prove itself.
-			hot := rawdb.NewChainDB(bc.db, nil)
-			if n, ok, err := rawdb.ReadStageProgress(bc.db, rawdb.StageCallTraceHotPrune); err != nil {
-				return err
-			} else if ok && n >= from {
-				return gap()
-			}
-			for n := max(from, 1); n <= height; n++ {
-				if seg.Kind == snapshots.SegmentBalanceTrace {
-					if _, found, err := rawdb.ReadBlockBalanceTraceStrict(bc.db, int64(n)); err != nil {
-						return err
-					} else if !found {
-						return gap()
-					}
-					continue
+			// readers (including AccountTrace rows and all wire/canonical tx
+			// aliases), otherwise the retiring segment could prove itself.
+			if seg.Kind == snapshots.SegmentBalanceTrace {
+				if err := mgr.VerifyRetainedHotRows(bc.db, seg, height); err != nil {
+					return gap()
 				}
+				continue
+			}
+			hot := rawdb.NewChainDB(bc.db, nil)
+			for n := max(from, 1); n <= height; n++ {
 				blk, found, err := rawdb.ReadBlockStrict(hot, n)
 				if err != nil {
 					return err
@@ -1802,13 +1786,16 @@ func (bc *BlockChain) preflightColdRewind(height uint64, ancient rawdb.AncientWr
 					return gap()
 				}
 				for _, tx := range blk.Transactions() {
-					h := tx.Hash()
-					num, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, h[:])
-					if err != nil {
-						return err
-					}
-					if !found || num != n {
-						return gap()
+					hashes, count := rawdb.TransactionIndexHashes(tx)
+					for i := 0; i < count; i++ {
+						h := hashes[i]
+						num, found, err := rawdb.ReadHotTransactionIndexStrict(bc.db, h[:])
+						if err != nil {
+							return err
+						}
+						if !found || num != n {
+							return gap()
+						}
 					}
 				}
 			}

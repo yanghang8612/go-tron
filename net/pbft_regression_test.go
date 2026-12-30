@@ -714,3 +714,115 @@ func TestPbftProducerSetWitnessAddressSingleKey(t *testing.T) {
 		t.Fatalf("SetWitnessAddress = %x, want %x", got, delegated)
 	}
 }
+
+func TestPbftHistoricalProvenanceBoundedUnknownAndExpireNum(t *testing.T) {
+	r := newPbftRig(t, 27, 0)
+	ds := NewPbftDataSyncHandler(r.bc, r.bc.DB())
+	defer ds.Stop()
+
+	// B-11: SetExpireNum updates past window from default 20 to custom 35.
+	r.h.SetExpireNum(35)
+	if got := r.h.window.Load().past; got != 35 {
+		t.Fatalf("SetExpireNum(35) past = %d, want 35", got)
+	}
+	r.h.SetExpireNum(0)
+	if got := r.h.window.Load().past; got != pbftBlockExpiry {
+		t.Fatalf("SetExpireNum(0) past = %d, want %d", got, pbftBlockExpiry)
+	}
+
+	b1 := insertCanonicalStubBlocks(t, r.bc, 1)
+	b2 := insertCanonicalStubBlocks(t, r.bc, 2)
+	b3 := insertCanonicalStubBlocks(t, r.bc, 3)
+
+	// Block 1: live quorum confirmation with genuine bounded unknown fields signed by SRs (B-05).
+	r.h.OnBlockApplied(b1)
+	extTag := protowire.AppendVarint(protowire.AppendTag(nil, 77, protowire.VarintType), 9)
+	for _, key := range r.srKeys[:19] {
+		for _, mt := range []corepb.PBFTMessage_MsgType{corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_COMMIT} {
+			raw := &corepb.PBFTMessage_Raw{
+				MsgType:  mt,
+				DataType: corepb.PBFTMessage_BLOCK,
+				ViewN:    1,
+				Epoch:    testPbftEpoch,
+				Data:     b1.Hash().Bytes(),
+			}
+			raw.ProtoReflect().SetUnknown(slices.Clone(extTag))
+			rawBytes, err := types.CanonicalJavaProtoBytes(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(rawBytes)
+			sig, err := crypto.Sign(digest[:], key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := proto.Marshal(&corepb.PBFTMessage{RawData: raw, Signature: sig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.h.HandlePbftMsg(nil, wire); err != nil {
+				t.Fatalf("HandlePbftMsg with signed bounded unknown field: %v", err)
+			}
+		}
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(r.bc.DB()); got != 1 {
+		t.Fatalf("latest PBFT after live block 1 = %d, want 1", got)
+	}
+
+	// Block 2: historical 0x14 PBFT_COMMIT_MSG sync proof ONLY (also signed over bounded unknown field).
+	raw2 := &corepb.PBFTMessage_Raw{
+		MsgType:  corepb.PBFTMessage_COMMIT,
+		DataType: corepb.PBFTMessage_BLOCK,
+		ViewN:    2,
+		Epoch:    testPbftEpoch,
+		Data:     b2.Hash().Bytes(),
+	}
+	raw2.ProtoReflect().SetUnknown(slices.Clone(extTag))
+	raw2Bytes, err := types.CanonicalJavaProtoBytes(raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest2 := sha256.Sum256(raw2Bytes)
+	sigs2 := make([][]byte, 19)
+	for i, key := range r.srKeys[:19] {
+		sig, err := crypto.Sign(digest2[:], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigs2[i] = sig
+	}
+	wire2, err := proto.Marshal(&corepb.PBFTCommitResult{Data: raw2Bytes, Signature: sigs2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds.HandleCommitMsg(nil, wire2)
+	ds.ProcessOnBlock(b2)
+	if rawdb.ReadBlockSignData(r.bc.DB(), 2) == nil {
+		t.Fatal("expected historical block 2 proof to be persisted")
+	}
+
+	// Block 3: live quorum advances LATEST_PBFT_BLOCK_NUM to 3.
+	r.h.OnBlockApplied(b3)
+	for _, key := range r.srKeys[:19] {
+		for _, mt := range []corepb.PBFTMessage_MsgType{corepb.PBFTMessage_PREPARE, corepb.PBFTMessage_COMMIT} {
+			if err := r.h.HandlePbftMsg(nil, makePbftPayloadWithData(t, key, 3, mt, corepb.PBFTMessage_BLOCK, b3.Hash().Bytes())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(r.bc.DB()); got != 3 {
+		t.Fatalf("latest PBFT after live block 3 = %d, want 3", got)
+	}
+
+	// Rewind clamp to maxBlockNum=2 (B-01): block 2 has only a historical 0x14 proof,
+	// so ClampLatestPbftBlockNum MUST skip block 2 and clamp back to live-confirmed block 1!
+	if _, err := rawdb.DeleteBlockSignDataAbove(r.bc.DB(), r.bc.DB(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.ClampLatestPbftBlockNum(r.bc.DB(), r.bc.DB(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := rawdb.ReadLatestPbftBlockNum(r.bc.DB()); got != 1 {
+		t.Fatalf("ClampLatestPbftBlockNum(2) promoted historical-only block 2: got %d, want 1", got)
+	}
+}

@@ -212,6 +212,7 @@ func makeConfig(ctx *cli.Context) *node.Config {
 		DisconnectionPolicy:            cliBool(ctx, "p2p.random-evict"),
 		NodeDetectEnable:               cliBool(ctx, "p2p.node-detect"),
 		PbftAgreeNodeCount:             cliInt(ctx, "pbft.agree-node-count"),
+		PbftExpireNum:                  cliInt(ctx, "pbft.expire-num"),
 		SyncImportBatch:                cliInt(ctx, "sync.import-batch"),
 		ConstantCallTimeoutMs:          cliInt64(ctx, vmConstantCallTimeoutFlag.Name),
 		SaveInternalTx:                 cliBool(ctx, vmSaveInternalTxFlag.Name),

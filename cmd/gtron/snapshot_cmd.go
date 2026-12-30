@@ -867,10 +867,11 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 	restoreOpts.ETL = etlOpts
 	restoreOpts.Profile = profile
 	restoreOpts.WindowBlocks = fetchWindow
-	_, verifiedScopedManifest, _, err := statesnapshots.VerifySignedSnapshotCatalogManifestProfile(dir, identity, trustedKeys, profile, fetchWindow)
+	pinned, err := statesnapshots.PinVerifiedCatalogManifest(dir, identity, trustedKeys, profile, fetchWindow)
 	if err != nil {
 		return err
 	}
+	verifiedScopedManifest := pinned.Manifest()
 	if err := statesnapshots.VerifyChainFreezerRestoreTargetWithOptions(ancientReader, dir, verifiedScopedManifest, windowed); err != nil {
 		return err
 	}
@@ -976,10 +977,10 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 			}
 		}
 		// Make the runtime root durable before the batch that makes HEAD visible.
-		// Reconcile dir itself when bootstrap just fetched into dir, dir sits under
-		// local, or dir is a selective fetch directory whose manifest.json points to
-		// skipped segments (while preserving complete shared external archive roots).
-		if dir != local && (ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator)) || rootManifestHasMissingFiles(dir)) {
+		// Reconcile dir itself only when bootstrap just fetched into dir or dir sits
+		// under local; never mutate an unowned external --snapshot.dir.
+		ownedOrNestedSource := dir == local || ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator))
+		if dir != local && ownedOrNestedSource {
 			if err := reconcileRestoreManifest(dir, dir, manifest, windowed); err != nil {
 				return err
 			}
@@ -1044,20 +1045,25 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 		}
 		return guarded.err
 	}
-	result, _, err := statesnapshots.RestoreSnapshotWithSSTIngestFromVerifiedCatalog(db, dir, identity, trustedKeys, statesnapshots.IngestRestoreOptions{
+	ownedOrNestedSource := dir == local || ownedSourceDir || strings.HasPrefix(dir, local+string(filepath.Separator))
+	result, _, err := statesnapshots.RestoreSnapshotWithSSTIngestFromPinnedCatalog(db, pinned, statesnapshots.IngestRestoreOptions{
 		RestoreVerifiedSnapshotOptions: restoreOpts,
 		VerifyFullScan:                 ctx.Bool(snapshotVerifyFullScanFlag.Name),
+		SkipSourceRootReconcile:        !ownedOrNestedSource,
 	})
 	if err != nil {
 		return err
 	}
-	snapshotInstallTxNum := result.RestoredTxNum
-	fmt.Printf("Snapshot restored: txNum=%d activeSegments=%d changes=%d txRanges=%d snapshotInstall=%d\n",
+	snapshotInstallDisplay := "none"
+	if result.RestoredTxNum > 0 && (profile == statesnapshots.FetchProfileAll || profile == statesnapshots.FetchProfileArchive) {
+		snapshotInstallDisplay = fmt.Sprintf("%d", result.RestoredTxNum)
+	}
+	fmt.Printf("Snapshot restored: txNum=%d activeSegments=%d changes=%d txRanges=%d snapshotInstall=%s\n",
 		result.RestoredTxNum,
 		result.Verification.ActiveSegments,
 		result.ChangesRestored,
 		result.TxRangesRestored,
-		snapshotInstallTxNum,
+		snapshotInstallDisplay,
 	)
 	if freezerResult.HasRange {
 		fmt.Printf("Chain freezer restored: blocks=[%d,%d] count=%d coldIndexSegments=%d blockIndexes=%d txIndexes=%d\n",
@@ -1082,23 +1088,6 @@ func restoreLockedSnapshot(ctx *cli.Context, dir, local string, ownedSourceDir b
 		fmt.Println("Canonical Headers/Bodies/Execution stages were not advanced; start normal sync to resume from verified state.")
 	}
 	return nil
-}
-
-func rootManifestHasMissingFiles(dir string) bool {
-	m, err := statesnapshots.LoadManifest(dir)
-	if err != nil || m == nil {
-		return false
-	}
-	for _, ref := range m.Segments {
-		rel := filepath.FromSlash(ref.Path)
-		if !filepath.IsLocal(rel) {
-			return true
-		}
-		if _, err := os.Stat(filepath.Join(dir, rel)); os.IsNotExist(err) {
-			return true
-		}
-	}
-	return false
 }
 
 // Keep immutable segments reachable after an external catalog is taken

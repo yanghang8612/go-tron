@@ -54,6 +54,7 @@ type Config struct {
 	MaxFastForwardNum    int           // number of next scheduled SRs pushed in Fast-Forward mode (0 = 3)
 	WitnessAddress       string        // optional explicit witness account address (Base58/hex)
 	PbftAgreeNodeCount   int           // 0 = default 19 (27*2/3+1), override for custom SR sets
+	PbftExpireNum        int           // 0 = default 20 (java-tron node.pBFTExpireNum)
 
 	// SyncImportBatch bounds local staged block import chunks. It does not
 	// affect wire-level fetch batch size.

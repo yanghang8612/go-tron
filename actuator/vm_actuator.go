@@ -566,6 +566,10 @@ func requireTriggerRuntimeCode(st *state.StateDB, contractAddr common.Address) e
 		return fmt.Errorf("contract runtime code is empty for %s", contractAddr.Hex())
 	}
 	if err != nil {
+		var missingCode *state.StateCodeMissingError
+		if errors.As(err, &missingCode) {
+			return fmt.Errorf("contract runtime code unavailable contract=%s codeHash=%s; active CodeDomain snapshot or hot state-code row is missing: %w", contractAddr.Hex(), codeHash.Hex(), err)
+		}
 		return fmt.Errorf("read contract runtime code contract=%s codeHash=%s: %w", contractAddr.Hex(), codeHash.Hex(), err)
 	}
 	if len(code) == 0 {

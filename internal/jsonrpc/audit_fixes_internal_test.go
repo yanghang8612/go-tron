@@ -888,3 +888,48 @@ func TestETHH07_AllContractTxToValueAndBlockNumberOrHashReset(t *testing.T) {
 		t.Fatal("expected empty {} BlockNumberOrHash to fail unmarshaling")
 	}
 }
+
+func TestAuditB04_UpstreamOverflowDisconnectsWSSubscribersAndSparesNewFilters(t *testing.T) {
+	fm := NewFilterManager(&noopWSInternalBackend{})
+	sm := newSubscriptionManager()
+	fm.subMgr = sm
+
+	var wsOverflowCalls int
+	sm.mu.Lock()
+	sm.subs["0xsub1"] = &wsSub{
+		id:       "0xsub1",
+		kind:     "newHeads",
+		outCh:    make(chan []byte, 1),
+		overflow: func() { wsOverflowCalls++ },
+	}
+	sm.mu.Unlock()
+
+	oldFilterID, err := fm.NewBlockFilter()
+	if err != nil {
+		t.Fatalf("NewBlockFilter(old): %v", err)
+	}
+
+	var dropFlag atomic.Bool
+	dropFlag.Store(true)
+	fm.eventOverflow = &dropFlag
+
+	// Creating a new filter while eventOverflow is set must poison oldFilterID,
+	// disconnect active wsSub subscribers, and leave newFilterID healthy!
+	newFilterID, err := fm.NewBlockFilter()
+	if err != nil {
+		t.Fatalf("NewBlockFilter(new): %v", err)
+	}
+	if wsOverflowCalls != 1 {
+		t.Fatalf("wsOverflowCalls = %d, want 1", wsOverflowCalls)
+	}
+	if _, err := fm.GetFilterChangesChecked(oldFilterID); err == nil {
+		t.Fatal("expected oldFilterID to report overflow after upstream event drop")
+	}
+	changes, err := fm.GetFilterChangesChecked(newFilterID)
+	if err != nil {
+		t.Fatalf("expected newFilterID created after drop to remain healthy, got err=%v", err)
+	}
+	if hashes, ok := changes.([]string); !ok || len(hashes) != 0 {
+		t.Fatalf("newFilterID changes = %#v, want empty []string", changes)
+	}
+}

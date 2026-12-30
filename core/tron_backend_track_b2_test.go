@@ -584,7 +584,10 @@ func TestTronBackend_ArchiveContextCancellation_All17Methods(t *testing.T) {
 			return err
 		}},
 		{"GetRewardAtContext", func() error { _, err := b.GetRewardAtContext(canceled, witness, 1); return err }},
-		{"GetDelegatedResourceAccountIndexV2AtContext", func() error { _, err := b.GetDelegatedResourceAccountIndexV2AtContext(canceled, witness, 1); return err }},
+		{"GetDelegatedResourceAccountIndexV2AtContext", func() error {
+			_, err := b.GetDelegatedResourceAccountIndexV2AtContext(canceled, witness, 1)
+			return err
+		}},
 		{"GetChainParametersAtContext", func() error { _, err := b.GetChainParametersAtContext(canceled, 1); return err }},
 		{"ListWitnessesAtContext", func() error { _, err := b.ListWitnessesAtContext(canceled, 1); return err }},
 		{"GetPaginatedNowWitnessListAtContext", func() error { _, err := b.GetPaginatedNowWitnessListAtContext(canceled, 1, 0, 10); return err }},

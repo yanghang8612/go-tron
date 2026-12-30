@@ -50,9 +50,9 @@ func TestAvailableAccountNet_PureV2_FullShare(t *testing.T) {
 
 func TestAvailableAccountNet_Mixed_SumsV1AndV2(t *testing.T) {
 	acct := types.NewAccount(newAddr(3), corepb.AccountType_Normal)
-	acct.AddFrozenBandwidth(500_000_000, 0)                             // 500 TRX V1
-	acct.AddFreezeV2(corepb.ResourceCode_BANDWIDTH, 500_000_000)        // 500 TRX V2
-	acct.SetAcquiredDelegatedFrozenBandwidth(0)                          // irrelevant
+	acct.AddFrozenBandwidth(500_000_000, 0)                      // 500 TRX V1
+	acct.AddFreezeV2(corepb.ResourceCode_BANDWIDTH, 500_000_000) // 500 TRX V2
+	acct.SetAcquiredDelegatedFrozenBandwidth(0)                  // irrelevant
 	acct.SetAcquiredDelegatedFrozenV2BalanceForBandwidth(0)
 
 	dp := newDP(43_200_000_000, 1000)
@@ -129,8 +129,8 @@ func TestAvailableAccountNet_AcquiredDelegationCountsForRecipient(t *testing.T) 
 func TestAvailableAccountNet_DelegatedOutDoesNotCountForDelegator(t *testing.T) {
 	// Delegator has delegated everything out; its own available must be 0.
 	delegator := types.NewAccount(newAddr(8), corepb.AccountType_Normal)
-	delegator.SetDelegatedFrozenBandwidth(1_000_000_000) // V1 out
-	delegator.SetDelegatedFrozenV2BalanceForBandwidth(1_000_000_000)       // V2 out
+	delegator.SetDelegatedFrozenBandwidth(1_000_000_000)             // V1 out
+	delegator.SetDelegatedFrozenV2BalanceForBandwidth(1_000_000_000) // V2 out
 	// No frozen list, no acquired.
 
 	dp := newDP(43_200_000_000, 2000)

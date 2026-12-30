@@ -90,6 +90,23 @@ func checkBroadcast(backend Backend, tx *types.Transaction) error {
 	if len(pb.GetSignature())+len(pb.GetPqAuthSig()) > backendTotalSignNum(backend) {
 		return errors.New("too many signatures")
 	}
+	if auth, ok := backend.(AuthoritativeBroadcastBackend); ok {
+		if n := len(pb.GetRawData().GetContract()); n != 1 {
+			if n > 1 {
+				return &ContractValidateError{Msg: fmt.Sprintf("tx %x "+contractCountFormat, types.CanonicalJavaTransactionHash(tx).Bytes(), n)}
+			}
+			return contractCountError(n)
+		}
+		const maxSize, resultSize = 500 * 1024, 64
+		sizes := tx.SerializedSizes()
+		if size := sizes.WithoutRet + 2*resultSize; size > maxSize {
+			return fmt.Errorf("Too big transaction with result, TxId %x, the size is %d bytes, maxTxSize %d", types.CanonicalJavaTransactionHash(tx).Bytes(), size, maxSize)
+		}
+		if sizes.Full > maxSize {
+			return fmt.Errorf("Too big transaction, TxId %x, the size is %d bytes, maxTxSize %d", types.CanonicalJavaTransactionHash(tx).Bytes(), sizes.Full, maxSize)
+		}
+		return auth.BroadcastTransactionAuthoritative(tx)
+	}
 	if checker, ok := backend.(BroadcastPreflightBackend); ok {
 		if err := checker.CheckBroadcastPreconditions(tx); err != nil {
 			return err

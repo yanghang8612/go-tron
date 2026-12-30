@@ -19,8 +19,8 @@ var (
 var errStorageReadScope = errors.New("blockbuffer: storage read scope no longer owns its active layer")
 
 const (
-	storageReadScopeInlineValSize      = 64
-	storageReadScopeMaxRetainedValCap  = 4096
+	storageReadScopeInlineValSize     = 64
+	storageReadScopeMaxRetainedValCap = 4096
 )
 
 // StorageReadScope is one canonical block's fixed durable cut and captured

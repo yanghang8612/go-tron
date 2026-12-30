@@ -235,23 +235,41 @@ func (a *ShieldedTransferActuator) Validate(ctx *Context) error {
 	fee := a.calcFee(ctx, c)
 
 	// Check transparent sender has sufficient ZEN balance
+	zenID := ctx.DynProps.ZenTokenID()
+	projectedZEN := make(map[common.Address]int64, 3)
+	zenBal := func(addr common.Address) int64 {
+		if bal, seen := projectedZEN[addr]; seen {
+			return bal
+		}
+		bal := ctx.State.GetTRC10Balance(addr, zenID)
+		projectedZEN[addr] = bal
+		return bal
+	}
 	if hasFrom {
 		if !ctx.State.AccountExists(from) {
 			return errors.New("transparent sender account does not exist")
 		}
-		zenID := ctx.DynProps.ZenTokenID()
-		if ctx.State.GetTRC10Balance(from, zenID) < c.FromAmount {
+		fromBal := zenBal(from)
+		if fromBal < c.FromAmount {
 			return errors.New("insufficient ZEN balance for shielded transfer")
 		}
 		if c.FromAmount <= fee {
 			return errors.New("fromAmount must be greater than fee")
 		}
+		projectedZEN[from] = fromBal - c.FromAmount
 	}
+	blackhole := ctx.State.BlackholeAddress()
+	bhBal, ok := checkedAddInt64(zenBal(blackhole), fee)
+	if !ok || bhBal < 0 {
+		return errors.New("blackhole ZEN balance overflow")
+	}
+	projectedZEN[blackhole] = bhBal
 	if hasTo {
-		zenID := ctx.DynProps.ZenTokenID()
-		if ctx.State.GetTRC10Balance(to, zenID) > math.MaxInt64-c.ToAmount {
+		toBal := zenBal(to)
+		if toBal > math.MaxInt64-c.ToAmount {
 			return errors.New("recipient ZEN balance overflow")
 		}
+		projectedZEN[to] = toBal + c.ToAmount
 	}
 
 	txHash := ctx.Tx.Hash()

@@ -35,6 +35,7 @@ type HistoryBacklogAdmissionStatus struct {
 type syncBackpressure struct {
 	ctrl          *maintenance.BackpressureController
 	releaseTarget *atomic.Pointer[SyncService]
+	releaseCancel func()
 
 	// Lifecycle for the background release waiter (started in Start, joined in Stop).
 	mu         sync.Mutex
@@ -64,7 +65,7 @@ func (ss *SyncService) ConfigureBackpressure(ctrl *maintenance.BackpressureContr
 		return errors.New("sync backpressure: configure before Start")
 	}
 	if prev := ss.backpressure.Load(); prev != nil {
-		prev.releaseTarget.Store(nil)
+		prev.detachReleaseHook()
 		prev.cancelWait()
 	}
 	if ctrl == nil || !ctrl.Snapshot().Enabled {
@@ -78,20 +79,11 @@ func (ss *SyncService) ConfigureBackpressure(ctrl *maintenance.BackpressureContr
 		stopCancel: stopCancel,
 		waitCh:     make(chan struct{}, 1),
 	}
-	// The controller only supports append. Capture a detachable slot, never
-	// the service or its wait-loop state, in the permanent callback.
 	target := new(atomic.Pointer[SyncService])
 	target.Store(ss)
 	bp.releaseTarget = target
 	ss.backpressure.Store(bp)
-	ctrl.OnRelease(func() {
-		if service := target.Load(); service != nil {
-			if current := service.backpressure.Load(); current != nil && current.releaseTarget == target {
-				current.logTransition(current.ctrl.Snapshot())
-				service.wakeDrainFromBackpressure()
-			}
-		}
-	})
+	bp.attachReleaseHook()
 	return nil
 }
 
@@ -243,8 +235,38 @@ func (ss *SyncService) backpressureStatus() (HistoryBacklogAdmissionStatus, bool
 	return hist, snap.Holding, reason, snap
 }
 
+func (bp *syncBackpressure) attachReleaseHook() {
+	bp.mu.Lock()
+	if bp.releaseCancel == nil && bp.ctrl != nil && bp.releaseTarget != nil {
+		target := bp.releaseTarget
+		bp.releaseCancel = bp.ctrl.OnReleaseWithCancel(func() {
+			if service := target.Load(); service != nil {
+				if current := service.backpressure.Load(); current != nil && current.releaseTarget == target {
+					current.logTransition(current.ctrl.Snapshot())
+					service.wakeDrainFromBackpressure()
+				}
+			}
+		})
+	}
+	bp.mu.Unlock()
+}
+
+func (bp *syncBackpressure) detachReleaseHook() {
+	if bp.releaseTarget != nil {
+		bp.releaseTarget.Store(nil)
+	}
+	bp.mu.Lock()
+	cancel := bp.releaseCancel
+	bp.releaseCancel = nil
+	bp.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (bp *syncBackpressure) start(ss *SyncService) {
 	bp.releaseTarget.Store(ss)
+	bp.attachReleaseHook()
 	bp.mu.Lock()
 	if bp.done != nil {
 		bp.mu.Unlock()

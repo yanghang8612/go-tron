@@ -3,7 +3,6 @@ package blockbuffer
 import (
 	"bytes"
 	"testing"
-
 )
 
 // The same benchmark runs with the production files overlaid from HEAD. All

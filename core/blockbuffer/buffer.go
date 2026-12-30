@@ -1085,8 +1085,7 @@ func (b *Buffer) NewReadSnapshotThroughDynamic(resolveMaxBlock func() (uint64, b
 		b.flushMu.Unlock()
 		return nil, 0, errors.New("blockbuffer: archive head is unavailable")
 	}
-	coverage, hasCoverage := b.snapshotAncientCoverage()
-	base, err := factory.NewKeyValueSnapshot()
+	coverage, hasCoverage, base, err := b.acquireSnapshotWithAncientCoverage(factory)
 	if err != nil {
 		b.mu.RUnlock()
 		b.flushMu.Unlock()
@@ -1202,6 +1201,21 @@ func (b *Buffer) newReadSnapshot(maxBlock *uint64) (*ReadSnapshot, error) {
 	return b.captureReadSnapshot(maxBlock, false)
 }
 
+func (b *Buffer) acquireSnapshotWithAncientCoverage(factory pointread.KeyValueSnapshotter) (uint64, bool, pointread.KeyValueSnapshot, error) {
+	for {
+		cov1, has1 := b.snapshotAncientCoverage()
+		base, err := factory.NewKeyValueSnapshot()
+		if err != nil {
+			return 0, false, nil, err
+		}
+		cov2, has2 := b.snapshotAncientCoverage()
+		if has1 == has2 && cov1 == cov2 {
+			return cov2, has2, base, nil
+		}
+		_ = base.Close()
+	}
+}
+
 func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot, error) {
 	if b == nil || b.base == nil {
 		return nil, ErrReadSnapshotUnsupported
@@ -1219,8 +1233,7 @@ func (b *Buffer) captureReadSnapshot(maxBlock *uint64, try bool) (*ReadSnapshot,
 		b.flushMu.Lock()
 	}
 	b.mu.RLock()
-	coverage, hasCoverage := b.snapshotAncientCoverage()
-	base, err := factory.NewKeyValueSnapshot()
+	coverage, hasCoverage, base, err := b.acquireSnapshotWithAncientCoverage(factory)
 	if err != nil {
 		b.mu.RUnlock()
 		b.flushMu.Unlock()

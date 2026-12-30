@@ -328,6 +328,11 @@ var (
 		Usage: "PBFT quorum signature count override (0 = mainnet default 19)",
 		Value: 0,
 	}
+	pbftExpireNumFlag = &cli.IntFlag{
+		Name:  "pbft.expire-num",
+		Usage: "PBFT past-block admission window override (0 = java-tron default 20)",
+		Value: 0,
+	}
 	grpcAddrFlag = &cli.StringFlag{
 		Name:    "grpc.addr",
 		Usage:   "gRPC Wallet service listening host/IP (empty binds all interfaces)",
@@ -785,6 +790,7 @@ var app = &cli.App{
 		p2pFastForwardNodesFlag,
 		p2pMaxFastForwardNumFlag,
 		pbftAgreeNodeCountFlag,
+		pbftExpireNumFlag,
 		verbosityFlag,
 		logFormatFlag,
 		logColorFlag,
@@ -1812,6 +1818,7 @@ func gtron(ctx *cli.Context) error {
 	broadcaster = tnet.NewBroadcastService(nil)
 	handler = tnet.NewTronHandler(bc, pool, broadcaster)
 	handler.SetPbftAgreeNodeCount(cfg.PbftAgreeNodeCount)
+	handler.SetPbftExpireNum(cfg.PbftExpireNum)
 	syncService = tnet.NewSyncService(bc, handler)
 	syncActive.Bind(syncService.IsSyncing)
 	if err := syncService.SetImportBatchSize(cfg.SyncImportBatch); err != nil {

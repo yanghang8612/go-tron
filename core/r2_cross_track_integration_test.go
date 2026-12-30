@@ -31,6 +31,7 @@ import (
 var (
 	_ tronapi.Backend                              = (*TronBackend)(nil)
 	_ tronapi.BroadcastPreflightBackend            = (*TronBackend)(nil)
+	_ tronapi.AuthoritativeBroadcastBackend        = (*TronBackend)(nil)
 	_ tronapi.SolidityTransactionLookupBackend     = (*TronBackend)(nil)
 	_ tronapi.SolidityTransactionInfoLookupBackend = (*TronBackend)(nil)
 	_ tronapi.GenesisTimestampBackend              = (*TronBackend)(nil)
@@ -592,4 +593,212 @@ func TestR2CrossTrack_NEWCOLD08_ResetReplayDeletesStaleForkHashesAboveTarget(t *
 	// Also verify FilterEventOverflowBackend runtime wiring.
 	var _ = atomic.Bool{}
 	var _ = proto.Clone
+}
+
+func TestR2CrossTrack_AuditAB_BroadcastNextSlotAuthoritativeAndCustomBlackhole(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.PubkeyToAddress(&key.PublicKey)
+	witnessAddr := tcommon.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x33}, 20)...))
+
+	// Custom genesis with Mainnet ChainID (0x2b6653dc) and NO account named "Blackhole"
+	// (confirming persisted genesis blackhole address + non-Nile classification).
+	db := ethrawdb.NewMemoryDatabase()
+	defer db.Close()
+	customCfg := &params.ChainConfig{
+		ChainID:    params.MainnetChainConfig.ChainID, // 0x2b6653dc must NOT be classified as Nile!
+		P2PVersion: params.NileNetworkID,
+	}
+	gen := &params.Genesis{
+		Config:    customCfg,
+		Timestamp: 10_000,
+		Accounts:  []params.GenesisAccount{{Address: owner, Balance: 5_000_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
+	}
+	wantBlackhole := gen.BlackholeAddress()
+	if _, _, err := SetupGenesisBlock(db, gen); err != nil {
+		t.Fatalf("SetupGenesisBlock: %v", err)
+	}
+	sdb := state.NewDatabase(db)
+	bc, err := NewBlockChain(db, sdb, customCfg)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer bc.Close()
+
+	if bc.BlackholeAddress() != wantBlackhole {
+		t.Fatalf("bc.BlackholeAddress() = %s, want %s", bc.BlackholeAddress().Hex(), wantBlackhole.Hex())
+	}
+	b := NewTronBackend(bc, txpool.New())
+	if b.isNileNetwork() {
+		t.Fatal("custom genesis with Mainnet ChainID 0x2b6653dc must not be classified as Nile")
+	}
+
+	// Hook cancel check (B-10): AddApplyStatsHookWithCancel must shrink slice on cancel.
+	baseHooks := len(bc.applyStatsHooks)
+	cancelHook := bc.AddApplyStatsHookWithCancel(func(*types.Block, ApplyStats) {})
+	if len(bc.applyStatsHooks) != baseHooks+1 {
+		t.Fatalf("applyStatsHooks len = %d, want %d", len(bc.applyStatsHooks), baseHooks+1)
+	}
+	cancelHook()
+	cancelHook() // idempotent
+	if len(bc.applyStatsHooks) != baseHooks {
+		t.Fatalf("applyStatsHooks len after cancel = %d, want %d", len(bc.applyStatsHooks), baseHooks)
+	}
+
+	head := bc.CurrentBlock()
+	if err := rawdb.WriteTaposRef(db, 0, head.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	refHash := head.Hash()
+	var refBytes [2]byte
+	binary.BigEndian.PutUint16(refBytes[:], uint16(head.Number()))
+
+	// 1. Expiration <= nextSlotTime (head.Timestamp()+3000 = 13_000) WITH broken TAPOS
+	// must return TRANSACTION_EXPIRATION_ERROR (preceding TAPOS, matching Wallet.java:589).
+	trExpired, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner.Bytes(),
+		ToAddress:    witnessAddr.Bytes(),
+		Amount:       1_000,
+	})
+	expiredAndBadTapos := signCrossTrackTestTx(t, &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: nil,
+			RefBlockHash:  nil,
+			Expiration:    head.Timestamp() + 2_999, // > head.Timestamp(), <= nextSlotTime
+			Timestamp:     head.Timestamp(),
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: trExpired,
+			}},
+		},
+	}, key)
+	ret := tronapi.Broadcast(b, expiredAndBadTapos)
+	if ret.GetCode() != api.Return_TRANSACTION_EXPIRATION_ERROR {
+		t.Fatalf("expected TRANSACTION_EXPIRATION_ERROR before TAPOS at nextSlotTime boundary, got code=%v msg=%q", ret.GetCode(), string(ret.GetMessage()))
+	}
+
+	// 2. Authoritative single-view broadcast must return CONTRACT_VALIDATE_ERROR on negative amount.
+	trNeg, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: owner.Bytes(),
+		ToAddress:    witnessAddr.Bytes(),
+		Amount:       -1,
+	})
+	negTx := signCrossTrackTestTx(t, &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: refBytes[:],
+			RefBlockHash:  refHash[8:16],
+			Expiration:    head.Timestamp() + 60_000,
+			Timestamp:     head.Timestamp(),
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: trNeg,
+			}},
+		},
+	}, key)
+	retNeg := tronapi.Broadcast(b, negTx)
+	if retNeg.GetCode() != api.Return_CONTRACT_VALIDATE_ERROR {
+		t.Fatalf("expected CONTRACT_VALIDATE_ERROR from single-view AuthoritativeBroadcastBackend, got code=%v msg=%q", retNeg.GetCode(), string(retNeg.GetMessage()))
+	}
+}
+
+func TestR2CrossTrack_AuditA01_BuildBlockDefersOwnerAfterFailedPermissionCandidate(t *testing.T) {
+	ownerKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerAddr := crypto.PubkeyToAddress(&ownerKey.PublicKey)
+	recvAddr := tcommon.BytesToAddress(append([]byte{0x41}, bytes.Repeat([]byte{0x44}, 20)...))
+	witnessKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessAddr := crypto.PubkeyToAddress(&witnessKey.PublicKey)
+
+	db := ethrawdb.NewMemoryDatabase()
+	defer db.Close()
+	cfg := cloneMainnetChainConfig()
+	gen := &params.Genesis{
+		Config:    cfg,
+		Timestamp: 0,
+		// Give owner 10 TRX (< 100 TRX permission update fee so AccountPermissionUpdate fails validation/execution,
+		// while a 1 TRX TransferContract would otherwise succeed if not deferred!).
+		Accounts:  []params.GenesisAccount{{Address: ownerAddr, Balance: 10_000_000}},
+		Witnesses: []params.GenesisWitness{{Address: witnessAddr, URL: "https://sr.test", VoteCount: 100}},
+	}
+	if _, _, err := SetupGenesisBlock(db, gen); err != nil {
+		t.Fatal(err)
+	}
+	sdb := state.NewDatabase(db)
+	bc, err := NewBlockChain(db, sdb, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+
+	parent := bc.CurrentBlock()
+	if err := rawdb.WriteTaposRef(db, 0, parent.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	refHash := parent.Hash()
+	var refBytes [2]byte
+	binary.BigEndian.PutUint16(refBytes[:], uint16(parent.Number()))
+
+	// Candidate 1: AccountPermissionUpdateContract with bad TAPOS so it fails early in BuildBlock
+	// AFTER multiSignOwners records ownerAddr (mirroring Manager.java:1767-1775).
+	permParam, _ := anypb.New(&contractpb.AccountPermissionUpdateContract{
+		OwnerAddress: ownerAddr.Bytes(),
+	})
+	txPermFail := signCrossTrackTestTx(t, &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: []byte{0xff, 0xff},
+			RefBlockHash:  bytes.Repeat([]byte{0xaa}, 8),
+			Expiration:    60_000,
+			Timestamp:     1_000,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_AccountPermissionUpdateContract,
+				Parameter: permParam,
+			}},
+		},
+	}, ownerKey)
+
+	// Candidate 2: Valid TransferContract from the same ownerAddr in the same block candidate batch.
+	trParam, _ := anypb.New(&contractpb.TransferContract{
+		OwnerAddress: ownerAddr.Bytes(),
+		ToAddress:    recvAddr.Bytes(),
+		Amount:       1_000_000,
+	})
+	txFollowUp := signCrossTrackTestTx(t, &corepb.Transaction{
+		RawData: &corepb.TransactionRaw{
+			RefBlockBytes: refBytes[:],
+			RefBlockHash:  refHash[8:16],
+			Expiration:    60_000,
+			Timestamp:     1_001,
+			Contract: []*corepb.Transaction_Contract{{
+				Type:      corepb.Transaction_Contract_TransferContract,
+				Parameter: trParam,
+			}},
+		},
+	}, ownerKey)
+
+	pool := txpool.New()
+	if err := pool.Add(txPermFail); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(txFollowUp); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := BuildBlock(bc, pool, witnessAddr, 3_000)
+	if err != nil {
+		t.Fatalf("BuildBlock: %v", err)
+	}
+	if len(res.Block.Transactions()) != 0 {
+		t.Fatalf("expected second same-owner tx to be deferred after failed AccountPermissionUpdate candidate, got %d txs", len(res.Block.Transactions()))
+	}
+	if !pool.IsKnown(txFollowUp.Hash()) {
+		t.Fatal("expected deferred txFollowUp to remain queued in TxPool for next block")
+	}
 }
