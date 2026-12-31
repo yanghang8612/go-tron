@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/tronprotocol/go-tron/common"
@@ -48,13 +50,207 @@ func makeTestStoragePhysicalKey(seed uint64, optimized bool) []byte {
 }
 
 func TestBaseReadCacheNegativeTypesAreNoscan(t *testing.T) {
-	assertNoPointersInType(t, reflect.TypeOf(baseReadCacheNegSlot{}))
+	assertNoPointersInType(t, reflect.TypeOf(baseReadCacheNegEntry{}))
 	assertNoPointersInType(t, reflect.TypeOf(baseReadCacheNegSet{}))
-	if got := reflect.TypeOf(baseReadCacheNegSlot{}).Size(); got != 104 {
-		t.Fatalf("baseReadCacheNegSlot size = %d, want 104", got)
+	if got := unsafe.Sizeof(baseReadCacheNegEntry{}); got != 96 {
+		t.Fatalf("baseReadCacheNegEntry size = %d, want 96", got)
 	}
-	if got := reflect.TypeOf(baseReadCacheNegSet{}).Size(); got != 424 {
+	if got := unsafe.Sizeof(baseReadCacheNegSet{}); got != 424 {
 		t.Fatalf("baseReadCacheNegSet size = %d, want 424", got)
+	}
+}
+
+func TestBaseReadCacheNegativeBudget(t *testing.T) {
+	for _, tc := range []struct {
+		cacheMiB, setsPerShard, slots, reserveKiB int
+	}{
+		{128, 2048, 131072, 13568},
+		{512, 8192, 524288, 54272},
+		{1024, 16384, 1048576, 106 << 10},
+		{2048, 32768, 2097152, 212 << 10},
+		{4096, 32768, 2097152, 212 << 10},
+	} {
+		sets := baseReadCacheNegSetsPerShard(tc.cacheMiB << 20)
+		slots := sets * baseReadCacheShardCount * baseReadCacheNegWays
+		reserved := sets * baseReadCacheShardCount * int(unsafe.Sizeof(baseReadCacheNegSet{}))
+		if sets != tc.setsPerShard || slots != tc.slots || reserved != tc.reserveKiB<<10 {
+			t.Errorf("%d MiB: got %d sets/shard, %d slots, %d KiB reserved, want %d, %d, %d",
+				tc.cacheMiB, sets, slots, reserved>>10, tc.setsPerShard, tc.slots, tc.reserveKiB)
+		}
+	}
+}
+
+func TestBaseReadCacheNegativeFingerprintParity(t *testing.T) {
+	const sets = 128
+	s := &baseReadCacheShard{negSets: make([]baseReadCacheNegSet, sets)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range [][]byte{
+		{0}, {'a', 0}, makeTestStoragePhysicalKey(1, false),
+		makeTestStoragePhysicalKey(2, true), bytes.Repeat([]byte{0xff}, 88),
+	} {
+		h := fnv.New64a()
+		_, _ = h.Write(key)
+		want := h.Sum64()
+		if want == 0 {
+			want = 1
+		}
+		fp := baseReadCacheAdmissionFingerprint(key)
+		strFP := baseReadCacheAdmissionFingerprintString(string(key))
+		if fp != want || strFP != want {
+			t.Fatalf("key %x: byte and string fingerprints = %x, %x, want %x", key, fp, strFP, want)
+		}
+		idx := uint32(want^(want>>29)) & (sets - 1)
+		meta := uint64(len(key)) | uint64(uint16(want>>32))<<8
+		set := &s.negSets[idx]
+		for _, byString := range []bool{false, true} {
+			if !s.insertNegLocked(key, fp, 7, true) || set.meta[0] != meta || set.slots[0].version != 7 {
+				t.Fatalf("key %x: expected set %d, meta %#x, version 7", key, idx, meta)
+			}
+			if !s.lookupNegUnversionedRLocked(key, fp, false) ||
+				!s.lookupNegExactVersionForRecheckRLocked(key, fp, 7) ||
+				s.lookupNegExactVersionForRecheckRLocked(key, fp, 8) {
+				t.Fatalf("key %x: unversioned or exact-version probe mismatch", key)
+			}
+			if match, valid, useful := s.lookupNegAtVersionDetailedRLocked(key, fp, 8, true, true); !match || !valid || !useful {
+				t.Fatalf("key %x: version 8 should accept version 7 and consume the prefetch bit", key)
+			}
+			// A mismatched full key must fail even with the same set and tag.
+			other := bytes.Clone(key)
+			other[0] ^= 1
+			if s.lookupNegUnversionedRLocked(other, fp, false) || s.deleteNegStringLocked(string(other), fp) {
+				t.Fatalf("key %x: same-tag collision matched different key %x", key, other)
+			}
+			var removed bool
+			if byString {
+				removed = s.deleteNegStringLocked(string(key), strFP)
+			} else {
+				removed = s.deleteNegBytesLocked(key, fp)
+			}
+			if !removed || set.meta[0] != 0 || set.slots[0] != (baseReadCacheNegEntry{}) || set.clockBits.Load() != 0 || s.negEntries != 0 {
+				t.Fatalf("key %x: deletion (string=%v) left a populated way", key, byString)
+			}
+		}
+	}
+}
+
+func TestBaseReadCacheNegativeFallbackProbation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		cacheMiB, keyLen int
+	}{
+		{"oversize", 4, 89},
+		{"small_cache", 3, 66},
+	} {
+		for _, other := range []bool{false, true} {
+			for _, missing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/other=%v/missing=%v", tc.name, other, missing), func(t *testing.T) {
+					checkBaseReadCacheFallbackProbation(t, tc.cacheMiB, tc.keyLen, other, missing)
+				})
+			}
+		}
+	}
+}
+
+func TestBaseReadCacheMissEpochSharesFingerprint(t *testing.T) {
+	key := makeTestStoragePhysicalKey(321, true)
+	t.Run("eligible", func(t *testing.T) {
+		checkBaseReadCacheMissEpoch(t, 4, key, baseReadCacheAdmissionFingerprintString(string(key)))
+	})
+	t.Run("small_cache", func(t *testing.T) {
+		checkBaseReadCacheMissEpoch(t, 3, key, 0)
+	})
+	t.Run("oversize", func(t *testing.T) {
+		checkBaseReadCacheMissEpoch(t, 4, bytes.Repeat([]byte{0xab}, 89), 0)
+	})
+}
+
+func checkBaseReadCacheMissEpoch(t *testing.T, cacheMiB int, key []byte, wantFP uint64) {
+	t.Helper()
+	c := newBaseReadCache(cacheMiB<<20, testCacheAdmissionPrefix)
+	c.del(key) // distinguish a captured generation from an empty epoch
+	consume := func([]byte, bool) error {
+		t.Fatal("callback invoked on a miss")
+		return nil
+	}
+	_, _, get := c.getWithEpoch(key)
+	_, _, prefetch := c.getForPrefetchWithEpoch(key)
+	_, _, snapshot, _ := c.getAtVersion(key, 0)
+	_, _, probe, _ := c.probeAtVersionForPrefetch(key, 0)
+	_, _, view, _ := c.viewWithEpoch(key, consume)
+	_, _, _, _, scoped, _, _ := c.viewAtVersion(key, 0, consume)
+	want := baseReadCacheEpoch{
+		slot:        baseReadCacheInvalidationSlotBytes(key, len(c.invalidations)),
+		value:       1,
+		fingerprint: wantFP,
+	}
+	for name, epoch := range map[string]baseReadCacheEpoch{
+		"get": get, "prefetch": prefetch, "snapshot": snapshot,
+		"probe": probe, "view": view, "scoped": scoped,
+	} {
+		if epoch != want {
+			t.Fatalf("%s epoch = %+v, want %+v", name, epoch, want)
+		}
+	}
+	c.setFlushed(string(key), []byte("new"))
+	if c.setMissingIfEpoch(key, get) || c.prefetchMissingIfEpoch(key, prefetch) {
+		t.Fatal("a reused fingerprint allowed a stale fill across a flush")
+	}
+}
+
+func checkBaseReadCacheFallbackProbation(t *testing.T, cacheMiB, keyLen int, other, missing bool) {
+	c := newBaseReadCache(cacheMiB<<20, testCacheAdmissionPrefix)
+	key := bytes.Repeat([]byte{0xab}, keyLen)
+	if !other {
+		copy(key, testCacheAdmissionPrefix)
+	}
+	s := &c.shards[baseReadCacheShardIndex(key)]
+	if s.canStoreNegKey(key) {
+		t.Fatal("expected map fallback")
+	}
+	if s.admitObservedWithFingerprint(0, other) {
+		t.Fatal("uncomputed fingerprint matched an empty probation slot")
+	}
+	fp := baseReadCacheAdmissionFingerprint(key)
+	table, untouched := s.admission, s.nonCommitmentAdmission
+	if other {
+		table, untouched = untouched, table
+	}
+	index := fp & uint64(len(table)-1)
+	otherIndex := fp & uint64(len(untouched)-1)
+	untouched[otherIndex] = fp
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, found, epoch := c.getWithEpoch(key)
+		if found || epoch.fingerprint != 0 {
+			t.Fatalf("attempt %d: found=%v, epoch=%+v, want a miss without hashing", attempt, found, epoch)
+		}
+		var admitted bool
+		if missing {
+			admitted = c.setMissingIfEpoch(key, epoch)
+		} else {
+			_, admitted = c.setIfEpoch(key, []byte("v"), epoch)
+		}
+		if admitted != (attempt == 2) || untouched[otherIndex] != fp ||
+			(attempt == 1 && table[index] != fp) || (attempt == 2 && table[index] != 0) {
+			t.Fatalf("attempt %d: admitted=%v, probation=%x, opposite class=%x", attempt, admitted, table[index], untouched[otherIndex])
+		}
+	}
+	entry := s.entries[string(key)]
+	if entry == nil || (entry.value == nil) != missing || entry.nonCommitment != other || s.negEntries != 0 {
+		t.Fatalf("wrong resident entry: %+v", entry)
+	}
+	if !s.admitObserved(key, !other) || s.admitObservedString(string(key), !other) || untouched[otherIndex] != 0 {
+		t.Fatal("observed-only admission must consume the fingerprint once")
+	}
+	// A flush can supply the second observation for commitment keys only.
+	c.del(key)
+	_, _, epoch := c.getWithEpoch(key)
+	if c.storeIfEpoch(key, []byte("old"), epoch) {
+		t.Fatal("delete failed to reset probation")
+	}
+	c.setFlushed(string(key), []byte("new"))
+	if got, found, _ := c.getWithEpoch(key); found == other || (found && string(got) != "new") {
+		t.Fatalf("unexpected flush admission: found=%v value=%q", found, got)
 	}
 }
 
@@ -291,14 +487,14 @@ func TestBaseReadCacheNegativePrefetchUsefulAndClockProtection(t *testing.T) {
 	// on key must protect it across one-shot scan replacements!
 	targetShard := baseReadCacheShardIndex(key)
 	numSets := len(c.shards[targetShard].negSets)
-	targetSet, _ := baseReadCacheNegIndexAndMetaBytes(key, numSets)
+	targetSet, _ := baseReadCacheNegIndexAndMetaFromFingerprint(baseReadCacheAdmissionFingerprint(key), len(key), numSets)
 	colliding := 0
 	for cand := uint64(3000); colliding < 5; cand++ {
 		ck := makeTestStoragePhysicalKey(cand, false)
 		if baseReadCacheShardIndex(ck) != targetShard {
 			continue
 		}
-		if sIdx, _ := baseReadCacheNegIndexAndMetaBytes(ck, numSets); sIdx == targetSet {
+		if sIdx, _ := baseReadCacheNegIndexAndMetaFromFingerprint(baseReadCacheAdmissionFingerprint(ck), len(ck), numSets); sIdx == targetSet {
 			_, _, cep := c.getWithEpoch(ck)
 			c.setMissingIfEpoch(ck, cep)
 			colliding++

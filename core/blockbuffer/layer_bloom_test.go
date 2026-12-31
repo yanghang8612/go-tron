@@ -23,6 +23,36 @@ func TestLayerBloomHashByteStringParity(t *testing.T) {
 	}
 }
 
+func TestLayerBloomProbeMatchesHash(t *testing.T) {
+	const keysPerLayer = 64
+	for _, tc := range []struct {
+		hash uint64
+		mask uint64
+	}{
+		{0, 3},
+		{^uint64(0), 1<<63 | 1},
+		{7<<32 | 7<<38 | 0x73, 1<<7 | 1<<8},
+		{5<<32 | 54<<38 | 0x73, 1<<5 | 1<<54},
+	} {
+		probe := makeLayerBloomProbe(tc.hash)
+		if !probe.isValid() || probe.hash != tc.hash || probe.bitMask != tc.mask {
+			t.Fatalf("hash %x: probe %+v, want mask %x", tc.hash, probe, tc.mask)
+		}
+		for _, keys := range []int{keysPerLayer, keysPerLayer * layerBloomSegmentSize} {
+			b := newLayerBloom(keys)
+			word := tc.hash & b.wordMask
+			// Use known bits to check both paths independently, including a
+			// partial match where just one bit is already present.
+			for _, bits := range []uint64{0, tc.mask & (tc.mask - 1), tc.mask} {
+				b.words[word].Store(bits)
+				if got, want := b.mayContainProbe(probe), b.mayContainHash(tc.hash); got != want || got != (bits == tc.mask) {
+					t.Fatalf("hash %x keys %d bits %x: probe %v hash lookup %v", tc.hash, keys, bits, got, want)
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkLayerBloomHash(b *testing.B) {
 	key := bytes.Repeat([]byte{0xa5}, 96)
 	keyString := string(key)
@@ -315,10 +345,9 @@ func TestLayerKeyClassMaskSkipsAbsentFamiliesAndLazyHashZero(t *testing.T) {
 		}
 	}
 
-	// Verify base hits resolve cleanly and explicit hashComputed=false skips
-	// hashing when all layers skip via keyClassMask.
-	if _, found, tomb, _, _, hashComputed := lookupLayersNewestWithClass(view.layers, kvKey, kvBit, 0, false); found || tomb || hashComputed {
-		t.Fatalf("expected class-mask skip without computing bloom hash: found=%v tomb=%v hashComputed=%v", found, tomb, hashComputed)
+	// Skipping every layer via keyClassMask must leave the probe uncomputed.
+	if _, found, tomb, _, probe := lookupLayersNewestWithClass(view.layers, kvKey, kvBit, layerBloomProbe{}); found || tomb || probe.isValid() {
+		t.Fatalf("expected class-mask skip without hashing: found=%v tomb=%v probe=%+v", found, tomb, probe)
 	}
 	if got, err := buf.GetNoCopyCachedStateKVLatest(kvPrefix, owner, 1, 2, slot); err != nil || string(got) != "base-kv" {
 		t.Fatalf("kv base hit = (%q,%v)", got, err)
@@ -327,18 +356,21 @@ func TestLayerKeyClassMaskSkipsAbsentFamiliesAndLazyHashZero(t *testing.T) {
 		t.Fatalf("acct base hit = (%q,%v)", got, err)
 	}
 
-	// Exercise explicit hash=0 with hashComputed=false vs hashComputed=true:
-	// writing kvKey to an inflight layer, promoting it (building bloom), and
-	// verifying lookupWithClass with (keyHash=0, hashComputed=false) computes
-	// the real hash and finds the key even if caller passes 0.
+	// The first Bloom lookup must initialize a zero-value probe.
 	buf.BeginBlock(bufHash(99), 99)
 	if err := buf.Put(kvKey, []byte("overlay-kv")); err != nil {
 		t.Fatal(err)
 	}
 	top := buf.loadReadView().inflight[len(buf.loadReadView().inflight)-1]
 	top.buildBloom()
-	if val, found, tomb, _, _, hashComputed := top.lookupWithClass(kvKey, kvBit, 0, false); !found || tomb || string(val) != "overlay-kv" || !hashComputed {
-		t.Fatalf("lazy hash lookup failed: val=%q found=%v tomb=%v hashComputed=%v", val, found, tomb, hashComputed)
+	if val, found, tomb, _, probe := top.lookupWithClass(kvKey, kvBit, layerBloomProbe{}); !found || tomb || string(val) != "overlay-kv" || !probe.isValid() {
+		t.Fatalf("lazy hash lookup failed: val=%q found=%v tomb=%v probe=%+v", val, found, tomb, probe)
+	}
+	// A precomputed zero hash must survive the stack walk unchanged.
+	zero := makeLayerBloomProbe(0)
+	top.bloom.Load().addHash(0)
+	if _, found, tomb, _, got := lookupLayersNewestWithClass([]*layer{top}, kvKey, kvBit, zero); !found || tomb || got != zero || !got.isValid() {
+		t.Fatalf("zero hash lookup: found=%v tomb=%v probe=%+v", found, tomb, got)
 	}
 
 	// Exercise every mutator on a fresh tracked layer to verify unconditional

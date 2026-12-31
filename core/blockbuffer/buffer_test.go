@@ -581,6 +581,170 @@ func TestBufferBatchPutOwnedKeyValueRetainsBothInputs(t *testing.T) {
 	}
 }
 
+func TestBufferBatchIdenticalDelayedMutations(t *testing.T) {
+	t.Run("prefix_snapshot", func(t *testing.T) {
+		checkBufferBatchIdenticalDelayedMutations(t, false)
+	})
+	t.Run("materialized_without_snapshot", func(t *testing.T) {
+		checkBufferBatchIdenticalDelayedMutations(t, true)
+	})
+}
+
+func checkBufferBatchIdenticalDelayedMutations(t *testing.T, materialized bool) {
+	t.Helper()
+	const prefix = "delayed/"
+	key, tomb := []byte(prefix+"key"), []byte(prefix+"tomb")
+	original := []byte("value")
+	b := New(nil)
+	b.BeginBlock(bufHash(1), 1)
+	// Seed via an ordinary batch so the shards start nonempty but unmarked.
+	seed := b.NewBatch().(*bufferBatch)
+	if err := seed.PutOwnedValue(key, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Delete(tomb); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Write(); err != nil {
+		t.Fatal(err)
+	}
+	put, del := b.NewBatch().(*bufferBatch), b.NewBatch()
+	if err := put.PutOwnedKeyValue(key, bytes.Clone(original)); err != nil {
+		t.Fatal(err)
+	}
+	if err := del.Delete(tomb); err != nil {
+		t.Fatal(err)
+	}
+	if materialized {
+		if err := b.ApplyMutationBatch(2, len(key)+len(tomb), len(original), func(i int) ([]byte, []byte, bool) {
+			if i == 0 {
+				return key, original, false
+			}
+			return tomb, nil, true
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.CommitBlock()
+	l := b.layers[0]
+	for _, k := range [][]byte{key, tomb} {
+		if l.shardForBytes(k).hasFlag(layerShardFlagMaterialized) != materialized {
+			t.Fatalf("wrong materialization flag for %q", k)
+		}
+	}
+	var snap *layerPrefixBucketSnapshot
+	if materialized {
+		// ApplyMutationBatch copies the value into its own arena.
+		stored, found, deleted := l.lookup(key)
+		if !found || deleted || !bytes.Equal(stored, original) || l.prefixSnap.Load() != nil {
+			t.Fatal("expected materialized value without a prefix snapshot")
+		}
+		original = stored
+	} else {
+		var ok bool
+		snap, ok = l.ensurePrefixBucketSnapshot(prefix)
+		if !ok || len(snap.entries) != 2 || !snap.entries[1].deleted {
+			t.Fatal("missing original value or tombstone in snapshot")
+		}
+	}
+	if err := del.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if l.prefixSnap.Load() != snap || pendingOwnedPuts(l) != 1 {
+		t.Fatal("repeated delete invalidated the snapshot or altered a pending reservation")
+	}
+	if err := put.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if l.prefixSnap.Load() != snap || pendingOwnedPuts(l) != 0 || put.ops[0].reservedOwnedPut {
+		t.Fatal("repeated put invalidated the snapshot or left a pending reservation")
+	}
+
+	// Readers can continue using the same value and immutable snapshot while
+	// the two operations are replayed against their captured committed layer.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 64 {
+			v, found, deleted := l.lookup(key)
+			if !found || deleted || unsafe.SliceData(v) != unsafe.SliceData(original) || l.prefixSnap.Load() != snap {
+				t.Error("repeated put replaced the original value or snapshot")
+				return
+			}
+			if _, found, deleted := l.lookup(tomb); found || !deleted {
+				t.Error("repeated delete lost the tombstone")
+				return
+			}
+		}
+	})
+	for range 64 {
+		if err := put.Write(); err != nil {
+			t.Error(err)
+			break
+		}
+		if err := del.Write(); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	wg.Wait()
+}
+
+func TestBufferBatchDelayedMutationMustInvalidate(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after []byte
+		withRange     bool
+		del           bool
+	}{
+		{name: "nil-to-empty", after: []byte{}},
+		{name: "empty-to-nil", before: []byte{}},
+		{name: "put-with-range", before: []byte("same"), after: []byte("same"), withRange: true},
+		{name: "delete-with-range", del: true, withRange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := New(nil)
+			b.BeginBlock(bufHash(1), 1)
+			if tc.withRange {
+				if err := b.DeleteRange([]byte("a"), []byte("b")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			key := []byte("delayed/key")
+			batch := b.NewBatch().(*bufferBatch)
+			if tc.del {
+				if err := b.Delete(key); err != nil {
+					t.Fatal(err)
+				}
+				if err := batch.Delete(key); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := b.PutOwnedValue(key, tc.before); err != nil {
+					t.Fatal(err)
+				}
+				if err := batch.PutOwnedKeyValue(key, tc.after); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.CommitBlock()
+			l := b.layers[0]
+			if _, ok := l.ensurePrefixBucketSnapshot("delayed/"); !ok {
+				t.Fatal("could not publish snapshot")
+			}
+			if err := batch.Write(); err != nil {
+				t.Fatal(err)
+			}
+			if l.prefixSnap.Load() != nil || pendingOwnedPuts(l) != 0 {
+				t.Fatal("delayed mutation left a stale snapshot or reservation")
+			}
+			v, found, deleted := l.lookup(key)
+			if deleted != tc.del || found == tc.del || (v == nil) != (tc.after == nil) || !bytes.Equal(v, tc.after) {
+				t.Fatalf("delayed mutation: value=%#v found=%v deleted=%v", v, found, deleted)
+			}
+		})
+	}
+}
+
 func TestBufferBatchResetReleasesOwnedInputs(t *testing.T) {
 	b := New(rawdb.NewMemoryDatabase())
 	b.BeginBlock(bufHash(1), 1)

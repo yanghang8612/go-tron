@@ -504,11 +504,17 @@ type layerShard struct {
 const (
 	layerShardFlagNonEmpty uint32 = 1 << iota
 	layerShardFlagCommitmentReserved
+	// A worker or direct mutation may have already applied a delayed batch.
+	layerShardFlagMaterialized
 )
 
-// markFlag sets flag on s.flags. Callers must hold s.mu.Lock() to serialize updates.
+func (s *layerShard) hasFlag(flag uint32) bool {
+	return s.flags.Load()&flag != 0
+}
+
+// markFlag sets all requested bits. Callers must hold s.mu.Lock() to serialize updates.
 func (s *layerShard) markFlag(flag uint32) {
-	if cur := s.flags.Load(); cur&flag == 0 {
+	if cur := s.flags.Load(); cur&flag != flag {
 		s.flags.Store(cur | flag)
 	}
 }
@@ -1292,13 +1298,13 @@ func (s *ReadSnapshot) GetWithPresence(key []byte) ([]byte, bool, error) {
 	}
 	defer s.release()
 
-	value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(s.view.inflight, key, 0, 0, false)
+	value, found, tomb, classBit, probe := lookupLayersNewestWithClass(s.view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), value...), true, nil
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(s.view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(s.view.layers, key, classBit, probe); tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), value...), true, nil
@@ -1327,13 +1333,13 @@ func (s *ReadSnapshot) Has(key []byte) (bool, error) {
 	}
 	defer s.release()
 
-	_, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(s.view.inflight, key, 0, 0, false)
+	_, found, tomb, classBit, probe := lookupLayersNewestWithClass(s.view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return false, nil
 	} else if found {
 		return true, nil
 	}
-	if _, found, tomb, _, _, _ = lookupLayersNewestWithClass(s.view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if _, found, tomb, _, _ = lookupLayersNewestWithClass(s.view.layers, key, classBit, probe); tomb {
 		return false, nil
 	} else if found {
 		return true, nil
@@ -2216,6 +2222,27 @@ func applyBatchOpToLayer(target *layer, op *bufferBatchOp) {
 		s.pendingOwnedPuts--
 		op.reservedOwnedPut = false
 	}
+	// Avoid extra map probes on fresh batches. Only check for a replay after
+	// materialization or when an identical operation can preserve a snapshot.
+	// Durable markers still need clearing. Range deletes take rangeDeleteMu
+	// before shard locks, so only inspect their atomic snapshot here.
+	if (s.hasFlag(layerShardFlagMaterialized) || target.prefixSnap.Load() != nil) && target.rangeDeletes.Load() == nil {
+		if op.delete {
+			if _, hasDel := s.deletes[k]; hasDel {
+				_, hasWrite := s.writes[k]
+				_, hasDurable := s.durableWrites[k]
+				if !hasWrite && !hasDurable {
+					return
+				}
+			}
+		} else if existing, ok := s.writes[k]; ok {
+			_, hasDel := s.deletes[k]
+			_, hasDurable := s.durableWrites[k]
+			if !hasDel && !hasDurable && (existing == nil) == (op.value == nil) && bytes.Equal(existing, op.value) {
+				return
+			}
+		}
+	}
 	target.addBloomString(k)
 	s.trackPrefixBucketKeyBeforeMutation(k)
 	s.trackIteratorKeyBeforeMutation(k)
@@ -3013,54 +3040,51 @@ func (b *Buffer) PendingBlocks() []common.Hash {
 // allocation-free (the compiler elides the conversion), so GetNoCopy stays
 // alloc-free on a buffer hit.
 func (l *layer) lookup(key []byte) (v []byte, found, tomb bool) {
-	v, found, tomb, _, _, _ = l.lookupWithClass(key, 0, 0, false)
+	v, found, tomb, _, _ = l.lookupWithClass(key, 0, layerBloomProbe{})
 	return v, found, tomb
 }
 
 // lookupHash is lookup with a caller-precomputed filter hash. Stack walks
 // compute it once and reuse it across every committed layer.
 func (l *layer) lookupHash(key []byte, keyHash uint64) (v []byte, found, tomb bool) {
-	v, found, tomb, _, _, _ = l.lookupWithClass(key, 0, keyHash, true)
+	v, found, tomb, _, _ = l.lookupWithClass(key, 0, makeLayerBloomProbe(keyHash))
 	return v, found, tomb
 }
 
 // lookupWithClass checks one layer for key, skipping the layer without hashing
 // or acquiring shard locks when keyClassMask rules out key's physical family
-// (or when the tracked layer is empty). Both classBit (0 = uncomputed) and the
-// bloom hash (with explicit hashComputed flag since hash 0 is valid) are
-// computed lazily and returned by value so callers reuse them across layers
-// without heap-escaping state.
-func (l *layer) lookupWithClass(key []byte, classBit uint32, keyHash uint64, hashComputed bool) (v []byte, found, tomb bool, outClass uint32, outHash uint64, outHashComputed bool) {
+// (or when the tracked layer is empty). Compute the class bit and Bloom probe
+// lazily and return both by value for reuse across layers.
+func (l *layer) lookupWithClass(key []byte, classBit uint32, probe layerBloomProbe) (v []byte, found, tomb bool, outClass uint32, outProbe layerBloomProbe) {
 	if mask := l.keyClassMask.Load(); mask&layerKeyClassTracked != 0 {
 		if mask == layerKeyClassTracked {
-			return nil, false, false, classBit, keyHash, hashComputed
+			return nil, false, false, classBit, probe
 		}
 		if classBit == 0 {
 			classBit = layerKeyClassBitBytes(key)
 		}
 		if mask&classBit == 0 {
-			return nil, false, false, classBit, keyHash, hashComputed
+			return nil, false, false, classBit, probe
 		}
 	}
 	if bloom := l.bloom.Load(); bloom != nil {
-		if !hashComputed {
-			keyHash = layerBloomHashBytes(key)
-			hashComputed = true
+		if !probe.isValid() {
+			probe = makeLayerBloomProbe(layerBloomHashBytes(key))
 		}
-		if bloom.mayContainHash(keyHash) {
+		if bloom.mayContainProbe(probe) {
 			if v, found, tomb = l.lookupMap(key); found || tomb {
-				return v, found, tomb, classBit, keyHash, hashComputed
+				return v, found, tomb, classBit, probe
 			}
 		}
 	} else {
 		if v, found, tomb = l.lookupMap(key); found || tomb {
-			return v, found, tomb, classBit, keyHash, hashComputed
+			return v, found, tomb, classBit, probe
 		}
 	}
 	if l.rangeDeletes.Load() != nil && l.rangeDeletesBytes(key) {
-		return nil, false, true, classBit, keyHash, hashComputed
+		return nil, false, true, classBit, probe
 	}
-	return nil, false, false, classBit, keyHash, hashComputed
+	return nil, false, false, classBit, probe
 }
 
 func (l *layer) lookupMap(key []byte) (v []byte, found, tomb bool) {
@@ -3085,11 +3109,11 @@ func (l *layer) lookupMap(key []byte) (v []byte, found, tomb bool) {
 }
 
 func lookupLayersNewest(layers []*layer, key []byte, keyHash uint64) (v []byte, found, tomb bool) {
-	v, found, tomb, _, _, _ = lookupLayersNewestWithClass(layers, key, 0, keyHash, true)
+	v, found, tomb, _, _ = lookupLayersNewestWithClass(layers, key, 0, makeLayerBloomProbe(keyHash))
 	return v, found, tomb
 }
 
-func lookupLayersNewestWithClass(layers []*layer, key []byte, classBit uint32, keyHash uint64, hashComputed bool) (v []byte, found, tomb bool, outClass uint32, outHash uint64, outHashComputed bool) {
+func lookupLayersNewestWithClass(layers []*layer, key []byte, classBit uint32, probe layerBloomProbe) (v []byte, found, tomb bool, outClass uint32, outProbe layerBloomProbe) {
 	for i := len(layers) - 1; i >= 0; {
 		l := layers[i]
 		if segment := l.segment.Load(); segment != nil {
@@ -3110,22 +3134,21 @@ func lookupLayersNewestWithClass(layers []*layer, key []byte, classBit uint32, k
 						continue
 					}
 				}
-				if !hashComputed {
-					keyHash = layerBloomHashBytes(key)
-					hashComputed = true
+				if !probe.isValid() {
+					probe = makeLayerBloomProbe(layerBloomHashBytes(key))
 				}
-				if !segment.bloom.mayContainHash(keyHash) {
+				if !segment.bloom.mayContainProbe(probe) {
 					i -= segment.size
 					continue
 				}
 			}
 		}
-		if v, found, tomb, classBit, keyHash, hashComputed = l.lookupWithClass(key, classBit, keyHash, hashComputed); found || tomb {
-			return v, found, tomb, classBit, keyHash, hashComputed
+		if v, found, tomb, classBit, probe = l.lookupWithClass(key, classBit, probe); found || tomb {
+			return v, found, tomb, classBit, probe
 		}
 		i--
 	}
-	return nil, false, false, classBit, keyHash, hashComputed
+	return nil, false, false, classBit, probe
 }
 
 // Get returns the value for key, searching active layer first, then
@@ -3153,13 +3176,13 @@ func (b *Buffer) GetWithPresence(key []byte) ([]byte, bool, error) {
 	view := b.loadReadView()
 	// In-flight layers first, newest-first (the foreground's active layer wins
 	// over an older worker-owned layer), then committed layers newest-first.
-	v, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	v, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), v...), true, nil
 	}
-	if v, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if v, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), v...), true, nil
@@ -3173,13 +3196,13 @@ func (b *Buffer) GetWithPresence(key []byte) ([]byte, bool, error) {
 // presence and error semantics.
 func (b *Buffer) getNoCopyWithPresence(key []byte) ([]byte, bool, error) {
 	view := b.loadReadView()
-	v, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	v, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, false, nil
 	} else if found {
 		return v, true, nil
 	}
-	if v, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if v, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, false, nil
 	} else if found {
 		return v, true, nil
@@ -3213,13 +3236,13 @@ func (b *Buffer) GetNoCopyCached(key []byte) ([]byte, error) {
 // rejects a late stale fill.
 func (b *Buffer) Prefetch(key []byte) ([]byte, error) {
 	view := b.loadReadView()
-	value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	value, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
@@ -3259,13 +3282,13 @@ func (b *Buffer) getNoCopy(key []byte, cacheBase bool) ([]byte, error) {
 	// read view keeps topology stable for the walk; lookup locks only the key's
 	// matching map shard.
 	view := b.loadReadView()
-	v, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	v, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return v, nil
 	}
-	if v, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if v, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return v, nil
@@ -3355,13 +3378,13 @@ func (b *Buffer) ViewNoCopyCachedKeyParts(first, second []byte, fn func(value []
 
 func (b *Buffer) viewNoCopyCachedKey(key []byte, fn func(value []byte, stable bool) error) (bool, error) {
 	view := b.loadReadView()
-	value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	value, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return false, nil
 	} else if found {
 		return true, fn(value, true)
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return false, nil
 	} else if found {
 		return true, fn(value, true)
@@ -3404,13 +3427,13 @@ func (b *Buffer) GetNoCopyCachedStateKVLatest(prefix []byte, accountID common.Ac
 // object per Pebble read.
 func (b *Buffer) getNoCopyCachedStackKey(key []byte) ([]byte, error) {
 	view := b.loadReadView()
-	value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	value, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
@@ -3649,13 +3672,13 @@ func viewBaseIntoCache(base ethdb.KeyValueReader, cache *baseReadCache, key []by
 // concurrently with mutators.
 func (b *Buffer) Has(key []byte) (bool, error) {
 	view := b.loadReadView()
-	_, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	_, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if tomb {
 		return false, nil
 	} else if found {
 		return true, nil
 	}
-	if _, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if _, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return false, nil
 	} else if found {
 		return true, nil

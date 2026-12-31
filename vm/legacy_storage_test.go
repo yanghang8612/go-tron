@@ -1,12 +1,138 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"testing"
+	"unsafe"
 
 	tcommon "github.com/tronprotocol/go-tron/common"
+	"github.com/tronprotocol/go-tron/core/state/kvdomains"
 )
+
+func TestLegacyStorageRowIsNoscan(t *testing.T) {
+	var check func(reflect.Type)
+	check = func(typ reflect.Type) {
+		switch typ.Kind() {
+		case reflect.Array:
+			check(typ.Elem())
+		case reflect.Struct:
+			for i := range typ.NumField() {
+				check(typ.Field(i).Type)
+			}
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map,
+			reflect.String, reflect.Interface, reflect.Chan, reflect.Func:
+			t.Fatalf("legacyStorageRow contains GC-scanned type %v", typ)
+		}
+	}
+	check(reflect.TypeOf(legacyStorageRow{}))
+	if size := unsafe.Sizeof(legacyStorageRow{}); size > 104 {
+		t.Fatalf("legacyStorageRow size = %d, want <= 104", size)
+	}
+}
+
+func TestLegacyStorageBeforeImageRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		raw   []byte
+		width uint8
+	}{
+		{"absent", nil, 0},
+		{"empty", []byte{}, 1},
+		{"one byte", []byte{7}, 2},
+		{"leading zero", []byte{0, 7}, 3},
+		{"31 bytes", bytes.Repeat([]byte{0x42}, 31), 32},
+		{"full word", bytes.Repeat([]byte{0x42}, 32), 33},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hasBefore, before32, beforeNon32 := tc.raw != nil, len(tc.raw) == 32, tc.raw
+			if before32 {
+				beforeNon32 = nil
+			}
+			row := legacyStorageRow{
+				initialValue: tcommon.BytesToHash(tc.raw),
+				beforeWidth:  encodeLegacyBeforeWidth(hasBefore, before32, beforeNon32),
+			}
+			if row.beforeWidth != tc.width {
+				t.Fatalf("width = %d, want %d", row.beforeWidth, tc.width)
+			}
+			has, full, raw := row.decodeBeforeImage()
+			if has != hasBefore || full != before32 || !reflect.DeepEqual(raw, beforeNon32) {
+				t.Fatalf("decoded (%v, %v, %#v), want (%v, %v, %#v)", has, full, raw, hasBefore, before32, beforeNon32)
+			}
+		})
+	}
+}
+
+func TestLegacyStorageRejectsOversizedBeforeImage(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic for a 33-byte before-image")
+		}
+	}()
+	encodeLegacyBeforeWidth(true, false, make([]byte, 33))
+}
+
+func TestLegacyStorageRejectsFullWordWithoutBefore32(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic for a full-word before-image with before32=false")
+		}
+	}()
+	encodeLegacyBeforeWidth(true, false, make([]byte, tcommon.HashLength))
+}
+
+func TestLegacyStorageBeforeImageRollback(t *testing.T) {
+	tvm := newTestEVM(t)
+	defer ReleaseTVM(tvm)
+	s := tvm.StateDB
+	addr := tcommon.Address{0: 0x41, 20: 0xac}
+	slot := tcommon.Hash{31: 1}
+	s.CreateAccount(addr, 2)
+	key := s.LegacyTVMStorageRowKey(addr, slot)
+	raw := []byte{0, 7}
+	if err := s.SetAccountKV(addr, kvdomains.ContractStorage, key[:], raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var rootErr error
+	finish := tvm.enterLegacyStorageFrame(s.Snapshot(), &rootErr)
+	initial, exists, err := tvm.readLegacyStorage(addr, slot)
+	if err != nil || !exists || initial != tcommon.BytesToHash(raw) {
+		t.Fatalf("initial read = (%x, %v, %v)", initial, exists, err)
+	}
+	cache, _ := tvm.legacyStorageCache(addr)
+	parent := cache.rows[slot]
+	childErr := errors.New("child reverted")
+	finishChild := tvm.enterLegacyStorageFrame(s.Snapshot(), &childErr)
+	tvm.writeLegacyStorage(addr, slot, tcommon.Hash{31: 9})
+	journal := tvm.legacyStorage.journal
+	entry := &journal[len(journal)-1]
+	if entry.kind != legacyJournalPut || !entry.hadPrev || entry.prevRow != parent {
+		t.Fatal("journal did not capture the parent row")
+	}
+	has, full, before := entry.prevRow.decodeBeforeImage()
+	if !has || full || !bytes.Equal(before, raw) {
+		t.Fatalf("journal before-image = (%v, %v, %x)", has, full, before)
+	}
+	before[0] = 0xff
+	finishChild()
+	restored := cache.rows[slot]
+	_, _, before = restored.decodeBeforeImage()
+	if restored != parent || !bytes.Equal(before, raw) {
+		t.Fatalf("reverted row = %+v, before-image = %x", restored, before)
+	}
+	// An unchanged logical value must still expand the short physical row.
+	tvm.writeLegacyStorage(addr, slot, initial)
+	finish()
+	got, ok, err := s.GetAccountKV(addr, kvdomains.ContractStorage, key[:])
+	if rootErr != nil || err != nil || !ok || !bytes.Equal(got, initial[:]) {
+		t.Fatalf("root commit err = %v, physical row = (%x, %v, %v)", rootErr, got, ok, err)
+	}
+}
 
 func TestLegacyStorageCommitUsesJavaOrderForResolvedRows(t *testing.T) {
 	// Stub the physical resolver: no relationship between these ordinary
@@ -413,6 +539,9 @@ func TestLegacyStorageBatchedCommitNoOpSkipAndOCCParity(t *testing.T) {
 	val, exists, err := tvm.readLegacyStorage(addr, slot)
 	if err != nil || !exists || val != orig {
 		t.Fatalf("initial read = (%x, %v, %v), want %x", val, exists, err, orig)
+	}
+	if width := tvm.legacyStorage.lastCache.rows[slot].beforeWidth; width != 33 {
+		t.Fatalf("full-width row encoded as %d, want 33", width)
 	}
 	tvm.writeLegacyStorage(addr, slot, temp)
 	tvm.writeLegacyStorage(addr, slot, orig)

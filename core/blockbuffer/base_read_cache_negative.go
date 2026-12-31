@@ -19,12 +19,12 @@ const (
 	baseReadCacheNegMaxKeyBytes = baseReadCacheNegKeyWords * 8 // 88 bytes
 	baseReadCacheNegWays        = 4
 
-	// Carve 1/8 of configured baseReadCache capacity (up to 64 MiB total across
+	// Carve 1/8 of configured baseReadCache capacity (up to 256 MiB total across
 	// 16 shards) for dedicated negative sets when sizeBytes >= 4 MiB, leaving
 	// smaller unit-test budgets untouched.
 	baseReadCacheNegMinTotalBytes = 4 << 20
 	baseReadCacheNegBudgetDivisor = 8
-	baseReadCacheNegMaxTotalBytes = 64 << 20
+	baseReadCacheNegMaxTotalBytes = 256 << 20
 	baseReadCacheNegMinSetsShard  = 16
 
 	// clockBits layout on baseReadCacheNegSet (atomic.Uint32):
@@ -37,22 +37,20 @@ const (
 	baseReadCacheNegPrefetchBit = 16
 )
 
-// baseReadCacheNegSlot holds one confirmed durable-base miss (104 bytes = 13 x uint64,
-// zero pointers / GC noscan).
-type baseReadCacheNegSlot struct {
-	// meta packs keyLen in bits [0..7] (0 = empty; 1..88 = exact key length)
-	// and a 16-bit upper hash tag in bits [8..23] for fast way pre-filtering.
-	meta     uint64
+// baseReadCacheNegEntry holds the version and exact key of one durable-base miss.
+type baseReadCacheNegEntry struct {
 	version  uint64
 	keyWords [baseReadCacheNegKeyWords]uint64
 }
 
 // baseReadCacheNegSet is a 4-way set-associative CLOCK bucket (424 bytes,
-// zero pointers / GC noscan).
+// zero pointers / GC noscan). Scan the four tags together before touching keys.
 type baseReadCacheNegSet struct {
 	clockBits atomic.Uint32
 	_pad      uint32
-	slots     [baseReadCacheNegWays]baseReadCacheNegSlot
+	// Bits [0..7] hold key length (0 = empty), [8..23] the fingerprint tag.
+	meta  [baseReadCacheNegWays]uint64
+	slots [baseReadCacheNegWays]baseReadCacheNegEntry
 }
 
 func baseReadCacheNegSetsPerShard(totalSizeBytes int) int {
@@ -98,22 +96,21 @@ func packBaseReadCacheNegKeyString(key string) (words [baseReadCacheNegKeyWords]
 	return words
 }
 
-func baseReadCacheNegIndexAndMetaBytes(key []byte, numSets int) (setIdx uint32, meta uint64) {
-	h := baseReadCacheAdmissionFingerprint(key)
+func baseReadCacheNegIndexAndMetaFromFingerprint(fp uint64, keyLen, numSets int) (setIdx uint32, meta uint64) {
 	// Mix upper bits into set index so set selection is decorrelated from
 	// low-bit shard routing.
-	mixed := h ^ (h >> 29)
-	return uint32(mixed) & uint32(numSets-1), makeBaseReadCacheNegMeta(len(key), uint16(h>>32))
-}
-
-func baseReadCacheNegIndexAndMetaString(key string, numSets int) (setIdx uint32, meta uint64) {
-	h := baseReadCacheAdmissionFingerprintString(key)
-	mixed := h ^ (h >> 29)
-	return uint32(mixed) & uint32(numSets-1), makeBaseReadCacheNegMeta(len(key), uint16(h>>32))
+	mixed := fp ^ (fp >> 29)
+	setIdx = uint32(mixed) & uint32(numSets-1)
+	meta = makeBaseReadCacheNegMeta(keyLen, uint16(fp>>32))
+	return setIdx, meta
 }
 
 func (s *baseReadCacheShard) canStoreNegKey(key []byte) bool {
-	return len(s.negSets) > 0 && len(key) > 0 && len(key) <= baseReadCacheNegMaxKeyBytes
+	return s.canStoreNegKeyLen(len(key))
+}
+
+func (s *baseReadCacheShard) canStoreNegKeyLen(n int) bool {
+	return len(s.negSets) > 0 && n > 0 && n <= baseReadCacheNegMaxKeyBytes
 }
 
 func (set *baseReadCacheNegSet) referenceWay(way int, addCredit, recordUseful bool) (usefulPrefetch bool) {
@@ -150,16 +147,16 @@ func (set *baseReadCacheNegSet) referenceWay(way int, addCredit, recordUseful bo
 // Invariant: every durable-base mutation or deletion for key K routes through
 // setFlushedLocked, delStringLocked, or clear(), which purge negSets under
 // s.mu.Lock() before publishing durable updates.
-func (s *baseReadCacheShard) lookupNegUnversionedRLocked(key []byte, recordUseful bool) bool {
+func (s *baseReadCacheShard) lookupNegUnversionedRLocked(key []byte, fp uint64, recordUseful bool) bool {
 	if !s.canStoreNegKey(key) {
 		return false
 	}
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaBytes(key, len(s.negSets))
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	set := &s.negSets[setIdx]
 	var words [baseReadCacheNegKeyWords]uint64
 	wordsPacked := false
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		if set.slots[way].meta != wantMeta {
+		if set.meta[way] != wantMeta {
 			continue
 		}
 		if !wordsPacked {
@@ -178,16 +175,16 @@ func (s *baseReadCacheShard) lookupNegUnversionedRLocked(key []byte, recordUsefu
 // snapshot-pinned reader at maxVersion under s.mu.RLock().
 // When matched && !validForVersion, a newer flush/live probe recorded absence
 // after maxVersion; the caller must bypass the cache and avoid overwriting it.
-func (s *baseReadCacheShard) lookupNegAtVersionDetailedRLocked(key []byte, maxVersion uint64, addCredit, recordUseful bool) (matched, validForVersion, usefulPrefetch bool) {
+func (s *baseReadCacheShard) lookupNegAtVersionDetailedRLocked(key []byte, fp, maxVersion uint64, addCredit, recordUseful bool) (matched, validForVersion, usefulPrefetch bool) {
 	if !s.canStoreNegKey(key) {
 		return false, false, false
 	}
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaBytes(key, len(s.negSets))
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	set := &s.negSets[setIdx]
 	var words [baseReadCacheNegKeyWords]uint64
 	wordsPacked := false
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		if set.slots[way].meta != wantMeta {
+		if set.meta[way] != wantMeta {
 			continue
 		}
 		if !wordsPacked {
@@ -208,16 +205,16 @@ func (s *baseReadCacheShard) lookupNegAtVersionDetailedRLocked(key []byte, maxVe
 // lookupNegExactVersionForRecheckRLocked checks under s.mu.RLock() whether an
 // exact-key negative slot exists at exactVersion for batch prefetch rechecks,
 // adding CLOCK credit without consuming any foreground useful-prefetch bit.
-func (s *baseReadCacheShard) lookupNegExactVersionForRecheckRLocked(key []byte, exactVersion uint64) bool {
+func (s *baseReadCacheShard) lookupNegExactVersionForRecheckRLocked(key []byte, fp, exactVersion uint64) bool {
 	if !s.canStoreNegKey(key) {
 		return false
 	}
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaBytes(key, len(s.negSets))
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	set := &s.negSets[setIdx]
 	var words [baseReadCacheNegKeyWords]uint64
 	wordsPacked := false
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		if set.slots[way].meta != wantMeta {
+		if set.meta[way] != wantMeta {
 			continue
 		}
 		if !wordsPacked {
@@ -241,15 +238,15 @@ func (s *baseReadCacheShard) lookupNegExactVersionForRecheckRLocked(key []byte, 
 // uncredited non-prefetched way, and otherwise return false so insertEntryLocked
 // spills into s.entries with full map associativity (preventing 4-way conflict
 // evictions on skewed structured-key prefetch batches).
-func (s *baseReadCacheShard) insertNegLocked(key []byte, version uint64, fromPrefetch bool) bool {
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaBytes(key, len(s.negSets))
+func (s *baseReadCacheShard) insertNegLocked(key []byte, fp, version uint64, fromPrefetch bool) bool {
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	words := packBaseReadCacheNegKeyBytes(key)
 	set := &s.negSets[setIdx]
 	bits := set.clockBits.Load()
 
 	emptyWay := -1
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		meta := set.slots[way].meta
+		meta := set.meta[way]
 		if meta == 0 {
 			if emptyWay < 0 {
 				emptyWay = way
@@ -317,8 +314,8 @@ func (s *baseReadCacheShard) insertNegLocked(key []byte, version uint64, fromPre
 		baseReadCacheNegEvictionsCounter.Inc(1)
 	}
 
-	set.slots[victim] = baseReadCacheNegSlot{
-		meta:     wantMeta,
+	set.meta[victim] = wantMeta
+	set.slots[victim] = baseReadCacheNegEntry{
 		version:  version,
 		keyWords: words,
 	}
@@ -337,16 +334,16 @@ func (s *baseReadCacheShard) insertNegLocked(key []byte, version uint64, fromPre
 	return true
 }
 
-func (s *baseReadCacheShard) deleteNegBytesLocked(key []byte) bool {
+func (s *baseReadCacheShard) deleteNegBytesLocked(key []byte, fp uint64) bool {
 	if !s.canStoreNegKey(key) {
 		return false
 	}
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaBytes(key, len(s.negSets))
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	set := &s.negSets[setIdx]
 	var words [baseReadCacheNegKeyWords]uint64
 	wordsPacked := false
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		if set.slots[way].meta != wantMeta {
+		if set.meta[way] != wantMeta {
 			continue
 		}
 		if !wordsPacked {
@@ -354,7 +351,8 @@ func (s *baseReadCacheShard) deleteNegBytesLocked(key []byte) bool {
 			wordsPacked = true
 		}
 		if set.slots[way].keyWords == words {
-			set.slots[way] = baseReadCacheNegSlot{}
+			set.meta[way] = 0
+			set.slots[way] = baseReadCacheNegEntry{}
 			if s.negEntries > 0 {
 				s.negEntries--
 			}
@@ -369,16 +367,16 @@ func (s *baseReadCacheShard) deleteNegBytesLocked(key []byte) bool {
 	return false
 }
 
-func (s *baseReadCacheShard) deleteNegStringLocked(key string) bool {
-	if len(s.negSets) == 0 || len(key) == 0 || len(key) > baseReadCacheNegMaxKeyBytes {
+func (s *baseReadCacheShard) deleteNegStringLocked(key string, fp uint64) bool {
+	if !s.canStoreNegKeyLen(len(key)) {
 		return false
 	}
-	setIdx, wantMeta := baseReadCacheNegIndexAndMetaString(key, len(s.negSets))
+	setIdx, wantMeta := baseReadCacheNegIndexAndMetaFromFingerprint(fp, len(key), len(s.negSets))
 	set := &s.negSets[setIdx]
 	var words [baseReadCacheNegKeyWords]uint64
 	wordsPacked := false
 	for way := 0; way < baseReadCacheNegWays; way++ {
-		if set.slots[way].meta != wantMeta {
+		if set.meta[way] != wantMeta {
 			continue
 		}
 		if !wordsPacked {
@@ -386,7 +384,8 @@ func (s *baseReadCacheShard) deleteNegStringLocked(key string) bool {
 			wordsPacked = true
 		}
 		if set.slots[way].keyWords == words {
-			set.slots[way] = baseReadCacheNegSlot{}
+			set.meta[way] = 0
+			set.slots[way] = baseReadCacheNegEntry{}
 			if s.negEntries > 0 {
 				s.negEntries--
 			}

@@ -54,6 +54,7 @@ type GetCursor struct {
 	seqNum     uint64
 	readState  *readState
 	tableIters tableNewIters
+	iterOpts   IterOptions // Scratch for one retained table open.
 	iter       *Iterator
 	active     bool
 	closed     bool
@@ -392,12 +393,13 @@ func (c *GetCursor) newIters(ctx context.Context, file *manifest.FileMetadata,
 			return nil, nil, err
 		}
 	}
-	// levelIter normally lends its filtersBuf to the SST filterer. That
-	// buffer is overwritten on the next Get, so retained SSTs need slot-owned
-	// backing even for the implicitly appended obsolete-key filter.
-	stableOpts := *opts
-	stableOpts.PointKeyFilters = slot.filtersBuf[:0:1]
-	point, rd, err := c.db.newIters(ctx, file, &stableOpts, internalOpts)
+	// The options are borrowed only during construction. The SST filterer
+	// retains the slice with the appended obsolete-key filter, so its backing
+	// must belong to the slot for the entire lifetime of the iterator.
+	c.iterOpts = *opts
+	c.iterOpts.PointKeyFilters = slot.filtersBuf[:0:1]
+	point, rd, err := c.db.newIters(ctx, file, &c.iterOpts, internalOpts)
+	c.iterOpts = IterOptions{}
 	if err != nil {
 		return nil, nil, err
 	}

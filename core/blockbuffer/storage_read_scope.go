@@ -156,13 +156,13 @@ func (s *StorageReadScope) get(key []byte) ([]byte, error) {
 		return nil, errStorageReadScope
 	}
 	view := s.snapshot.view
-	value, found, deleted, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	value, found, deleted, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if deleted {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
 	}
-	if value, found, deleted, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); deleted {
+	if value, found, deleted, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); deleted {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil

@@ -13,10 +13,40 @@ type legacyStorageRow struct {
 	key          tcommon.Hash
 	value        tcommon.Hash
 	initialValue tcommon.Hash
-	beforeNon32  []byte
-	hasBefore    bool
-	before32     bool
+	beforeWidth  uint8 // zero if absent, otherwise the physical byte length plus one
 	dirty        bool
+}
+
+func encodeLegacyBeforeWidth(hasBefore, before32 bool, beforeNon32 []byte) uint8 {
+	if len(beforeNon32) > tcommon.HashLength {
+		panic("legacy storage before-image exceeds one word")
+	}
+	if !hasBefore {
+		return 0
+	}
+	if before32 {
+		return tcommon.HashLength + 1
+	}
+	if len(beforeNon32) == tcommon.HashLength {
+		panic("legacy storage full-word before-image requires before32")
+	}
+	return uint8(len(beforeNon32) + 1)
+}
+
+// StateDB right-aligns the raw bytes in initialValue. The width preserves
+// leading zeroes and distinguishes a present empty row from an absent row.
+func (r legacyStorageRow) decodeBeforeImage() (hasBefore, before32 bool, beforeNon32 []byte) {
+	switch r.beforeWidth {
+	case 0:
+		return false, false, nil
+	case 1:
+		return true, false, []byte{}
+	case tcommon.HashLength + 1:
+		return true, true, nil
+	default:
+		n := int(r.beforeWidth) - 1
+		return true, false, bytes.Clone(r.initialValue[tcommon.HashLength-n:])
+	}
 }
 
 type legacyOrderOp struct {
@@ -447,14 +477,16 @@ func (tvm *TVM) finishLegacyStorageFrame(mark legacyStorageFrameMark, snapshot i
 					if !row.dirty {
 						continue
 					}
-					if err = committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32); err != nil {
+					hasBefore, before32, beforeNon32 := row.decodeBeforeImage()
+					if err = committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, hasBefore, before32, beforeNon32); err != nil {
 						break
 					}
 				}
 			} else {
 				committer := tvm.StateDB.BeginLegacyTVMStorageCommit(cache.addr, false)
 				err = cache.commitWithSlot(func(slot tcommon.Hash, row legacyStorageRow) error {
-					return committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, row.hasBefore, row.before32, row.beforeNon32)
+					hasBefore, before32, beforeNon32 := row.decodeBeforeImage()
+					return committer.WriteRowWithSlot(slot, row.key, row.value, row.initialValue, hasBefore, before32, beforeNon32)
 				})
 			}
 			if err != nil {
@@ -624,9 +656,7 @@ func (tvm *TVM) readLegacyStorage(addr tcommon.Address, slot tcommon.Hash) (tcom
 			key:          key,
 			value:        value,
 			initialValue: value,
-			beforeNon32:  beforeNon32,
-			hasBefore:    hasBefore,
-			before32:     before32,
+			beforeWidth:  encodeLegacyBeforeWidth(hasBefore, before32, beforeNon32),
 		})
 	}
 	return value, exists, err

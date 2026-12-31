@@ -109,6 +109,37 @@ func TestR2Batch1InvalidationAndDurableRewrite(t *testing.T) {
 	b.Discard()
 }
 
+func TestR2Batch1IdenticalDelayedDurableRewrite(t *testing.T) {
+	b := New(nil)
+	b.BeginBlock(common.Hash{1}, 1)
+	key, value := []byte("meta/key"), []byte("value")
+	if err := b.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	late := b.NewBatch()
+	if err := late.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MarkActiveWritesDurable(key); err != nil {
+		t.Fatal(err)
+	}
+	b.CommitBlock()
+	l := b.layers[0]
+	s := l.shardForBytes(key)
+	if _, marked := s.durableWrites[string(key)]; !marked {
+		t.Fatal("missing durable marker before delayed write")
+	}
+	if _, ok := l.ensurePrefixBucketSnapshot("meta/"); !ok {
+		t.Fatal("could not publish snapshot")
+	}
+	if err := late.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if _, marked := s.durableWrites[string(key)]; marked || l.prefixSnap.Load() != nil {
+		t.Fatal("byte-identical delayed rewrite retained durable marker or stale snapshot")
+	}
+}
+
 func TestR2Batch1TraceBoundsGap(t *testing.T) {
 	s := CallTraceBufferSnapshot{layers: []*LayerHistoryData{{BlockNum: 3}, {BlockNum: 4}, {BlockNum: 6}}}
 	if from, to, ok := s.Bounds(); !ok || from != 3 || to != 4 {

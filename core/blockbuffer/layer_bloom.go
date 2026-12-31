@@ -134,36 +134,53 @@ func layerBloomHashBytes(key []byte) uint64 { return maphash.Bytes(layerBloomHas
 
 func layerBloomHashString(key string) uint64 { return maphash.String(layerBloomHashSeed, key) }
 
-func layerBloomLocation(hash, wordMask uint64) (uint64, uint64) {
+// A probe's two bits are common to every layer and segment. Only the word
+// index depends on the size of the individual filter.
+type layerBloomProbe struct {
+	hash    uint64
+	bitMask uint64
+}
+
+// makeLayerBloomProbe sets two distinct bits even for hash zero.
+func (p layerBloomProbe) isValid() bool { return p.bitMask != 0 }
+
+func makeLayerBloomProbe(hash uint64) layerBloomProbe {
 	// A blocked Bloom keeps both probes in one 64-bit word. One atomic load can
 	// therefore test both bits, while 12 bits/key retains the same approximate
 	// false-positive rate as two independent probes across the full bitset.
 	// maphash already returns uniformly mixed 64-bit output: use disjoint high
 	// bit fields for the two probes and low bits for the word, avoiding a second
 	// Murmur finalizer on every lookup and insertion.
-	word := hash & wordMask
 	firstBit := (hash >> 32) & 63
 	secondBit := (hash >> 38) & 63
 	if secondBit == firstBit {
 		secondBit = (secondBit + 1) & 63
 	}
-	return word, uint64(1)<<firstBit | uint64(1)<<secondBit
+	return layerBloomProbe{hash: hash, bitMask: uint64(1)<<firstBit | uint64(1)<<secondBit}
 }
 
 func (b *layerBloom) addHash(hash uint64) {
+	b.addProbe(makeLayerBloomProbe(hash))
+}
+
+func (b *layerBloom) addProbe(probe layerBloomProbe) {
 	if b == nil {
 		return
 	}
-	word, mask := layerBloomLocation(hash, b.wordMask)
-	b.words[word].Or(mask)
+	word := probe.hash & b.wordMask
+	b.words[word].Or(probe.bitMask)
 }
 
 func (b *layerBloom) mayContainHash(hash uint64) bool {
+	return b.mayContainProbe(makeLayerBloomProbe(hash))
+}
+
+func (b *layerBloom) mayContainProbe(probe layerBloomProbe) bool {
 	if b == nil {
 		return true
 	}
-	word, mask := layerBloomLocation(hash, b.wordMask)
-	return b.words[word].Load()&mask == mask
+	word := probe.hash & b.wordMask
+	return b.words[word].Load()&probe.bitMask == probe.bitMask
 }
 
 // buildBloom freezes the filter size at promotion time. It holds every shard
@@ -233,12 +250,12 @@ func (l *layer) addBloomString(key string) {
 	if bloom == nil && segment == nil {
 		return
 	}
-	hash := layerBloomHashString(key)
+	probe := makeLayerBloomProbe(layerBloomHashString(key))
 	if bloom != nil {
-		bloom.addHash(hash)
+		bloom.addProbe(probe)
 	}
 	if segment != nil {
-		segment.bloom.addHash(hash)
+		segment.bloom.addProbe(probe)
 	}
 }
 

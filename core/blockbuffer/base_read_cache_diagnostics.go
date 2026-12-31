@@ -60,14 +60,19 @@ func (s *baseReadCacheShard) recordDiagnosticReason(depth uint8, reason int) {
 }
 
 // s.mu is already held by admission. No extra key hash or table lookup occurs.
-func (s *baseReadCacheShard) admitWithDiagnostics(key []byte, other bool, depth uint8) bool {
-	admitted := s.admit(key, other)
-	reason := baseReadCacheDiagnosticProbationFirst
-	if admitted {
-		reason = baseReadCacheDiagnosticProbationPassed
+func (s *baseReadCacheShard) admitWithDiagnostics(fp uint64, other bool, depth uint8) bool {
+	table := s.admissionFor(other)
+	index := fp & uint64(len(table)-1)
+	if table[index] == fp {
+		table[index] = 0
+		s.recordDiagnosticReason(depth, baseReadCacheDiagnosticProbationPassed)
+		return true
 	}
-	s.recordDiagnosticReason(depth, reason)
-	return admitted
+	// Only a durable read installs new evidence. Fingerprint collisions
+	// affect admission only, as resident lookups compare the full key.
+	table[index] = fp
+	s.recordDiagnosticReason(depth, baseReadCacheDiagnosticProbationFirst)
+	return false
 }
 
 // Source combinations are mutually exclusive sets of reference() callers seen

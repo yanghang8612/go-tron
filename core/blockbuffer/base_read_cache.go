@@ -249,6 +249,17 @@ type baseReadCacheShard struct {
 type baseReadCacheEpoch struct {
 	slot  uint32
 	value uint64
+	// Share the normalized FNV-1a result across negative probes, prefetch
+	// rechecks and admission. Zero means the fingerprint was not computed.
+	fingerprint uint64
+}
+
+// Cache the first computation on the caller's local copy of the miss epoch.
+func (e *baseReadCacheEpoch) fingerprintFor(key []byte) uint64 {
+	if e.fingerprint == 0 {
+		e.fingerprint = baseReadCacheAdmissionFingerprint(key)
+	}
+	return e.fingerprint
 }
 
 type baseReadCacheEntry struct {
@@ -511,18 +522,22 @@ func (c *baseReadCache) getWithEpochMode(key []byte, recordUseful bool) ([]byte,
 		s.mu.RUnlock()
 		return value, true, baseReadCacheEpoch{}
 	}
-	if s.lookupNegUnversionedRLocked(key, recordUseful) {
-		s.mu.RUnlock()
-		if recordUseful {
-			baseReadCacheNegHitsCounter.Inc(1)
+	var fp uint64
+	if s.canStoreNegKey(key) {
+		fp = baseReadCacheAdmissionFingerprint(key)
+		if s.lookupNegUnversionedRLocked(key, fp, recordUseful) {
+			s.mu.RUnlock()
+			if recordUseful {
+				baseReadCacheNegHitsCounter.Inc(1)
+			}
+			return nil, true, baseReadCacheEpoch{}
 		}
-		return nil, true, baseReadCacheEpoch{}
 	}
 	s.mu.RUnlock()
 	// Compute/load the invalidation slot only on a miss. The dominant cache-hit
 	// path therefore keeps its existing O(1) shard lookup cost.
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
-	return nil, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}
+	return nil, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load(), fingerprint: fp}
 }
 
 // getAtVersion is the snapshot-session read path. Entries older than or equal
@@ -551,17 +566,21 @@ func (c *baseReadCache) getAtVersion(key []byte, maxVersion uint64) (value []byt
 		// resident entry with that older value.
 		return nil, false, baseReadCacheEpoch{}, false
 	}
-	if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, true); matched {
-		s.mu.RUnlock()
-		if valid {
-			baseReadCacheNegHitsCounter.Inc(1)
-			return nil, true, baseReadCacheEpoch{}, false
+	var fp uint64
+	if s.canStoreNegKey(key) {
+		fp = baseReadCacheAdmissionFingerprint(key)
+		if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, fp, maxVersion, true, true); matched {
+			s.mu.RUnlock()
+			if valid {
+				baseReadCacheNegHitsCounter.Inc(1)
+				return nil, true, baseReadCacheEpoch{}, false
+			}
+			return nil, false, baseReadCacheEpoch{}, false
 		}
-		return nil, false, baseReadCacheEpoch{}, false
 	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
-	return nil, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}, true
+	return nil, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load(), fingerprint: fp}, true
 }
 
 // probeAtVersionForPrefetch is the ownership-free counterpart of
@@ -587,16 +606,20 @@ func (c *baseReadCache) probeAtVersionForPrefetch(key []byte, maxVersion uint64)
 		// snapshot. Read the pinned snapshot, but never replace the newer row.
 		return false, false, baseReadCacheEpoch{}, false
 	}
-	if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, false); matched {
-		s.mu.RUnlock()
-		if valid {
-			return true, false, baseReadCacheEpoch{}, false
+	var fp uint64
+	if s.canStoreNegKey(key) {
+		fp = baseReadCacheAdmissionFingerprint(key)
+		if matched, valid, _ := s.lookupNegAtVersionDetailedRLocked(key, fp, maxVersion, true, false); matched {
+			s.mu.RUnlock()
+			if valid {
+				return true, false, baseReadCacheEpoch{}, false
+			}
+			return false, false, baseReadCacheEpoch{}, false
 		}
-		return false, false, baseReadCacheEpoch{}, false
 	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
-	return false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}, true
+	return false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load(), fingerprint: fp}, true
 }
 
 // viewWithEpoch is the callback counterpart of getWithEpoch. A hit in the
@@ -629,14 +652,18 @@ func (c *baseReadCache) viewWithEpoch(key []byte, fn func(value []byte, stable b
 		defer s.mu.RUnlock()
 		return true, true, baseReadCacheEpoch{}, fn(e.value, false)
 	}
-	if s.lookupNegUnversionedRLocked(key, true) {
-		s.mu.RUnlock()
-		baseReadCacheNegHitsCounter.Inc(1)
-		return true, false, baseReadCacheEpoch{}, nil
+	var fp uint64
+	if s.canStoreNegKey(key) {
+		fp = baseReadCacheAdmissionFingerprint(key)
+		if s.lookupNegUnversionedRLocked(key, fp, true) {
+			s.mu.RUnlock()
+			baseReadCacheNegHitsCounter.Inc(1)
+			return true, false, baseReadCacheEpoch{}, nil
+		}
 	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
-	return false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}, nil
+	return false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load(), fingerprint: fp}, nil
 }
 
 // viewAtVersion applies viewWithEpoch's scoped lifetime to a commitment
@@ -679,20 +706,24 @@ func (c *baseReadCache) viewAtVersion(key []byte, maxVersion uint64, fn func(val
 		s.mu.RUnlock()
 		return false, false, false, false, baseReadCacheEpoch{}, false, nil
 	}
-	if matched, valid, useful := s.lookupNegAtVersionDetailedRLocked(key, maxVersion, true, true); matched {
-		s.mu.RUnlock()
-		if valid {
-			if useful {
-				commitmentParentPrefetchUsefulCounter.Inc(1)
+	var fp uint64
+	if s.canStoreNegKey(key) {
+		fp = baseReadCacheAdmissionFingerprint(key)
+		if matched, valid, useful := s.lookupNegAtVersionDetailedRLocked(key, fp, maxVersion, true, true); matched {
+			s.mu.RUnlock()
+			if valid {
+				if useful {
+					commitmentParentPrefetchUsefulCounter.Inc(1)
+				}
+				baseReadCacheNegHitsCounter.Inc(1)
+				return true, false, false, useful, baseReadCacheEpoch{}, false, nil
 			}
-			baseReadCacheNegHitsCounter.Inc(1)
-			return true, false, false, useful, baseReadCacheEpoch{}, false, nil
+			return false, false, false, false, baseReadCacheEpoch{}, false, nil
 		}
-		return false, false, false, false, baseReadCacheEpoch{}, false, nil
 	}
 	s.mu.RUnlock()
 	slot := baseReadCacheInvalidationSlotBytes(key, len(c.invalidations))
-	return false, false, false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load()}, true, nil
+	return false, false, false, false, baseReadCacheEpoch{slot: slot, value: c.invalidations[slot].Load(), fingerprint: fp}, true, nil
 }
 
 // scopedRefreshKey reports whether callback consumers of key may receive a
@@ -793,7 +824,7 @@ func (c *baseReadCache) setEntryAtVersion(key, value []byte, missing, expose, fo
 		if !missing && s.canStoreNegKey(key) {
 			s.mu.Lock()
 			if (!checkVersion || c.version.Load() == version) && c.invalidations[epoch.slot].Load() == epoch.value {
-				s.deleteNegBytesLocked(key)
+				s.deleteNegBytesLocked(key, epoch.fingerprintFor(key))
 			}
 			s.mu.Unlock()
 		}
@@ -882,8 +913,8 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 		s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticEpochRejected)
 		return value, false, false
 	}
-	if !missing {
-		s.deleteNegBytesLocked(key)
+	if !missing && s.canStoreNegKey(key) {
+		s.deleteNegBytesLocked(key, epoch.fingerprintFor(key))
 	}
 	// Another reader may have observed the same miss/epoch and completed its
 	// durable read while this caller was in Pebble. Reuse that immutable value
@@ -914,7 +945,7 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 		if checkVersion {
 			entryVersion = version
 		}
-		if s.insertNegLocked(key, entryVersion, force) {
+		if s.insertNegLocked(key, epoch.fingerprintFor(key), entryVersion, force) {
 			return nil, true, false
 		}
 		if charge > s.limit {
@@ -924,12 +955,13 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 	trunk := !missing && c.isCommitmentTrunkKey(key) && s.trunkUsed+charge <= s.trunkLimit
 	window := false
 	if !trunk && !force {
+		fp := epoch.fingerprintFor(key)
 		if !missing && !other && c.isCommitmentWindowKey(key) && s.windowLimit > 0 {
 			// Preserve the two-hit fingerprint even while retaining this first
 			// value in the bounded window. If it is evicted untouched, a later
 			// sighting can enter the main CLOCK directly; a second observation
 			// already present in probation skips the window altogether.
-			if s.admitWithDiagnostics(key, false, diagnosticDepth) {
+			if s.admitWithDiagnostics(fp, false, diagnosticDepth) {
 				window = false
 			} else if s.admitWindowFirstRead() {
 				window = true
@@ -938,7 +970,7 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 				baseReadCacheWindowAdmissionBypassedCounter.Inc(1)
 				return value, false, false
 			}
-		} else if !s.admitWithDiagnostics(key, other, diagnosticDepth) {
+		} else if !s.admitWithDiagnostics(fp, other, diagnosticDepth) {
 			s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticProbationRejected)
 			return value, false, false
 		}
@@ -954,7 +986,7 @@ func (c *baseReadCache) insertEntryLocked(s *baseReadCacheShard, key, value []by
 		// if it no longer fits, fall back to ordinary probation without weakening
 		// the trunk's hard byte bound.
 		trunk = false
-		if !s.admitWithDiagnostics(key, other, diagnosticDepth) {
+		if !s.admitWithDiagnostics(epoch.fingerprintFor(key), other, diagnosticDepth) {
 			s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticProbationRejected)
 			s.recycleEntry(entry)
 			return value, false, false
@@ -1038,12 +1070,22 @@ func (c *baseReadCache) setFlushedAt(key string, value []byte, shard uint32) {
 // setFlushedLocked refreshes one resident value after its invalidation epoch
 // has advanced. The caller owns s.mu.
 func (c *baseReadCache) setFlushedLocked(s *baseReadCacheShard, key string, value []byte) {
-	s.deleteNegStringLocked(key)
 	charge := len(key) + len(value) + baseReadCacheEntryOverhead
 	old, cached := s.entries[key]
 	depth, commitment := c.commitmentKeyDepthString(key)
 	diagnosticDepth := baseReadCacheDiagnosticDepth(depth, commitment)
-	if !cached && charge <= s.limit && commitment && s.admitObservedString(key, false) {
+	// Flush admission consumes prior read evidence only. Share its fingerprint
+	// with negative invalidation, including for oversized replacements.
+	checkNegative := s.canStoreNegKeyLen(len(key))
+	checkAdmission := !cached && charge <= s.limit && commitment
+	var fp uint64
+	if checkNegative || checkAdmission || (cached && old.window && charge <= s.limit) {
+		fp = baseReadCacheAdmissionFingerprintString(key)
+	}
+	if checkNegative {
+		s.deleteNegStringLocked(key, fp)
+	}
+	if checkAdmission && s.admitObservedWithFingerprint(fp, false) {
 		s.recordDiagnosticReason(diagnosticDepth, baseReadCacheDiagnosticFlushAdmission)
 		// The first durable read already paid for this value and established
 		// frequency evidence. The successful canonical flush supplies the
@@ -1069,7 +1111,7 @@ func (c *baseReadCache) setFlushedLocked(s *baseReadCacheShard, key string, valu
 			// consumed. Appending a main token here would give one recyclable entry
 			// two queue owners and make later invalidation unsafe.
 			old.reference(baseReadCacheReferenceFlush)
-			s.forgetAdmissionString(old.key, false)
+			s.admitObservedWithFingerprint(fp, false)
 		}
 		// Preserve the stable entry and its CLOCK queue pointer. This is a value
 		// refresh, not a new admission; appending one pointer per block would grow
@@ -1339,7 +1381,8 @@ func (c *baseReadCache) delStringAt(key string, shard uint32) {
 // delStringLocked removes one resident value and its admission history. The
 // caller owns s.mu and has already advanced the key's invalidation epoch.
 func (c *baseReadCache) delStringLocked(s *baseReadCacheShard, key string) {
-	s.deleteNegStringLocked(key)
+	fp := baseReadCacheAdmissionFingerprintString(key)
+	s.deleteNegStringLocked(key, fp)
 	s.censorReuseKey(key, baseReadCacheReuseDeleted)
 	other := c.isOtherKeyString(key)
 	if old, ok := s.entries[key]; ok {
@@ -1350,7 +1393,7 @@ func (c *baseReadCache) delStringLocked(s *baseReadCacheShard, key string) {
 			s.trunkUsed -= old.charge
 			s.trunkEntries--
 			s.recycleEntry(old)
-			s.forgetAdmissionString(key, other)
+			s.admitObservedWithFingerprint(fp, other)
 			return
 		}
 		if old.window {
@@ -1363,7 +1406,7 @@ func (c *baseReadCache) delStringLocked(s *baseReadCacheShard, key string) {
 		}
 		retireBaseReadCacheEntry(old)
 	}
-	s.forgetAdmissionString(key, other)
+	s.admitObservedWithFingerprint(fp, other)
 }
 
 func (c *baseReadCache) clear() {
@@ -1526,11 +1569,6 @@ func baseReadCacheAdmissionSlots(limit int) int {
 	return slots
 }
 
-// admit reports whether key has completed its probationary first sighting.
-// Fingerprint collisions can only cause a cold row to be admitted early; they
-// cannot return an incorrect value because resident entries still compare the
-// complete key. Clearing the slot on admission means a later eviction requires
-// fresh evidence before the row can pollute the cache again.
 func (s *baseReadCacheShard) admissionFor(other bool) []uint64 {
 	if other && len(s.nonCommitmentAdmission) != 0 {
 		return s.nonCommitmentAdmission
@@ -1538,40 +1576,27 @@ func (s *baseReadCacheShard) admissionFor(other bool) []uint64 {
 	return s.admission
 }
 
-func (s *baseReadCacheShard) admit(key []byte, other bool) bool {
-	admission := s.admissionFor(other)
-	fingerprint := baseReadCacheAdmissionFingerprint(key)
-	index := fingerprint & uint64(len(admission)-1)
-	if admission[index] == fingerprint {
-		admission[index] = 0
-		return true
+// admitObservedWithFingerprint consumes existing probation evidence. A miss
+// must leave the slot untouched so write-only flushes cannot displace reads.
+func (s *baseReadCacheShard) admitObservedWithFingerprint(fp uint64, other bool) bool {
+	if fp == 0 {
+		return false
 	}
-	admission[index] = fingerprint
-	return false
-}
-
-// admitObservedString admits key only when an earlier read already populated
-// its probation slot. Unlike admit, a miss does not install the fingerprint:
-// calling this from flush promotion must not let write-only metadata displace
-// evidence collected by durable reads.
-func (s *baseReadCacheShard) admitObservedString(key string, other bool) bool {
 	admission := s.admissionFor(other)
-	fingerprint := baseReadCacheAdmissionFingerprintString(key)
-	index := fingerprint & uint64(len(admission)-1)
-	if admission[index] != fingerprint {
+	index := fp & uint64(len(admission)-1)
+	if admission[index] != fp {
 		return false
 	}
 	admission[index] = 0
 	return true
 }
 
-func (s *baseReadCacheShard) forgetAdmissionString(key string, other bool) {
-	admission := s.admissionFor(other)
-	fingerprint := baseReadCacheAdmissionFingerprintString(key)
-	index := fingerprint & uint64(len(admission)-1)
-	if admission[index] == fingerprint {
-		admission[index] = 0
-	}
+func (s *baseReadCacheShard) admitObserved(key []byte, other bool) bool {
+	return s.admitObservedWithFingerprint(baseReadCacheAdmissionFingerprint(key), other)
+}
+
+func (s *baseReadCacheShard) admitObservedString(key string, other bool) bool {
+	return s.admitObservedWithFingerprint(baseReadCacheAdmissionFingerprintString(key), other)
 }
 
 func baseReadCacheAdmissionFingerprint(key []byte) uint64 {
@@ -1654,7 +1679,7 @@ func (s *baseReadCacheShard) promoteWindowEntry(entry *baseReadCacheEntry) {
 	s.windowEntries--
 	s.queue = append(s.queue, entry)
 	s.observeReuseAdmission(entry, baseReadCacheReuseWindowFlush)
-	s.forgetAdmissionString(entry.key, false)
+	s.admitObservedString(entry.key, false)
 }
 
 func (s *baseReadCacheShard) admitWindowFirstRead() bool {

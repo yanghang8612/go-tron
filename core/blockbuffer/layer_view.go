@@ -419,7 +419,7 @@ func (b *Buffer) applyMutationBatchInto(l *layer, count, totalKeyBytes, totalVal
 		s := &l.shards[shard]
 		s.mu.Lock()
 		l.markKeyClass(shardClassMasks[shard])
-		s.markFlag(layerShardFlagNonEmpty)
+		s.markFlag(layerShardFlagNonEmpty | layerShardFlagMaterialized)
 		if putCounts[shard] > 0 && s.writes == nil {
 			s.writes = make(map[string][]byte, putCounts[shard])
 		}
@@ -466,7 +466,7 @@ func (b *Buffer) putIntoStringOwnedValue(l *layer, key string, value []byte) {
 	s := l.shardForString(key)
 	s.mu.Lock()
 	l.markKeyClass(layerKeyClassBitString(key))
-	s.markFlag(layerShardFlagNonEmpty)
+	s.markFlag(layerShardFlagNonEmpty | layerShardFlagMaterialized)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
 	s.trackIteratorKeyBeforeMutation(key)
@@ -499,7 +499,7 @@ func (b *Buffer) deleteIntoString(l *layer, key string) {
 	s := l.shardForString(key)
 	s.mu.Lock()
 	l.markKeyClass(layerKeyClassBitString(key))
-	s.markFlag(layerShardFlagNonEmpty)
+	s.markFlag(layerShardFlagNonEmpty | layerShardFlagMaterialized)
 	l.addBloomString(key)
 	s.trackPrefixBucketKeyBeforeMutation(key)
 	s.trackIteratorKeyBeforeMutation(key)
@@ -724,7 +724,7 @@ func (v *LayerView) Get(key []byte) ([]byte, error) {
 func (v *LayerView) GetWithPresence(key []byte) ([]byte, bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	val, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	val, found, tomb, classBit, probe := v.l.lookupWithClass(key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, false, nil
 	}
@@ -732,7 +732,7 @@ func (v *LayerView) GetWithPresence(key []byte) ([]byte, bool, error) {
 		out := append([]byte(nil), val...)
 		return out, true, nil
 	}
-	if val, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if val, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, false, nil
 	} else if found {
 		return append([]byte(nil), val...), true, nil
@@ -773,14 +773,14 @@ func (v *LayerView) GetNoCopyCached(key []byte) ([]byte, error) {
 func (v *LayerView) getNoCopy(key []byte, cacheBase bool) ([]byte, error) {
 	b := v.b
 	view := b.loadReadView()
-	val, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	val, found, tomb, classBit, probe := v.l.lookupWithClass(key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, ErrNotFound
 	}
 	if found {
 		return val, nil
 	}
-	if val, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if val, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return val, nil
@@ -865,14 +865,14 @@ func (v *LayerView) ViewNoCopyCachedKeyParts(first, second []byte, fn func(value
 func (v *LayerView) viewNoCopyCachedKey(key []byte, fn func(value []byte, stable bool) error) (bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	value, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	value, found, tomb, classBit, probe := v.l.lookupWithClass(key, 0, layerBloomProbe{})
 	if tomb {
 		return false, nil
 	}
 	if found {
 		return true, fn(value, true)
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return false, nil
 	} else if found {
 		return true, fn(value, true)
@@ -915,14 +915,14 @@ func (v *LayerView) GetNoCopyCachedStateKVLatest(prefix []byte, accountID common
 func (v *LayerView) getNoCopyCachedStackKey(key []byte) ([]byte, error) {
 	b := v.b
 	view := b.loadReadView()
-	value, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	value, found, tomb, classBit, probe := v.l.lookupWithClass(key, 0, layerBloomProbe{})
 	if tomb {
 		return nil, ErrNotFound
 	}
 	if found {
 		return value, nil
 	}
-	if value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return nil, ErrNotFound
 	} else if found {
 		return value, nil
@@ -949,13 +949,13 @@ func (v *LayerView) getNoCopyCachedStackKey(key []byte) ([]byte, error) {
 func (v *LayerView) Has(key []byte) (bool, error) {
 	b := v.b
 	view := b.loadReadView()
-	_, found, tomb, classBit, keyHash, hashComputed := v.l.lookupWithClass(key, 0, 0, false)
+	_, found, tomb, classBit, probe := v.l.lookupWithClass(key, 0, layerBloomProbe{})
 	if tomb {
 		return false, nil
 	} else if found {
 		return true, nil
 	}
-	if _, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); tomb {
+	if _, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); tomb {
 		return false, nil
 	} else if found {
 		return true, nil

@@ -4,12 +4,67 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
+	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 )
+
+func TestGetCursorRetainedIterOptionsScratch(t *testing.T) {
+	c := &GetCursor{db: &DB{}, seqNum: 10, tableLimit: 8}
+	defer c.Close()
+	opts := &IterOptions{snapshotForHideObsoletePoints: c.seqNum, level: manifest.Level(1)}
+	var files [getCursorTableLimit + 2]manifest.FileMetadata
+	openErr := errors.New("retained open failure")
+	var held [][]BlockPropertyFilter
+	c.db.newIters = func(_ context.Context, file *manifest.FileMetadata, o *IterOptions, _ internalIterOpts) (internalIterator, keyspan.FragmentIterator, error) {
+		if o != &c.iterOpts || o.snapshotForHideObsoletePoints != c.seqNum || o.level != opts.level {
+			t.Fatal("retained open did not reuse the cursor options scratch")
+		}
+		if len(o.PointKeyFilters) != 0 || cap(o.PointKeyFilters) != 1 {
+			t.Fatal("expected empty filter slice with room for one filter")
+		}
+		// Keep the slice header just as the SST filterer does. Also mutate
+		// the scratch header to exercise cleanup on both return paths.
+		filter := sstable.NewBlockIntervalFilter(fmt.Sprint(len(held)), 0, 1)
+		o.PointKeyFilters = append(o.PointKeyFilters, filter)
+		if file == &files[1] {
+			return nil, nil, openErr
+		}
+		held = append(held, o.PointKeyFilters)
+		return newErrorIter(nil), nil, nil
+	}
+	for i := range files {
+		_, _, err := c.newIters(context.Background(), &files[i], opts, internalIterOpts{})
+		var want error
+		if i == 1 {
+			want = openErr
+		}
+		if err != want {
+			t.Fatalf("open %d: err=%v, want %v", i, err, want)
+		}
+		if !reflect.ValueOf(c.iterOpts).IsZero() || opts.PointKeyFilters != nil {
+			t.Fatalf("open %d: scratch retained state or caller filters changed", i)
+		}
+	}
+	if st := c.Stats(); st.TableFallbacks != 0 || st.TableOpens != getCursorTableLimit+1 {
+		t.Fatalf("expected compatible retained opens after failure: %+v", st)
+	}
+	for i, filters := range held {
+		var slot *getCursorTable
+		if i < getCursorTableLimit {
+			slot = &c.tables[i]
+		} else {
+			slot = &c.extendedTables[i-getCursorTableLimit]
+		}
+		if &filters[0] != &slot.filtersBuf[0] || filters[0] == nil || filters[0].Name() != fmt.Sprint(i) {
+			t.Fatalf("retained filter %d lost its slot-owned backing or value", i)
+		}
+	}
+}
 
 func TestGetCursorRetentionOptionsLazyAndBounded(t *testing.T) {
 	db, err := Open("retention", &Options{FS: vfs.NewMem(), DisableAutomaticCompactions: true})

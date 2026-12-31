@@ -465,9 +465,9 @@ func (b *Buffer) prefetchBatchWithWorkers(keys [][]byte, maxWorkers int, visit f
 	defer releasePrefetchBatchScratch(scratch)
 	pending := scratch.pending[:0]
 	for i, key := range keys {
-		value, found, tomb, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+		value, found, tomb, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 		if !found && !tomb {
-			value, found, tomb, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed)
+			value, found, tomb, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe)
 		}
 		if found || tomb {
 			if err := visit(i, value, !tomb, nil); err != nil {
@@ -774,8 +774,8 @@ func (b *Buffer) recheckPrefetch(cache *baseReadCache, key []byte, epoch baseRea
 		}
 		return value, true
 	}
-	if cache.invalidations[epoch.slot].Load() != epoch.value ||
-		!shard.lookupNegExactVersionForRecheckRLocked(key, version) ||
+	if !shard.canStoreNegKey(key) || cache.invalidations[epoch.slot].Load() != epoch.value ||
+		!shard.lookupNegExactVersionForRecheckRLocked(key, epoch.fingerprintFor(key), version) ||
 		!b.flushMu.TryLock() {
 		return nil, false
 	}
@@ -816,15 +816,14 @@ func (b *Buffer) ProbeStateKVLatestMemory(prefix []byte, accountID common.Accoun
 		key = appendStateKVLatestKey(make([]byte, 0, total), prefix, accountID, generation, domain, logicalKey)
 	}
 	var classBit uint32
-	var keyHash uint64
-	var hashComputed bool
+	var probe layerBloomProbe
 	for cur := b; cur != nil; {
 		view := cur.loadReadView()
 		var found, tomb bool
-		if _, found, tomb, classBit, keyHash, hashComputed = lookupLayersNewestWithClass(view.inflight, key, classBit, keyHash, hashComputed); found || tomb {
+		if _, found, tomb, classBit, probe = lookupLayersNewestWithClass(view.inflight, key, classBit, probe); found || tomb {
 			return true, true
 		}
-		if _, found, tomb, classBit, keyHash, hashComputed = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); found || tomb {
+		if _, found, tomb, classBit, probe = lookupLayersNewestWithClass(view.layers, key, classBit, probe); found || tomb {
 			return true, true
 		}
 		if cache := view.baseReadCache; cache != nil {
@@ -871,11 +870,11 @@ func (s *StorageReadScope) ProbeStateKVLatestMemory(prefix []byte, accountID com
 		key = appendStateKVLatestKey(make([]byte, 0, total), prefix, accountID, generation, domain, logicalKey)
 	}
 	view := s.snapshot.view
-	_, found, deleted, classBit, keyHash, hashComputed := lookupLayersNewestWithClass(view.inflight, key, 0, 0, false)
+	_, found, deleted, classBit, probe := lookupLayersNewestWithClass(view.inflight, key, 0, layerBloomProbe{})
 	if found || deleted {
 		return true, true
 	}
-	if _, found, deleted, _, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, keyHash, hashComputed); found || deleted {
+	if _, found, deleted, _, _ = lookupLayersNewestWithClass(view.layers, key, classBit, probe); found || deleted {
 		return true, true
 	}
 	if cache := view.baseReadCache; cache != nil {
