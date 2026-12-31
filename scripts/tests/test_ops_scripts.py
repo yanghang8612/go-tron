@@ -104,6 +104,29 @@ assert_state_eq state /test '{}' "d.get('amount',0)"
             self.assertEqual(result.stdout.strip(), "PASS" if body == '{"amount":0}' else "FAIL",
                              result.stderr)
 
+        allow_empty_snippet = (
+            shell_function(script, "json_field")
+            + shell_function(script, "assert_state_eq")
+            + r'''
+set -euo pipefail
+GTRON_HTTP=1 JAVA_HTTP=2 DEBUG_FAILED_RESPONSES=""
+http_post() { if [[ "$1" == "127.0.0.1:1" ]]; then echo "$GBODY"; else echo "$JBODY"; fi; return "$RC"; }
+pass() { echo PASS; }
+fail() { echo FAIL; }
+assert_state_eq state /wallet/getdelegatedresourcev2 '{}' "sum(r.get('frozen_balance_for_bandwidth',0) for r in d.get('delegatedResource',[]))" 1
+'''
+        )
+        for gbody, jbody, rc, expected in [
+            ('{"delegatedResource":[]}', "{}", 0, "PASS"),
+            ("{}", "{}", 0, "PASS"),
+            ("", "{}", 7, "FAIL"),
+            ('{"Error":"bad"}', "{}", 0, "FAIL"),
+            ('{"code":"OTHER_ERROR","message":"failed"}', "{}", 0, "FAIL"),
+            ("invalid", "{}", 0, "FAIL"),
+        ]:
+            result = self.invoke(allow_empty_snippet, GBODY=gbody, JBODY=jbody, RC=str(rc))
+            self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
     def test_watchdog_recovers_and_flags_drift_and_dead_process(self):
         script = "system_test_stress.sh"
         snippet = shell_function(script, "start_watchdog") + shell_function(script, "require_watchdog") + r'''

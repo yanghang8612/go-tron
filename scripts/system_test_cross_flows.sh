@@ -91,17 +91,20 @@ http_post() {
 }
 
 json_field() {
-    # json_field "expression d.get(...)" <json-text>
+    # json_field "expression d.get(...)" <json-text> [allow_empty=0|1]
+    local allow_empty="${3:-0}"
     python3 -B -c "import sys,json;
+allow_empty = sys.argv[1] == '1'
 try:
     d=json.load(sys.stdin)
-    if (not isinstance(d, dict) or 'Error' in d or 'error' in d
+    if (not isinstance(d, dict) or (not d and not allow_empty)
+            or 'Error' in d or 'error' in d
             or ('code' in d and 'message' in d) or d.get('result') is False):
         raise ValueError()
     value = $1
     print('' if value is None else value)
 except Exception:
-    print('')" 2>/dev/null <<< "$2"
+    print('')" "$allow_empty" 2>/dev/null <<< "$2"
 }
 
 # ── Block / sync helpers ─────────────────────────────────────────
@@ -179,15 +182,15 @@ broadcast_and_confirm() {
 
 # ── State-equality assertion ─────────────────────────────────────
 assert_state_eq() {
-    # assert_state_eq <description> <path> <body> <field-expr>
-    local desc="$1" path="$2" body="$3" expr="$4"
+    # assert_state_eq <description> <path> <body> <field-expr> [allow_empty=0|1]
+    local desc="$1" path="$2" body="$3" expr="$4" allow_empty="${5:-0}"
     local g j gv jv
     if ! g=$(http_post "127.0.0.1:$GTRON_HTTP" "$path" "$body") ||
        ! j=$(http_post "$JAVA_HTTP" "$path" "$body"); then
         fail "$desc — HTTP request failed"
         return
     fi
-    if ! gv=$(json_field "$expr" "$g") || ! jv=$(json_field "$expr" "$j") ||
+    if ! gv=$(json_field "$expr" "$g" "$allow_empty") || ! jv=$(json_field "$expr" "$j" "$allow_empty") ||
        [[ -z "${gv//[[:space:]]/}" || -z "${jv//[[:space:]]/}" ]]; then
         fail "$desc — missing state or JSON error"
         return
@@ -1027,12 +1030,14 @@ flow_undelegate_resource() {
     fi
     pass "undelegateResource included at block #$incl"
 
-    # Delegation record should be gone (zero or empty list).
+    # Delegation record should be gone (zero or empty list). java-tron's proto3
+    # JSON omits empty repeated fields and returns "{}", so opt into allow_empty.
     local body
     body="{\"fromAddress\":\"$SR_ADDR_HEX\",\"toAddress\":\"$DELEGATE_RECIPIENT\"}"
     assert_state_eq "delegatedResourceV2 cleared after undelegate" \
         "/wallet/getdelegatedresourcev2" "$body" \
-        "sum(r.get('frozen_balance_for_bandwidth',0) for r in d.get('delegatedResource',[]))"
+        "sum(r.get('frozen_balance_for_bandwidth',0) for r in d.get('delegatedResource',[]))" \
+        1
     # SR frozenV2 entries should have recovered (back to what they were after
     # Flow 9's unfreeze — the 4 TRX frozen minus the 1 TRX pending unfreeze).
     assert_state_eq "SR frozenV2 after undelegate" \

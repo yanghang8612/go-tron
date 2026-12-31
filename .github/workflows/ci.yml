@@ -141,7 +141,6 @@ jobs:
             github.com/tronprotocol/go-tron/core/rawdb/etl
             github.com/tronprotocol/go-tron/core/rawdb/freezer
             github.com/tronprotocol/go-tron/core/rawdb/pebbledb
-            github.com/tronprotocol/go-tron/cmd/hot-maintenance
           )
           case "${{ matrix.shard }}" in
             core)
