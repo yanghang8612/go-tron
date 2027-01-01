@@ -3403,10 +3403,12 @@ func (s *StateDB) demoteCleanAccount(addr tcommon.Address, obj *stateObject) boo
 			s.cleanAccountCache = make(map[tcommon.Address]*stateObject, 256)
 		}
 	}
-	if prev, ok := s.cleanAccountCachePrev[addr]; ok {
-		delete(s.cleanAccountCachePrev, addr)
-		clearAccountFrozenBandwidthCache(prev)
-		s.releaseStateObject(prev)
+	if len(s.cleanAccountCachePrev) > 0 {
+		if prev, ok := s.cleanAccountCachePrev[addr]; ok {
+			delete(s.cleanAccountCachePrev, addr)
+			clearAccountFrozenBandwidthCache(prev)
+			s.releaseStateObject(prev)
+		}
 	}
 	if existing, ok := s.cleanAccountCache[addr]; ok && existing != obj {
 		clearAccountFrozenBandwidthCache(existing)
@@ -12395,7 +12397,12 @@ func (s *StateDB) rotateStateObjectWorkingSet() {
 			if obj == nil {
 				continue
 			}
-			if !obj.dirty && s.stateObjects[obj.address] == obj {
+			// Tier 0 is the smallest cap. Nonzero tiers still need the
+			// identity check because effectiveObjectStorageLimits can
+			// reset stale promotions even when neither map needs trimming.
+			if !obj.dirty && (obj.storageCacheTier != 0 || obj.storageCacheHits >= storageCacheTier1MinHits ||
+				len(obj.storage) > storageCacheTier0Cap || len(obj.legacyStorageRows) > storageCacheTier0Cap) &&
+				s.stateObjects[obj.address] == obj {
 				if obj.storageCacheHits >= storageCacheTier1MinHits {
 					s.maybePromoteStorageCacheTier(obj)
 				}

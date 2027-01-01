@@ -14,12 +14,17 @@ var (
 	accountOwnerPermissionKey   = []byte{0x00}
 	accountWitnessPermissionKey = []byte{0x01}
 	accountActivePermissionRoot = []byte{0x02}
-	accountActivePermission2Key = []byte{0x02, 0x00, 0x00, 0x00, 0x02}
+	// AccountPermissionUpdate assigns up to eight active IDs starting at 2.
+	// Like the owner and witness keys, these rows are shared and read-only.
+	accountActivePermissionKeys = [8][5]byte{
+		{2, 0, 0, 0, 2}, {2, 0, 0, 0, 3}, {2, 0, 0, 0, 4}, {2, 0, 0, 0, 5},
+		{2, 0, 0, 0, 6}, {2, 0, 0, 0, 7}, {2, 0, 0, 0, 8}, {2, 0, 0, 0, 9},
+	}
 )
 
 func accountActivePermissionKey(id int32) []byte {
-	if id == 2 {
-		return accountActivePermission2Key
+	if id >= 2 && id < 2+int32(len(accountActivePermissionKeys)) {
+		return accountActivePermissionKeys[id-2][:]
 	}
 	var key [5]byte
 	key[0] = accountActivePermissionRoot[0]
@@ -101,14 +106,7 @@ func (s *StateDB) WitnessPermissionAddress(addr common.Address) common.Address {
 	return signer
 }
 
-// AccountPermissionByID returns one permission row without materializing the
-// account's other split fields. Transaction envelope validation calls this for
-// every transaction, so routing it through GetAccount would also load every
-// asset, vote, stake, frozen-supply, and resource row owned by the account.
-//
-// The returned permission is read-only. Pending writes and deletes are visible
-// because the decoding read merges the StateDB dirty overlay with the latest
-// store while retaining the public GetAccountKV ownership boundary.
+// accountPermissionRowKey returns a read-only key for the given permission.
 func accountPermissionRowKey(id int32) ([]byte, bool) {
 	switch id {
 	case 0:
@@ -123,6 +121,14 @@ func accountPermissionRowKey(id int32) ([]byte, bool) {
 	}
 }
 
+// AccountPermissionByID returns one permission row without materializing the
+// account's other split fields. Transaction envelope validation calls this for
+// every transaction, so routing it through GetAccount would also load every
+// asset, vote, stake, frozen-supply, and resource row owned by the account.
+//
+// The returned permission is read-only. Pending writes and deletes are visible
+// because the decoding read merges the StateDB dirty overlay with the latest
+// store while retaining the public GetAccountKV ownership boundary.
 func (s *StateDB) AccountPermissionByID(addr common.Address, id int32) (*corepb.Permission, error) {
 	key, valid := accountPermissionRowKey(id)
 	if !valid {

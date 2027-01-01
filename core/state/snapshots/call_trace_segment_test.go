@@ -681,3 +681,108 @@ func TestMergeCallTraceSegmentsWithWorkers_BigChunkStreamingAndCancel(t *testing
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestCallTraceBuildMergeWorkerByteParity(t *testing.T) {
+	// Interleave inline, packed and multi-chunk runs. A packed run after
+	// each hot address reuses builder scratch while jobs may still be live.
+	const txCount = 2*callTraceBigChunkRows + 7
+	postings := make([]callTracePosting, txCount)
+	for i := range postings {
+		postings[i] = callTracePosting{uint64(i), rawdb.CallTraceRole(i%3 + 1)}
+	}
+	// Complete .cti files from the original encoder at 64c5f05d5.
+	want := [...]string{
+		"sha256:dcb9882a601b5a0cd079ee5560b14f0286324bbe7cf29b7e048054805ef46388",
+		"sha256:e7b3f3dd9a94613564aca2c5e8bff36d9e4f4989f1feb31a26bcdad5cb97bcbe",
+		"sha256:eae9828d710c0ded288615c996f7c5367bca6bda889d929fbb6df0413ff721d2",
+	}
+	for _, workers := range []int{1, 2} {
+		dir := t.TempDir()
+		var refs []SegmentRef
+		for block := uint64(1); block <= 2; block++ {
+			start := 1 + (block-1)*txCount
+			table := []callTraceBlockTxEntry{{beginTxNum: start, txCount: txCount}}
+			key := 0
+			ref, err := buildCallTraceSegmentStreamWithWorkers(t.Context(), dir, block, block,
+				start, start+txCount-1, 0, common.Hash{byte(block)}, 1, table, nil, workers,
+				func() (common.AccountID, []callTracePosting, bool, error) {
+					if key == callTraceKeyBlockKeys+4 {
+						return common.AccountID{}, nil, false, nil
+					}
+					var id common.AccountID
+					binary.BigEndian.PutUint32(id[16:], uint32(key+1))
+					n := 64
+					switch key {
+					case 0, 1:
+						n = 1
+					case 3, callTraceKeyBlockKeys:
+						n = txCount
+					}
+					key++
+					return id, postings[:n], true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, ref)
+		}
+		merged, err := MergeCallTraceSegmentsWithWorkers(t.Context(), dir, refs, workers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, ref := range append(refs, merged) {
+			if err := CheckCallTraceSegment(dir, ref); err != nil {
+				t.Fatal(err)
+			}
+			if ref.Checksum != want[i] {
+				t.Fatalf("%d workers, segment %d checksum %s, want %s", workers, i, ref.Checksum, want[i])
+			}
+		}
+	}
+}
+
+// One operation writes 256 sorted keys of 32 postings each, filling one
+// packed frame and one key block. Exclude filesystem creation and fsync.
+func BenchmarkCallTraceBuilderPacked(b *testing.B) {
+	f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	w := &callTracePackedWriter{file: f}
+	builder := &callTraceSegmentBuilder{cpuWorkers: 1, keyDataFile: f, pw: w}
+	var postings [32]callTracePosting
+	for i := range postings {
+		postings[i] = callTracePosting{uint64(i), rawdb.CallTraceRoleFrom}
+	}
+	writeBlock := func() {
+		builder.hasPrevKey = false
+		builder.keyDirs = builder.keyDirs[:0]
+		w.frames = w.frames[:0]
+		w.rawLen = 0
+		for i := range callTraceKeyBlockKeys {
+			if err := builder.writeKey(testCTAddr(byte(i)), postings[:]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	writeBlock() // warm the shared codec and the builder's bounded buffers
+	b.ReportAllocs()
+	for b.Loop() {
+		writeBlock()
+	}
+}
+
+func BenchmarkCallTraceStreamInline(b *testing.B) {
+	cursor := ctiKeyCursor{txBaseDiff: 1}
+	entry := callTraceKeyEntry{tag: callTraceTagInline, inlineRole: rawdb.CallTraceRoleFrom}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := cursor.streamPostings(nil, entry, nil, func(p []callTracePosting) error {
+			entry.inlineRelTx = p[0].relTxNum
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

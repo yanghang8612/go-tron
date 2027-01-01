@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 
 	rawdbfreezer "github.com/tronprotocol/go-tron/core/rawdb/freezer"
 	"github.com/tronprotocol/go-tron/core/types"
@@ -244,7 +245,7 @@ func transactionInfoWireID(data []byte) ([]byte, error) {
 }
 
 func stripTransactionInfoIDs(retData []byte) ([]byte, int, error) {
-	out := make([]byte, 0, len(retData))
+	var out, idScratch []byte
 	remaining := retData
 	removed := 0
 	for len(remaining) > 0 {
@@ -254,13 +255,14 @@ func stripTransactionInfoIDs(retData []byte) ([]byte, int, error) {
 			return nil, 0, protowire.ParseError(tagLen)
 		}
 		remaining = remaining[tagLen:]
-		fieldLen := protowire.ConsumeFieldValue(number, wireType, remaining)
-		if fieldLen < 0 {
-			return nil, 0, protowire.ParseError(fieldLen)
-		}
-		totalLen := tagLen + fieldLen
 		if number != 3 || wireType != protowire.BytesType {
-			out = append(out, field[:totalLen]...)
+			fieldLen := protowire.ConsumeFieldValue(number, wireType, remaining)
+			if fieldLen < 0 {
+				return nil, 0, protowire.ParseError(fieldLen)
+			}
+			if out != nil {
+				out = append(out, field[:tagLen+fieldLen]...)
+			}
 			remaining = remaining[fieldLen:]
 			continue
 		}
@@ -268,14 +270,26 @@ func stripTransactionInfoIDs(retData []byte) ([]byte, int, error) {
 		if payloadLen < 0 {
 			return nil, 0, protowire.ParseError(payloadLen)
 		}
-		compact, dropped, err := stripTransactionInfoID(payload)
+		compact, dropped, err := appendStrippedTransactionInfoID(idScratch, payload)
 		if err != nil {
 			return nil, 0, err
 		}
-		removed += dropped
+		if dropped > 0 {
+			idScratch = compact[:0]
+			removed += dropped
+		}
+		remaining = remaining[payloadLen:]
+		if out == nil {
+			// A compacted row re-encodes every field 3 with canonical framing.
+			// Only pass through a prefix that would already encode identically.
+			if dropped == 0 && tagLen == protowire.SizeTag(3) && payloadLen == protowire.SizeBytes(len(payload)) {
+				continue
+			}
+			out = make([]byte, 0, len(retData)-dropped)
+			out = append(out, retData[:len(retData)-len(field)]...)
+		}
 		out = protowire.AppendTag(out, 3, protowire.BytesType)
 		out = protowire.AppendBytes(out, compact)
-		remaining = remaining[fieldLen:]
 	}
 	if removed == 0 {
 		return retData, 0, nil
@@ -284,26 +298,31 @@ func stripTransactionInfoIDs(retData []byte) ([]byte, int, error) {
 }
 
 func stripTransactionInfoID(data []byte) ([]byte, int, error) {
+	return appendStrippedTransactionInfoID(nil, data)
+}
+
+// appendStrippedTransactionInfoID uses dst as scratch, which must not overlap
+// data. If no bytes are removed, the result aliases data and must never be
+// reused as writable scratch.
+func appendStrippedTransactionInfoID(dst, data []byte) ([]byte, int, error) {
 	original := data
-	out := make([]byte, 0, len(data))
+	var out []byte
 	removed := 0
 	for len(data) > 0 {
-		field := data
-		number, wireType, tagLen := protowire.ConsumeTag(data)
-		if tagLen < 0 {
-			return nil, 0, protowire.ParseError(tagLen)
+		number, wireType, size := protowire.ConsumeField(data)
+		if size < 0 {
+			return nil, 0, protowire.ParseError(size)
 		}
-		data = data[tagLen:]
-		fieldLen := protowire.ConsumeFieldValue(number, wireType, data)
-		if fieldLen < 0 {
-			return nil, 0, protowire.ParseError(fieldLen)
+		if number == 1 && wireType == protowire.BytesType {
+			if removed == 0 {
+				out = slices.Grow(dst[:0], len(original)-size)
+				out = append(out, original[:len(original)-len(data)]...)
+			}
+			removed += size
+		} else if removed > 0 {
+			out = append(out, data[:size]...)
 		}
-		if number != 1 || wireType != protowire.BytesType {
-			out = append(out, field[:tagLen+fieldLen]...)
-		} else {
-			removed += tagLen + fieldLen
-		}
-		data = data[fieldLen:]
+		data = data[size:]
 	}
 	if removed == 0 {
 		return original, 0, nil

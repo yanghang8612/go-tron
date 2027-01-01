@@ -1062,3 +1062,46 @@ func TestPromotedDefaultPermissionMissInvalidatedByStoreRebind(t *testing.T) {
 		t.Fatalf("post-SetAccountKVIndexStore AccountPermissionOrMissing = (%v, %v, %v), want rebound-owner", perm, exists, err)
 	}
 }
+
+func TestAccountPermissionRowKey(t *testing.T) {
+	if key, ok := accountPermissionRowKey(-1); ok || key != nil {
+		t.Fatalf("negative ID returned %x, %v", key, ok)
+	}
+	for _, id := range []int32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x12345678} {
+		want := []byte{byte(id)}
+		if id >= 2 {
+			want = []byte{2, byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
+		}
+		got, ok := accountPermissionRowKey(id)
+		if !ok || !bytes.Equal(got, want) || cap(got) != len(want) {
+			t.Fatalf("id %d key = %x, want %x", id, got, want)
+		}
+		if id <= 9 {
+			again, _ := accountPermissionRowKey(id)
+			if &got[0] != &again[0] {
+				t.Fatalf("id %d did not reuse its read-only key", id)
+			}
+		}
+	}
+}
+
+func BenchmarkAccountPermissionActivePointHit(b *testing.B) {
+	for _, id := range []int32{2, 3} {
+		b.Run(strconv.Itoa(int(id)), func(b *testing.B) {
+			sdb := newTestStateDB(b)
+			addr := testAddr(0x91)
+			sdb.CreateAccount(addr, corepb.AccountType_Normal)
+			p := splitTestPermission(corepb.Permission_Active, id, "active", 1)
+			sdb.SetPermissions(addr, nil, nil, []*corepb.Permission{p})
+			if got, err := sdb.AccountPermissionByID(addr, id); err != nil || got.GetId() != id {
+				b.Fatalf("permission %v, err %v", got, err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got, _, err := sdb.AccountPermissionOrMissing(addr, id); err != nil || got == nil {
+					b.Fatal("permission lookup failed")
+				}
+			}
+		})
+	}
+}

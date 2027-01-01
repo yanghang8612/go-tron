@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -152,21 +153,28 @@ func CallTraceSegmentRelPath(fromBlock, toBlock uint64, checksumHex string) stri
 }
 
 func compressCallTracePayload(raw []byte) ([]byte, uint32, error) {
+	stored, _, storedLen, err := compressCallTracePayloadInto(make([]byte, 0, len(raw)/2), raw)
+	return stored, storedLen, err
+}
+
+// dst must be disjoint from raw. Keep the encoder's scratch even on raw
+// fallback, when stored aliases raw and must never be reused as scratch.
+func compressCallTracePayloadInto(dst, raw []byte) (stored, nextScratch []byte, storedLen uint32, err error) {
 	if len(raw) == 0 {
-		return nil, callTraceStoredRawBit, nil
+		return nil, dst[:0], callTraceStoredRawBit, nil
 	}
 	enc, _, err := cbBetterCodec()
 	if err != nil {
-		return nil, 0, err
+		return nil, dst[:0], 0, err
 	}
-	comp := enc.EncodeAll(raw, make([]byte, 0, len(raw)/2))
+	comp := enc.EncodeAll(raw, dst[:0])
 	if len(comp) < len(raw) && uint64(len(comp)) < uint64(callTraceStoredRawBit) {
-		return comp, uint32(len(comp)), nil
+		return comp, comp[:0], uint32(len(comp)), nil
 	}
 	if uint64(len(raw)) >= uint64(callTraceStoredRawBit) {
-		return nil, 0, errors.New("snapshots: call-trace payload exceeds uint31 limit")
+		return nil, comp[:0], 0, errors.New("snapshots: call-trace payload exceeds uint31 limit")
 	}
-	return raw, uint32(len(raw)) | callTraceStoredRawBit, nil
+	return raw, comp[:0], uint32(len(raw)) | callTraceStoredRawBit, nil
 }
 
 func decompressCallTracePayload(stored []byte, storedLen uint32, maxRawLen int, wantCRC uint32) ([]byte, error) {
@@ -405,26 +413,38 @@ func decodeBlockTxTable(fromTxNum uint64, expectedBlocks uint64, data []byte) ([
 }
 
 func encodePostingRun(postings []callTracePosting) ([]byte, rawdb.CallTraceRole, error) {
+	return appendEncodedPostingRun(nil, postings)
+}
+
+func appendEncodedPostingRun(dst []byte, postings []callTracePosting) ([]byte, rawdb.CallTraceRole, error) {
 	if len(postings) == 0 {
 		return nil, 0, errors.New("snapshots: empty call-trace posting run")
 	}
-	raw := make([]byte, 0, len(postings)*3)
-	var agg rawdb.CallTraceRole
-	for i, p := range postings {
-		if i == 0 {
-			raw = binary.AppendUvarint(raw, p.relTxNum)
-		} else {
-			if p.relTxNum <= postings[i-1].relTxNum {
-				return nil, 0, errors.New("snapshots: call-trace postings not strictly ascending")
-			}
-			raw = binary.AppendUvarint(raw, p.relTxNum-postings[i-1].relTxNum)
+	// Count one varint byte and one role per posting up front. Only the
+	// first transaction can be zero. Each additional 7 bits costs a byte.
+	prev := postings[0].relTxNum
+	agg := postings[0].role
+	size := 2*len(postings) + (bits.Len64(prev|1)-1)/7
+	for _, p := range postings[1:] {
+		if p.relTxNum <= prev {
+			return nil, 0, errors.New("snapshots: call-trace postings not strictly ascending")
 		}
+		if delta := p.relTxNum - prev; delta >= 128 {
+			size += (bits.Len64(delta) - 1) / 7
+		}
+		prev = p.relTxNum
 		agg |= p.role
 	}
-	for _, p := range postings {
-		raw = append(raw, byte(p.role))
+	pos := len(dst)
+	dst = slices.Grow(dst, size)[:pos+size]
+	roles := dst[len(dst)-len(postings):]
+	prev = 0
+	for i, p := range postings {
+		pos += binary.PutUvarint(dst[pos:], p.relTxNum-prev)
+		roles[i] = byte(p.role)
+		prev = p.relTxNum
 	}
-	return raw, agg, nil
+	return dst, agg, nil
 }
 
 func decodePostingRun(raw []byte, count int) ([]callTracePosting, error) {
@@ -474,6 +494,7 @@ func appendDecodedPostingRun(dst []callTracePosting, raw []byte, count int, shif
 type callTracePackedWriter struct {
 	file    *os.File
 	buf     []byte
+	compBuf []byte // scratch for a single 16 KiB frame
 	frames  []callTracePackedFrame
 	rawLen  uint64
 	dataOff uint64
@@ -499,10 +520,11 @@ func (w *callTracePackedWriter) flush() error {
 	if len(w.buf) == 0 {
 		return nil
 	}
-	stored, storedLen, err := compressCallTracePayload(w.buf)
+	stored, scratch, storedLen, err := compressCallTracePayloadInto(w.compBuf, w.buf)
 	if err != nil {
 		return err
 	}
+	w.compBuf = scratch
 	if _, err := w.file.Write(stored); err != nil {
 		return err
 	}
@@ -1006,6 +1028,12 @@ type callTraceSegmentBuilder struct {
 	curKeyLastRelTx  uint64
 	curKeyHasLast    bool
 
+	// Synchronous scratch is bounded by a single run (4096 x 11 bytes)
+	// or a key block (256 keys). Pipeline jobs always own their buffers.
+	postingEncBuf   []byte
+	keyBlockCompBuf []byte
+	bigChunkCompBuf []byte
+
 	blockBuf   []byte
 	blockFirst common.AccountID
 	blockPrev  common.AccountID
@@ -1117,10 +1145,11 @@ func (b *callTraceSegmentBuilder) flushKeyBlock() error {
 	if b.blockCount == 0 {
 		return nil
 	}
-	stored, storedLen, err := compressCallTracePayload(b.blockBuf)
+	stored, scratch, storedLen, err := compressCallTracePayloadInto(b.keyBlockCompBuf, b.blockBuf)
 	if err != nil {
 		return err
 	}
+	b.keyBlockCompBuf = scratch
 	if _, err := b.keyDataFile.Write(stored); err != nil {
 		return err
 	}
@@ -1146,7 +1175,16 @@ func (b *callTraceSegmentBuilder) emitBigChunk(ctx context.Context, slice []call
 			return err
 		}
 	}
-	raw, agg, err := encodePostingRun(slice)
+	var (
+		raw []byte
+		agg rawdb.CallTraceRole
+		err error
+	)
+	if b.cpuWorkers > 1 {
+		raw, agg, err = encodePostingRun(slice)
+	} else {
+		raw, agg, err = appendEncodedPostingRun(b.postingEncBuf[:0], slice)
+	}
 	if err != nil {
 		return err
 	}
@@ -1166,10 +1204,12 @@ func (b *callTraceSegmentBuilder) emitBigChunk(ctx context.Context, slice []call
 		return b.bigPipe.submit(ctx, raw, firstRel, lastRel, cnt, cum, agg)
 	}
 
-	stored, storedLen, err := compressCallTracePayload(raw)
+	b.postingEncBuf = raw[:0]
+	stored, scratch, storedLen, err := compressCallTracePayloadInto(b.bigChunkCompBuf, raw)
 	if err != nil {
 		return err
 	}
+	b.bigChunkCompBuf = scratch
 	if _, err := b.bigFile.Write(stored); err != nil {
 		return err
 	}
@@ -1298,10 +1338,11 @@ func (b *callTraceSegmentBuilder) endKey(ctx context.Context) error {
 		entry.aggRole = b.curKeyBuf[0].role
 
 	case !b.curKeyBigMode:
-		raw, agg, err := encodePostingRun(b.curKeyBuf)
+		raw, agg, err := appendEncodedPostingRun(b.postingEncBuf[:0], b.curKeyBuf)
 		if err != nil {
 			return err
 		}
+		b.postingEncBuf = raw[:0] // pw.write copies the run synchronously.
 		entry.tag = callTraceTagPacked
 		entry.aggRole = agg
 		entry.packedRawOff = b.pw.rawLen
@@ -2492,6 +2533,7 @@ type ctiKeyCursor struct {
 	entries          []callTraceKeyEntry
 	entryIdx         int
 	txBaseDiff       uint64 // seg.fromTxNum - mergedFromTxNum
+	inlineBuf        [1]callTracePosting
 	storedScratch    []byte
 	rawScratch       []byte
 	packedRawScratch []byte
@@ -2674,6 +2716,8 @@ func (c *ctiKeyCursor) readBigChunkInto(chunkIdx uint64, dst []callTracePosting)
 	return appendDecodedPostingRun(dst, raw, int(bc.count), c.txBaseDiff)
 }
 
+// streamPostings lends each chunk to emit only until emit returns. Callers
+// must consume or copy it synchronously before the next buffer reuse.
 func (c *ctiKeyCursor) streamPostings(ctx context.Context, e callTraceKeyEntry, chunkBuf *[]callTracePosting, emit func([]callTracePosting) error) error {
 	shift := c.txBaseDiff
 	switch e.tag {
@@ -2681,9 +2725,8 @@ func (c *ctiKeyCursor) streamPostings(ctx context.Context, e callTraceKeyEntry, 
 		if math.MaxUint64-e.inlineRelTx < shift {
 			return errors.New("snapshots: call-trace shifted relTxNum overflow")
 		}
-		var single [1]callTracePosting
-		single[0] = callTracePosting{relTxNum: e.inlineRelTx + shift, role: e.inlineRole}
-		return emit(single[:])
+		c.inlineBuf[0] = callTracePosting{relTxNum: e.inlineRelTx + shift, role: e.inlineRole}
+		return emit(c.inlineBuf[:])
 	case callTraceTagPacked:
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {

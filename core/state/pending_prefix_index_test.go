@@ -448,7 +448,7 @@ func TestPendingPrefixIndexWorkReductionAndSmallFallback(t *testing.T) {
 	}
 }
 
-// Building exact-capacity adjacent owner buckets must isolate later appends.
+// Exercise both in-arena appends and growth beyond a bucket's reserved space.
 func TestPendingPrefixOwnerArenaAppendIsolation(t *testing.T) {
 	db := ethrawdb.NewMemoryDatabase()
 	defer db.Close()
@@ -457,14 +457,32 @@ func TestPendingPrefixOwnerArenaAppendIsolation(t *testing.T) {
 		w.rememberPut(pruneTestOwner(i+1), 0, kvdomains.SystemReward, []byte("same"), []byte("v"))
 	}
 	owner := pruneTestOwner(1)
-	other := pruneTestOwner(2)
 	group := accountKVLatestPendingGroup{owner.AccountID(), 0, kvdomains.SystemReward}
 	for i := 0; i < 5; i++ {
 		w.pendingPrefixKeys(group)
 	}
-	before := append([]accountKVPendingPrefixKey(nil), w.pendingPrefixes[other.AccountID()]...)
-	if cap(w.pendingPrefixes[owner.AccountID()]) != len(w.pendingPrefixes[owner.AccountID()]) {
-		t.Fatal("owner bucket has spare arena capacity")
+	// Arena order follows map iteration. Check every reserved slot, including
+	// slack, instead of guessing which owners are physically adjacent.
+	if len(w.pendingPrefixes) != 300 {
+		t.Fatalf("indexed owners = %d, want 300", len(w.pendingPrefixes))
+	}
+	slots := make(map[*accountKVPendingPrefixKey]bool)
+	for id, bucket := range w.pendingPrefixes {
+		if len(bucket) != 1 || cap(bucket) != 2 {
+			t.Fatalf("singleton owner %x len/cap = %d/%d", id, len(bucket), cap(bucket))
+		}
+		bucket = bucket[:cap(bucket)]
+		for i := range bucket {
+			if slots[&bucket[i]] {
+				t.Fatalf("owner %x shares an arena slot", id)
+			}
+			slots[&bucket[i]] = true
+		}
+	}
+	before := w.pendingPrefixes[group.owner]
+	w.rememberPut(owner, 0, kvdomains.AccountVotesAux, []byte("same"), []byte("next"))
+	if &w.pendingPrefixes[group.owner][0] != &before[0] {
+		t.Fatal("first append did not reuse the reserved slot")
 	}
 	for gen := uint64(0); gen < 3; gen++ {
 		for _, domain := range []kvdomains.KVDomain{kvdomains.SystemReward, kvdomains.AccountVotesAux} {
@@ -473,8 +491,11 @@ func TestPendingPrefixOwnerArenaAppendIsolation(t *testing.T) {
 			w.rememberPut(owner, gen, domain, []byte("same"), []byte("restored"))
 		}
 	}
-	if !reflect.DeepEqual(before, w.pendingPrefixes[other.AccountID()]) {
-		t.Fatal("appending corrupted adjacent owner")
+	want := accountKVPendingPrefixKey{domain: kvdomains.SystemReward, logicalKey: "same"}
+	for id, bucket := range w.pendingPrefixes {
+		if id != group.owner && (len(bucket) != 1 || bucket[0] != want) {
+			t.Fatalf("appending corrupted owner %x", id)
+		}
 	}
 	if len(w.pendingPrefixes[owner.AccountID()]) != 6 {
 		t.Fatal("full tuple insert/update membership mismatch")
@@ -486,6 +507,71 @@ func TestPendingPrefixOwnerArenaAppendIsolation(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPendingPrefixBucketGrowthBounds(t *testing.T) {
+	w := &accountKVLatestBatch{}
+	domain := kvdomains.AccountAssetV2
+	for i, size := range []int{16, 4096} {
+		for gen := range size {
+			w.rememberPut(pruneTestOwner(i+1), uint64(gen), domain, []byte("k"), nil)
+		}
+	}
+	group := accountKVLatestPendingGroup{owner: pruneTestOwner(1).AccountID(), domain: domain}
+	for range 5 {
+		w.pendingPrefixKeys(group)
+	}
+	for i, want := range []int{4, 64} {
+		bucket := w.pendingPrefixes[pruneTestOwner(i+1).AccountID()]
+		if spare := cap(bucket) - len(bucket); spare != want {
+			t.Fatalf("bucket size %d reserved %d slots, want %d", len(bucket), spare, want)
+		}
+	}
+	owner := pruneTestOwner(3)
+	w.rememberPut(owner, 0, domain, []byte("k"), nil)
+	first := w.pendingPrefixes[owner.AccountID()]
+	for gen := 1; gen < 4; gen++ {
+		w.rememberPut(owner, uint64(gen), domain, []byte("k"), nil)
+	}
+	if got := w.pendingPrefixes[owner.AccountID()]; len(got) != 4 || cap(got) != 4 || &got[0] != &first[0] {
+		t.Fatal("new owner should use one four-row allocation")
+	}
+}
+
+func BenchmarkAccountKVLatestBatchIndexPendingKey(b *testing.B) {
+	const owners = 128
+	domain := kvdomains.AccountAssetV2
+	seed := &accountKVLatestBatch{}
+	var inserts []accountKVLatestPendingMapKey
+	for i := range owners {
+		owner := pruneTestOwner(i + 1)
+		for gen := range 16 {
+			seed.rememberPut(owner, uint64(gen), domain, []byte("k"), nil)
+		}
+		for gen := 16; gen < 20; gen++ {
+			inserts = append(inserts, accountKVLatestPendingKey(owner, uint64(gen), domain, []byte("k")))
+		}
+	}
+	// Include the first build so the cost of reserving slots is timed.
+	b.Run("build_and_append", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			w := &accountKVLatestBatch{pending: seed.pending, pendingPrefixScans: 4}
+			w.pendingPrefixKeys(accountKVLatestPendingGroup{owner: inserts[0].owner, domain: domain})
+			for _, key := range inserts {
+				w.indexPendingKey(key, false)
+			}
+		}
+	})
+	b.Run("new_owners", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			w := &accountKVLatestBatch{pendingPrefixes: make(map[tcommon.AccountID][]accountKVPendingPrefixKey, owners)}
+			for _, key := range inserts {
+				w.indexPendingKey(key, false)
+			}
+		}
+	})
 }
 
 func TestFrozenBandwidthPendingPrefixBypassLifecycle(t *testing.T) {

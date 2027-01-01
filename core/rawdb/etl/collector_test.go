@@ -73,6 +73,184 @@ func TestCollectorPutCopiesAndPutOwnedTransfers(t *testing.T) {
 	assertValue(t, writer, "b", "two")
 }
 
+func TestCollectorPutDeleteEmptyFields(t *testing.T) {
+	c := newTestCollector(t, Options{})
+	defer c.Close()
+	empty := make([]byte, 0, 16)
+	for i, want := range []entry{
+		{op: opPut}, {op: opPut, key: empty, value: empty},
+		{op: opDelete}, {op: opDelete, key: empty},
+		{op: opPut, value: []byte("v")}, {op: opPut, key: empty, value: []byte("v")},
+		{op: opPut, key: []byte("k")}, {op: opPut, key: []byte("k"), value: empty},
+	} {
+		var err error
+		if want.op == opDelete {
+			err = c.Delete(want.key)
+		} else {
+			err = c.Put(want.key, want.value)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := c.rows.at(uint32(i))
+		if !reflect.DeepEqual(got.key, want.key) || !reflect.DeepEqual(got.value, want.value) ||
+			cap(got.key) != len(got.key) || cap(got.value) != len(got.value) {
+			t.Fatalf("row %d: got %#v, want clipped copies of %#v", i, *got, want)
+		}
+		if len(want.key)+len(want.value) == 0 && c.arena != nil {
+			t.Fatal("empty fields acquired an arena")
+		}
+	}
+}
+
+func TestCollectorPutDeleteArenaIsolation(t *testing.T) {
+	c := newTestCollector(t, Options{})
+	defer c.Close()
+	key, value, del := []byte("a"), []byte("one"), []byte("b")
+	if err := c.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(del); err != nil {
+		t.Fatal(err)
+	}
+	clear(key)
+	clear(value)
+	clear(del)
+	first, second := c.rows.at(0), c.rows.at(1)
+	if cap(first.key) != 1 || cap(first.value) != 3 || cap(second.key) != 1 ||
+		c.arena == nil || c.arena.offset != 5 {
+		t.Fatal("expected three clipped views of five arena bytes")
+	}
+	cp := c.arena.checkpoint()
+	large := bytes.Repeat([]byte{0xab}, collectorArenaChunkSize+1)
+	if err := c.Put([]byte("c"), large); err != nil {
+		t.Fatal(err)
+	}
+	clear(large)
+	if c.arena.checkpoint() != cp {
+		t.Fatal("oversized row consumed arena space")
+	}
+	writer := newRecordingWriter()
+	stats, err := c.Load(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(writer.ops, []string{"put:a", "delete:b", "put:c"}) ||
+		stats.InputBytes != uint64(3*runEntryHeaderSize+6+len(large)) {
+		t.Fatalf("ops=%v stats=%+v", writer.ops, stats)
+	}
+	assertValue(t, writer, "a", "one")
+	if !bytes.Equal(writer.data["c"], bytes.Repeat([]byte{0xab}, len(large))) {
+		t.Fatal("oversized value changed with caller input")
+	}
+}
+
+func TestCollectorCopiedSpillsClearEncodedViews(t *testing.T) {
+	c := newTestCollector(t, Options{BufferLimit: 1})
+	defer c.Close()
+	mustPut(t, c, "b", "2")
+	if err := c.PutEncoded(1, 1, func(k, v []byte) {
+		if k[0] != 0 || v[0] != 0 {
+			t.Fatal("PutEncoded exposed prior spill bytes")
+		}
+		k[0], v[0] = 'a', '1'
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PutEncodedKeyAsValue(1, func(k []byte) {
+		if k[0] != 0 {
+			t.Fatal("PutEncodedKeyAsValue exposed prior spill bytes")
+		}
+		k[0] = 'c'
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stream []string
+	stats, err := c.Iterate(func(k, v []byte) error {
+		stream = append(stream, string(k)+string(v))
+		return nil
+	})
+	if err != nil || stats.SpilledRuns != 3 || !slices.Equal(stream, []string{"a1", "b2", "cc"}) {
+		t.Fatalf("stream=%v stats=%+v err=%v", stream, stats, err)
+	}
+}
+
+func TestCollectorPutDeleteSpillRollback(t *testing.T) {
+	fail := errors.New("injected spill error")
+	c := newTestCollector(t, Options{
+		BufferLimit: collectorArenaChunkSize + 4*runEntryHeaderSize + 1,
+		Checkpoint:  func(uint64) error { return fail },
+	})
+	defer c.Close()
+	// Fill one 64 KiB chunk exactly with 4 quarter-chunk puts, forcing both
+	// failed reservations into the next chunk.
+	val := make([]byte, collectorCopyArenaMaxSize-1)
+	for i := range 4 {
+		if err := c.Put([]byte{byte('a' + i)}, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cp, stats, size := c.arena.checkpoint(), c.Stats(), c.bufferBytes
+	for _, write := range []func() error{
+		func() error { return c.Put([]byte("e"), []byte("2")) },
+		func() error { return c.Delete([]byte("a")) },
+	} {
+		if err := write(); !errors.Is(err, fail) {
+			t.Fatalf("spill error = %v, want %v", err, fail)
+		}
+		if c.arena.checkpoint() != cp || c.Stats() != stats || c.bufferBytes != size ||
+			c.seq != 4 || c.rows.count != 4 {
+			t.Fatal("spill failure changed arena or append accounting")
+		}
+	}
+	c.opts.Checkpoint = nil
+	mustPut(t, c, "f", "3")
+	writer := newRecordingWriter()
+	if _, err := c.Load(writer); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(writer.ops, []string{"put:a", "put:b", "put:c", "put:d", "put:f"}) {
+		t.Fatalf("ops after retry = %v", writer.ops)
+	}
+}
+
+func TestCollectorPutMixedSizeSpillArenaBounded(t *testing.T) {
+	c := newTestCollector(t, Options{BufferLimit: 4 * collectorArenaChunkSize})
+	defer c.Close()
+
+	// Half-chunk+1 copied rows must detach instead of wasting ~50% per 64 KiB chunk.
+	halfPlusOne := make([]byte, collectorArenaChunkSize/2)
+	for i := range 8 {
+		if err := c.Put([]byte{byte('A' + i)}, halfPlusOne); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.arena != nil && c.arena.capacity != 0 {
+		t.Fatalf("half-chunk copied rows inflated arena capacity=%d", c.arena.capacity)
+	}
+
+	// Small rows allocate arena chunks and spill; a subsequent detached-only
+	// spill must release the now-unused arena chunks instead of retaining both.
+	smallVal := make([]byte, 1024)
+	for i := range 300 {
+		if err := c.Put([]byte{byte(i >> 8), byte(i)}, smallVal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.arena == nil || c.arena.capacity == 0 {
+		t.Fatal("expected small rows to use arena")
+	}
+	oversized := make([]byte, collectorArenaChunkSize+1)
+	for i := range 10 {
+		if err := c.Put([]byte{0xff, byte(i)}, oversized); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.arena.capacity != 0 {
+		t.Fatalf("detached-only spill retained unused arena capacity=%d", c.arena.capacity)
+	}
+}
+
 func TestCollectorPutEncodedUsesStableArenaStorage(t *testing.T) {
 	collector := newTestCollector(t, Options{BufferLimit: 1 << 20})
 	defer collector.Close()
@@ -635,6 +813,9 @@ func TestCollectorLifecycle(t *testing.T) {
 	if err := collector.Put([]byte("b"), []byte("value-b")); !errors.Is(err, ErrCollectorLoaded) {
 		t.Fatalf("put after load err = %v, want %v", err, ErrCollectorLoaded)
 	}
+	if collector.arena != nil {
+		t.Fatal("put after load acquired an arena")
+	}
 	if err := collector.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -643,6 +824,9 @@ func TestCollectorLifecycle(t *testing.T) {
 	}
 	if err := collector.Delete([]byte("c")); !errors.Is(err, ErrCollectorClosed) {
 		t.Fatalf("delete after close err = %v, want %v", err, ErrCollectorClosed)
+	}
+	if collector.arena != nil {
+		t.Fatal("delete after close acquired an arena")
 	}
 }
 

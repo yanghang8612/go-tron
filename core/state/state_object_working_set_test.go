@@ -302,3 +302,77 @@ func TestRotateStateObjectWorkingSetTouchedPtrsFastPathAndFallback(t *testing.T)
 		t.Fatal("expected fallback path to clear cacheTouched")
 	}
 }
+
+func TestCleanAccountDemotionDeduplicatesBothGenerations(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0xd3)
+	newClean := func() *stateObject {
+		obj := sdb.newEmptyStateObject(addr)
+		obj.dirty, obj.accountDirty, obj.created = false, false, false
+		return obj
+	}
+	sdb.cleanAccountCachePrev = map[tcommon.Address]*stateObject{addr: newClean()}
+	sdb.cleanAccountCache = map[tcommon.Address]*stateObject{addr: newClean()}
+	current := newClean()
+	if !sdb.demoteCleanAccount(addr, current) || len(sdb.cleanAccountCachePrev) != 0 ||
+		sdb.cleanAccountCache[addr] != current || sdb.promoteCleanAccount(addr) != current ||
+		sdb.promoteCleanAccount(addr) != nil {
+		t.Fatal("expected the newest object to be promoted exactly once")
+	}
+}
+
+func TestHotContractRotationValidatesTouchedPointers(t *testing.T) {
+	sdb := newTestStateDB(t)
+	addr := testAddr(0xd4)
+	sdb.CreateAccount(addr, corepb.AccountType_Contract)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	live := sdb.getStateObject(addr)
+	live.storageCacheTier = 1 // untracked tier must reset even with empty maps
+	stale := &stateObject{address: addr, storageCacheTier: 1}
+	sdb.touchStateObject(stale)
+	sdb.rotateStateObjectWorkingSet()
+	if live.storageCacheTier != 0 || stale.storageCacheTier != 1 || live.cacheTouched || stale.cacheTouched {
+		t.Fatal("rotation must validate tier metadata only on the live object and clear both touches")
+	}
+
+	sdb.touchStateObject(live)
+	live.storageCacheHits = storageCacheTier1MinHits - 1
+	for i := range storageCacheTier0Cap + 1 {
+		live.cacheLegacyStorageRow(tcommon.Hash{byte(i >> 8), byte(i)}, legacyPhysicalRow{exists: true, before32: true})
+	}
+	sdb.rotateStateObjectWorkingSet()
+	if len(live.legacyStorageRows) != 0 || live.storageCacheTier != 0 {
+		t.Fatal("oversized cold legacy rows escaped tier-0 trimming")
+	}
+	sdb.touchStateObject(live)
+	live.storageCacheHits++
+	sdb.rotateStateObjectWorkingSet()
+	if live.storageCacheTier != 1 || sdb.promotedStorageObjects[addr] != live {
+		t.Fatal("promotion at the hit threshold was skipped")
+	}
+}
+
+func BenchmarkCleanAccountWorkingSetRotation(b *testing.B) {
+	sdb := newTestStateDB(b)
+	var objects [1024]*stateObject
+	for i := range objects {
+		addr := tcommon.Address{0x41, byte(i >> 8), byte(i)}
+		objects[i] = &stateObject{address: addr}
+		sdb.stateObjects[addr] = objects[i]
+	}
+	rotate := func() {
+		for _, obj := range objects {
+			sdb.touchStateObject(obj)
+		}
+		sdb.rotateStateObjectWorkingSet()
+	}
+	for range 5 {
+		rotate() // fill all retained generations
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		rotate()
+	}
+}

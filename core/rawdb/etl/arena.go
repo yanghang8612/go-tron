@@ -9,6 +9,10 @@ const (
 	// collectorArenaChunkSize bounds each standard pooled arena chunk. Oversized
 	// single allocations detach directly instead of growing the chunk slice.
 	collectorArenaChunkSize = 64 << 10
+	// collectorCopyArenaMaxSize caps copied Put/Delete rows packed into 64 KiB
+	// arena chunks so chunk utilization stays >=80% and half-chunk rows cannot
+	// double retained backing storage across spills.
+	collectorCopyArenaMaxSize = collectorArenaChunkSize / 4
 )
 
 var collectorArenaPool = sync.Pool{New: func() any { return new(collectorByteArena) }}
@@ -60,6 +64,7 @@ func (a *collectorByteArena) pooledBytes() int {
 	return int(unsafe.Sizeof(*a)) + cap(a.chunks)*int(unsafe.Sizeof([]byte(nil))) + a.capacity
 }
 
+// alloc returns a capacity-clipped view that can contain prior spill data.
 func (a *collectorByteArena) alloc(size int) []byte {
 	if size == 0 {
 		return nil
@@ -102,6 +107,24 @@ func (a *collectorByteArena) reset() {
 	}
 	a.chunk = 0
 	a.offset = 0
+}
+
+func (a *collectorByteArena) resetForNextSpill() {
+	if a == nil {
+		return
+	}
+	usedChunks := a.chunk
+	if a.offset > 0 {
+		usedChunks++
+	}
+	if usedChunks < len(a.chunks) {
+		for _, ch := range a.chunks[usedChunks:] {
+			a.capacity -= len(ch)
+		}
+		clear(a.chunks[usedChunks:])
+		a.chunks = a.chunks[:usedChunks]
+	}
+	a.reset()
 }
 
 func (a *collectorByteArena) clearPayloads() {

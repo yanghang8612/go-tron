@@ -1210,7 +1210,7 @@ func (w *accountKVLatestBatch) prunePendingPrefixIndex(prunedKVCount int, pruned
 				keep++
 			}
 		}
-		clear(bucket[keep:])
+		clear(bucket[keep:cap(bucket)])
 		if keep == 0 {
 			delete(w.pendingPrefixes, owner)
 		} else {
@@ -1691,6 +1691,12 @@ func isPendingPrefixIndexedDomain(domain kvdomains.KVDomain) bool {
 	}
 }
 
+// pendingPrefixBucketCapacity reserves a quarter of the current rows, rounded
+// up and capped at 64 extra slots. The initial arena is at most 2x the row count.
+func pendingPrefixBucketCapacity(size int) int {
+	return size + min((size+3)/4, 64)
+}
+
 // pendingPrefixKeys amortizes a full overlay walk across repeated prefix
 // requests. Small overlays and the first four requests per prune interval keep
 // the original scan, avoiding index construction for sparse prefix workloads.
@@ -1713,26 +1719,25 @@ func (w *accountKVLatestBatch) pendingPrefixKeys(group accountKVLatestPendingGro
 			return nil, false
 		}
 		counts := make(map[tcommon.AccountID]int)
-		totalIndexed := 0
 		for key := range w.pending {
 			if !isPendingPrefixIndexedDomain(key.domain) {
 				continue
 			}
 			counts[key.owner]++
-			totalIndexed++
 		}
-		// Pack owner buckets in one arena. Full member identity keeps equal
-		// logical keys from different generations/domains independent. Exact
-		// capacities ensure later appends cannot overwrite an adjacent bucket.
-		var arena []accountKVPendingPrefixKey
-		if totalIndexed > 0 {
-			arena = make([]accountKVPendingPrefixKey, totalIndexed)
+		// Reserve disjoint spans including slack. Each full slice expression
+		// forces append to detach before it can reach the next owner.
+		totalCapacity := 0
+		for _, size := range counts {
+			totalCapacity += pendingPrefixBucketCapacity(size)
 		}
+		arena := make([]accountKVPendingPrefixKey, totalCapacity)
 		index := make(map[tcommon.AccountID][]accountKVPendingPrefixKey, len(counts))
 		offset := 0
-		for group, size := range counts {
-			index[group] = arena[offset : offset : offset+size]
-			offset += size
+		for owner, size := range counts {
+			end := offset + pendingPrefixBucketCapacity(size)
+			index[owner] = arena[offset:offset:end]
+			offset = end
 		}
 		for key := range w.pending {
 			if !isPendingPrefixIndexedDomain(key.domain) {
@@ -1820,7 +1825,11 @@ func (w *accountKVLatestBatch) indexPendingKey(key accountKVLatestPendingMapKey,
 	}
 	w.pendingPrefixMu.Lock()
 	if w.pendingPrefixes != nil {
-		w.pendingPrefixes[key.owner] = append(w.pendingPrefixes[key.owner], key.prefixKey())
+		bucket := w.pendingPrefixes[key.owner]
+		if bucket == nil {
+			bucket = make([]accountKVPendingPrefixKey, 0, 4)
+		}
+		w.pendingPrefixes[key.owner] = append(bucket, key.prefixKey())
 	}
 	w.pendingPrefixMu.Unlock()
 }

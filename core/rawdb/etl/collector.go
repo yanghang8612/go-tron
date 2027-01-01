@@ -377,11 +377,7 @@ func (c *Collector) TempDir() string {
 
 // Put records a key/value write. The key and value are copied.
 func (c *Collector) Put(key, value []byte) error {
-	return c.append(entry{
-		key:   cloneBytes(key),
-		value: cloneBytes(value),
-		op:    opPut,
-	})
+	return c.appendCopy(key, value, opPut)
 }
 
 // PutOwned records a key/value write by taking ownership of both slices. The
@@ -410,9 +406,7 @@ func (c *Collector) PutEncoded(keyLen, valueLen int, encode func(key, value []by
 	if keyLen < 0 || valueLen < 0 || keyLen > int(^uint(0)>>1)-valueLen {
 		return fmt.Errorf("etl: invalid encoded key/value sizes %d/%d", keyLen, valueLen)
 	}
-	c.ensureArena()
-	cp := c.arena.checkpoint()
-	storage := c.allocEncoded(keyLen + valueLen)
+	storage, cp := c.allocEncoded(keyLen + valueLen)
 	key := storage[:keyLen:keyLen]
 	value := storage[keyLen : keyLen+valueLen : keyLen+valueLen]
 	encodedOK := false
@@ -447,9 +441,7 @@ func (c *Collector) PutEncodedKeyAsValue(size int, encode func(key []byte)) erro
 	if size < 0 {
 		return fmt.Errorf("etl: invalid encoded key/value size %d", size)
 	}
-	c.ensureArena()
-	cp := c.arena.checkpoint()
-	key := c.allocEncoded(size)
+	key, cp := c.allocEncoded(size)
 	encodedOK := false
 	c.inEncodeCallback = true
 	func() {
@@ -471,10 +463,50 @@ func (c *Collector) PutEncodedKeyAsValue(size int, encode func(key []byte)) erro
 
 // Delete records a key deletion. The key is copied.
 func (c *Collector) Delete(key []byte) error {
-	return c.append(entry{
-		key: cloneBytes(key),
-		op:  opDelete,
+	return c.appendCopy(key, nil, opDelete)
+}
+
+func (c *Collector) appendCopy(key, value []byte, op opKind) error {
+	if err := c.validateAppend(); err != nil {
+		return err
+	}
+	if len(key) > int(^uint(0)>>1)-len(value) {
+		return fmt.Errorf("etl: invalid key/value sizes %d/%d", len(key), len(value))
+	}
+	size := len(key) + len(value)
+	var storage []byte
+	var cp arenaCheckpoint
+	usedArena := false
+	if size > 0 {
+		if size > collectorCopyArenaMaxSize {
+			storage = make([]byte, size)
+		} else {
+			storage, cp = c.allocBytesUncleared(size)
+			usedArena = true
+		}
+	}
+	err := c.append(entry{
+		key:   copyEntryBytes(storage[:len(key):len(key)], key),
+		value: copyEntryBytes(storage[len(key):size:size], value),
+		op:    op,
 	})
+	if err != nil && usedArena {
+		c.arena.rollback(cp)
+	}
+	return err
+}
+
+func copyEntryBytes(dst, src []byte) []byte {
+	// Preserve nil versus empty without retaining a caller's backing array
+	// or tying a zero-length field to the neighboring field's storage.
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []byte{}
+	}
+	copy(dst, src)
+	return dst
 }
 
 // Load writes the collected final state to writer in key order. Load can be
@@ -722,7 +754,7 @@ func (c *Collector) spillBufferInterruptible(interrupted func() bool) error {
 	c.runFiles = append(c.runFiles, final)
 	c.rows.resetForNextSpill()
 	if c.arena != nil {
-		c.arena.reset()
+		c.arena.resetForNextSpill()
 	}
 	c.bufferBytes = 0
 	c.stats.SpilledRuns++
@@ -753,11 +785,18 @@ func (c *Collector) ensureArena() {
 	}
 }
 
-func (c *Collector) allocEncoded(size int) []byte {
+// allocBytesUncleared records the rollback point before reserving storage.
+// The caller must overwrite every byte before exposing it.
+func (c *Collector) allocBytesUncleared(size int) ([]byte, arenaCheckpoint) {
 	c.ensureArena()
-	storage := c.arena.alloc(size)
+	cp := c.arena.checkpoint()
+	return c.arena.alloc(size), cp
+}
+
+func (c *Collector) allocEncoded(size int) ([]byte, arenaCheckpoint) {
+	storage, cp := c.allocBytesUncleared(size)
 	clear(storage)
-	return storage
+	return storage, cp
 }
 
 // releaseRows drops key/value references before returning bounded slabs and
@@ -1838,13 +1877,4 @@ func (a *applier) close() {
 	if a.batch != nil {
 		a.batch.Close()
 	}
-}
-
-func cloneBytes(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	out := make([]byte, len(b))
-	copy(out, b)
-	return out
 }
